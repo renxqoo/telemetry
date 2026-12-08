@@ -969,8 +969,14 @@ it.each([
   ['019a3f9d-7400-7000-8000-000000000001', false],
   ['019a3f9d-7400-7000-8000-000000000001', true],
   ['0FCFF045-B764-4F86-A82D-5B999B4B8A4F', true],
+  ...Array.from({ length: 8 }, (_, index) => index + 1).flatMap((version) =>
+    [false, true].flatMap((expected) => {
+      const id = `dfcaa731-ac19-${version}fc1-9df2-12a0ffeb76f9`;
+      return [[id, expected] as const, [id.toUpperCase(), expected] as const];
+    }),
+  ),
 ] as const)(
-  'regression: configured project %s receives a usable SDK acknowledgement with expected identity %s',
+  'property: every supported project UUID %s receives a usable acknowledgement with expected identity %s',
   async (projectId, expected) => {
     const value = configuration();
     value.projects[0]!.id = projectId;

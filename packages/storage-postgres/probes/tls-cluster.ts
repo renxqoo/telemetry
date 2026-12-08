@@ -19,7 +19,26 @@ import { freePort, postgresBinaries } from '../../../tests/support/postgres.js';
 
 const run = promisify(execFile);
 
-export async function runTlsClusterProbe(): Promise<string[]> {
+interface TlsClusterScenario {
+  promote: 1 | 2;
+  writers: 2 | 3 | 4;
+  blockedStartupNode: 1 | 2;
+  cancelledWaiters: readonly number[];
+  startupHoldMs: number;
+  commitTimeoutMs: number;
+}
+
+export async function runTlsClusterProbe(
+  scenario: TlsClusterScenario = {
+    promote: 1,
+    writers: 4,
+    blockedStartupNode: 1,
+    cancelledWaiters: [1],
+    startupHoldMs: 350,
+    commitTimeoutMs: 200,
+  },
+): Promise<string[]> {
+  const otherStandby = scenario.promote === 1 ? 2 : 1;
   const pgBin = await postgresBinaries();
   const fixture = await mkdtemp(join(tmpdir(), 'telemetry-tls-pg18-'));
   const ports: number[] = [];
@@ -64,7 +83,6 @@ export async function runTlsClusterProbe(): Promise<string[]> {
     const held = new Set<Socket>();
     const buffered = new Map<Socket, Buffer[]>();
     let holding = false;
-    let blocked = false;
     function forward(client: Socket) {
       client.removeAllListeners('data');
       const upstream = createConnection({ host: 'localhost', port });
@@ -88,7 +106,6 @@ export async function runTlsClusterProbe(): Promise<string[]> {
         buffered.delete(client);
       });
       if (holding) {
-        blocked = true;
         held.add(client);
         const chunks: Buffer[] = [];
         buffered.set(client, chunks);
@@ -107,7 +124,7 @@ export async function runTlsClusterProbe(): Promise<string[]> {
       hold() {
         holding = true;
       },
-      blocked: () => blocked,
+      held: () => held.size,
       active: () => sockets.size,
       release() {
         holding = false;
@@ -162,7 +179,7 @@ export async function runTlsClusterProbe(): Promise<string[]> {
       maxCleanupConnections: 2,
       cleanupTimeoutMs: 300,
       poolWaitMs: 250,
-      commitTimeoutMs: 200,
+      commitTimeoutMs: scenario.commitTimeoutMs,
       physicalNodes: ports.map((port, index) => ({
         id: `node${index}`,
         connectionString: url(port, `probe_${role}`),
@@ -220,6 +237,26 @@ export async function runTlsClusterProbe(): Promise<string[]> {
       receiptDays: 7,
       spans: [{ service: 'service', payload, digest: 'a'.repeat(64) }],
     };
+  }
+  async function persistedIds(port: number, batches: CanonicalBatch[]) {
+    return (
+      await sql(
+        port,
+        'SELECT event_id FROM telemetry.telemetry_events WHERE event_id=ANY($1::text[]) ORDER BY event_id',
+        [batches.flatMap((value) => value.events.map((event) => event.payload.id))],
+      )
+    ).rows.map((row) => row.event_id as string);
+  }
+  async function waitForReceiptLock(instanceId: string, expected: number) {
+    await waitFor(async () => {
+      const result = await sql(
+        ports[0],
+        `SELECT count(*)::int AS count FROM pg_stat_activity
+         WHERE starts_with(application_name,$1) AND wait_event_type='Lock'`,
+        [`telemetry:${instanceId}:`],
+      );
+      return result.rows[0].count === expected;
+    }, `receipt lock for ${instanceId}`);
   }
   async function pass(name: string, work: () => Promise<void>) {
     await work();
@@ -317,6 +354,7 @@ export async function runTlsClusterProbe(): Promise<string[]> {
     );
     const writer = driver('collector', 'tlswriter');
     const reader = driver('query', 'tlsreader');
+    const confirmedBeforeFault: CanonicalBatch[] = [];
     let original: CanonicalBatch;
     const originalSpan = spanBatch();
     await pass(
@@ -328,6 +366,8 @@ export async function runTlsClusterProbe(): Promise<string[]> {
           (await writer.writer.appendBatch(original, operation())).acknowledged[0].status,
           'stored',
         );
+        confirmedBeforeFault.push(original);
+        const requestId = randomUUID();
         const key = {
           environment: 'test',
           service: 'service',
@@ -344,7 +384,7 @@ export async function runTlsClusterProbe(): Promise<string[]> {
                 allowedServices: ['service'],
                 allowedKinds: ['event', 'error'],
                 actorKeyId: 'probe',
-                requestId: randomUUID(),
+                requestId,
                 queryKind: 'event',
                 queryDigest: 'test',
                 auditRetentionDays: 90,
@@ -354,27 +394,35 @@ export async function runTlsClusterProbe(): Promise<string[]> {
           ).status,
           'found',
         );
+        assert.deepEqual(
+          (
+            await sql(ports[0], 'SELECT row_count FROM telemetry.query_audit WHERE request_id=$1', [
+              requestId,
+            ])
+          ).rows,
+          [{ row_count: 1 }],
+        );
       },
     );
     await pass(
       'startup reconciliation uses the readiness deadline without consuming the pool admission budget',
       async () => {
-        const gate = await dataGate(ports[1]);
+        const gate = await dataGate(ports[scenario.blockedStartupNode]);
         gate.hold();
         const options = config('collector', 'startup-budget');
         options.poolWaitMs = 200;
         options.cleanupTimeoutMs = 1000;
-        options.physicalNodes[1].cleanupConnectionString = url(gate.port, 'probe_cleanup').replace(
-          'localhost',
-          '127.0.0.1',
-        );
+        options.physicalNodes[scenario.blockedStartupNode].cleanupConnectionString = url(
+          gate.port,
+          'probe_cleanup',
+        ).replace('localhost', '127.0.0.1');
         const starting = createPostgresStore(options);
         stores.add(starting);
         let release: ReturnType<typeof setTimeout> | undefined;
         try {
           const pending = starting.readiness(operation());
-          await waitFor(() => Promise.resolve(gate.blocked()), 'held startup reconciliation');
-          release = setTimeout(() => gate.release(), 350);
+          await waitFor(async () => gate.held() > 0, 'held startup reconciliation');
+          release = setTimeout(() => gate.release(), scenario.startupHoldMs);
           assert.deepEqual(await pending, { ready: true });
         } finally {
           if (release) clearTimeout(release);
@@ -388,16 +436,17 @@ export async function runTlsClusterProbe(): Promise<string[]> {
       'startup reconciles prior-generation sessions on every direct physical node',
       async () => {
         const residues: Client[] = [];
-        for (let index = 0; index < 3; index++) {
-          const client = new Client({
-            connectionString: url(ports[index], 'probe_collector'),
-            application_name: `telemetry:restart:previous:nonce${index}`,
-          });
-          client.on('error', () => undefined);
-          await client.connect();
-          clients.add(client);
-          residues.push(client);
-        }
+        for (const [index, port] of ports.entries())
+          for (let ordinal = 0; ordinal < 1 + ((scenario.writers + index) % 3); ordinal++) {
+            const client = new Client({
+              connectionString: url(port, 'probe_collector'),
+              application_name: `telemetry:restart:previous:${index}-${ordinal}`,
+            });
+            client.on('error', () => undefined);
+            await client.connect();
+            clients.add(client);
+            residues.push(client);
+          }
         const restarted = driver('collector', 'restart');
         assert.equal((await restarted.readiness(operation())).ready, true);
         for (const port of ports)
@@ -420,40 +469,56 @@ export async function runTlsClusterProbe(): Promise<string[]> {
       async () => {
         await sql(
           ports[0],
-          'CREATE ROLE probe_burst LOGIN CONNECTION LIMIT 4; GRANT telemetry_collector TO probe_burst',
+          `CREATE ROLE probe_burst LOGIN CONNECTION LIMIT ${scenario.writers}; GRANT telemetry_collector TO probe_burst`,
         );
         const options = config('collector', 'burst');
         options.physicalNodes = options.physicalNodes.map((node, index) => ({
           ...node,
           connectionString: url(ports[index], 'probe_burst'),
         }));
-        const burst = createPostgresStore({ ...options, poolWaitMs: 1000 });
+        const burst = createPostgresStore({
+          ...options,
+          maxConnections: scenario.writers,
+          poolWaitMs: 1000,
+        });
         stores.add(burst);
         assert.equal((await burst.readiness(operation())).ready, true);
-        const batches = Array.from({ length: 4 }, () => batch());
-        const written = await Promise.allSettled(
+        const batches = Array.from({ length: scenario.writers }, () => batch());
+        const blocker = await database(ports[0]);
+        await blocker.query('BEGIN');
+        await blocker.query('LOCK TABLE telemetry.ingest_receipts IN SHARE MODE');
+        const pending = Promise.allSettled(
           batches.map((value) => burst.writer.appendBatch(value, operation())),
         );
+        try {
+          await waitForReceiptLock('burst', scenario.writers);
+        } finally {
+          await closeClient(blocker);
+        }
+        const written = await pending;
         assert.deepEqual(
-          written.map((result) => result.status),
-          ['fulfilled', 'fulfilled', 'fulfilled', 'fulfilled'],
-        );
-        assert.equal(
-          (
-            await sql(
-              ports[0],
-              'SELECT count(*)::int AS count FROM telemetry.telemetry_events WHERE event_id=ANY($1::text[])',
-              [batches.map((value) => value.events[0].payload.id)],
+          written
+            .flatMap((result) =>
+              result.status === 'fulfilled' ? result.value.acknowledged.map((item) => item.id) : [],
             )
-          ).rows[0].count,
-          4,
+            .sort(),
+          batches.map((value) => value.events[0].payload.id).sort(),
         );
+        for (const result of written) {
+          assert.equal(result.status, 'fulfilled');
+          assert.equal(result.value.acknowledged[0].status, 'stored');
+        }
+        assert.deepEqual(
+          await persistedIds(ports[0], batches),
+          batches.map((value) => value.events[0].payload.id).sort(),
+        );
+        confirmedBeforeFault.push(...batches);
         const counts = await sql(
           ports[0],
           "SELECT usename,count(*)::int AS count FROM pg_stat_activity WHERE usename IN ('probe_burst','probe_cleanup') GROUP BY usename",
         );
         for (const row of counts.rows)
-          assert.ok(row.count <= (row.usename === 'probe_cleanup' ? 2 : 4));
+          assert.ok(row.count <= (row.usename === 'probe_cleanup' ? 2 : scenario.writers));
         await burst.close(operation());
         stores.delete(burst);
       },
@@ -487,30 +552,38 @@ export async function runTlsClusterProbe(): Promise<string[]> {
         await blocker.query('BEGIN');
         await blocker.query('LOCK TABLE telemetry.ingest_receipts IN SHARE MODE');
         gate.hold();
-        const controller = new AbortController();
-        const batches = Array.from({ length: 3 }, () => batch());
-        const pendingWrites = Promise.allSettled([
-          cancellable.writer.appendBatch(batches[0], operation()),
-          cancellable.writer.appendBatch(batches[1], { ...operation(), signal: controller.signal }),
-          cancellable.writer.appendBatch(batches[2], operation()),
-        ]);
-        await waitFor(async () => gate.blocked(), 'shared discovery before waiter cancellation');
-        controller.abort();
+        const batches = Array.from({ length: scenario.writers }, () => batch());
+        const controllers = batches.map(() => new AbortController());
+        const write = (value: CanonicalBatch, index: number) =>
+          cancellable.writer.appendBatch(value, {
+            ...operation(),
+            signal: controllers[index].signal,
+          });
+        const first = Promise.allSettled([write(batches[0], 0)]);
+        await waitForReceiptLock('cancel-probe', 1);
+        const pendingWrites = Promise.allSettled(
+          batches.slice(1).map((value, index) => write(value, index + 1)),
+        );
+        await waitFor(async () => gate.held() > 0, 'shared discovery before waiter cancellation');
+        for (const index of scenario.cancelledWaiters) controllers[index].abort();
         gate.release();
         await blocker.query('ROLLBACK');
-        const outcomes = await pendingWrites;
+        const outcomes = [...(await first), ...(await pendingWrites)];
         assert.deepEqual(
           outcomes.map((value) => value.status),
-          ['fulfilled', 'rejected', 'fulfilled'],
-        );
-        const persisted = await sql(
-          ports[0],
-          'SELECT event_id FROM telemetry.telemetry_events WHERE event_id=ANY($1::text[]) ORDER BY event_id',
-          [batches.map((value) => value.events[0].payload.id)],
+          batches.map((_, index) =>
+            scenario.cancelledWaiters.includes(index) ? 'rejected' : 'fulfilled',
+          ),
         );
         assert.deepEqual(
-          persisted.rows.map((row) => row.event_id),
-          [batches[0].events[0].payload.id, batches[2].events[0].payload.id].sort(),
+          await persistedIds(ports[0], batches),
+          batches
+            .filter((_, index) => !scenario.cancelledWaiters.includes(index))
+            .map((value) => value.events[0].payload.id)
+            .sort(),
+        );
+        confirmedBeforeFault.push(
+          ...batches.filter((_, index) => !scenario.cancelledWaiters.includes(index)),
         );
         await cancellable.close(operation());
         stores.delete(cancellable);
@@ -547,15 +620,25 @@ export async function runTlsClusterProbe(): Promise<string[]> {
         await blocker.query('BEGIN');
         await blocker.query('LOCK TABLE telemetry.ingest_receipts IN SHARE MODE');
         gate.hold();
-        const writes = Promise.allSettled([
-          closing.writer.appendBatch(batch(), operation()),
-          closing.writer.appendBatch(batch(), operation()),
-        ]);
-        await waitFor(async () => gate.blocked(), 'discovery before store shutdown');
+        const batches = Array.from({ length: scenario.writers }, () => batch());
+        const first = Promise.allSettled([closing.writer.appendBatch(batches[0], operation())]);
+        await waitForReceiptLock('closing-probe', 1);
+        const writes = Promise.allSettled(
+          batches.slice(1).map((value) => closing.writer.appendBatch(value, operation())),
+        );
+        await waitFor(async () => gate.held() > 0, 'discovery before store shutdown');
         await blocker.query('ROLLBACK');
         await closing.close(operation(3000));
         const results = await writes;
-        assert.equal(results[1].status, 'rejected');
+        assert.ok(results.every((result) => result.status === 'rejected'));
+        const [firstResult] = await first;
+        assert.deepEqual(await persistedIds(ports[0], batches.slice(1)), []);
+        if (firstResult.status === 'fulfilled') {
+          assert.deepEqual(await persistedIds(ports[0], batches.slice(0, 1)), [
+            batches[0].events[0].payload.id,
+          ]);
+          confirmedBeforeFault.push(batches[0]);
+        }
         assert.equal(
           (
             await sql(
@@ -582,17 +665,17 @@ export async function runTlsClusterProbe(): Promise<string[]> {
         orphan.on('error', () => undefined);
         await orphan.connect();
         clients.add(orphan);
-        const gate = await dataGate(ports[1]);
+        const gate = await dataGate(ports[scenario.blockedStartupNode]);
         const options = config('collector', 'startup-close');
-        options.physicalNodes[1].cleanupConnectionString = url(gate.port, 'probe_cleanup').replace(
-          'localhost',
-          '127.0.0.1',
-        );
+        options.physicalNodes[scenario.blockedStartupNode].cleanupConnectionString = url(
+          gate.port,
+          'probe_cleanup',
+        ).replace('localhost', '127.0.0.1');
         const interrupted = createPostgresStore({ ...options, poolWaitMs: 1000 });
         stores.add(interrupted);
         gate.hold();
         const ready = interrupted.readiness(operation());
-        await waitFor(async () => gate.blocked(), 'startup after predecessor discovery');
+        await waitFor(async () => gate.held() > 0, 'startup after predecessor discovery');
         await interrupted.close(operation(3000));
         assert.equal((await ready).ready, false);
         assert.equal(
@@ -613,20 +696,48 @@ export async function runTlsClusterProbe(): Promise<string[]> {
     await pass(
       'a mismatched cleanup node is rejected without signaling another physical node',
       async () => {
+        const sentinel = new Client({
+          connectionString: url(ports[scenario.blockedStartupNode], 'probe_collector'),
+          application_name: 'telemetry:badtarget:previous:sentinel',
+        });
+        sentinel.on('error', () => undefined);
+        await sentinel.connect();
+        clients.add(sentinel);
+        const identity = (await sentinel.query('SELECT pg_backend_pid() AS pid')).rows[0];
         const options = config('collector', 'badtarget');
-        options.physicalNodes[0].cleanupConnectionString = url(ports[1], 'probe_cleanup');
+        options.physicalNodes[0].cleanupConnectionString = url(
+          ports[scenario.blockedStartupNode],
+          'probe_cleanup',
+        );
         const invalid = createPostgresStore(options);
         stores.add(invalid);
         assert.equal((await invalid.readiness(operation())).ready, false);
         await invalid.close(operation());
         stores.delete(invalid);
+        assert.deepEqual(
+          (await sentinel.query('SELECT pg_backend_pid() AS pid')).rows[0],
+          identity,
+          'closing a store that rejected its topology must preserve the session on the mismatched node',
+        );
+        await closeClient(sentinel);
       },
     );
     await pass(
       'trace writes and audited queries use the protected synchronous barrier',
       async () => {
-        assert.equal((await writer.traces.appendSpans(originalSpan, operation())).rejectedSpans, 0);
-        assert.equal((await writer.traces.appendSpans(originalSpan, operation())).rejectedSpans, 0);
+        assert.deepEqual(await writer.traces.appendSpans(originalSpan, operation()), {
+          rejectedSpans: 0,
+          duplicateSpans: 0,
+          conflictSpans: 0,
+          expiredSpans: 0,
+        });
+        assert.deepEqual(await writer.traces.appendSpans(originalSpan, operation()), {
+          rejectedSpans: 0,
+          duplicateSpans: 1,
+          conflictSpans: 0,
+          expiredSpans: 0,
+        });
+        const requestId = randomUUID();
         const result = await reader.traces.findSpans(
           {
             from: new Date(Date.now() - 86400000).toISOString(),
@@ -641,48 +752,106 @@ export async function runTlsClusterProbe(): Promise<string[]> {
             allowedServices: ['service'],
 
             actorKeyId: 'probe',
-            requestId: randomUUID(),
+            requestId,
             queryKind: 'trace',
             queryDigest: 'trace-probe',
             auditRetentionDays: 90,
           },
           operation(),
         );
-        assert.equal(result.items.length, 1);
+        assert.deepEqual(
+          result.items.map((span) => span.span_id),
+          [originalSpan.spans[0].payload.span_id],
+        );
+        assert.deepEqual(
+          (
+            await sql(
+              ports[0],
+              'SELECT row_count FROM telemetry.trace_query_audit WHERE request_id=$1',
+              [requestId],
+            )
+          ).rows,
+          [{ row_count: 1 }],
+        );
       },
     );
     await pass(
       'synchronous COMMIT deadlines remain unknown and actual backend counts stay bounded',
       async () => {
-        for (const port of ports.slice(1)) {
-          const result = await sql(port, 'SELECT pid FROM pg_stat_wal_receiver');
+        for (const index of [scenario.promote, otherStandby]) {
+          const result = await sql(ports[index], 'SELECT pid FROM pg_stat_wal_receiver');
           const pid = Number(result.rows[0].pid);
+          assert.ok(Number.isInteger(pid) && pid > 1);
           process.kill(pid, 'SIGSTOP');
           paused.add(pid);
+          if (paused.size === 1) {
+            const healthy = batch();
+            assert.equal(
+              (await writer.writer.appendBatch(healthy, operation())).acknowledged[0].status,
+              'stored',
+            );
+            assert.deepEqual(await persistedIds(ports[0], [healthy]), [
+              healthy.events[0].payload.id,
+            ]);
+            confirmedBeforeFault.push(healthy);
+          }
         }
-        const started = Date.now();
-        await assert.rejects(writer.writer.appendBatch(batch(), operation()), (error: unknown) =>
-          Boolean(
-            error && typeof error === 'object' && 'outcome' in error && error.outcome === 'unknown',
-          ),
-        );
-        assert.ok(Date.now() - started < 1000);
+        const observer = await database(ports[0]);
+        async function expectUnknownCommit(instance: string, work: () => Promise<unknown>) {
+          const started = performance.now();
+          let completed = false;
+          const pending = work().then(
+            () => {
+              completed = true;
+              return undefined;
+            },
+            (error: unknown) => {
+              completed = true;
+              return error;
+            },
+          );
+          let sawSyncRep = false;
+          while (!completed) {
+            const watching = await observer.query(
+              `SELECT 1 FROM pg_stat_activity WHERE starts_with(application_name,$1)
+               AND wait_event='SyncRep' AND query='COMMIT'`,
+              [`telemetry:${instance}:`],
+            );
+            if (watching.rowCount) {
+              sawSyncRep = true;
+              break;
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+          }
+          const result = await pending;
+          assert.ok(sawSyncRep, `${instance} must reach the real synchronous COMMIT barrier`);
+          assert.ok(
+            result &&
+              typeof result === 'object' &&
+              'outcome' in result &&
+              result.outcome === 'unknown',
+            `${instance} must return unknown while replication is paused`,
+          );
+          assert.ok(
+            performance.now() - started < 1000,
+            'COMMIT must settle inside the independent budget',
+          );
+        }
+        const blockedEvent = batch();
+        const blockedSpan = spanBatch();
+        for (const candidate of [blockedEvent, original!])
+          await expectUnknownCommit('tlswriter', () =>
+            writer.writer.appendBatch(candidate, operation()),
+          );
         const hidden = structuredClone(originalSpan);
         hidden.allowedServices = ['hidden'];
         hidden.spans[0].service = 'hidden';
         hidden.spans[0].digest = 'b'.repeat(64);
-        for (const candidate of [spanBatch(), originalSpan, hidden])
-          await assert.rejects(
+        for (const candidate of [blockedSpan, originalSpan, hidden])
+          await expectUnknownCommit('tlswriter', () =>
             writer.traces.appendSpans(candidate, operation()),
-            (error: unknown) =>
-              Boolean(
-                error &&
-                typeof error === 'object' &&
-                'outcome' in error &&
-                error.outcome === 'unknown',
-              ),
           );
-        await assert.rejects(
+        await expectUnknownCommit('tlsreader', () =>
           reader.traces.findSpans(
             {
               from: new Date(Date.now() - 86400000).toISOString(),
@@ -703,14 +872,8 @@ export async function runTlsClusterProbe(): Promise<string[]> {
             },
             operation(),
           ),
-          (error: unknown) =>
-            Boolean(
-              error &&
-              typeof error === 'object' &&
-              'outcome' in error &&
-              error.outcome === 'unknown',
-            ),
         );
+        await closeClient(observer);
 
         await waitFor(
           async () =>
@@ -750,6 +913,23 @@ export async function runTlsClusterProbe(): Promise<string[]> {
           (await writer.writer.appendBatch(original!, operation())).acknowledged[0].status,
           'already_present',
         );
+        assert.equal(
+          (await writer.writer.appendBatch(blockedEvent, operation())).acknowledged[0].id,
+          blockedEvent.events[0].payload.id,
+        );
+        assert.deepEqual(await persistedIds(ports[0], [blockedEvent]), [
+          blockedEvent.events[0].payload.id,
+        ]);
+        confirmedBeforeFault.push(blockedEvent);
+        assert.equal((await writer.traces.appendSpans(blockedSpan, operation())).rejectedSpans, 0);
+        assert.deepEqual(
+          (
+            await sql(ports[0], 'SELECT span_id FROM telemetry.trace_spans WHERE trace_id=$1', [
+              blockedSpan.spans[0].payload.trace_id,
+            ])
+          ).rows,
+          [{ span_id: blockedSpan.spans[0].payload.span_id }],
+        );
       },
     );
     await pass(
@@ -786,7 +966,7 @@ export async function runTlsClusterProbe(): Promise<string[]> {
               ? url(gate.port, 'probe_fault').replace('localhost', '127.0.0.1')
               : url(ports[index], 'probe_fault'),
         }));
-        const incidents: { code: string; pending: number }[] = [];
+        const incidents: { code: string; nodeId: string; pending: number }[] = [];
         const recovering = createPostgresStore({
           ...options,
           poolWaitMs: 1000,
@@ -798,41 +978,54 @@ export async function runTlsClusterProbe(): Promise<string[]> {
         await blocker.query('BEGIN');
         await blocker.query('LOCK TABLE telemetry.ingest_receipts IN SHARE MODE');
         gate.hold();
-        const interrupted = Promise.allSettled([
-          recovering.writer.appendBatch(batch(), operation()),
-          recovering.writer.appendBatch(batch(), operation()),
+        const interruptedBatches = Array.from({ length: scenario.writers }, () => batch());
+        const first = Promise.allSettled([
+          recovering.writer.appendBatch(interruptedBatches[0], operation()),
         ]);
-        await waitFor(async () => gate.blocked(), 'connection blocked before backend identity');
+        await waitForReceiptLock('node-fault', 1);
+        const interrupted = Promise.allSettled(
+          interruptedBatches
+            .slice(1)
+            .map((value) => recovering.writer.appendBatch(value, operation())),
+        );
+        await waitFor(
+          async () => gate.held() === scenario.writers - 1,
+          'connections blocked before backend identity',
+        );
         await ctl(0, 'stop', ['-m', 'immediate']);
         stopped.add(0);
         await gate.close();
-        const failures = await interrupted;
+        const failures = [...(await first), ...(await interrupted)];
         assert.deepEqual(
           failures.map((result) => result.status),
-          ['rejected', 'rejected'],
+          interruptedBatches.map(() => 'rejected'),
         );
-        await ctl(1, 'promote');
+        const primaryPort = ports[scenario.promote];
+        await ctl(scenario.promote, 'promote');
         await waitFor(
           async () =>
-            !(await sql(ports[1], 'SELECT pg_is_in_recovery() AS recovery')).rows[0].recovery,
+            !(await sql(primaryPort, 'SELECT pg_is_in_recovery() AS recovery')).rows[0].recovery,
           'promoted node',
         );
-        await ctl(2, 'stop', ['-m', 'fast']);
-        stopped.add(2);
+        await ctl(otherStandby, 'stop', ['-m', 'fast']);
+        stopped.add(otherStandby);
         await appendFile(
-          join(directories[2], 'postgresql.auto.conf'),
-          `\nprimary_conninfo='host=127.0.0.1 port=${ports[1]} user=postgres application_name=node2 sslmode=prefer'\nprimary_slot_name=''\n`,
+          join(directories[otherStandby], 'postgresql.auto.conf'),
+          `\nprimary_conninfo='host=127.0.0.1 port=${primaryPort} user=postgres application_name=node${otherStandby} sslmode=prefer'\nprimary_slot_name=''\n`,
         );
-        await ctl(2, 'start', ['-l', join(fixture, 'node2.log')]);
-        stopped.delete(2);
-        await sql(ports[1], "ALTER SYSTEM SET synchronous_standby_names='ANY 1 (node2)'");
-        await sql(ports[1], 'SELECT pg_reload_conf()');
+        await ctl(otherStandby, 'start', ['-l', join(fixture, `node${otherStandby}.log`)]);
+        stopped.delete(otherStandby);
+        await sql(
+          primaryPort,
+          `ALTER SYSTEM SET synchronous_standby_names='ANY 1 (node${otherStandby})'`,
+        );
+        await sql(primaryPort, 'SELECT pg_reload_conf()');
         await waitFor(
           async () =>
             Number(
               (
                 await sql(
-                  ports[1],
+                  primaryPort,
                   "SELECT count(*) FROM pg_stat_replication WHERE sync_state='quorum'",
                 )
               ).rows[0].count,
@@ -843,8 +1036,10 @@ export async function runTlsClusterProbe(): Promise<string[]> {
           (await writer.writer.appendBatch(original!, operation(10000))).acknowledged[0].status,
           'already_present',
         );
+        assert.deepEqual(await persistedIds(primaryPort, interruptedBatches), []);
+        const fresh = batch();
         assert.equal(
-          (await writer.writer.appendBatch(batch(), operation(10000))).acknowledged[0].status,
+          (await writer.writer.appendBatch(fresh, operation(10000))).acknowledged[0].status,
           'stored',
         );
         await assert.doesNotReject(async () => {
@@ -854,13 +1049,22 @@ export async function runTlsClusterProbe(): Promise<string[]> {
             'already_present',
           );
         }, 'an unidentified old-node connection must not block the healthy promoted primary');
-        assert.equal(
-          (await recovering.writer.appendBatch(batch(), operation(10000))).acknowledged[0].status,
-          'stored',
+        for (const value of interruptedBatches)
+          assert.equal(
+            (await recovering.writer.appendBatch(value, operation(10000))).acknowledged[0].status,
+            'stored',
+          );
+        const expectedBatches = [...confirmedBeforeFault, fresh, ...interruptedBatches];
+        assert.deepEqual(
+          await persistedIds(primaryPort, expectedBatches),
+          expectedBatches.map((value) => value.events[0].payload.id).sort(),
         );
         assert.ok(
           incidents.some(
-            (value) => value.code === 'physical_node_unavailable' && value.pending >= 2,
+            (value) =>
+              value.code === 'physical_node_unavailable' &&
+              value.nodeId === 'node0' &&
+              value.pending >= scenario.writers,
           ),
         );
       },
@@ -870,6 +1074,7 @@ export async function runTlsClusterProbe(): Promise<string[]> {
         postgres: '18',
         fixture: 'three local TLS nodes; no cross-zone or Patroni claim',
         passed: results.length,
+        scenario,
         checks: results,
       }),
     );

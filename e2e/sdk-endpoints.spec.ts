@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import type { Envelope } from '../packages/protocol/src/types.js';
+import { createRng } from '../tests/support/property.js';
 
 let source: string;
 test.beforeAll(async () => {
@@ -15,15 +16,32 @@ test.beforeAll(async () => {
   source = bundle.outputFiles[0].text;
 });
 
-for (const mode of ['initial-base', 'changed-base', 'beacon']) {
-  test(`regression: browser relative endpoints remain on the page origin with ${mode}`, async ({
+const seed = 0x42415345;
+const rng = createRng(seed);
+const scenarios = ['initial-base', 'changed-base', 'beacon'].flatMap((mode) =>
+  ['ascii', 'encoded', 'nested'].map((variant, index) => {
+    const suffix = rng.int(1000, 9999);
+    return {
+      mode,
+      variant,
+      origin: `https://app-${suffix}.example:${rng.int(8000, 8999)}`,
+      foreignBase: `https://assets-${rng.int(1000, 9999)}.example/base-${index}/`,
+      endpoint: index === 1 ? `/collect/%E6%B5%8B${suffix}` : `/collect/${variant}/${suffix}`,
+      userId: `opaque-${suffix}`,
+    };
+  }),
+);
+
+for (const scenario of scenarios) {
+  const { mode, variant, origin, endpoint, userId } = scenario;
+  test(`property: page-origin transport with ${mode}/${variant} (seed ${seed})`, async ({
     page,
   }) => {
     const requests: { origin: string; path: string; id: string; userId?: string }[] = [];
     await page.route('**/*', async (route) => {
       const request = route.request();
       const cors = {
-        'access-control-allow-origin': 'https://application.example',
+        'access-control-allow-origin': origin,
         'access-control-allow-headers': 'content-type',
         'access-control-allow-methods': 'POST',
         'access-control-allow-credentials': 'true',
@@ -62,11 +80,11 @@ for (const mode of ['initial-base', 'changed-base', 'beacon']) {
         body: '<!doctype html><title>SDK endpoint</title>',
       });
     });
-    await page.goto('https://application.example/sdk-endpoint');
+    await page.goto(`${origin}/sdk-endpoint`);
     await page.addScriptTag({ content: source });
-    const state = await page.evaluateHandle((mode) => {
+    const state = await page.evaluateHandle(({ mode, foreignBase, endpoint, userId }) => {
       const base = document.createElement('base');
-      base.href = mode === 'initial-base' ? 'https://cross-origin.example/assets/' : location.href;
+      base.href = mode === 'initial-base' ? foreignBase : location.href;
       document.head.append(base);
       const sdk = (
         globalThis as unknown as {
@@ -74,7 +92,7 @@ for (const mode of ['initial-base', 'changed-base', 'beacon']) {
         }
       ).TelemetrySDK;
       const client = sdk.createBrowserClient({
-        endpoints: ['/api/ingest'],
+        endpoints: [endpoint],
         projectKey: 'pub_endpoint',
         environment: 'test',
         service: 'web',
@@ -83,11 +101,11 @@ for (const mode of ['initial-base', 'changed-base', 'beacon']) {
         events: { viewed: {} },
         captureGlobalErrors: false,
       });
-      if (mode !== 'initial-base') base.href = 'https://cross-origin.example/assets/';
-      const id = client.track('viewed', {}, { userId: 'opaque-user' });
+      if (mode !== 'initial-base') base.href = foreignBase;
+      const id = client.track('viewed', {}, { userId });
       if (id === null) throw new Error('Event was not accepted');
       return { client, id };
-    }, mode);
+    }, scenario);
     try {
       const id = await state.evaluate(({ id }) => id);
       if (mode === 'beacon') await page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
@@ -98,9 +116,7 @@ for (const mode of ['initial-base', 'changed-base', 'beacon']) {
           ),
         ).toBe(true);
       await expect.poll(() => requests.length).toBe(1);
-      expect(requests).toEqual([
-        { origin: 'https://application.example', path: '/api/ingest', id, userId: 'opaque-user' },
-      ]);
+      expect(requests).toEqual([{ origin, path: endpoint, id, userId }]);
     } finally {
       await state.evaluate(({ client }) => client.close({ timeoutMs: 0 }));
       await state.dispose();

@@ -190,26 +190,29 @@ async function request(
       if (response.status >= 500 && attempt + 1 < auth.endpoints.length) continue;
       throw new CliError(`Request failed with HTTP ${response.status}.`);
     }
+    if (!response.body) throw new CliError('Endpoint returned invalid JSON.');
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
     try {
-      if (!response.body) throw new Error('Missing response body');
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let bytes = 0;
-      try {
-        for (;;) {
-          const chunk = await reader.read();
-          if (chunk.done) break;
-          bytes += chunk.value.byteLength;
-          if (bytes > 8 * 1024 * 1024) throw new CliError('Response exceeded maximum size.');
-          chunks.push(chunk.value);
-        }
-      } finally {
-        await reader.cancel().catch(() => undefined);
-        reader.releaseLock();
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        bytes += chunk.value.byteLength;
+        if (bytes > 8 * 1024 * 1024) throw new CliError('Response exceeded maximum size.');
+        chunks.push(chunk.value);
       }
-      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
     } catch (error) {
       if (error instanceof CliError) throw error;
+      if (attempt + 1 < auth.endpoints.length) continue;
+      throw new CliError('Endpoint connection failed while reading the response.');
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
+    }
+    try {
+      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+    } catch {
       throw new CliError('Endpoint returned invalid JSON.');
     }
   }

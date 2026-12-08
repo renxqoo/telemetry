@@ -132,18 +132,30 @@ describe('trace HTTP SDK PostgreSQL API CLI closed loop', () => {
       });
     },
   );
-  it('regression: finite double values outside the safe integer range survive projection and digest', async () => {
-    const body = requestBody();
-    const span = body.resourceSpans[0].scopeSpans[0].spans[0];
-    span.attributes = [{ key: 'large_double', value: { doubleValue: 1e20 } }];
-    const response = await send(body);
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({});
-    const result = await page(`/v1/traces/${span.traceId}?environment=test`);
-    expect(result.body.items[0].attributes).toEqual([
-      { key: 'large_double', value: { type: 'double', value: 1e20 } },
-    ]);
-  });
+  it.each([1e20, -1e20, 2 ** 53, Number.MAX_VALUE, -Number.MAX_VALUE])(
+    'property: finite double %s survives projection and distinguishes a conflicting replay',
+    async (value) => {
+      const body = requestBody();
+      const span = body.resourceSpans[0].scopeSpans[0].spans[0];
+      span.attributes = [{ key: 'large_double', value: { doubleValue: value } }];
+      const response = await send(body);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({});
+      const same = await send(body);
+      expect(same.status).toBe(200);
+      expect(await same.json()).toEqual({});
+      span.attributes[0].value.doubleValue = -value;
+      const conflict = await send(body);
+      expect(conflict.status).toBe(200);
+      expect((await conflict.json()).partialSuccess.rejectedSpans).toBe('1');
+      const result = await page(
+        `/v1/traces/${span.traceId}?environment=test&to=${new Date(Date.now() + 1000).toISOString()}`,
+      );
+      expect(result.body.items[0].attributes).toEqual([
+        { key: 'large_double', value: { type: 'double', value } },
+      ]);
+    },
+  );
   it('round-trips uint64 nanosecond and uint32 flag extremes through PostgreSQL numeric columns', async () => {
     const body = JSON.parse(readFileSync('tests/support/trace/values.json', 'utf8'));
     const span = body.resourceSpans[0].scopeSpans[0].spans[0];
@@ -482,55 +494,58 @@ describe('trace HTTP SDK PostgreSQL API CLI closed loop', () => {
     );
     expect(audited.rows[0].row_count).toBe(0);
   });
-  it('regression: corrupt derived payload lengths fail in the driver before an audit commits', async () => {
-    const body = requestBody();
-    const trace = body.resourceSpans[0].scopeSpans[0].spans[0].traceId;
-    const response = await send(body);
-    await response.arrayBuffer();
-    expect(response.status).toBe(200);
-    await admin.query(
-      'UPDATE telemetry.trace_spans SET safe_payload_bytes=safe_payload_bytes-1 WHERE project_id=$1 AND trace_id=$2',
-      [fixture.projectId, trace],
-    );
-    const access = {
-      projectId: fixture.projectId,
-      environment: 'test',
-      allowedServices: ['web'],
-
-      actorKeyId: 'reader',
-      requestId: randomUUID(),
-      queryKind: 'trace' as const,
-      queryDigest: 'corrupt-size',
-      auditRetentionDays: 90,
-    };
-    try {
-      await expect(
-        reader.traces.findSpans(
-          {
-            trace_id: trace,
-            from: new Date(Date.now() - 86400000).toISOString(),
-            to: new Date(Date.now() + 1000).toISOString(),
-            limit: 10,
-            pageBytes: 4194304,
-          },
-          access,
-          operation(),
-        ),
-      ).rejects.toMatchObject({ code: 'storage_integrity_error' });
-      expect(
-        (
-          await admin.query('SELECT 1 FROM telemetry.trace_query_audit WHERE request_id=$1', [
-            access.requestId,
-          ])
-        ).rowCount,
-      ).toBe(0);
-    } finally {
+  it.each([-9, -1, 1, 9])(
+    'property: derived payload size corrupted by %i bytes fails before write of audit',
+    async (offset) => {
+      const body = requestBody();
+      const trace = body.resourceSpans[0].scopeSpans[0].spans[0].traceId;
+      const response = await send(body);
+      await response.arrayBuffer();
+      expect(response.status).toBe(200);
       await admin.query(
-        'UPDATE telemetry.trace_spans SET safe_payload_bytes=safe_payload_bytes+1 WHERE project_id=$1 AND trace_id=$2',
-        [fixture.projectId, trace],
+        'UPDATE telemetry.trace_spans SET safe_payload_bytes=safe_payload_bytes+$3 WHERE project_id=$1 AND trace_id=$2',
+        [fixture.projectId, trace, offset],
       );
-    }
-  });
+      const access = {
+        projectId: fixture.projectId,
+        environment: 'test',
+        allowedServices: ['web'],
+
+        actorKeyId: 'reader',
+        requestId: randomUUID(),
+        queryKind: 'trace' as const,
+        queryDigest: 'corrupt-size',
+        auditRetentionDays: 90,
+      };
+      try {
+        await expect(
+          reader.traces.findSpans(
+            {
+              trace_id: trace,
+              from: new Date(Date.now() - 86400000).toISOString(),
+              to: new Date(Date.now() + 1000).toISOString(),
+              limit: 10,
+              pageBytes: 4194304,
+            },
+            access,
+            operation(),
+          ),
+        ).rejects.toMatchObject({ code: 'storage_integrity_error' });
+        expect(
+          (
+            await admin.query('SELECT 1 FROM telemetry.trace_query_audit WHERE request_id=$1', [
+              access.requestId,
+            ])
+          ).rowCount,
+        ).toBe(0);
+      } finally {
+        await admin.query(
+          'UPDATE telemetry.trace_spans SET safe_payload_bytes=safe_payload_bytes-$3 WHERE project_id=$1 AND trace_id=$2',
+          [fixture.projectId, trace, offset],
+        );
+      }
+    },
+  );
   it('retries a lost durable trace response without duplicating spans or rerunning privacy projection', async () => {
     let calls = 0;
     const sdk = createTracer({
@@ -664,49 +679,83 @@ describe('trace HTTP SDK PostgreSQL API CLI closed loop', () => {
     await over.arrayBuffer();
     expect((await page(`/v1/traces/${base.traceId}?environment=test`)).status).toBe(404);
   });
-  it('continues across byte-limited short pages without skipping a large span', async () => {
-    const updated = structuredClone(manager.current().value);
-    updated.revision++;
-    updated.projects[0].trace_policy.span = {};
-    for (let n = 0; n < 32; n++)
-      updated.projects[0].trace_policy.span[`large${n}`] = { type: 'string', max_bytes: 4096 };
-    manager.update(updated);
-    const body = requestBody();
-    const trace = body.resourceSpans[0].scopeSpans[0].spans[0].traceId;
-    const base = body.resourceSpans[0].scopeSpans[0].spans[0];
-    base.attributes = Array.from({ length: 32 }, (_, n) => ({
-      key: `large${n}`,
-      value: { stringValue: 'x'.repeat(4096) },
-    }));
-    for (let start = 0; start < 64; start += 8) {
-      body.resourceSpans[0].scopeSpans[0].spans = Array.from({ length: 8 }, (_, n) => ({
-        ...base,
-        spanId: (start + n + 1).toString(16).padStart(16, '0'),
+  it.each([
+    { count: 64, batchSize: 8, smallEvery: 0 },
+    { count: 58, batchSize: 5, smallEvery: 5 },
+  ])(
+    'property: byte-limited pages preserve all $count spans in total order',
+    async ({ count, batchSize, smallEvery }) => {
+      const updated = structuredClone(manager.current().value);
+      updated.revision++;
+      updated.projects[0].trace_policy.span = {};
+      for (let n = 0; n < 32; n++)
+        updated.projects[0].trace_policy.span[`large${n}`] = { type: 'string', max_bytes: 4096 };
+      manager.update(updated);
+      const body = requestBody();
+      const trace = body.resourceSpans[0].scopeSpans[0].spans[0].traceId;
+      const base = body.resourceSpans[0].scopeSpans[0].spans[0];
+      base.attributes = Array.from({ length: 32 }, (_, n) => ({
+        key: `large${n}`,
+        value: { stringValue: 'x'.repeat(4096) },
       }));
-      const response = await send(body);
-      expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({});
-    }
-    let output = '';
-    const status = await runCli(
-      ['traces', 'get', '--id', trace, '--environment', 'test', '--format', 'ndjson'],
-      {
-        env: { TELEMETRY_TOKEN: fixture.readToken, TELEMETRY_ENDPOINTS: api },
-        stdout: (s) => {
-          output += s;
+      for (let start = 0; start < count; start += batchSize) {
+        body.resourceSpans[0].scopeSpans[0].spans = Array.from(
+          { length: Math.min(batchSize, count - start) },
+          (_, n) => ({
+            ...base,
+            spanId: (start + n + 1).toString(16).padStart(16, '0'),
+            attributes: smallEvery && (start + n) % smallEvery === 0 ? [] : base.attributes,
+          }),
+        );
+        const response = await send(body);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({});
+      }
+      let output = '';
+      const pages: Array<{ count: number; cursor: string | null; bytes: number }> = [];
+      const status = await runCli(
+        ['traces', 'get', '--id', trace, '--environment', 'test', '--format', 'ndjson'],
+        {
+          env: { TELEMETRY_TOKEN: fixture.readToken, TELEMETRY_ENDPOINTS: api },
+          stdout: (s) => {
+            output += s;
+          },
+          stderr: () => undefined,
+          fetch: async (input, init) => {
+            const response = await fetch(input, init);
+            const data = await response.clone().text();
+            const page = JSON.parse(data) as SpanPage;
+            pages.push({
+              count: page.items.length,
+              cursor: page.next_cursor,
+              bytes: Buffer.byteLength(data),
+            });
+            return response;
+          },
         },
-        stderr: () => undefined,
-      },
-    );
-    expect(status).toBe(0);
-    const rows = output
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line) as StoredSpan);
-    expect(rows).toHaveLength(64);
-    expect(new Set(rows.map((r) => r.span_id)).size).toBe(64);
-    expect(rows.every((r) => r.attributes.length === 32)).toBe(true);
-  });
+      );
+      expect(status).toBe(0);
+      const rows = output
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as StoredSpan);
+      expect(rows).toHaveLength(count);
+      expect(rows.map((row) => row.span_id).sort()).toEqual(
+        Array.from({ length: count }, (_, index) => (index + 1).toString(16).padStart(16, '0')),
+      );
+      const keys = rows.map((row) => `${row.received_at}:${row.trace_id}:${row.span_id}`);
+      expect(keys).toEqual([...keys].sort().reverse());
+      expect(rows.filter((row) => row.attributes.length === 0)).toHaveLength(
+        smallEvery ? Math.ceil(count / smallEvery) : 0,
+      );
+      expect(pages.length).toBeGreaterThan(1);
+      expect(
+        pages.slice(0, -1).every((page) => page.count > 0 && page.count < 100 && page.cursor),
+      ).toBe(true);
+      expect(pages.every((page) => page.bytes <= 4 * 1024 * 1024)).toBe(true);
+      expect(pages.at(-1)?.cursor).toBeNull();
+    },
+  );
   it('maintains trace partitions and hides expired payloads before physical cleanup', async () => {
     const body = requestBody();
     const trace = body.resourceSpans[0].scopeSpans[0].spans[0].traceId;

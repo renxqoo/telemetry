@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
+import { arb, forAllAsync } from '../../tests/support/property.js';
 const directories: string[] = [];
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true })));
@@ -94,45 +95,62 @@ test('a delayed watchdog keepalive must still expire inside the renewed leader l
   expect(deviceTimeout).toBeGreaterThan(0);
   expect(deviceTimeout * 2).toBeLessThanOrEqual(ttl);
 });
-test('regional ingress cannot route into another availability zone', async () => {
-  const input = inventory();
-  const { items } = await render(input);
-  const services = new Map(
-    items.filter((item) => item.kind === 'Service').map((item) => [item.metadata.name, item]),
+test('property: every renamed regional ingress selects workloads only in its declared availability zone', async () => {
+  await forAllAsync(
+    arb.string('abcdefghijklmnopqrstuvwxyz', 3, 7),
+    async (prefix, rng) => {
+      const input = inventory();
+      input.nodes = rng.shuffle(input.nodes).map((node) => ({
+        ...node,
+        name: `${prefix}-${node.name}`,
+        zone: `${prefix}-${node.zone}`,
+        collector_host: `${prefix}-${node.collector_host}`,
+        query_host: `${prefix}-${node.query_host}`,
+      }));
+      const { items } = await render(input);
+      const services = new Map(
+        items.filter((item) => item.kind === 'Service').map((item) => [item.metadata.name, item]),
+      );
+      const workloads = items.filter((item) => item.kind === 'StatefulSet');
+      const ingresses = items.filter((item) => item.kind === 'Ingress');
+      expect(ingresses).toHaveLength(6);
+      for (const ingress of ingresses) {
+        const rule = ingress.spec.rules[0]!;
+        const expected = input.nodes.find(
+          (node) => node.collector_host === rule.host || node.query_host === rule.host,
+        )!;
+        const service = services.get(rule.http.paths[0]!.backend.service.name)!;
+        const selected = workloads.filter((workload) =>
+          Object.entries(service.spec.selector).every(
+            ([key, value]) => workload.spec.template.metadata.labels[key] === value,
+          ),
+        );
+        expect(selected).toHaveLength(1);
+        const terms =
+          selected[0]!.spec.template.spec.affinity.nodeAffinity
+            .requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms;
+        expect(
+          terms.flatMap((term) =>
+            term.matchExpressions
+              .filter((expression) => expression.key === 'topology.kubernetes.io/zone')
+              .flatMap((expression) => expression.values),
+          ),
+        ).toEqual([expected.zone]);
+      }
+    },
+    { seed: 713, runs: 6 },
   );
-  const workloads = items.filter((item) => item.kind === 'StatefulSet');
-  const ingresses = items.filter((item) => item.kind === 'Ingress');
-  expect(ingresses).toHaveLength(6);
-  for (const ingress of ingresses) {
-    const rule = ingress.spec.rules[0]!;
-    const expected = input.nodes.find(
-      (node) => node.collector_host === rule.host || node.query_host === rule.host,
-    )!;
-    const service = services.get(rule.http.paths[0]!.backend.service.name)!;
-    const selected = workloads.filter((workload) =>
-      Object.entries(service.spec.selector).every(
-        ([key, value]) => workload.spec.template.metadata.labels[key] === value,
-      ),
-    );
-    expect(selected).toHaveLength(1);
-    const terms =
-      selected[0]!.spec.template.spec.affinity.nodeAffinity
-        .requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms;
-    expect(
-      terms.flatMap((term) =>
-        term.matchExpressions
-          .filter((expression) => expression.key === 'topology.kubernetes.io/zone')
-          .flatMap((expression) => expression.values),
-      ),
-    ).toEqual([expected.zone]);
-  }
 });
-test.each(['regional', 'read-write'])(
-  'duplicate %s hostnames cannot produce competing ingress routes',
-  async (kind) => {
+test.each([
+  [0, 'collector_host', 1, 'collector_host'],
+  [1, 'query_host', 2, 'query_host'],
+  [0, 'query_host', 0, 'collector_host'],
+  [2, 'collector_host', 0, 'query_host'],
+] as const)(
+  'property: duplicate ingress host on node %s %s and node %s %s is rejected',
+  async (target, targetField, source, sourceField) => {
     const input = inventory();
-    if (kind === 'regional') input.nodes[1]!.collector_host = input.nodes[0]!.collector_host;
-    else input.nodes[0]!.query_host = input.nodes[0]!.collector_host;
+    input.nodes[target]![targetField] = input.nodes[source]![sourceField];
     await expect(render(input)).rejects.toThrow('Six distinct ingress hostnames required');
   },
 );

@@ -174,6 +174,52 @@ describe('CLI property invariants and bug regressions', () => {
     }
   });
 
+  it('property: interrupted successful response bodies fail over, while complete malformed JSON stays terminal', async () => {
+    await forAllAsync(
+      arb.record({ broken: arb.int(1, 4), chunks: arb.int(1, 5), malformed: arb.boolean() }),
+      async ({ broken, chunks, malformed }) => {
+        const endpoints = Array.from(
+          { length: broken + 1 },
+          (_, index) => `https://q${index}.example`,
+        );
+        const attempts: string[] = [];
+        const code = await runCli(['doctor'], {
+          env: {
+            TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+            TELEMETRY_ENDPOINTS: endpoints.join(','),
+          },
+          stdout: () => undefined,
+          stderr: () => undefined,
+          fetch: async (input) => {
+            if (!(input instanceof URL)) throw new Error('Expected URL');
+            attempts.push(input.origin);
+            if (attempts.length === endpoints.length)
+              return Response.json({
+                api_version: '1',
+                project_id: '11111111-1111-4111-8111-111111111111',
+              });
+            if (malformed) return new Response('{'.repeat(chunks));
+            let remaining = chunks;
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  if (remaining-- > 0) controller.enqueue(Uint8Array.of(123));
+                  else
+                    controller.error(
+                      new TypeError('Response connection ended before the complete body'),
+                    );
+                },
+              }),
+            );
+          },
+        });
+        expect(code).toBe(malformed ? 1 : 0);
+        expect(attempts).toEqual(malformed ? endpoints.slice(0, 1) : endpoints);
+      },
+      { seed: 606, runs: 24 },
+    );
+  });
+
   it('property: --cursor is forwarded on events/errors list and rejected on export', async () => {
     await forAllAsync(
       arb.record({

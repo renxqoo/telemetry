@@ -319,8 +319,14 @@ export function createConnections(
           try {
             const here = await identity(client, node.id);
             for (const [id, other] of discovered) {
-              if (id !== node.id && other.address === here.address && other.port === here.port)
+              if (id !== node.id && other.address === here.address && other.port === here.port) {
+                for (const [backendKey, backend] of pending)
+                  if (backend.nodeId === id || backend.nodeId === node.id)
+                    pending.delete(backendKey);
+                discovered.delete(id);
+                discovered.delete(node.id);
                 throw new StoreError('storage_unavailable');
+              }
             }
             discovered.set(node.id, here);
             const residues = await client.query(

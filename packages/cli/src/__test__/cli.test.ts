@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { runCli, symbolicateEvent, type CliIO } from '../index.js';
 import type { StoredEvent } from '../../../protocol/src/types.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
 const directories: string[] = [];
 afterEach(async () => {
   await Promise.all(
@@ -219,6 +220,59 @@ it('rejects malformed pages rather than marking an export complete', async () =>
   const io = ioFixture(vi.fn(async () => Response.json({ items: [] })) as typeof fetch);
   expect(await runCli(['export', ...filters, '--out', output], io)).toBe(3);
   expect(JSON.parse(await readFile(`${output}.manifest.json`, 'utf8')).count).toBe(0);
+});
+
+it('property: event exports report exactly the durable NDJSON prefix for every page termination', async () => {
+  await forAllAsync(
+    arb.record({
+      pageSizes: arb.array(arb.int(1, 4), 1, 5),
+      mode: arb.constantFrom('complete', 'invalid', '503', 'repeated', 'oversized'),
+    }),
+    async ({ pageSizes, mode }) => {
+      const path = join(await temp(), 'generated.ndjson');
+      const markers = pageSizes.map((size, index) =>
+        Array.from({ length: size }, (_, line) => `${index}:${line}`),
+      );
+      const requests: Array<string | null> = [];
+      const io = ioFixture(async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        const index = requests.length;
+        requests.push(url.searchParams.get('cursor'));
+        if (index < markers.length)
+          return Response.json(
+            page(
+              mode === 'complete' && index === markers.length - 1 ? null : `next-${index}`,
+              markers[index],
+            ),
+          );
+        if (mode === 'repeated') return Response.json(page(`next-${index - 1}`, ['last']));
+        if (mode === '503') return new Response(null, { status: 503 });
+        if (mode === 'oversized') return new Response('x'.repeat(8 * 1024 * 1024 + 1));
+        return Response.json({ items: [{ name: 'bad record' }] });
+      });
+      const code = await runCli(['export', ...filters, '--out', path], io);
+      const expected = markers.flat();
+      if (mode === 'repeated') expected.push('last');
+      const output = (await readFile(path, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => (JSON.parse(line) as StoredEvent).properties.marker);
+      expect(output).toEqual(expected);
+      expect(code).toBe(mode === 'complete' ? 0 : 3);
+      expect(JSON.parse(await readFile(`${path}.manifest.json`, 'utf8'))).toMatchObject({
+        count: expected.length,
+        complete: mode === 'complete',
+        pagination: 'live-pagination',
+      });
+      expect(requests).toEqual([
+        null,
+        ...markers
+          .slice(0, mode === 'complete' ? -1 : undefined)
+          .map((_, index) => `next-${index}`),
+      ]);
+    },
+    { seed: 607, runs: 18 },
+  );
 });
 function event(): StoredEvent {
   return {

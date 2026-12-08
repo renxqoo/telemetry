@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runProbe } from '../probe.js';
 import { arb, forAllAsync } from '../../tests/support/property.js';
 
@@ -13,10 +13,10 @@ afterEach(async () => {
 });
 
 describe('ops probe and render property invariants', () => {
-  it('property: runProbe partitions timeout budgets across 1..4 blackholed endpoints to reach a trailing healthy endpoint', async () => {
+  it('property: runProbe cancels stalled read bodies and reaches healthy endpoints within both budgets', async () => {
     await forAllAsync(
-      arb.int(1, 3),
-      async (blackholeCount) => {
+      arb.record({ writes: arb.int(0, 3), reads: arb.int(1, 3), split: arb.int(0, 3) }),
+      async ({ writes, reads, split }) => {
         const servers: ReturnType<typeof createServer>[] = [];
         const sockets = new Set<import('node:net').Socket>();
         const startServer = async (
@@ -37,11 +37,27 @@ describe('ops probe and render property invariants', () => {
         };
         const projectId = '11111111-1111-4111-8111-111111111111';
         let savedId = '';
+        const attemptedIds: string[] = [];
+        let closedReads = 0;
         try {
           const blackholes: string[] = [];
-          for (let i = 0; i < blackholeCount; i++) {
+          for (let i = 0; i < writes; i++) {
             blackholes.push(await startServer((_req, _res) => undefined));
           }
+          const stalledQueries = [];
+          for (let i = 0; i < reads; i++)
+            stalledQueries.push(
+              await startServer((req, res) => {
+                attemptedIds.push(req.url!.split('?')[0]!.split('/').at(-1)!);
+                res.on('close', () => {
+                  closedReads++;
+                });
+                if (i >= split) {
+                  res.writeHead(200, { 'content-type': 'application/json' });
+                  res.write('{');
+                }
+              }),
+            );
           const healthyCollector = await startServer((req, res) => {
             let body = '';
             req.on('data', (c) => (body += c));
@@ -83,24 +99,27 @@ describe('ops probe and render property invariants', () => {
           const result = await runProbe(
             {
               collector_endpoints: [...blackholes, healthyCollector],
-              query_endpoints: [healthyQuery],
+              query_endpoints: [...stalledQueries, healthyQuery],
               project_id: projectId,
               environment: 'prod',
               service: 'probe',
               release: '1',
               build_id: '1',
               event_name: 'probe_ping',
-              timeouts: { total_ms: 2500, write_ms: 1500 },
+              timeouts: { total_ms: 1250, write_ms: 550 },
             },
             { writeToken: `writer.${'w'.repeat(32)}`, readToken: `reader.${'r'.repeat(32)}` },
           );
           expect(result.success).toBe(true);
+          expect(result.durationMs).toBeLessThan(1250);
+          expect(attemptedIds).toEqual(Array.from({ length: reads }, () => savedId));
+          await vi.waitFor(() => expect(closedReads).toBe(reads));
         } finally {
           for (const s of sockets) s.destroy();
           await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
         }
       },
-      { seed: 701, runs: 3 },
+      { seed: 701, runs: 5 },
     );
   });
 
@@ -110,7 +129,7 @@ describe('ops probe and render property invariants', () => {
         cluster: arb.string('abcdefghijklmnopqrstuvwxyz', 3, 10),
         zonePrefix: arb.string('abcdefghijklmnopqrstuvwxyz', 2, 6),
       }),
-      async ({ cluster, zonePrefix }) => {
+      async ({ cluster, zonePrefix }, rng) => {
         const dir = await mkdtemp(join(tmpdir(), 'ops-prop-'));
         directories.push(dir);
         const inv = {
@@ -121,7 +140,7 @@ describe('ops probe and render property invariants', () => {
           database_tls_secret: 'database-tls',
           ingress_namespaces: ['ingress'],
           maintenance_secret: 'maintenance',
-          nodes: ['a', 'b', 'c'].map((slot) => ({
+          nodes: rng.shuffle(['a', 'b', 'c']).map((slot) => ({
             name: slot,
             zone: `${zonePrefix}-${slot}`,
             host: `db-${slot}.example`,
@@ -173,19 +192,24 @@ describe('ops probe and render property invariants', () => {
             'bun',
           );
         }
-        const patroni = JSON.parse(await readFile(join(dir, 'a.patroni.json'), 'utf8')) as {
-          bootstrap: { dcs: { loop_wait: number; ttl: number; primary_start_timeout: number } };
-          watchdog: { mode: string; safety_margin: number };
-        };
-        expect(
-          patroni.bootstrap.dcs.loop_wait * 2 + patroni.bootstrap.dcs.primary_start_timeout,
-        ).toBeLessThanOrEqual(30);
-        const deviceTimeout =
-          patroni.watchdog.safety_margin === -1
-            ? Math.floor(patroni.bootstrap.dcs.ttl / 2)
-            : patroni.bootstrap.dcs.ttl - patroni.watchdog.safety_margin;
-        expect(deviceTimeout).toBeGreaterThan(0);
-        expect(deviceTimeout * 2).toBeLessThanOrEqual(patroni.bootstrap.dcs.ttl);
+        for (const node of inv.nodes) {
+          const patroni = JSON.parse(
+            await readFile(join(dir, `${node.name}.patroni.json`), 'utf8'),
+          ) as {
+            bootstrap: { dcs: { loop_wait: number; ttl: number; primary_start_timeout: number } };
+            watchdog: { mode: string; safety_margin: number };
+          };
+          expect(
+            patroni.bootstrap.dcs.loop_wait * 2 + patroni.bootstrap.dcs.primary_start_timeout,
+          ).toBeLessThanOrEqual(30);
+          expect(patroni.watchdog.mode).toBe('required');
+          const deviceTimeout =
+            patroni.watchdog.safety_margin === -1
+              ? Math.floor(patroni.bootstrap.dcs.ttl / 2)
+              : patroni.bootstrap.dcs.ttl - patroni.watchdog.safety_margin;
+          expect(deviceTimeout).toBeGreaterThan(0);
+          expect(deviceTimeout * 2).toBeLessThanOrEqual(patroni.bootstrap.dcs.ttl);
+        }
       },
       { seed: 702, runs: 5 },
     );

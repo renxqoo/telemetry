@@ -3,9 +3,10 @@ import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { createPostgresStore, migrate } from '../index.js';
 import { startPostgres } from '../../../../tests/support/postgres.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
 import type { CanonicalBatch } from '../../../storage-contract/src/index.js';
 
-it('keeps a full batch within its data budget before initial table statistics exist', async () => {
+it('property: cold statistics do not prevent confirmation of fresh and mixed replay batches', async () => {
   const database = await startPostgres();
   const admin = new Client({ connectionString: database.url });
   const writer = createPostgresStore({
@@ -16,7 +17,7 @@ it('keeps a full batch within its data budget before initial table statistics ex
     nodeId: 'local',
   });
   const projectId = randomUUID();
-  const batch = (): CanonicalBatch => ({
+  const batch = (count = 20, width = 900): CanonicalBatch => ({
     scope: {
       projectId,
       environment: 'test',
@@ -28,14 +29,14 @@ it('keeps a full batch within its data budget before initial table statistics ex
       retentionDays: 30,
       receiptDays: 7,
     },
-    events: Array.from({ length: 20 }, () => ({
+    events: Array.from({ length: count }, () => ({
       digest: 'a'.repeat(64),
       payload: {
         id: randomUUID(),
         occurred_at: new Date().toISOString(),
         kind: 'event',
         name: 'load_event',
-        properties: { value: 'x'.repeat(900) },
+        properties: { value: 'x'.repeat(width) },
       },
     })),
   });
@@ -83,6 +84,35 @@ it('keeps a full batch within its data budget before initial table statistics ex
       [projectId, fresh.events.map((event) => event.payload.id)],
     );
     expect(stored.rows[0].count).toBe(20);
+    await forAllAsync(
+      arb.record({ size: arb.int(2, 20), width: arb.int(10, 900), existing: arb.int(1, 19) }),
+      async ({ size, width, existing }, rng) => {
+        const known = seed.events.slice(0, Math.min(existing, size - 1));
+        const knownIds = new Set(known.map((entry) => entry.payload.id));
+        const incoming = batch(size - known.length, width);
+        incoming.events = rng.shuffle([...known, ...incoming.events]);
+        const ids = incoming.events.map((entry) => entry.payload.id);
+        const first = await writer.writer.appendBatch(incoming, operation());
+        expect(first.acknowledged.map(({ id, status }) => [id, status])).toEqual(
+          ids.map((id) => [id, knownIds.has(id) ? 'already_present' : 'stored']),
+        );
+        const second = await writer.writer.appendBatch(incoming, operation());
+        expect(second.acknowledged).toEqual(
+          first.acknowledged.map((receipt) => ({ ...receipt, status: 'already_present' })),
+        );
+        const rows = await admin.query(
+          'SELECT event_id FROM telemetry.telemetry_events WHERE project_id=$1 AND event_id=ANY($2::text[]) ORDER BY event_id',
+          [projectId, ids],
+        );
+        expect(rows.rows.map((row) => row.event_id)).toEqual([...ids].sort());
+      },
+      { seed: 821, runs: 10 },
+    );
+    const stats = await admin.query(
+      `SELECT last_analyze,last_autoanalyze FROM pg_stat_user_tables
+       WHERE schemaname='telemetry' AND relname='ingest_receipts'`,
+    );
+    expect(stats.rows).toEqual([{ last_analyze: null, last_autoanalyze: null }]);
   } finally {
     await writer.close(operation());
     await admin.end();

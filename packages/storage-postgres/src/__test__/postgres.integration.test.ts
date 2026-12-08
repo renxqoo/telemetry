@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Socket } from 'node:net';
@@ -273,6 +273,78 @@ describe('PostgreSQL storage public contract', () => {
       [allowed.requestId],
     );
     expect(audit.rows.map((row) => row.row_count).sort((a, b) => a - b)).toEqual([1, 2]);
+  });
+
+  it('counterexample: a late commit sorts before an issued cursor and is visible only in a fresh traversal', async () => {
+    const projectId = randomUUID();
+    const writer = store('collector', { statementTimeoutMs: 2000 });
+    const reader = store('query');
+    const existing = batch(randomUUID(), { projectId });
+    existing.events.push(batch().events[0]!);
+    const keys = existing.events
+      .map(({ payload }) => payload.id)
+      .sort()
+      .reverse();
+    const initial = await writer.writer.appendBatch(existing, operation());
+    const receiptAt = initial.acknowledged[0]!.received_at;
+    await vi.waitFor(async () => {
+      const result = await admin.query(
+        "SELECT clock_timestamp()>$1::timestamptz+interval '1 millisecond' AS later",
+        [receiptAt],
+      );
+      expect(result.rows[0]?.later).toBe(true);
+    });
+    const late = batch(randomUUID(), { projectId });
+    const lateId = late.events[0]!.payload.id;
+    const blocker = new Client({ connectionString });
+    await blocker.connect();
+    await blocker.query('SELECT pg_advisory_lock(529117)');
+    await admin.query(
+      `CREATE FUNCTION telemetry.test_hold_late_page() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         IF NEW.event_id=${admin.escapeLiteral(lateId)} THEN PERFORM pg_advisory_xact_lock(529117); END IF;
+         RETURN NEW;
+       END $$`,
+    );
+    await admin.query(
+      'CREATE TRIGGER test_hold_late_page BEFORE INSERT ON telemetry.telemetry_events FOR EACH ROW EXECUTE FUNCTION telemetry.test_hold_late_page()',
+    );
+    const pending = writer.writer.appendBatch(late, operation());
+    void pending.catch(() => undefined);
+    try {
+      const blockerPid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid;
+      await vi.waitFor(async () => {
+        const result = await admin.query(
+          'SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',
+          [blockerPid],
+        );
+        expect(result.rowCount).toBe(1);
+      });
+      const requested = range(1);
+      const first = await reader.reader.findEvents(requested, access({ projectId }), operation());
+      expect(first.items.map((event) => event.id)).toEqual(keys.slice(0, 1));
+      expect(first.next_cursor).toBeTypeOf('string');
+      await blocker.query('SELECT pg_advisory_unlock(529117)');
+      expect((await pending).acknowledged[0]?.id).toBe(lateId);
+      const next = await reader.reader.findEvents(
+        { ...requested, after: JSON.parse(first.next_cursor!) },
+        access({ projectId }),
+        operation(),
+      );
+      expect(next.items.map((event) => event.id)).toEqual(keys.slice(1));
+      expect(next.next_cursor).toBeNull();
+      const fresh = await reader.reader.findEvents(
+        { ...requested, limit: 3 },
+        access({ projectId }),
+        operation(),
+      );
+      expect(fresh.items.map((event) => event.id)).toEqual([lateId, ...keys]);
+    } finally {
+      await blocker.end();
+      await pending.catch(() => undefined);
+      await admin.query('DROP TRIGGER test_hold_late_page ON telemetry.telemetry_events');
+      await admin.query('DROP FUNCTION telemetry.test_hold_late_page()');
+    }
   });
 
   it('RLS denies missing scope and direct child-table access and immutable event updates', async () => {
@@ -595,43 +667,46 @@ describe('PostgreSQL storage public contract', () => {
     }
     expect(sockets.size).toBe(0);
   });
-  it('regression: a connection admission timeout cannot shorten the SQL budget after pooling', async () => {
-    const writer = store('collector', {
-      instanceId: 'ready-sql',
-      poolWaitMs: 250,
-      statementTimeoutMs: 1000,
-    });
-    expect(await writer.readiness(operation())).toEqual({ ready: true });
-    const blocker = new Client({ connectionString });
-    await blocker.connect();
-    const blockerPid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
-    await blocker.query('BEGIN');
-    await blocker.query('LOCK telemetry.schema_version IN ACCESS EXCLUSIVE MODE');
-    const pending = writer.readiness(operation());
-    try {
-      let blocked = false;
-      const until = Date.now() + 200;
-      while (Date.now() < until) {
-        const activity = await admin.query(
-          "SELECT 1 FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:ready-sql:') AND $1=ANY(pg_blocking_pids(pid))",
-          [blockerPid],
-        );
-        if (activity.rowCount) {
-          blocked = true;
-          break;
+  it.each([175, 250, 325])(
+    'property: a %i ms connection budget cannot shorten the admitted SQL deadline',
+    async (poolWaitMs) => {
+      const writer = store('collector', {
+        instanceId: 'ready-sql',
+        poolWaitMs,
+        statementTimeoutMs: 1000,
+      });
+      expect(await writer.readiness(operation())).toEqual({ ready: true });
+      const blocker = new Client({ connectionString });
+      await blocker.connect();
+      const blockerPid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      await blocker.query('BEGIN');
+      await blocker.query('LOCK telemetry.schema_version IN ACCESS EXCLUSIVE MODE');
+      const pending = writer.readiness(operation());
+      try {
+        let blocked = false;
+        const until = Date.now() + 200;
+        while (Date.now() < until) {
+          const activity = await admin.query(
+            "SELECT 1 FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:ready-sql:') AND $1=ANY(pg_blocking_pids(pid))",
+            [blockerPid],
+          );
+          if (activity.rowCount) {
+            blocked = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 5));
         }
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(blocked).toBe(true);
+        await new Promise((resolve) => setTimeout(resolve, poolWaitMs + 100));
+        await blocker.query('ROLLBACK');
+        expect(await pending).toEqual({ ready: true });
+      } finally {
+        await blocker.query('ROLLBACK');
+        await blocker.end();
+        await pending;
       }
-      expect(blocked).toBe(true);
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      await blocker.query('ROLLBACK');
-      expect(await pending).toEqual({ ready: true });
-    } finally {
-      await blocker.query('ROLLBACK');
-      await blocker.end();
-      await pending;
-    }
-  });
+    },
+  );
   it('physical expiry hides events immediately and preserves their tombstone until its own deadline', async () => {
     const writer = store('collector');
     const reader = store('query');

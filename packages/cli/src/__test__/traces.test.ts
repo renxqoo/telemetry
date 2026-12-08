@@ -1,5 +1,6 @@
 import { it, expect, vi } from 'vitest';
 import { runCli } from '../index.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
 const trace = '1'.repeat(32);
 const env = {
   TELEMETRY_TOKEN: `reader.${'s'.repeat(32)}`,
@@ -147,4 +148,59 @@ it('waits for asynchronous output backpressure before requesting another trace p
   release();
   expect(await running).toBe(0);
   expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it('property: trace NDJSON preserves the verified ordered prefix across page failures and async sinks', async () => {
+  await forAllAsync(
+    arb.record({
+      pages: arb.int(1, 6),
+      mode: arb.constantFrom('complete', 'transport', 'malformed', 'repeated-row'),
+    }),
+    async ({ pages, mode }) => {
+      const ids = Array.from({ length: pages }, (_, index) => (15 - index).toString(16).repeat(16));
+      const expectedCursors = [null, ...ids.slice(0, mode === 'complete' ? -1 : undefined)];
+      const requested: Array<string | null> = [];
+      const emitted: string[] = [];
+      let report = '';
+      let writing = false;
+      const code = await runCli(['traces', 'list', '--environment', 'test', '--format', 'ndjson'], {
+        env,
+        fetch: async (input) => {
+          expect(writing).toBe(false);
+          const url = new URL(input instanceof Request ? input.url : input);
+          const index = requested.length;
+          requested.push(url.searchParams.get('cursor'));
+          if (index < pages)
+            return Response.json(
+              page(
+                ids[index]![0]!,
+                '2026-11-01T00:00:01.000Z',
+                mode === 'complete' && index === pages - 1 ? null : ids[index]!,
+              ),
+            );
+          if (mode === 'transport') return new Response(null, { status: 503 });
+          if (mode === 'repeated-row')
+            return Response.json(page(ids.at(-1)![0]!, '2026-11-01T00:00:01.000Z', null));
+          return Response.json({ items: [] });
+        },
+        stdout: async (row) => {
+          writing = true;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          emitted.push((JSON.parse(row) as { span_id: string }).span_id);
+          writing = false;
+        },
+        stderr: (text) => {
+          report += text;
+        },
+      });
+      expect(requested).toEqual(expectedCursors);
+      expect(emitted).toEqual(ids);
+      expect(code).toBe(mode === 'complete' ? 0 : 3);
+      expect(JSON.parse(report.trim().split('\n').at(-1)!)).toMatchObject({
+        count: ids.length,
+        complete: mode === 'complete',
+      });
+    },
+    { seed: 608, runs: 24 },
+  );
 });

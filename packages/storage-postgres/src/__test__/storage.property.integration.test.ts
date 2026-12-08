@@ -1,6 +1,6 @@
 import { randomUUID, createHash } from 'node:crypto';
 import { Client } from 'pg';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { budget, createConnections } from '../connections.js';
 import { createPostgresStore, maintain, migrate } from '../index.js';
 import type {
@@ -188,56 +188,88 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
     }
   });
 
-  it('regression: non-superuser telemetry_maintainer can execute maintain() cleanly', async () => {
-    const role = `prop_maint_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
-    const password = randomUUID();
-    await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD ${admin.escapeLiteral(password)}`);
-    await admin.query(`GRANT telemetry_maintainer TO ${role}`);
-    const url = new URL(connectionString);
-    url.username = role;
-    url.password = password;
-    try {
-      const result = await maintain(url.toString(), { prebuildDays: 7 });
-      expect(result.acquired).toBe(true);
-    } finally {
-      await admin.query(`DROP ROLE IF EXISTS ${role}`);
-    }
-  });
+  it.each([7, 9, 12])(
+    'property: a non-superuser maintainer can prebuild %i days',
+    async (prebuildDays) => {
+      const role = `prop_maint_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+      const password = randomUUID();
+      await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD ${admin.escapeLiteral(password)}`);
+      await admin.query(`GRANT telemetry_maintainer TO ${role}`);
+      const url = new URL(connectionString);
+      url.username = role;
+      url.password = password;
+      try {
+        const result = await maintain(url.toString(), { prebuildDays });
+        expect(result.acquired).toBe(true);
+        const partition = await admin.query(
+          `SELECT inhparent::regclass::text AS parent FROM pg_inherits
+         WHERE inhrelid IN (to_regclass('telemetry.events_'||to_char((now() AT TIME ZONE 'UTC')::date+$1::int,'YYYYMMDD')),
+           to_regclass('telemetry.spans_'||to_char((now() AT TIME ZONE 'UTC')::date+$1::int,'YYYYMMDD')))
+         ORDER BY parent`,
+          [prebuildDays],
+        );
+        expect(partition.rows).toEqual([
+          { parent: 'telemetry.telemetry_events' },
+          { parent: 'telemetry.trace_spans' },
+        ]);
+      } finally {
+        await admin.query(`DROP ROLE IF EXISTS ${role}`);
+      }
+    },
+  );
 
-  it('regression: split-phase maintain() commits Phase 1 prebuilds even when Phase 2 DROP TABLE hits lock timeout', async () => {
-    const futureDay = new Date(Date.now() + 9 * 86400000);
-    const futureStamp = futureDay.toISOString().slice(0, 10).replaceAll('-', '');
-    const oldStart = new Date(Date.now() - 5 * 86400000);
-    oldStart.setUTCHours(0, 0, 0, 0);
-    const oldEnd = new Date(oldStart.getTime() + 86400000);
-    const oldStamp = oldStart.toISOString().slice(0, 10).replaceAll('-', '');
-    const oldName = `events_${oldStamp}`;
-    await admin.query(`DROP TABLE IF EXISTS telemetry.events_${futureStamp}`);
-    await admin.query(`DROP TABLE IF EXISTS telemetry.${oldName}`);
-    await admin.query(
-      `CREATE TABLE telemetry.${oldName} PARTITION OF telemetry.telemetry_events FOR VALUES FROM ('${oldStart.toISOString()}') TO ('${oldEnd.toISOString()}')`,
-    );
-    await admin.query(`ALTER TABLE telemetry.${oldName} OWNER TO telemetry_owner`);
-    const locker = new Client({ connectionString });
-    await locker.connect();
-    try {
-      await locker.query('BEGIN');
-      await locker.query(`LOCK TABLE telemetry.${oldName} IN ACCESS SHARE MODE`);
-      await expect(
-        maintain(connectionString, { prebuildDays: 9, lockTimeoutMs: 25 }),
-      ).rejects.toMatchObject({ code: '55P03' });
-      const futureExists = await admin.query(
-        "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='telemetry' AND c.relname=$1",
-        [`events_${futureStamp}`],
-      );
-      expect(futureExists.rowCount).toBe(1);
-    } finally {
-      await locker.query('ROLLBACK').catch(() => undefined);
-      await locker.end();
+  it.each([
+    ['events', 'telemetry_events', 13],
+    ['spans', 'trace_spans', 14],
+  ])(
+    'property: phase one prebuilds survive an expiry-lock failure on %s partitions',
+    async (prefix, parent, prebuildDays) => {
+      const futureDay = new Date(Date.now() + prebuildDays * 86400000);
+      const futureStamp = futureDay.toISOString().slice(0, 10).replaceAll('-', '');
+      const oldStart = new Date(Date.now() - 5 * 86400000);
+      oldStart.setUTCHours(0, 0, 0, 0);
+      const oldEnd = new Date(oldStart.getTime() + 86400000);
+      const oldStamp = oldStart.toISOString().slice(0, 10).replaceAll('-', '');
+      const oldName = `${prefix}_${oldStamp}`;
+      for (const signal of ['events', 'spans'])
+        await admin.query(`DROP TABLE IF EXISTS telemetry.${signal}_${futureStamp}`);
       await admin.query(`DROP TABLE IF EXISTS telemetry.${oldName}`);
-      await admin.query(`DROP TABLE IF EXISTS telemetry.events_${futureStamp}`);
-    }
-  });
+      await admin.query(
+        `CREATE TABLE telemetry.${oldName} PARTITION OF telemetry.${parent} FOR VALUES FROM ('${oldStart.toISOString()}') TO ('${oldEnd.toISOString()}')`,
+      );
+      await admin.query(`ALTER TABLE telemetry.${oldName} OWNER TO telemetry_owner`);
+      const locker = new Client({ connectionString });
+      await locker.connect();
+      try {
+        await locker.query('BEGIN');
+        await locker.query(`LOCK TABLE telemetry.${oldName} IN ACCESS SHARE MODE`);
+        await expect(
+          maintain(connectionString, { prebuildDays, lockTimeoutMs: 25 }),
+        ).rejects.toMatchObject({ code: '55P03' });
+        const futureExists = await admin.query(
+          'SELECT inhrelid::regclass::text AS name FROM pg_inherits WHERE inhrelid IN (to_regclass($1),to_regclass($2),to_regclass($3)) ORDER BY name',
+          [
+            `telemetry.events_${futureStamp}`,
+            `telemetry.spans_${futureStamp}`,
+            `telemetry.${oldName}`,
+          ],
+        );
+        expect(futureExists.rows.map((row) => row.name)).toEqual(
+          [
+            `telemetry.events_${futureStamp}`,
+            `telemetry.spans_${futureStamp}`,
+            `telemetry.${oldName}`,
+          ].sort(),
+        );
+      } finally {
+        await locker.query('ROLLBACK').catch(() => undefined);
+        await locker.end();
+        await admin.query(`DROP TABLE IF EXISTS telemetry.${oldName}`);
+        for (const signal of ['events', 'spans'])
+          await admin.query(`DROP TABLE IF EXISTS telemetry.${signal}_${futureStamp}`);
+      }
+    },
+  );
 
   it('property: confirm_span_receipts rejects NULL, non-array, duplicate, malformed, and all-zero keys', async () => {
     const client = new Client({ connectionString });
@@ -300,337 +332,418 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
     }
   });
 
-  it('regression: per-signal read locking isolates telemetry_events from trace_spans', async () => {
-    const reader = makeStore('query', 'lockiso');
-    const locker = new Client({ connectionString });
-    await locker.connect();
-    try {
-      await locker.query('BEGIN');
-      await locker.query('LOCK TABLE ONLY telemetry.trace_spans IN ACCESS EXCLUSIVE MODE');
-      const now = new Date();
-      const from = new Date(now.getTime() - 3600000).toISOString();
-      const to = new Date(now.getTime() + 60000).toISOString();
-      const access: QueryAccess = {
-        projectId: randomUUID(),
-        environment: 'production',
-        allowedServices: ['web'],
-        allowedKinds: ['event', 'error'],
-        actorKeyId: 'reader',
-        requestId: randomUUID(),
-        queryKind: 'events',
-        queryDigest: 'a'.repeat(64),
-        auditRetentionDays: 30,
-      };
-      const page = await reader.reader.findEvents({ from, to, limit: 10 }, access, operation());
-      expect(page.items).toEqual([]);
-      await locker.query('ROLLBACK');
-      await locker.query('BEGIN');
-      await locker.query('LOCK TABLE ONLY telemetry.telemetry_events IN ACCESS EXCLUSIVE MODE');
-      const spanPage = await reader.traces.findSpans(
-        { from, to, limit: 10, pageBytes: 4194304 },
-        {
+  it.each([1, 10, 500])(
+    'property: per-signal locking keeps both read paths independent for limit %i',
+    async (limit) => {
+      const reader = makeStore('query', 'lockiso');
+      const locker = new Client({ connectionString });
+      await locker.connect();
+      try {
+        await locker.query('BEGIN');
+        await locker.query('LOCK TABLE ONLY telemetry.trace_spans IN ACCESS EXCLUSIVE MODE');
+        const now = new Date();
+        const from = new Date(now.getTime() - 3600000).toISOString();
+        const to = new Date(now.getTime() + 60000).toISOString();
+        const access: QueryAccess = {
           projectId: randomUUID(),
           environment: 'production',
           allowedServices: ['web'],
+          allowedKinds: ['event', 'error'],
           actorKeyId: 'reader',
           requestId: randomUUID(),
-          queryKind: 'spans',
-          queryDigest: 'b'.repeat(64),
+          queryKind: 'events',
+          queryDigest: 'a'.repeat(64),
           auditRetentionDays: 30,
-        },
-        operation(),
-      );
-      expect(spanPage.items).toEqual([]);
-      await locker.query('ROLLBACK');
-    } finally {
-      await locker.end();
-    }
-  });
-
-  it('regression: unauthorized service detail lookup writes query_audit before returning absent', async () => {
-    const reader = makeStore('query', 'audit404');
-    const projectId = randomUUID();
-    const requestId = randomUUID();
-    const access: QueryAccess = {
-      projectId,
-      environment: 'production',
-      allowedServices: ['web'],
-      allowedKinds: ['error'],
-      actorKeyId: 'reader',
-      requestId,
-      queryKind: 'error',
-      queryDigest: 'c'.repeat(64),
-      auditRetentionDays: 30,
-    };
-    const lookup = await reader.reader.getEvent(
-      {
-        environment: 'production',
-        service: 'unauthorized_svc',
-        source: 'server',
-        id: randomUUID(),
-      },
-      access,
-      operation(),
-    );
-    expect(lookup).toEqual({ status: 'absent' });
-    const audited = await admin.query(
-      'SELECT row_count FROM telemetry.query_audit WHERE project_id=$1 AND request_id=$2',
-      [projectId, requestId],
-    );
-    expect(audited.rows).toEqual([{ row_count: 0 }]);
-  });
-
-  it('regression: mid-transaction READ COMMITTED expiry-vs-existence race returns event_expired / rejected expired span instead of storage_integrity_error', async () => {
-    const writer = makeStore('collector', 'race', {
-      statementTimeoutMs: 2000,
-      lockTimeoutMs: 2000,
-    });
-    const projectId = randomUUID();
-    const eventId = randomUUID();
-    const digest = createHash('sha256').update(eventId).digest('hex');
-    const batch: CanonicalBatch = {
-      scope: {
-        projectId,
-        environment: 'production',
-        service: 'web',
-        source: 'server',
-        release: '1',
-        buildId: '1',
-        policyVersion: '1',
-        retentionDays: 1,
-        receiptDays: 7,
-      },
-      events: [
-        {
-          payload: {
-            id: eventId,
-            occurred_at: new Date().toISOString(),
-            kind: 'event',
-            name: 'test_evt',
-            properties: {},
+        };
+        const page = await reader.reader.findEvents({ from, to, limit }, access, operation());
+        expect(page.items).toEqual([]);
+        await locker.query('ROLLBACK');
+        await locker.query('BEGIN');
+        await locker.query('LOCK TABLE ONLY telemetry.telemetry_events IN ACCESS EXCLUSIVE MODE');
+        const spanPage = await reader.traces.findSpans(
+          { from, to, limit, pageBytes: 4194304 },
+          {
+            projectId: randomUUID(),
+            environment: 'production',
+            allowedServices: ['web'],
+            actorKeyId: 'reader',
+            requestId: randomUUID(),
+            queryKind: 'spans',
+            queryDigest: 'b'.repeat(64),
+            auditRetentionDays: 30,
           },
-          digest,
-        },
-      ],
-    };
-    await writer.writer.appendBatch(batch, operation());
-    const locker = new Client({ connectionString });
-    await locker.connect();
-    try {
-      await locker.query('BEGIN');
-      await locker.query('LOCK TABLE telemetry.telemetry_events IN ACCESS EXCLUSIVE MODE');
-      await locker.query(
-        'DELETE FROM telemetry.telemetry_events WHERE project_id=$1 AND event_id=$2',
-        [projectId, eventId],
-      );
-      await admin.query(
-        "UPDATE telemetry.ingest_receipts SET first_received_at=clock_timestamp()-interval '2 seconds', retain_until=clock_timestamp()+interval '120 milliseconds' WHERE project_id=$1 AND event_id=$2",
-        [projectId, eventId],
-      );
-      const pendingBatch = writer.writer.appendBatch(batch, operation()).catch((e: unknown) => e);
-      const waitDeadline = Date.now() + 1000;
-      let eventBlocked = false;
-      while (Date.now() < waitDeadline) {
-        const waiting = await admin.query(
-          "SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='telemetry_events' AND NOT l.granted",
+          operation(),
         );
-        if (waiting.rowCount) {
-          eventBlocked = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 5));
+        expect(spanPage.items).toEqual([]);
+        await locker.query('ROLLBACK');
+      } finally {
+        await locker.end();
       }
-      expect(eventBlocked).toBe(true);
-      await new Promise((r) => setTimeout(r, 150));
-      await locker.query('COMMIT');
-      expect(await pendingBatch).toMatchObject({ code: 'event_expired' });
-      const tid = '1'.repeat(32);
-      const sid = '2'.repeat(16);
-      const spanDigest = createHash('sha256').update(`${tid}:${sid}`).digest('hex');
-      const spanBatch: CanonicalSpans = {
+    },
+  );
+
+  it.each([
+    { source: 'server', kind: 'error', exists: false },
+    { source: 'browser', kind: 'event', exists: true },
+    { source: 'server', kind: 'event', exists: true },
+  ] as const)(
+    'property: hidden detail $source/$kind audits zero rows before returning absent (exists=$exists)',
+    async ({ source, kind, exists }) => {
+      const reader = makeStore('query', 'audit404');
+      const projectId = randomUUID();
+      const requestId = randomUUID();
+      const id = randomUUID();
+      const service = 'restricted';
+      if (exists) {
+        const writer = makeStore('collector', 'hidden');
+        await writer.writer.appendBatch(
+          {
+            scope: {
+              projectId,
+              environment: 'production',
+              service,
+              source,
+              release: '1',
+              buildId: '1',
+              policyVersion: '1',
+              retentionDays: 1,
+              receiptDays: 7,
+            },
+            events: [
+              {
+                digest: 'a'.repeat(64),
+                payload: {
+                  id,
+                  occurred_at: new Date().toISOString(),
+                  kind: 'event',
+                  name: 'viewed',
+                  properties: {},
+                },
+              },
+            ],
+          },
+          operation(),
+        );
+      }
+      const access: QueryAccess = {
         projectId,
         environment: 'production',
         allowedServices: ['web'],
-        policyVersion: '1',
-        retentionDays: 1,
-        receiptDays: 7,
-        spans: [
+        allowedKinds: kind === 'error' ? ['error'] : ['event', 'error'],
+        actorKeyId: 'reader',
+        requestId,
+        queryKind: kind,
+        queryDigest: 'c'.repeat(64),
+        auditRetentionDays: 30,
+      };
+      const lookup = await reader.reader.getEvent(
+        {
+          environment: 'production',
+          service,
+          source,
+          id,
+        },
+        access,
+        operation(),
+      );
+      expect(lookup).toEqual({ status: 'absent' });
+      const audited = await admin.query(
+        'SELECT row_count FROM telemetry.query_audit WHERE project_id=$1 AND request_id=$2',
+        [projectId, requestId],
+      );
+      expect(audited.rows).toEqual([{ row_count: 0 }]);
+    },
+  );
+
+  it.each([180, 270, 400])(
+    'property: a receipt that expires after the replay starts is classified as expired (window=%i ms)',
+    async (expiryMs) => {
+      const writer = makeStore('collector', 'race', {
+        statementTimeoutMs: 2000,
+        lockTimeoutMs: 2000,
+      });
+      const projectId = randomUUID();
+      const eventId = randomUUID();
+      const digest = createHash('sha256').update(eventId).digest('hex');
+      const batch: CanonicalBatch = {
+        scope: {
+          projectId,
+          environment: 'production',
+          service: 'web',
+          source: 'server',
+          release: '1',
+          buildId: '1',
+          policyVersion: '1',
+          retentionDays: 1,
+          receiptDays: 7,
+        },
+        events: [
           {
-            service: 'web',
-            digest: spanDigest,
             payload: {
-              trace_id: tid,
-              span_id: sid,
-              parent_span_id: null,
-              trace_state: '',
-              name: 'op',
-              kind: 1,
-              flags: 1,
-              status: { code: 0, message: '' },
-              start_time_unix_nano: '10',
-              end_time_unix_nano: '20',
-              duration_ns: '10',
-              attributes: [],
-              events: [],
-              links: [],
-              dropped_attributes_count: 0,
-              dropped_events_count: 0,
-              dropped_links_count: 0,
-              resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
-              scope: {
-                name: 's',
-                version: '1',
-                attributes: [],
-                dropped_attributes_count: 0,
-                schema_url: '',
-              },
-              collector_dropped: {},
+              id: eventId,
+              occurred_at: new Date().toISOString(),
+              kind: 'event',
+              name: 'test_evt',
+              properties: {},
             },
+            digest,
           },
         ],
       };
-      await writer.traces.appendSpans(spanBatch, operation());
-      await locker.query('BEGIN');
-      await locker.query('LOCK TABLE telemetry.trace_spans IN ACCESS EXCLUSIVE MODE');
-      await locker.query(
-        'DELETE FROM telemetry.trace_spans WHERE project_id=$1 AND trace_id=$2 AND span_id=$3',
-        [projectId, tid, sid],
-      );
-      await admin.query(
-        "UPDATE telemetry.span_receipts SET first_received_at=clock_timestamp()-interval '2 seconds', retain_until=clock_timestamp()+interval '120 milliseconds' WHERE project_id=$1 AND trace_id=$2 AND span_id=$3",
-        [projectId, tid, sid],
-      );
-      const pendingSpans = writer.traces.appendSpans(spanBatch, operation());
-      const spanWaitDeadline = Date.now() + 1000;
-      let spanBlocked = false;
-      while (Date.now() < spanWaitDeadline) {
-        const waiting = await admin.query(
-          "SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='trace_spans' AND NOT l.granted",
+      await writer.writer.appendBatch(batch, operation());
+      const locker = new Client({ connectionString });
+      await locker.connect();
+      try {
+        await locker.query('BEGIN');
+        await locker.query('LOCK TABLE telemetry.telemetry_events IN ACCESS EXCLUSIVE MODE');
+        await locker.query(
+          'DELETE FROM telemetry.telemetry_events WHERE project_id=$1 AND event_id=$2',
+          [projectId, eventId],
         );
-        if (waiting.rowCount) {
-          spanBlocked = true;
-          break;
+        const eventExpiry = await admin.query(
+          "UPDATE telemetry.ingest_receipts SET first_received_at=clock_timestamp()-interval '2 seconds', retain_until=clock_timestamp()+$3::int*interval '1 millisecond' WHERE project_id=$1 AND event_id=$2 RETURNING retain_until::text AS at",
+          [projectId, eventId, expiryMs],
+        );
+        const pendingBatch = writer.writer.appendBatch(batch, operation()).catch((e: unknown) => e);
+        const waitDeadline = Date.now() + 1000;
+        let eventBlocked = false;
+        while (Date.now() < waitDeadline) {
+          const waiting = await admin.query(
+            "SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='telemetry_events' AND NOT l.granted",
+          );
+          if (waiting.rowCount) {
+            eventBlocked = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 5));
         }
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      expect(spanBlocked).toBe(true);
-      await new Promise((r) => setTimeout(r, 150));
-      await locker.query('COMMIT');
-      const replay = await pendingSpans;
-      expect(replay.rejectedSpans).toBe(1);
-      expect(replay.expiredSpans).toBe(1);
-    } finally {
-      await locker.query('ROLLBACK').catch(() => undefined);
-      await locker.end();
-    }
-  });
-
-  it('regression: pre-race commit abort inside connections.commit never emits an unhandledRejection', async () => {
-    const unhandled: unknown[] = [];
-    const listener = (reason: unknown) => unhandled.push(reason);
-    process.on('unhandledRejection', listener);
-    const conns = createConnections({
-      connectionString,
-      profile: 'development',
-      role: 'collector',
-      instanceId: 'prp_commit',
-      nodeId: 'local',
-    });
-    try {
-      const ac = new AbortController();
-      const op = { signal: ac.signal, deadlineAtMs: Date.now() + 5000 };
-      const conn = await conns.acquire(budget(op));
-      await conns.query(conn, 'BEGIN', undefined, budget(op));
-      const commitAc = new AbortController();
-      const commitBudget = budget({ signal: commitAc.signal, deadlineAtMs: Date.now() + 5000 });
-      const origOn = conn.client.on.bind(conn.client);
-      conn.client.on = ((event: string, fn: (...args: unknown[]) => void) => {
-        if (event === 'end') commitAc.abort();
-        return origOn(event as never, fn as never);
-      }) as typeof conn.client.on;
-      await expect(conns.commit(conn, commitBudget)).rejects.toMatchObject({
-        code: 'confirmation_unknown',
-        outcome: 'unknown',
-      });
-      await new Promise((r) => setTimeout(r, 20));
-      expect(unhandled).toEqual([]);
-    } finally {
-      await conns.close(operation(2000));
-      process.off('unhandledRejection', listener);
-    }
-  });
-
-  it('regression: 25006 read-only transaction failure discards tainted pooled connections so subsequent writes recover', async () => {
-    const role = `prop_ro_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
-    const password = randomUUID();
-    await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD ${admin.escapeLiteral(password)}`);
-    await admin.query(`GRANT telemetry_collector, telemetry_cleanup TO ${role}`);
-    const url = new URL(connectionString);
-    url.username = role;
-    url.password = password;
-    const writer = createPostgresStore({
-      connectionString: url.toString(),
-      cleanupConnectionString: connectionString,
-      profile: 'development',
-      role: 'collector',
-      instanceId: 'prp_ro',
-      nodeId: 'local',
-      maxConnections: 2,
-    });
-    stores.push(writer);
-    const projectId = randomUUID();
-    const makeBatch = (id: string): CanonicalBatch => ({
-      scope: {
-        projectId,
-        environment: 'production',
-        service: 'web',
-        source: 'server',
-        release: '1',
-        buildId: '1',
-        policyVersion: '1',
-        retentionDays: 1,
-        receiptDays: 7,
-      },
-      events: [
-        {
-          payload: {
-            id,
-            occurred_at: new Date().toISOString(),
-            kind: 'event',
-            name: 'ro_evt',
-            properties: {},
+        expect(eventBlocked).toBe(true);
+        await vi.waitFor(async () => {
+          expect(
+            (
+              await admin.query('SELECT clock_timestamp()>=$1::timestamptz AS passed', [
+                eventExpiry.rows[0]?.at,
+              ])
+            ).rows[0]?.passed,
+          ).toBe(true);
+        });
+        await locker.query('COMMIT');
+        expect(await pendingBatch).toMatchObject({ code: 'event_expired' });
+        const tid = '1'.repeat(32);
+        const sid = '2'.repeat(16);
+        const spanDigest = createHash('sha256').update(`${tid}:${sid}`).digest('hex');
+        const spanBatch: CanonicalSpans = {
+          projectId,
+          environment: 'production',
+          allowedServices: ['web'],
+          policyVersion: '1',
+          retentionDays: 1,
+          receiptDays: 7,
+          spans: [
+            {
+              service: 'web',
+              digest: spanDigest,
+              payload: {
+                trace_id: tid,
+                span_id: sid,
+                parent_span_id: null,
+                trace_state: '',
+                name: 'op',
+                kind: 1,
+                flags: 1,
+                status: { code: 0, message: '' },
+                start_time_unix_nano: '10',
+                end_time_unix_nano: '20',
+                duration_ns: '10',
+                attributes: [],
+                events: [],
+                links: [],
+                dropped_attributes_count: 0,
+                dropped_events_count: 0,
+                dropped_links_count: 0,
+                resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
+                scope: {
+                  name: 's',
+                  version: '1',
+                  attributes: [],
+                  dropped_attributes_count: 0,
+                  schema_url: '',
+                },
+                collector_dropped: {},
+              },
+            },
+          ],
+        };
+        await writer.traces.appendSpans(spanBatch, operation());
+        await locker.query('BEGIN');
+        await locker.query('LOCK TABLE telemetry.trace_spans IN ACCESS EXCLUSIVE MODE');
+        await locker.query(
+          'DELETE FROM telemetry.trace_spans WHERE project_id=$1 AND trace_id=$2 AND span_id=$3',
+          [projectId, tid, sid],
+        );
+        const spanExpiry = await admin.query(
+          "UPDATE telemetry.span_receipts SET first_received_at=clock_timestamp()-interval '2 seconds', retain_until=clock_timestamp()+$4::int*interval '1 millisecond' WHERE project_id=$1 AND trace_id=$2 AND span_id=$3 RETURNING retain_until::text AS at",
+          [projectId, tid, sid, expiryMs],
+        );
+        const pendingSpans = writer.traces.appendSpans(
+          {
+            ...spanBatch,
+            spans: Array.from({ length: 1 + (expiryMs % 7) }, () => spanBatch.spans[0]),
           },
-          digest: createHash('sha256').update(id).digest('hex'),
-        },
-      ],
-    });
-    try {
-      await writer.writer.appendBatch(makeBatch(randomUUID()), operation());
-      await admin.query(`ALTER ROLE ${role} SET default_transaction_read_only = on`);
-      const roWriter = createPostgresStore({
+          operation(),
+        );
+        void pendingSpans.catch(() => undefined);
+        const spanWaitDeadline = Date.now() + 1000;
+        let spanBlocked = false;
+        while (Date.now() < spanWaitDeadline) {
+          const waiting = await admin.query(
+            "SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='trace_spans' AND NOT l.granted",
+          );
+          if (waiting.rowCount) {
+            spanBlocked = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        expect(spanBlocked).toBe(true);
+        await vi.waitFor(async () => {
+          expect(
+            (
+              await admin.query('SELECT clock_timestamp()>=$1::timestamptz AS passed', [
+                spanExpiry.rows[0]?.at,
+              ])
+            ).rows[0]?.passed,
+          ).toBe(true);
+        });
+        await locker.query('COMMIT');
+        const replay = await pendingSpans;
+        expect(replay.rejectedSpans).toBe(1 + (expiryMs % 7));
+        expect(replay.expiredSpans).toBe(1 + (expiryMs % 7));
+      } finally {
+        await locker.query('ROLLBACK').catch(() => undefined);
+        await locker.end();
+      }
+    },
+  );
+
+  it.each(['notice', 'error', 'end'])(
+    'property: COMMIT aborted while registering %s remains unknown without an unhandled rejection',
+    async (abortOn) => {
+      const unhandled: unknown[] = [];
+      const listener = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', listener);
+      const conns = createConnections({
+        connectionString,
+        profile: 'development',
+        role: 'collector',
+        instanceId: 'prp_commit',
+        nodeId: 'local',
+      });
+      try {
+        const ac = new AbortController();
+        const op = { signal: ac.signal, deadlineAtMs: Date.now() + 5000 };
+        const conn = await conns.acquire(budget(op));
+        await conns.query(conn, 'BEGIN', undefined, budget(op));
+        const commitAc = new AbortController();
+        const commitBudget = budget({ signal: commitAc.signal, deadlineAtMs: Date.now() + 5000 });
+        const origOn = conn.client.on.bind(conn.client);
+        conn.client.on = ((event: string, fn: (...args: unknown[]) => void) => {
+          if (event === abortOn) commitAc.abort();
+          return origOn(event as never, fn as never);
+        }) as typeof conn.client.on;
+        await expect(conns.commit(conn, commitBudget)).rejects.toMatchObject({
+          code: 'confirmation_unknown',
+          outcome: 'unknown',
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(unhandled).toEqual([]);
+      } finally {
+        await conns.close(operation(2000));
+        process.off('unhandledRejection', listener);
+      }
+    },
+  );
+
+  it.each([1, 2, 4])(
+    'property: SQLSTATE 25006 does not poison a pool with capacity %i',
+    async (capacity) => {
+      const role = `prop_ro_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+      const password = randomUUID();
+      await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD ${admin.escapeLiteral(password)}`);
+      await admin.query(`GRANT telemetry_collector, telemetry_cleanup TO ${role}`);
+      const url = new URL(connectionString);
+      url.username = role;
+      url.password = password;
+      const writer = createPostgresStore({
         connectionString: url.toString(),
         cleanupConnectionString: connectionString,
         profile: 'development',
         role: 'collector',
-        instanceId: 'prp_ro2',
+        instanceId: 'prp_ro',
         nodeId: 'local',
-        maxConnections: 2,
+        maxConnections: capacity,
       });
-      stores.push(roWriter);
-      await expect(
-        roWriter.writer.appendBatch(makeBatch(randomUUID()), operation()),
-      ).rejects.toMatchObject({
-        code: 'storage_unavailable',
+      stores.push(writer);
+      const projectId = randomUUID();
+      const makeBatch = (id: string): CanonicalBatch => ({
+        scope: {
+          projectId,
+          environment: 'production',
+          service: 'web',
+          source: 'server',
+          release: '1',
+          buildId: '1',
+          policyVersion: '1',
+          retentionDays: 1,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            payload: {
+              id,
+              occurred_at: new Date().toISOString(),
+              kind: 'event',
+              name: 'ro_evt',
+              properties: {},
+            },
+            digest: createHash('sha256').update(id).digest('hex'),
+          },
+        ],
       });
-      await admin.query(`ALTER ROLE ${role} RESET default_transaction_read_only`);
-      const recovered = await roWriter.writer.appendBatch(makeBatch(randomUUID()), operation());
-      expect(recovered.acknowledged[0]!.status).toBe('stored');
-    } finally {
-      await admin
-        .query(`ALTER ROLE ${role} RESET default_transaction_read_only`)
-        .catch(() => undefined);
-      while (stores.length) await stores.pop()!.close(operation(2000));
-      await admin.query(`DROP ROLE IF EXISTS ${role}`);
-    }
-  });
+      try {
+        await writer.writer.appendBatch(makeBatch(randomUUID()), operation());
+        await admin.query(`ALTER ROLE ${role} SET default_transaction_read_only = on`);
+        const roWriter = createPostgresStore({
+          connectionString: url.toString(),
+          cleanupConnectionString: connectionString,
+          profile: 'development',
+          role: 'collector',
+          instanceId: 'prp_ro2',
+          nodeId: 'local',
+          maxConnections: capacity,
+        });
+        stores.push(roWriter);
+        const retried = makeBatch(randomUUID());
+        await expect(roWriter.writer.appendBatch(retried, operation())).rejects.toMatchObject({
+          code: 'storage_unavailable',
+        });
+        const failedReceipt = await admin.query(
+          'SELECT 1 FROM telemetry.ingest_receipts WHERE project_id=$1 AND event_id=$2',
+          [projectId, retried.events[0]!.payload.id],
+        );
+        expect(failedReceipt.rowCount).toBe(0);
+        await admin.query(`ALTER ROLE ${role} RESET default_transaction_read_only`);
+        const recovered = await roWriter.writer.appendBatch(retried, operation());
+        expect(recovered.acknowledged).toMatchObject([
+          { id: retried.events[0]!.payload.id, status: 'stored' },
+        ]);
+      } finally {
+        await admin
+          .query(`ALTER ROLE ${role} RESET default_transaction_read_only`)
+          .catch(() => undefined);
+        while (stores.length) await stores.pop()!.close(operation(2000));
+        await admin.query(`DROP ROLE IF EXISTS ${role}`);
+      }
+    },
+  );
 });

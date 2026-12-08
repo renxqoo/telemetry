@@ -851,40 +851,49 @@ describe('SDK bounded scheduling and delivery', () => {
       ]);
     },
   );
-  it('regression: a stalled 429 response body must not turn its request timeout into endpoint failover', async () => {
-    const cancel = vi.fn();
-    const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
-      transport.mock.calls.length === 1
-        ? new Response(new ReadableStream({ cancel }), {
-            status: 429,
-            headers: { 'retry-after': '1' },
-          })
-        : acknowledgement(payload(init)),
-    );
-    const client = browser({
-      transport,
-      limits: { requestTimeoutMs: 10, retryBaseMs: 1, retryMaxMs: 1 },
-    });
-    const id = client.track('model_viewed');
-    const pending = client.flush();
-    await settle(1000);
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(cancel).toHaveBeenCalledTimes(1);
-    await settle(20);
-    expect((await pending).acknowledgedIds).toEqual([id]);
-    expect(transport.mock.calls[1][0]).toBe(transport.mock.calls[0][0]);
-    expect(transport.mock.calls[1][1]?.body).toBe(transport.mock.calls[0][1]?.body);
-  });
-  it('regression: a large Retry-After must not overflow timers into a busy loop', async () => {
-    const module = new URL('../browser.ts', import.meta.url).href;
-    const source = `
+  it.each([
+    { seconds: 1, requestTimeoutMs: 10 },
+    { seconds: 2, requestTimeoutMs: 25 },
+    { seconds: 3, requestTimeoutMs: 50 },
+  ])(
+    'property: stalled 429 bodies preserve same-endpoint retry after $seconds seconds',
+    async ({ seconds, requestTimeoutMs }) => {
+      const cancel = vi.fn();
+      const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
+        transport.mock.calls.length === 1
+          ? new Response(new ReadableStream({ cancel }), {
+              status: 429,
+              headers: { 'retry-after': String(seconds) },
+            })
+          : acknowledgement(payload(init)),
+      );
+      const client = browser({
+        transport,
+        limits: { requestTimeoutMs, retryBaseMs: 1, retryMaxMs: 1 },
+      });
+      const id = client.track('model_viewed');
+      const pending = client.flush();
+      await settle(seconds * 1000);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(cancel).toHaveBeenCalledTimes(1);
+      await settle(requestTimeoutMs + 10);
+      expect((await pending).acknowledgedIds).toEqual([id]);
+      expect(transport.mock.calls[1][0]).toBe(transport.mock.calls[0][0]);
+      expect(transport.mock.calls[1][1]?.body).toBe(transport.mock.calls[0][1]?.body);
+    },
+  );
+  it.each([2147484, 5000000, 9999999999])(
+    'property: Retry-After %i seconds cannot overflow timers into a busy loop',
+    async (seconds) => {
+      const module = new URL('../browser.ts', import.meta.url).href;
+      const source = `
 import { createBrowserClient } from ${JSON.stringify(module)};
 import { setImmediate } from 'node:timers/promises';
 let overflowWarnings = 0;
 let requests = 0;
 process.on('warning', (warning) => { if (warning.name === 'TimeoutOverflowWarning') overflowWarnings++; });
 const client = createBrowserClient({ endpoints: ['https://first.example/ingest'], projectKey: 'pub_example', environment: 'test', service: 'web', release: '1', buildId: '1', events: { viewed: {} }, captureGlobalErrors: false,
-  transport: async () => { requests++; return new Response('quota', { status: 429, headers: { 'retry-after': '9999999999' } }); }
+  transport: async () => { requests++; return new Response('quota', { status: 429, headers: { 'retry-after': ${JSON.stringify(String(seconds))} } }); }
 });
 client.track('viewed');
 await client.flush({ timeoutMs: 100 });
@@ -893,9 +902,10 @@ await setImmediate();
 await client.close({ timeoutMs: 0 });
 console.log(JSON.stringify({ requests, overflowWarnings }));
 `;
-    const result = await promisify(execFile)(process.execPath, ['-e', source], { timeout: 3000 });
-    expect(JSON.parse(result.stdout)).toEqual({ requests: 1, overflowWarnings: 0 });
-  });
+      const result = await promisify(execFile)(process.execPath, ['-e', source], { timeout: 3000 });
+      expect(JSON.parse(result.stdout)).toEqual({ requests: 1, overflowWarnings: 0 });
+    },
+  );
   it('does not bypass instance Retry-After with a new error, flush, or Beacon', async () => {
     const listeners = new Map<string, EventListener>();
     vi.stubGlobal('window', { addEventListener() {}, removeEventListener() {} });

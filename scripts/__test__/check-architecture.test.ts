@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { arb, forAllAsync } from '../../tests/support/property.js';
 
 const checker = fileURLToPath(new URL('../check-architecture.ts', import.meta.url));
 const names = {
@@ -54,14 +55,46 @@ it.each([
   },
 );
 
-it('regression: architecture checks must read workspace package names from manifests', async () => {
-  await writeFile(
-    join(directory, 'packages/application/package.json'),
-    JSON.stringify({ name: '@fixture/backend' }),
+it('property: forbidden dependencies track each manifest rename across static and dynamic import forms', async () => {
+  await forAllAsync(
+    arb.record({
+      scope: arb.string('abcdefghijklmnopqrstuvwxyz', 5, 9),
+      name: arb.string('abcdefghijklmnopqrstuvwxyz', 5, 11),
+    }),
+    async ({ scope, name }) => {
+      const pkg = `@${scope}/${name}`;
+      await writeFile(
+        join(directory, 'packages/application/package.json'),
+        JSON.stringify({ name: pkg }),
+      );
+      const forms = [
+        `import { createCollector } from "${pkg}/named";`,
+        `import "${pkg}/side-effect";`,
+        `await import('${pkg}/dynamic');`,
+        `const application = require("${pkg}/required");`,
+        `export { createCollector } from "${pkg}/re-export";`,
+        `type Config = import("${pkg}/type").Configuration;`,
+        'await import(`' + pkg + '/template`);',
+        'import "../../application/src/index.js";',
+        `const text = "from '${pkg}/only-text'";`,
+      ];
+      const result = await check('sdk', forms.join('\n'));
+      expect(result.status).not.toBe(0);
+      for (const suffix of [
+        'named',
+        'side-effect',
+        'dynamic',
+        'required',
+        're-export',
+        'type',
+        'template',
+      ])
+        expect(result.stderr).toContain(`forbidden dependency ${pkg}/${suffix}`);
+      expect(result.stderr).toContain('forbidden dependency ../../application/src/index.js');
+      expect(result.stderr).not.toContain('only-text');
+    },
+    { seed: 822, runs: 8 },
   );
-  const result = await check('sdk', "import { createCollector } from '@fixture/backend';");
-  expect(result.status).not.toBe(0);
-  expect(result.stderr).toContain('forbidden dependency @fixture/backend');
 });
 
 it('ignores regular expressions and template text while checking real imports', async () => {

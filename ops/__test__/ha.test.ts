@@ -2,7 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
+import { arb, forAllAsync } from '../../tests/support/property.js';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -15,12 +16,22 @@ async function scenario(options: {
   recover?: string;
   loseOnRecovery?: boolean;
   holdOutput?: boolean;
+  confirmed?: number;
+  members?: string[];
+  target?: string;
+  missingFault?: number[];
+  missingRecovery?: number[];
+  outputHolders?: number;
+  commandTimeout?: number;
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'oneaster-ha-gate-'));
   directories.push(directory);
   const state = join(directory, 'state.json');
   const marker = join(directory, 'fault-started');
   const descendant = join(directory, 'descendant-pid');
+  const members = options.members ?? ['a', 'b', 'c'];
+  const target = options.target ?? 'a';
+  const remaining = members.filter((name) => name !== target);
   await writeFile(state, 'healthy');
   const commandFile = join(directory, 'command.mjs');
   await writeFile(
@@ -29,15 +40,18 @@ async function scenario(options: {
 import {spawn} from 'node:child_process';
 const state=${JSON.stringify(state)};
 if(process.argv[2]==='observe') {
- if(${Boolean(options.holdOutput)}) {
+ const holders=[];
+ for(let index=0;index<${options.outputHolders ?? Number(Boolean(options.holdOutput))};index++) {
   const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','inherit','ignore']});
-  writeFileSync(${JSON.stringify(descendant)},String(child.pid));
+  holders.push(child.pid);
   child.unref();
  }
+ if(holders.length)writeFileSync(${JSON.stringify(descendant)},JSON.stringify(holders));
  const phase=readFileSync(state,'utf8');
  const lost=phase==='faulted';
- const primary=phase==='healthy'?'a':'b';
- process.stdout.write(JSON.stringify({members:['a','b','c'].map(id=>({id,fault_domain:'zone-'+id,state:lost&&id==='a'?'unreachable':'running',role:lost&&id==='a'?'unknown':id===primary?'primary':'replica',synchronous:id==='c'}))}));
+ const target=${JSON.stringify(target)};
+ const primary=phase==='healthy'?target:${JSON.stringify(remaining[0])};
+ process.stdout.write(JSON.stringify({members:${JSON.stringify(members)}.map(id=>({id,fault_domain:'zone-'+id,state:lost&&id===target?'unreachable':'running',role:lost&&id===target?'unknown':id===primary?'primary':'replica',synchronous:id===${JSON.stringify(remaining[1])}}))}));
 } else {
  if(process.argv[2]==='fault') writeFileSync(${JSON.stringify(marker)},'started');
  const next=process.argv[3];
@@ -59,8 +73,12 @@ globalThis.fetch=async(input,init)=>{
   for(const event of batch.events) events.set(event.id,{...event,project_id:'873f33a6-02cf-4110-96bd-fde46f4a63a3',environment:batch.environment,service:batch.service,source:'server',release:batch.release,build_id:batch.build_id,received_at,retain_until,policy_version:'1',clock_skew_ms:0});
   return Response.json({request_id:randomUUID(),project_id:'873f33a6-02cf-4110-96bd-fde46f4a63a3',environment:batch.environment,service:batch.service,source:'server',acknowledged:batch.events.map(event=>({id:event.id,status:'stored',received_at,retain_until}))});
  }
- if(${Boolean(options.loseOnRecovery)}&&readFileSync(${JSON.stringify(state)},'utf8')==='recovered')return Response.json({}, {status:404});
- const event=events.get(url.pathname.split('/').at(-1));
+ const phase=readFileSync(${JSON.stringify(state)},'utf8');
+ const id=url.pathname.split('/').at(-1);
+ const index=[...events.keys()].indexOf(id);
+ if(phase==='recovered'&&(${Boolean(options.loseOnRecovery)}||${JSON.stringify(options.missingRecovery ?? [])}.includes(index)))return Response.json({}, {status:404});
+ if(phase==='faulted'&&${JSON.stringify(options.missingFault ?? [])}.includes(index))return Response.json({}, {status:404});
+ const event=events.get(id);
  return Response.json(event??{}, {status:event?200:404});
 };
 `,
@@ -75,19 +93,19 @@ globalThis.fetch=async(input,init)=>{
     build_id: 'ha-test',
     event_name: 'availability_probe',
     event_properties: {},
-    fault_domains: ['zone-a', 'zone-b', 'zone-c'],
+    fault_domains: members.map((name) => `zone-${name}`),
     fault: { binary: process.execPath, args: [commandFile, 'fault', options.fault ?? 'noop'] },
     recover: {
       binary: process.execPath,
       args: [commandFile, 'recover', options.recover ?? 'recovered'],
     },
     recovery_budget_ms: 400,
-    command_timeout_ms: options.holdOutput ? 100 : 1000,
-    confirmed_events: 20,
+    command_timeout_ms: options.commandTimeout ?? (options.holdOutput ? 100 : 1000),
+    confirmed_events: options.confirmed ?? 20,
     ...(options.observe
       ? {
           observe: { binary: process.execPath, args: [commandFile, 'observe'] },
-          fault_target_domain: 'zone-a',
+          fault_target_domain: `zone-${target}`,
         }
       : {}),
   };
@@ -107,18 +125,34 @@ globalThis.fetch=async(input,init)=>{
       encoding: 'utf8',
     },
   );
-  const descendantPid = await readFile(descendant, 'utf8').then(Number, () => undefined);
-  if (descendantPid)
-    try {
-      process.kill(descendantPid, 'SIGKILL');
-    } catch {}
+  const descendants = await readFile(descendant, 'utf8').then(
+    (value) => JSON.parse(value) as number[],
+    () => [],
+  );
+  const alive = (pid: number) => {
+    const observation = spawnSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8' });
+    return observation.status === 0 && !observation.stdout.trim().startsWith('Z');
+  };
+  try {
+    if (descendants.length)
+      await vi.waitFor(() => expect(descendants.some(alive)).toBe(false), { timeout: 1000 });
+  } finally {
+    for (const pid of descendants) if (alive(pid)) process.kill(pid, 'SIGKILL');
+  }
   const output = await readFile(report, 'utf8').then(
-    (text) => JSON.parse(text) as { passed: boolean; observations?: Record<string, unknown> },
+    (text) =>
+      JSON.parse(text) as {
+        passed: boolean;
+        observations?: Record<string, unknown>;
+        confirmed_ids: string[];
+        missing_ids: string[];
+      },
     () => undefined,
   );
   return {
     result,
     output,
+    descendants: descendants.length,
     faultStarted: await stat(marker).then(
       () => true,
       () => false,
@@ -182,4 +216,92 @@ test('regression: a command descendant holding stdout cannot keep the HA process
   expect(result.status).not.toBe(0);
   expect(output?.passed).toBe(false);
   expect(faultStarted).toBe(false);
+});
+
+test('property: the independently observed topology decides whether any fault and recovery counts as complete', async () => {
+  for (const outcome of ['unobserved', 'noop-fault', 'noop-recovery', 'complete'] as const)
+    await forAllAsync(
+      arb.record({ target: arb.constantFrom('a', 'b', 'c'), confirmed: arb.int(20, 26) }),
+      async ({ target, confirmed }, rng) => {
+        const members = rng.shuffle(['a', 'b', 'c']);
+        const result = await scenario({
+          observe: outcome !== 'unobserved',
+          members,
+          target,
+          confirmed,
+          fault: outcome === 'noop-fault' ? 'noop' : 'faulted',
+          recover: outcome === 'noop-recovery' ? 'noop' : 'recovered',
+        });
+        expect(result.result.status === 0).toBe(outcome === 'complete');
+        expect(result.faultStarted).toBe(outcome !== 'unobserved');
+        if (outcome === 'unobserved') {
+          expect(result.output).toBeUndefined();
+        } else {
+          expect(Object.keys(result.output?.observations ?? {})).toEqual([
+            'before',
+            'fault',
+            'recovered',
+          ]);
+          expect(result.output?.passed).toBe(outcome === 'complete');
+          expect(result.output?.confirmed_ids).toHaveLength(
+            confirmed + Number(outcome !== 'noop-fault'),
+          );
+        }
+      },
+      { seed: 711, runs: 3 },
+    );
+});
+
+test('property: missing acknowledged IDs are counted by phase and once in the union', async () => {
+  await forAllAsync(
+    arb.record({
+      confirmed: arb.int(20, 30),
+      fault: arb.int(1, 5),
+      overlap: arb.int(0, 3),
+      recovery: arb.int(1, 5),
+    }),
+    async ({ confirmed, fault, overlap, recovery }, rng) => {
+      const ids = rng.shuffle(Array.from({ length: confirmed + 1 }, (_, index) => index));
+      const missingFault = ids.slice(0, fault);
+      const missingRecovery = [
+        ...missingFault.slice(0, overlap),
+        ...ids.slice(fault, fault + recovery),
+      ];
+      const { result, output } = await scenario({
+        observe: true,
+        fault: 'faulted',
+        confirmed,
+        missingFault,
+        missingRecovery,
+      });
+      expect(result.status).not.toBe(0);
+      const union = [...new Set([...missingFault, ...missingRecovery])];
+      expect(output).toMatchObject({
+        passed: false,
+        missing_after_fault: missingFault.length,
+        missing_after_recovery: missingRecovery.length,
+        missing_confirmed_ids: union.length,
+      });
+      expect(output?.confirmed_ids).toHaveLength(confirmed + 1);
+      expect(output?.missing_ids.sort()).toEqual(
+        union.map((index) => output!.confirmed_ids[index]!).sort(),
+      );
+    },
+    { seed: 712, runs: 8 },
+  );
+});
+
+test('property: cleanup stops every process in a group that inherited the observer output', async () => {
+  for (const outputHolders of [1, 2, 3]) {
+    const { result, output, descendants, faultStarted } = await scenario({
+      observe: true,
+      outputHolders,
+      commandTimeout: 180 + 20 * outputHolders,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBe(0);
+    expect(output?.passed).toBe(false);
+    expect(descendants).toBe(outputHolders);
+    expect(faultStarted).toBe(false);
+  }
 });

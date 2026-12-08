@@ -105,11 +105,15 @@ describe('application property invariants and bug regressions', () => {
         expect(createConfigManager(deepValidCfg).current().digest).toMatch(/^[a-f0-9]{64}$/);
         const reordered = Object.fromEntries(Object.entries(cfg).reverse());
         expect(createConfigManager(reordered).current().digest).toBe(manager.current().digest);
-        const badRetention = structuredClone(cfg);
-        badRetention.revision++;
-        badRetention.retention.event_days = invalidDays;
-        expect(() => manager.update(badRetention)).toThrow();
-        expect(manager.status().active_revision).toBe(1);
+        const before = manager.current();
+        for (const field of ['event_days', 'receipt_days', 'audit_days', 'trace_days'] as const) {
+          const badRetention = structuredClone(cfg);
+          badRetention.revision++;
+          badRetention.retention[field] = invalidDays;
+          expect(() => createConfigManager(badRetention)).toThrow();
+          expect(() => manager.update(badRetention)).toThrow();
+          expect(manager.current()).toBe(before);
+        }
         if (maxSpans > 1) {
           const badBurst = structuredClone(cfg);
           badBurst.revision++;
