@@ -141,7 +141,7 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
           value,
         );
         if (confirmation.rows[0].touched_count !== candidates.length)
-          throw new StoreError('storage_integrity_error');
+          throw new StoreError('storage_unavailable');
         const rows = await query(
           connection,
           `SELECT r.*,r.retain_until>clock_timestamp() AS alive FROM telemetry.span_receipts r JOIN jsonb_to_recordset($1::jsonb) AS x(trace_id text,span_id text) ON r.trace_id=x.trace_id AND r.span_id=x.span_id WHERE r.project_id=$2 AND r.environment=$3`,
@@ -352,11 +352,18 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
           selected.push(row);
           used += cost;
         }
+        const selectedTimes = selected.map((row) => new Date(row.received_at).toISOString()).sort();
         const bodies = selected.length
           ? await query(
               connection,
-              `SELECT s.trace_id,s.span_id,s.safe_payload,s.project_id,s.environment,s.service,s.received_at,s.retain_until,s.policy_version FROM telemetry.trace_spans s JOIN jsonb_to_recordset($1::jsonb) AS x(trace_id text,span_id text,received_at timestamptz) ON s.trace_id=x.trace_id AND s.span_id=x.span_id AND s.received_at=x.received_at WHERE s.project_id=$2 AND s.environment=$3 ORDER BY s.received_at DESC,s.trace_id DESC,s.span_id DESC`,
-              [JSON.stringify(selected), access.projectId, access.environment],
+              `SELECT s.trace_id,s.span_id,s.safe_payload,s.project_id,s.environment,s.service,s.received_at,s.retain_until,s.policy_version FROM telemetry.trace_spans s JOIN jsonb_to_recordset($1::jsonb) AS x(trace_id text,span_id text,received_at timestamptz) ON s.trace_id=x.trace_id AND s.span_id=x.span_id AND s.received_at=x.received_at WHERE s.project_id=$2 AND s.environment=$3 AND s.received_at>=$4::timestamptz AND s.received_at<=$5::timestamptz ORDER BY s.received_at DESC,s.trace_id DESC,s.span_id DESC`,
+              [
+                JSON.stringify(selected),
+                access.projectId,
+                access.environment,
+                selectedTimes[0],
+                selectedTimes.at(-1)!,
+              ],
               value,
             )
           : { rows: [] };

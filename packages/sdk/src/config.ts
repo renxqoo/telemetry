@@ -100,7 +100,7 @@ export function configuration(
     source === 'server' &&
     (typeof options.writeToken !== 'string' ||
       !options.writeToken ||
-      /[\r\n]/.test(options.writeToken))
+      /[^\x21-\x7e]/.test(options.writeToken))
   )
     throw new Error('Missing write token');
   if (source === 'server' && options.projectKey !== undefined)

@@ -1,10 +1,10 @@
 import { traceDefaults, emptyTracePolicy } from '../../../protocol/src/traces/types.js';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { startService } from '../runtime.js';
+import { startService, type ServiceStoreOptions } from '../runtime.js';
 import type { TelemetryStore } from '../../../storage-contract/src/index.js';
 type CallableProperties<T> = {
   [K in keyof T]: T[K] extends (...args: infer A) => infer R
@@ -109,7 +109,7 @@ async function fixture() {
     readiness: vi.fn(async () => ({ ready: true })),
     close: vi.fn(async () => {}),
   };
-  const factory = vi.fn(() => store);
+  const factory = vi.fn((_options: ServiceStoreOptions) => store);
   const listener = createServer();
   await new Promise<void>((resolve) => listener.listen(0, '127.0.0.1', resolve));
   const address = listener.address();
@@ -232,7 +232,15 @@ it('atomically reloads only valid newer configurations and keeps expiry visible'
   await vi.advanceTimersByTimeAsync(15000);
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(service.config.status().active_revision).toBe(2);
-  expect(stderr).toHaveBeenCalledWith('Configuration update rejected.\n');
+  expect(
+    stderr.mock.calls.some(([line]) => {
+      try {
+        return (JSON.parse(String(line)) as { event?: string }).event === 'config_reload_rejected';
+      } catch {
+        return false;
+      }
+    }),
+  ).toBe(true);
 });
 it('rejects missing config, invalid port, and missing query signing keys before opening a store', async () => {
   const { factory, env } = await fixture();
@@ -240,4 +248,92 @@ it('rejects missing config, invalid port, and missing query signing keys before 
   await expect(startService('collector', factory, { ...env, PORT: '0' })).rejects.toThrow('PORT');
   await expect(startService('query', factory, env)).rejects.toThrow('cursor keys');
   expect(factory).not.toHaveBeenCalled();
+});
+
+it('regression: graceful shutdown with active keep-alive request completes promptly without hanging full shutdown_timeout_ms', async () => {
+  const { factory, env, store, configPath, configuration } = await fixture();
+  configuration.limits.shutdown_timeout_ms = 2000;
+  configuration.limits.request_timeout_ms = 500;
+  await writeFile(configPath, JSON.stringify(configuration));
+  let releaseReady!: () => void;
+  let readinessCalls = 0;
+  vi.mocked(store.readiness).mockImplementation(async () => {
+    readinessCalls += 1;
+    if (readinessCalls === 1) return { ready: true };
+    await new Promise<void>((resolve) => {
+      releaseReady = resolve;
+    });
+    return { ready: true };
+  });
+  const service = await startService('collector', factory, env);
+  services.push(service);
+  const socket = createConnection({ host: '127.0.0.1', port: Number(env.PORT) });
+  socket.resume();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once('connect', resolve);
+      socket.once('error', reject);
+    });
+    socket.write('GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n');
+    await vi.waitFor(() => expect(readinessCalls).toBe(2));
+    const started = performance.now();
+    const closing = service.close();
+    setTimeout(() => releaseReady(), 30);
+    await closing;
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(800);
+    expect(store.close).toHaveBeenCalledTimes(1);
+  } finally {
+    releaseReady?.();
+    socket.destroy();
+  }
+});
+
+it('regression: runtime wires onIncident to structured JSON logs and metrics, rejects symlinked secrets, and refuses profile changes on reload', async () => {
+  const { factory, env, configuration, configPath, secretsPath } = await fixture();
+  const linkPath = `${secretsPath}.link`;
+  await symlink(secretsPath, linkPath);
+  await expect(
+    startService('collector', factory, { ...env, TELEMETRY_SECRETS_FILE: linkPath }),
+  ).rejects.toThrow();
+  expect(factory).not.toHaveBeenCalled();
+
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  const service = await startService('collector', factory, env);
+  services.push(service);
+  const storeOptions = factory.mock.calls[0]![0];
+  expect(typeof storeOptions.onIncident).toBe('function');
+  storeOptions.onIncident?.({ code: 'backend_cleanup_failed', nodeId: 'node-a', pending: 2 });
+  const metrics = await (await fetch(`http://127.0.0.1:${env.PORT}/metrics`)).text();
+  expect(metrics).toContain(
+    'telemetry_storage_incidents_total{code="backend_cleanup_failed",node="node-a"} 1',
+  );
+  expect(metrics).toContain('telemetry_storage_pending_cleanup{node="node-a"} 2');
+
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      ...configuration,
+      revision: 2,
+      profile: 'ha',
+      endpoints: ['https://collector.example'],
+    }),
+  );
+  await vi.advanceTimersByTimeAsync(15000);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(service.config.status().active_revision).toBe(1);
+  const afterReload = await (await fetch(`http://127.0.0.1:${env.PORT}/metrics`)).text();
+  expect(afterReload).toContain('telemetry_config_reload_failures_total 1');
+  const loggedLines = stderr.mock.calls.map(([line]) => String(line));
+  expect(
+    loggedLines.some((line) => {
+      try {
+        const parsed = JSON.parse(line) as { event?: string; code?: string };
+        return parsed.event === 'storage_incident' && parsed.code === 'backend_cleanup_failed';
+      } catch {
+        return false;
+      }
+    }),
+  ).toBe(true);
 });

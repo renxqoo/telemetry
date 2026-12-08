@@ -18,6 +18,11 @@ const definitions: Record<string, { status: number; message: string; retryable: 
   quota_exceeded: { status: 429, message: 'Per-instance project quota exceeded.', retryable: true },
   overloaded: { status: 503, message: 'Service capacity unavailable.', retryable: true },
   storage_unavailable: { status: 503, message: 'Storage unavailable.', retryable: true },
+  storage_integrity_error: {
+    status: 503,
+    message: 'Storage integrity error.',
+    retryable: false,
+  },
   confirmation_unknown: {
     status: 503,
     message: 'Commit confirmation unavailable.',

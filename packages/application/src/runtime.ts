@@ -1,9 +1,25 @@
+import { constants } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import { createConfigManager } from './config.js';
-import { createCollector, createQueryApi } from './index.js';
-import type { TelemetryStore } from '../../storage-contract/src/index.js';
+import {
+  createCollector,
+  createQueryApi,
+  type ApplicationMetricsSink,
+  type StorageIncidentRecord,
+} from './index.js';
+import { requireCapabilities, type TelemetryStore } from '../../storage-contract/src/index.js';
 const positive = z.number().int().positive();
+const maxSecretsBytes = 1048576;
+export function emitLog(
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  fields: Record<string, string | number | boolean> = {},
+): void {
+  const payload = `${JSON.stringify({ ts: new Date().toISOString(), level, event, ...fields })}\n`;
+  if (level === 'info') process.stdout.write(payload);
+  else process.stderr.write(payload);
+}
 const secretSchema = z.strictObject({
   database_url: z.string().min(1),
   cursor_keys: z.array(z.strictObject({ id: z.string(), secret: z.string() })).optional(),
@@ -37,6 +53,7 @@ export type ServiceStoreOptions = z.infer<typeof secretSchema>['store_options'] 
   cleanupConnectionString?: string;
   profile: 'development' | 'ha';
   role: 'collector' | 'query';
+  onIncident?: (incident: StorageIncidentRecord) => void;
 };
 export async function startService(
   role: 'collector' | 'query',
@@ -47,11 +64,17 @@ export async function startService(
   if (!configPath) throw new Error('TELEMETRY_CONFIG required');
   let secrets: unknown;
   if (env.TELEMETRY_SECRETS_FILE) {
-    const file = await open(env.TELEMETRY_SECRETS_FILE, 'r');
+    const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+    const file = await open(env.TELEMETRY_SECRETS_FILE, flags);
     try {
       const info = await file.stat();
-      if (!info.isFile() || (info.mode & 0o777) !== 0o600 || info.uid !== process.getuid?.())
-        throw new Error('Secrets file requires owner and mode 0600');
+      if (
+        !info.isFile() ||
+        (info.mode & 0o777) !== 0o600 ||
+        info.uid !== process.getuid?.() ||
+        info.size > maxSecretsBytes
+      )
+        throw new Error('Secrets file requires regular file, owner, mode 0600, and bounded size');
       secrets = JSON.parse(await file.readFile('utf8'));
     } finally {
       await file.close();
@@ -76,6 +99,8 @@ export async function startService(
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
   if (role === 'query' && !settings.cursor_keys?.length)
     throw new Error('Query cursor keys required');
+  let metricsSink: ApplicationMetricsSink | undefined;
+  const bufferedIncidents: StorageIncidentRecord[] = [];
   const store = createStore({
     ...settings.store_options,
     instanceId: env.TELEMETRY_INSTANCE_ID ?? settings.store_options.instanceId,
@@ -83,6 +108,16 @@ export async function startService(
     cleanupConnectionString: settings.cleanup_database_url,
     profile: configuration.profile,
     role,
+    onIncident(incident) {
+      emitLog('warn', 'storage_incident', {
+        service: role,
+        code: incident.code,
+        node_id: incident.nodeId,
+        pending: incident.pending,
+      });
+      if (metricsSink) metricsSink.recordIncident(incident);
+      else if (bufferedIncidents.length < 64) bufferedIncidents.push(incident);
+    },
   });
   let app: ReturnType<typeof createCollector> | undefined;
   let closing = false;
@@ -94,12 +129,22 @@ export async function startService(
     void readFile(configPath, 'utf8')
       .then((text) => {
         if (text !== lastText) {
-          config.update(JSON.parse(text));
+          const parsed = JSON.parse(text) as { profile?: unknown };
+          if (parsed && typeof parsed === 'object' && parsed.profile !== configuration.profile)
+            throw new Error('Configuration profile change refused');
+          if (parsed.profile === 'ha' || parsed.profile === 'development')
+            requireCapabilities(store.capabilities, parsed.profile);
+          const updated = config.update(parsed);
           lastText = text;
+          emitLog('info', 'config_reloaded', {
+            service: role,
+            revision: updated.value.revision,
+          });
         }
       })
       .catch(() => {
-        process.stderr.write('Configuration update rejected.\n');
+        metricsSink?.recordReloadFailure();
+        emitLog('warn', 'config_reload_rejected', { service: role });
       })
       .finally(() => {
         reloading = false;
@@ -116,6 +161,7 @@ export async function startService(
     clearInterval(poll);
     process.off('SIGINT', signal);
     process.off('SIGTERM', signal);
+    metricsSink?.startDraining();
     let timeout = configuration.limits.shutdown_timeout_ms;
     try {
       timeout = config.current().value.limits.shutdown_timeout_ms;
@@ -134,7 +180,11 @@ export async function startService(
     );
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
-      if (app) await Promise.race([app.close(), expired]);
+      if (app) {
+        const closingApp = app.close();
+        void closingApp.catch(() => undefined);
+        await Promise.race([closingApp, expired]);
+      }
       if (controller.signal.aborted) {
         const storeTimeout = Math.min(timeout, 2000);
         const storeController = new AbortController();
@@ -143,18 +193,19 @@ export async function startService(
         );
         const storeTimer = setTimeout(() => storeController.abort(), storeTimeout);
         try {
-          await Promise.race([
-            store.close({
-              signal: storeController.signal,
-              deadlineAtMs: Date.now() + storeTimeout,
-            }),
-            storeExpired,
-          ]);
+          const closingStore = store.close({
+            signal: storeController.signal,
+            deadlineAtMs: Date.now() + storeTimeout,
+          });
+          void closingStore.catch(() => undefined);
+          await Promise.race([closingStore, storeExpired]);
         } finally {
           clearTimeout(storeTimer);
         }
       } else {
-        await Promise.race([store.close({ signal: controller.signal, deadlineAtMs }), expired]);
+        const closingStore = store.close({ signal: controller.signal, deadlineAtMs });
+        void closingStore.catch(() => undefined);
+        await Promise.race([closingStore, expired]);
       }
     } finally {
       clearTimeout(timer);
@@ -162,17 +213,21 @@ export async function startService(
   }
   function signal() {
     void shutdown().catch(() => {
-      process.stderr.write('Service shutdown failed.\n');
+      emitLog('error', 'service_shutdown_failed', { service: role });
       process.exitCode = 1;
     });
   }
   process.once('SIGINT', signal);
   process.once('SIGTERM', signal);
   try {
+    const onMetricsSink = (sink: ApplicationMetricsSink) => {
+      metricsSink = sink;
+      for (const incident of bufferedIncidents.splice(0)) sink.recordIncident(incident);
+    };
     app =
       role === 'collector'
-        ? createCollector({ store, config })
-        : createQueryApi({ store, config, cursorKeys: settings.cursor_keys! });
+        ? createCollector({ store, config, onMetricsSink })
+        : createQueryApi({ store, config, cursorKeys: settings.cursor_keys!, onMetricsSink });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), configuration.limits.request_timeout_ms);
     try {

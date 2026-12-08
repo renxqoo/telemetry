@@ -302,21 +302,22 @@ type attrBudget struct {
 }
 
 type Tracer struct {
-	endpoints         []string
-	environment       string
-	service           string
-	writeToken        string
-	sampleRate        float64
-	traceStateRules   TraceStateRules
-	limits            TracerLimits
-	useGzip           bool
-	httpClient        *http.Client
-	resourceAttrs     []otlpKeyValue
-	resourceNodeCount int
-	scope             otlpScope
-	envelopeHead      []byte
-	envelopeTail      []byte
-	envelopeOverhead  int
+	endpoints          []string
+	environment        string
+	service            string
+	writeToken         string
+	sampleRate         float64
+	traceStateRules    TraceStateRules
+	limits             TracerLimits
+	useGzip            bool
+	httpClient         *http.Client
+	resourceAttrs      []otlpKeyValue
+	resourceNodeCount  int
+	scope              otlpScope
+	envelopeHead       []byte
+	envelopeTail       []byte
+	envelopeOverhead   int
+	resourceScopeBytes int
 
 	mu             sync.Mutex
 	activeSpans    int
@@ -328,6 +329,7 @@ type Tracer struct {
 	batch          *traceBatch
 	endpointIndex  int
 	cooldownUntil  time.Time
+	authFailed     bool
 	closing        bool
 	stopped        bool
 	observers      map[*traceObserver]struct{}
@@ -687,26 +689,27 @@ func NewTracer(options TracerOptions) (*Tracer, error) {
 		return nil, errInvalidConfig
 	}
 	tracer := &Tracer{
-		endpoints:         endpoints,
-		environment:       options.Environment,
-		service:           options.Service,
-		writeToken:        options.WriteToken,
-		sampleRate:        options.SampleRate,
-		traceStateRules:   rules,
-		limits:            limits,
-		useGzip:           !options.DisableGzip,
-		httpClient:        newHTTPClient(options.HTTPClient),
-		resourceAttrs:     resourceAttrs,
-		resourceNodeCount: resBudget.nodes,
-		scope:             scope,
-		envelopeHead:      head,
-		envelopeTail:      tail,
-		envelopeOverhead:  len(head) + len(tail),
-		counts:            make(map[string]int),
-		observers:         make(map[*traceObserver]struct{}),
-		closeDone:         make(chan struct{}),
-		wake:              make(chan struct{}, 1),
-		done:              make(chan struct{}),
+		endpoints:          endpoints,
+		environment:        options.Environment,
+		service:            options.Service,
+		writeToken:         options.WriteToken,
+		sampleRate:         options.SampleRate,
+		traceStateRules:    rules,
+		limits:             limits,
+		useGzip:            !options.DisableGzip,
+		httpClient:         newHTTPClient(options.HTTPClient),
+		resourceAttrs:      resourceAttrs,
+		resourceNodeCount:  resBudget.nodes,
+		scope:              scope,
+		envelopeHead:       head,
+		envelopeTail:       tail,
+		envelopeOverhead:   len(head) + len(tail),
+		resourceScopeBytes: len(resJSON) + len(scopeJSON),
+		counts:             make(map[string]int),
+		observers:          make(map[*traceObserver]struct{}),
+		closeDone:          make(chan struct{}),
+		wake:               make(chan struct{}, 1),
+		done:               make(chan struct{}),
 	}
 	go tracer.loop()
 	return tracer, nil
@@ -871,6 +874,11 @@ func (t *Tracer) StartSpan(ctx context.Context, opts StartSpanOptions) (context.
 	}
 	size := len(encoded)
 	t.mu.Lock()
+	if t.authFailed {
+		t.counts["authorization"]++
+		t.mu.Unlock()
+		return derivedCtx, span
+	}
 	if t.closing || t.stopped {
 		t.counts["closing"]++
 		t.mu.Unlock()
@@ -881,7 +889,7 @@ func (t *Tracer) StartSpan(ctx context.Context, opts StartSpanOptions) (context.
 		t.mu.Unlock()
 		return derivedCtx, span
 	}
-	if size > t.limits.MaxSpanBytes || t.recordingBytes+size > t.limits.RecordingBytes {
+	if size+t.resourceScopeBytes > t.limits.MaxSpanBytes || t.recordingBytes+size > t.limits.RecordingBytes {
 		t.counts["recording_bytes"]++
 		t.mu.Unlock()
 		return derivedCtx, span
@@ -1085,8 +1093,13 @@ func (s *Span) End() {
 		s.tracer.recordingBytes -= charged
 		s.tracer.activeSpans--
 	}
-	if err != nil || len(encoded) > s.tracer.limits.MaxSpanBytes {
+	if err != nil || len(encoded)+s.tracer.resourceScopeBytes > s.tracer.limits.MaxSpanBytes {
 		s.tracer.counts["dropped"]++
+		s.tracer.mu.Unlock()
+		return
+	}
+	if s.tracer.authFailed {
+		s.tracer.counts["authorization"]++
 		s.tracer.mu.Unlock()
 		return
 	}
@@ -1124,10 +1137,10 @@ func (s *Span) commitUpdateLocked(nextNodes int) bool {
 	size := len(encoded)
 	s.tracer.mu.Lock()
 	defer s.tracer.mu.Unlock()
-	if s.tracer.closing || s.tracer.stopped {
+	if s.tracer.authFailed || s.tracer.closing || s.tracer.stopped {
 		return false
 	}
-	if size > s.tracer.limits.MaxSpanBytes || s.tracer.recordingBytes-s.charged+size > s.tracer.limits.RecordingBytes {
+	if size+s.tracer.resourceScopeBytes > s.tracer.limits.MaxSpanBytes || s.tracer.recordingBytes-s.charged+size > s.tracer.limits.RecordingBytes {
 		s.tracer.counts["recording_bytes"]++
 		return false
 	}
@@ -1259,6 +1272,7 @@ func (t *Tracer) Close(ctx context.Context) TraceFlushResult {
 			t.mu.Unlock()
 			<-t.done
 			t.mu.Lock()
+			t.writeToken = ""
 			res := obs.result
 			res.PendingSpans = len(obs.entries)
 			t.closeResult = res
@@ -1271,6 +1285,7 @@ func (t *Tracer) Close(ctx context.Context) TraceFlushResult {
 		case <-obs.ch:
 		case <-t.done:
 			t.mu.Lock()
+			t.writeToken = ""
 			res := obs.result
 			res.PendingSpans = len(obs.entries)
 			res.TimedOut = len(obs.entries) > 0
@@ -1307,11 +1322,14 @@ func (t *Tracer) Close(ctx context.Context) TraceFlushResult {
 			t.notifyObserversLocked()
 			t.signalWorker()
 			res := obs.result
-			res.PendingSpans = pendingBefore
+			res.PendingSpans = len(obs.entries)
 			res.TimedOut = pendingBefore > 0
 			t.closeResult = res
 			t.mu.Unlock()
 			<-t.done
+			t.mu.Lock()
+			t.writeToken = ""
+			t.mu.Unlock()
 			return res
 		}
 	}
@@ -1491,6 +1509,21 @@ func (t *Tracer) loop() {
 			t.mu.Unlock()
 			continue
 		}
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			t.authFailed = true
+			if current.unknown {
+				t.settleLocked(current.entries, 0, 0, spanCount, 0)
+			} else {
+				t.settleLocked(current.entries, 0, spanCount, 0, 0)
+			}
+			t.batch = nil
+			for _, e := range slices.Clone(t.queue) {
+				t.settleLocked([]*spanQueueEntry{e}, 0, 0, 0, 1)
+				t.counts["authorization"]++
+			}
+			t.mu.Unlock()
+			continue
+		}
 		if status != 0 && status != http.StatusTooManyRequests && !unknown {
 			if current.unknown {
 				t.settleLocked(current.entries, 0, 0, spanCount, 0)
@@ -1642,7 +1675,7 @@ func (t *Tracer) sendTraceBatch(ctx context.Context, endpoint string, body []byt
 		return http.StatusOK, rej, 0, false
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
+	if resp.StatusCode == http.StatusInternalServerError || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout {
 		return resp.StatusCode, 0, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), true
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {

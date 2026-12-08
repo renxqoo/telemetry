@@ -1,10 +1,12 @@
 package telemetry
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -219,5 +221,83 @@ func TestHTTPMiddlewareContextPropagationAndPanicRecovery(t *testing.T) {
 	}
 	if !strings.Contains(joinedTraces, `"intValue":"201"`) {
 		t.Fatalf("expected 1xx Early Hints skipped so final status 201 recorded: %s", joinedTraces)
+	}
+}
+
+type fakeHijackWriter struct {
+	http.ResponseWriter
+	hijacked bool
+	flushed  bool
+}
+
+func (f *fakeHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	f.hijacked = true
+	return nil, nil, nil
+}
+
+func (f *fakeHijackWriter) Flush() {
+	f.flushed = true
+}
+
+func TestRegressionMiddlewarePreservesHijackerFlusherAndRecoversRouteResolverPanic(t *testing.T) {
+	mw := HTTPMiddleware(MiddlewareOptions{
+		RouteResolver: func(r *http.Request) string {
+			if r.URL.Path == "/resolver-panic" {
+				panic("resolver-boom")
+			}
+			return r.URL.Path
+		},
+	})
+	var sawHijacker, sawFlusher bool
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h, ok := w.(http.Hijacker); ok {
+			sawHijacker = true
+			_, _, _ = h.Hijack()
+		}
+		if f, ok := w.(http.Flusher); ok {
+			sawFlusher = true
+			f.Flush()
+		}
+		if r.URL.Path == "/hijack-panic" {
+			panic("after-hijack")
+		}
+	}))
+	fw := &fakeHijackWriter{ResponseWriter: httptest.NewRecorder()}
+	handler.ServeHTTP(fw, httptest.NewRequest(http.MethodGet, "/ws", nil))
+	if !sawHijacker || !fw.hijacked || !sawFlusher || !fw.flushed {
+		t.Fatalf("expected direct Hijacker and Flusher assertions to work, got hijacker=%v/%v flusher=%v/%v", sawHijacker, fw.hijacked, sawFlusher, fw.flushed)
+	}
+
+	nonHijackRec := httptest.NewRecorder()
+	var plainSawHijacker bool
+	mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, plainSawHijacker = w.(http.Hijacker)
+	})).ServeHTTP(nonHijackRec, httptest.NewRequest(http.MethodGet, "/plain", nil))
+	if plainSawHijacker {
+		t.Fatal("middleware must not expose http.Hijacker when underlying writer does not implement it")
+	}
+
+	resolverRec := httptest.NewRecorder()
+	handler.ServeHTTP(resolverRec, httptest.NewRequest(http.MethodGet, "/resolver-panic", nil))
+	if resolverRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected RouteResolver panic to return 500, got %d", resolverRec.Code)
+	}
+
+	var hijackPanic any
+	func() {
+		defer func() { hijackPanic = recover() }()
+		fw2 := &fakeHijackWriter{ResponseWriter: httptest.NewRecorder()}
+		handler.ServeHTTP(fw2, httptest.NewRequest(http.MethodGet, "/hijack-panic", nil))
+	}()
+	if hijackPanic != http.ErrAbortHandler {
+		t.Fatalf("expected post-hijack panic to abort with http.ErrAbortHandler, got %v", hijackPanic)
+	}
+
+	invalidStatusRec := httptest.NewRecorder()
+	mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(0)
+	})).ServeHTTP(invalidStatusRec, httptest.NewRequest(http.MethodGet, "/bad-status", nil))
+	if invalidStatusRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected WriteHeader(0) panic before wire commit to recover with 500, got %d", invalidStatusRec.Code)
 	}
 }

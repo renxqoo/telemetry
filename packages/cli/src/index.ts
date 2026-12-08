@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { lstat, open } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
 import {
@@ -109,17 +110,24 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
   }
   return { command, options };
 }
+const safeReadFlags =
+  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
 async function credentials(
   options: Record<string, string>,
   io: CliIO,
-): Promise<{ token: string; endpoints: string[] }> {
+): Promise<{ token: string; endpoints: string[]; activeIndex: number }> {
   let file: { token?: unknown; endpoints?: unknown } = {};
   const path = options.credentials ?? io.env.TELEMETRY_CREDENTIALS_FILE;
   if (path) {
-    const handle = await open(path, 'r');
+    const handle = await open(path, safeReadFlags);
     try {
       const info = await handle.stat();
-      if (!info.isFile() || (info.mode & 0o777) !== 0o600 || info.uid !== process.getuid?.())
+      if (
+        !info.isFile() ||
+        info.size > 1024 * 1024 ||
+        (info.mode & 0o777) !== 0o600 ||
+        info.uid !== process.getuid?.()
+      )
         throw new CliError('Credential file must be owned by the current user and have mode 0600.');
       file = JSON.parse(await handle.readFile('utf8')) as typeof file;
     } finally {
@@ -157,7 +165,7 @@ async function credentials(
       );
     }
   }
-  return { token, endpoints: endpoints as string[] };
+  return { token, endpoints: endpoints as string[], activeIndex: 0 };
 }
 function ensure(options: Record<string, string>, keys: string[]): void {
   if (keys.some((key) => !options[key]))
@@ -170,13 +178,15 @@ function query(options: Record<string, string>): URLSearchParams {
 }
 async function request(
   path: string,
-  auth: { token: string; endpoints: string[] },
+  auth: { token: string; endpoints: string[]; activeIndex: number },
   io: CliIO,
 ): Promise<unknown> {
+  const start = auth.activeIndex % auth.endpoints.length;
   for (let attempt = 0; attempt < auth.endpoints.length; attempt += 1) {
+    const index = (start + attempt) % auth.endpoints.length;
     let response: Response;
     try {
-      response = await io.fetch(new URL(path, auth.endpoints[attempt]!), {
+      response = await io.fetch(new URL(path, auth.endpoints[index]!), {
         headers: { Authorization: `Bearer ${auth.token}` },
         signal: AbortSignal.timeout(5000),
         redirect: 'error',
@@ -211,7 +221,11 @@ async function request(
       reader.releaseLock();
     }
     try {
-      return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
+      const parsed = JSON.parse(
+        new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)),
+      );
+      auth.activeIndex = index;
+      return parsed;
     } catch {
       throw new CliError('Endpoint returned invalid JSON.');
     }
@@ -275,7 +289,7 @@ function eventPage(value: unknown): EventPage {
 }
 async function exportEvents(
   options: Record<string, string>,
-  auth: { token: string; endpoints: string[] },
+  auth: { token: string; endpoints: string[]; activeIndex: number },
   io: CliIO,
 ): Promise<number> {
   ensure(options, ['environment', 'from', 'to', 'out']);
@@ -295,6 +309,7 @@ async function exportEvents(
     manifestHandle = await open(manifestPath, 'wx', 0o600);
   } catch (error) {
     await output.close();
+    await unlink(path).catch(() => undefined);
     throw error;
   }
   const params = query(options);
@@ -360,7 +375,8 @@ function tracePage(value: unknown): SpanPage {
         /^[a-f0-9]{32}$/.test(item.trace_id) &&
         /^[a-f0-9]{16}$/.test(item.span_id) &&
         typeof item.service === 'string' &&
-        Number.isFinite(Date.parse(item.received_at)) &&
+        typeof item.received_at === 'string' &&
+        isValidInstant(item.received_at) &&
         typeof item.duration_ns === 'string' &&
         /^\d+$/.test(item.duration_ns) &&
         Array.isArray(item.attributes) &&
@@ -374,7 +390,7 @@ function tracePage(value: unknown): SpanPage {
 async function traceCommand(
   command: string,
   options: Record<string, string>,
-  auth: { token: string; endpoints: string[] },
+  auth: { token: string; endpoints: string[]; activeIndex: number },
   io: CliIO,
 ): Promise<number> {
   ensure(options, ['environment']);
@@ -410,8 +426,8 @@ async function traceCommand(
   const file = options.out ? await open(resolve(options.out), 'wx', 0o600) : undefined;
   let complete = false,
     count = 0,
-    lastKey: string | undefined,
-    previousCursor: string | undefined;
+    lastKey: string | undefined;
+  const seenCursors = new Set<string>();
   try {
     for (;;) {
       const page = tracePage(await request(`${route}?${params}`, auth, io));
@@ -428,9 +444,9 @@ async function traceCommand(
         complete = true;
         break;
       }
-      if (!page.items.length || page.next_cursor === previousCursor)
+      if (!page.items.length || seenCursors.has(page.next_cursor))
         throw new CliError('Trace pagination did not advance.');
-      previousCursor = page.next_cursor;
+      seenCursors.add(page.next_cursor);
       params.set('cursor', page.next_cursor);
     }
     return 0;
@@ -519,7 +535,7 @@ export async function runCli(argv: string[], overrides: Partial<CliIO> = {}): Pr
     const { command, options } = argumentsFor(argv);
     if (command === 'symbolicate') {
       ensure(options, ['input', 'build-dir']);
-      const handle = await open(options.input!, 'r');
+      const handle = await open(options.input!, safeReadFlags);
       let raw: string;
       try {
         const info = await handle.stat();

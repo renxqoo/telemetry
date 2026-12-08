@@ -24,7 +24,12 @@ import {
 import { positiveInteger, type PostgresStoreOptions } from './options.js';
 
 export { migrate, maintain } from './schema.js';
-export type { PostgresStoreOptions, MaintenanceOptions, MaintenanceResult } from './options.js';
+export type {
+  PostgresStoreOptions,
+  MaintenanceOptions,
+  MaintenanceResult,
+  MigrationOptions,
+} from './options.js';
 
 const projection = `project_id,environment,service,source,event_id AS id,occurred_at,kind,name,properties,
  context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version`;
@@ -177,8 +182,9 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           code.startsWith('08')
         ) {
           connections.discard(connection);
-          if (code === '25006' || code === '57P01' || code === '57P02' || code === '57P03')
-            connections.discardNode(connection.backend.nodeId);
+          connections.discardNode(connection.backend.nodeId);
+        } else if (connection.broken) {
+          connections.discardNode(connection.backend.nodeId);
         }
         if (begun && !commitStarted && !connection.broken) {
           try {
@@ -717,7 +723,13 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           await verify(connection, value);
           await connections.query(connection, 'ROLLBACK', undefined, value);
         } catch (error) {
-          connections.discard(connection);
+          if (!connection.broken) {
+            try {
+              await connections.query(connection, 'ROLLBACK', undefined, value);
+            } catch {
+              connections.discard(connection);
+            }
+          }
           throw error;
         } finally {
           connections.release(connection);

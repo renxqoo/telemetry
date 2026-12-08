@@ -23,18 +23,24 @@ CREATE INDEX IF NOT EXISTS span_trace_idx ON telemetry.trace_spans(project_id,en
 CREATE INDEX IF NOT EXISTS span_service_idx ON telemetry.trace_spans(project_id,environment,service,received_at DESC,trace_id DESC,span_id DESC);
 CREATE INDEX IF NOT EXISTS span_retain_idx ON telemetry.trace_spans(retain_until);
 CREATE INDEX IF NOT EXISTS span_expiry_idx ON telemetry.span_receipts(tombstone_until);
-ALTER TABLE telemetry.span_receipts ENABLE ROW LEVEL SECURITY;
-ALTER TABLE telemetry.span_receipts FORCE ROW LEVEL SECURITY;
-ALTER TABLE telemetry.trace_spans ENABLE ROW LEVEL SECURITY;
-ALTER TABLE telemetry.trace_spans FORCE ROW LEVEL SECURITY;
 DO $$ DECLARE relation text; BEGIN
  FOREACH relation IN ARRAY ARRAY['span_receipts','trace_spans'] LOOP
- EXECUTE format('DROP POLICY IF EXISTS span_collector ON telemetry.%I',relation);
- EXECUTE format('CREATE POLICY span_collector ON telemetry.%I TO telemetry_collector USING (project_id=current_setting(''telemetry.project_id'',true) AND environment=current_setting(''telemetry.environment'',true) AND service=ANY(COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))) WITH CHECK (project_id=current_setting(''telemetry.project_id'',true) AND environment=current_setting(''telemetry.environment'',true) AND service=ANY(COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[])))',relation);
- EXECUTE format('DROP POLICY IF EXISTS span_query ON telemetry.%I',relation);
- EXECUTE format('CREATE POLICY span_query ON telemetry.%I FOR SELECT TO telemetry_query USING (project_id=current_setting(''telemetry.project_id'',true) AND environment=current_setting(''telemetry.environment'',true) AND service=ANY(COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[])) AND ''span''=ANY(COALESCE(NULLIF(current_setting(''telemetry.kinds'',true),'''')::text[],ARRAY[]::text[])))',relation);
- EXECUTE format('DROP POLICY IF EXISTS span_maintenance ON telemetry.%I',relation);
- EXECUTE format('CREATE POLICY span_maintenance ON telemetry.%I TO telemetry_owner USING(true) WITH CHECK(true)',relation);
+  IF NOT EXISTS (
+   SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname='telemetry' AND c.relname=relation AND c.relrowsecurity AND c.relforcerowsecurity
+  ) THEN
+   EXECUTE format('ALTER TABLE telemetry.%I ENABLE ROW LEVEL SECURITY',relation);
+   EXECUTE format('ALTER TABLE telemetry.%I FORCE ROW LEVEL SECURITY',relation);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='span_collector') THEN
+   EXECUTE format('CREATE POLICY span_collector ON telemetry.%I TO telemetry_collector USING (project_id=current_setting(''telemetry.project_id'',true) AND environment=current_setting(''telemetry.environment'',true) AND service=ANY(COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))) WITH CHECK (project_id=current_setting(''telemetry.project_id'',true) AND environment=current_setting(''telemetry.environment'',true) AND service=ANY(COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[])))',relation);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='span_query') THEN
+   EXECUTE format('CREATE POLICY span_query ON telemetry.%I FOR SELECT TO telemetry_query USING (project_id=current_setting(''telemetry.project_id'',true) AND environment=current_setting(''telemetry.environment'',true) AND service=ANY(COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[])) AND ''span''=ANY(COALESCE(NULLIF(current_setting(''telemetry.kinds'',true),'''')::text[],ARRAY[]::text[])))',relation);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='span_maintenance') THEN
+   EXECUTE format('CREATE POLICY span_maintenance ON telemetry.%I TO telemetry_owner USING(true) WITH CHECK(true)',relation);
+  END IF;
  END LOOP;
 END $$;
 CREATE OR REPLACE FUNCTION telemetry.confirm_span_receipts(keys jsonb,nonce uuid) RETURNS integer
@@ -70,12 +76,21 @@ CREATE TABLE IF NOT EXISTS telemetry.trace_query_audit(
  query_digest text NOT NULL,services_digest text NOT NULL,as_of timestamptz NOT NULL,row_count integer NOT NULL CHECK(row_count>=0),created_at timestamptz NOT NULL,retain_until timestamptz NOT NULL CHECK(retain_until>created_at)
 );
 CREATE INDEX IF NOT EXISTS trace_audit_expiry_idx ON telemetry.trace_query_audit(retain_until);
-ALTER TABLE telemetry.trace_query_audit ENABLE ROW LEVEL SECURITY;
-ALTER TABLE telemetry.trace_query_audit FORCE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS trace_audit_query ON telemetry.trace_query_audit;
-CREATE POLICY trace_audit_query ON telemetry.trace_query_audit FOR INSERT TO telemetry_query WITH CHECK(project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true) AND 'span'=ANY(COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[])));
-DROP POLICY IF EXISTS trace_audit_maintenance ON telemetry.trace_query_audit;
-CREATE POLICY trace_audit_maintenance ON telemetry.trace_query_audit TO telemetry_owner USING(true) WITH CHECK(true);
+DO $$ BEGIN
+ IF NOT EXISTS (
+  SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname='telemetry' AND c.relname='trace_query_audit' AND c.relrowsecurity AND c.relforcerowsecurity
+ ) THEN
+  ALTER TABLE telemetry.trace_query_audit ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE telemetry.trace_query_audit FORCE ROW LEVEL SECURITY;
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.trace_query_audit'::regclass AND polname='trace_audit_query') THEN
+  CREATE POLICY trace_audit_query ON telemetry.trace_query_audit FOR INSERT TO telemetry_query WITH CHECK(project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true) AND 'span'=ANY(COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[])));
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.trace_query_audit'::regclass AND polname='trace_audit_maintenance') THEN
+  CREATE POLICY trace_audit_maintenance ON telemetry.trace_query_audit TO telemetry_owner USING(true) WITH CHECK(true);
+ END IF;
+END $$;
 REVOKE ALL ON telemetry.trace_query_audit FROM PUBLIC;
 GRANT INSERT ON telemetry.trace_query_audit TO telemetry_query;
 `;

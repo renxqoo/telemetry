@@ -1,8 +1,10 @@
 package telemetry
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 )
@@ -63,11 +65,11 @@ type statusRecorder struct {
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
-	if !r.wrote && (code < 100 || code >= 200 || code == http.StatusSwitchingProtocols) {
+	r.ResponseWriter.WriteHeader(code)
+	if !r.wrote && (code >= 200 || code == http.StatusSwitchingProtocols) {
 		r.status = code
 		r.wrote = true
 	}
-	r.ResponseWriter.WriteHeader(code)
 }
 
 func (r *statusRecorder) Write(b []byte) (int, error) {
@@ -91,6 +93,70 @@ func (r *statusRecorder) FlushError() error {
 	return err
 }
 
+type hijackRecorder struct {
+	*statusRecorder
+	h http.Hijacker
+}
+
+func (r *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := r.h.Hijack()
+	if err == nil {
+		r.wrote = true
+	}
+	return conn, rw, err
+}
+
+type flushRecorder struct {
+	*statusRecorder
+	f http.Flusher
+}
+
+func (r *flushRecorder) Flush() {
+	if !r.wrote {
+		r.status = http.StatusOK
+		r.wrote = true
+	}
+	r.f.Flush()
+}
+
+type hijackFlushRecorder struct {
+	*statusRecorder
+	h http.Hijacker
+	f http.Flusher
+}
+
+func (r *hijackFlushRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := r.h.Hijack()
+	if err == nil {
+		r.wrote = true
+	}
+	return conn, rw, err
+}
+
+func (r *hijackFlushRecorder) Flush() {
+	if !r.wrote {
+		r.status = http.StatusOK
+		r.wrote = true
+	}
+	r.f.Flush()
+}
+
+func wrapResponseWriter(w http.ResponseWriter) (*statusRecorder, http.ResponseWriter) {
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	h, okH := w.(http.Hijacker)
+	f, okF := w.(http.Flusher)
+	switch {
+	case okH && okF:
+		return rec, &hijackFlushRecorder{statusRecorder: rec, h: h, f: f}
+	case okH:
+		return rec, &hijackRecorder{statusRecorder: rec, h: h}
+	case okF:
+		return rec, &flushRecorder{statusRecorder: rec, f: f}
+	default:
+		return rec, rec
+	}
+}
+
 func HTTPMiddleware(opts MiddlewareOptions) func(http.Handler) http.Handler {
 	reqHeader := opts.RequestIDHeader
 	if reqHeader == "" {
@@ -105,20 +171,8 @@ func HTTPMiddleware(opts MiddlewareOptions) func(http.Handler) http.Handler {
 			} else {
 				reqID = clipUTF8(reqID, 128)
 			}
-			route := ""
-			if opts.RouteResolver != nil {
-				route = opts.RouteResolver(r)
-			}
-			if idx := strings.IndexAny(route, "?#"); idx >= 0 {
-				route = route[:idx]
-			}
-			if strings.ContainsRune(route, 0) {
-				route = ""
-			}
-			route = clipUTF8(route, 256)
 			mergedReq := RequestContext{
 				RequestID: reqID,
-				Route:     route,
 			}
 			if existing, ok := RequestFromContext(ctx); ok {
 				mergedReq.UserID = existing.UserID
@@ -127,41 +181,7 @@ func HTTPMiddleware(opts MiddlewareOptions) func(http.Handler) http.Handler {
 			ctx = ContextWithRequest(ctx, mergedReq)
 
 			var span *Span
-			if opts.Tracer != nil {
-				var parent *SpanContext
-				if extracted, ok := ExtractTraceContext(r.Header, opts.Tracer.traceStateRules); ok {
-					parent = &extracted
-				}
-				spanName := strings.TrimSpace(r.Method)
-				if route != "" {
-					if spanName != "" {
-						spanName = spanName + " " + route
-					} else {
-						spanName = route
-					}
-				}
-				if spanName == "" || strings.ContainsRune(spanName, 0) {
-					spanName = "HTTP"
-				}
-				spanName = clipUTF8(spanName, opts.Tracer.limits.MaxNameBytes)
-				if spanName == "" {
-					spanName = "HTTP"
-				}
-				attrs := []Attribute{
-					StringAttr("http.request.method", clipUTF8(r.Method, opts.Tracer.limits.MaxValueBytes)),
-				}
-				if route != "" {
-					attrs = append(attrs, StringAttr("http.route", clipUTF8(route, opts.Tracer.limits.MaxValueBytes)))
-				}
-				ctx, span = opts.Tracer.StartSpan(ctx, StartSpanOptions{
-					Name:       spanName,
-					Kind:       SpanKindServer,
-					Parent:     parent,
-					Attributes: attrs,
-				})
-			}
-
-			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			rec, wrappedW := wrapResponseWriter(w)
 			defer func() {
 				if recovered := recover(); recovered != nil {
 					if recovered == http.ErrAbortHandler {
@@ -208,7 +228,55 @@ func HTTPMiddleware(opts MiddlewareOptions) func(http.Handler) http.Handler {
 				}
 			}()
 
-			next.ServeHTTP(rec, r.WithContext(ctx))
+			route := ""
+			if opts.RouteResolver != nil {
+				route = opts.RouteResolver(r)
+			}
+			if idx := strings.IndexAny(route, "?#"); idx >= 0 {
+				route = route[:idx]
+			}
+			if strings.ContainsRune(route, 0) {
+				route = ""
+			}
+			route = clipUTF8(route, 256)
+			mergedReq.Route = route
+			ctx = ContextWithRequest(ctx, mergedReq)
+
+			if opts.Tracer != nil {
+				var parent *SpanContext
+				if extracted, ok := ExtractTraceContext(r.Header, opts.Tracer.traceStateRules); ok {
+					parent = &extracted
+				}
+				spanName := strings.TrimSpace(r.Method)
+				if route != "" {
+					if spanName != "" {
+						spanName = spanName + " " + route
+					} else {
+						spanName = route
+					}
+				}
+				if spanName == "" || strings.ContainsRune(spanName, 0) {
+					spanName = "HTTP"
+				}
+				spanName = clipUTF8(spanName, opts.Tracer.limits.MaxNameBytes)
+				if spanName == "" {
+					spanName = "HTTP"
+				}
+				attrs := []Attribute{
+					StringAttr("http.request.method", clipUTF8(r.Method, opts.Tracer.limits.MaxValueBytes)),
+				}
+				if route != "" {
+					attrs = append(attrs, StringAttr("http.route", clipUTF8(route, opts.Tracer.limits.MaxValueBytes)))
+				}
+				ctx, span = opts.Tracer.StartSpan(ctx, StartSpanOptions{
+					Name:       spanName,
+					Kind:       SpanKindServer,
+					Parent:     parent,
+					Attributes: attrs,
+				})
+			}
+
+			next.ServeHTTP(wrappedW, r.WithContext(ctx))
 		})
 	}
 }

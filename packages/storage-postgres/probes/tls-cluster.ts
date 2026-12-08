@@ -1069,6 +1069,24 @@ export async function runTlsClusterProbe(
         );
       },
     );
+    await pass(
+      'regression: a newly started HA instance becomes ready and writes under N-1 single-node loss',
+      async () => {
+        const primaryPort = ports[scenario.promote];
+        const cold = driver('collector', 'nminus1-start');
+        assert.deepEqual(await cold.readiness(operation(10000)), { ready: true });
+        const freshBatch = batch();
+        assert.equal(
+          (await cold.writer.appendBatch(freshBatch, operation(10000))).acknowledged[0].status,
+          'stored',
+        );
+        assert.deepEqual(await persistedIds(primaryPort, [freshBatch]), [
+          freshBatch.events[0].payload.id,
+        ]);
+        await cold.close(operation(2000));
+        stores.delete(cold);
+      },
+    );
     console.log(
       JSON.stringify({
         postgres: '18',

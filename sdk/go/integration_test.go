@@ -130,11 +130,13 @@ func TestLiveCollectorClosedLoop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	evRes := client.Close(ctx)
-	if evRes.TimedOut || len(evRes.AcknowledgedIDs) != 3 {
-		t.Fatalf("expected 3 acknowledged Go events/errors, got %+v (diag=%+v)", evRes, client.Diagnostics())
+	evDiag := client.Diagnostics()
+	if evRes.TimedOut || len(evRes.PendingIDs) != 0 || evRes.DroppedCount != 0 || len(evDiag.Dropped) != 0 {
+		t.Fatalf("expected all Go events/errors acknowledged without drops, got %+v (diag=%+v)", evRes, evDiag)
 	}
 	trRes := tracer.Close(ctx)
-	if trRes.TimedOut || trRes.ConfirmedSpans != 3 || trRes.RejectedSpans != 0 {
-		t.Fatalf("expected 3 confirmed Go spans, got %+v (diag=%+v)", trRes, tracer.Diagnostics())
+	trDiag := tracer.Diagnostics()
+	if trRes.TimedOut || trRes.RejectedSpans != 0 || trRes.UnconfirmedSpans != 0 || trRes.DroppedSpans != 0 || trRes.PendingSpans != 0 || trDiag.Counts["confirmed"] != 3 {
+		t.Fatalf("expected 3 confirmed Go spans without rejections or drops, got %+v (diag=%+v)", trRes, trDiag)
 	}
 }

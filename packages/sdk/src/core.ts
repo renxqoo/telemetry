@@ -98,8 +98,20 @@ export function createClient(config: Configuration): InternalClient {
         remove(entry, 'retry_budget');
     }
     if (now < cooldownUntil) return [];
+    const due = queue.filter((entry) => entry.readyAt <= now);
+    if (due.length === 0) return [];
+    const coalesceOrdinary = due.some(
+      (entry) => entry.attempts === 0 && entry.event.kind === 'event',
+    );
     const eligible = queue
-      .filter((entry) => entry.readyAt <= now)
+      .filter(
+        (entry) =>
+          entry.readyAt <= now ||
+          (coalesceOrdinary &&
+            !entry.inFlight &&
+            entry.attempts === 0 &&
+            entry.event.kind === 'event'),
+      )
       .sort(
         (left, right) => Number(right.event.kind === 'error') - Number(left.event.kind === 'error'),
       );
@@ -196,7 +208,7 @@ export function createClient(config: Configuration): InternalClient {
       for (const entry of queue.slice()) remove(entry, 'authorization');
       return;
     }
-    if (result.status === 400) {
+    if (result.status === 400 || result.status === 404 || result.status === 415) {
       for (const entry of entries) remove(entry, 'invalid_request');
       return;
     }
@@ -347,17 +359,38 @@ export function createClient(config: Configuration): InternalClient {
       }
       for (const entry of evictables) remove(entry, 'evicted_event');
     }
+    const enqueuedAt = performance.now();
     queue.push({
       event: snapshot,
       bytes,
       attempts: 0,
-      readyAt: performance.now() + (snapshot.kind === 'error' ? 0 : config.limits.flushIntervalMs),
+      readyAt: enqueuedAt + (snapshot.kind === 'error' ? 0 : config.limits.flushIntervalMs),
       inFlight: false,
       regrouped: false,
       split: false,
       batchLimit: config.limits.batchSize,
     });
     queuedBytes += bytes;
+    const freshOrdinary = queue.filter(
+      (entry) =>
+        !entry.inFlight &&
+        entry.attempts === 0 &&
+        entry.event.kind === 'event' &&
+        entry.readyAt > enqueuedAt,
+    );
+    let freshBytes = envelopeOverhead;
+    let fullCount = 0;
+    for (let index = 0; index < freshOrdinary.length; index += 1) {
+      const candidateBytes = freshBytes + freshOrdinary[index]!.bytes + (index > 0 ? 1 : 0);
+      if (index + 1 >= config.limits.batchSize || candidateBytes >= config.limits.batchBytes) {
+        fullCount = candidateBytes > config.limits.batchBytes && index > 0 ? index : index + 1;
+        break;
+      }
+      freshBytes = candidateBytes;
+    }
+    if (fullCount > 0) {
+      for (let index = 0; index < fullCount; index += 1) freshOrdinary[index]!.readyAt = enqueuedAt;
+    }
     notify();
     schedule();
     return snapshot.id;
@@ -565,9 +598,10 @@ export function createClient(config: Configuration): InternalClient {
       cleanups.add(cleanup);
     },
     supplementWithBeacon(send) {
-      if (state !== 'active' || running || config.source !== 'browser') return;
+      if ((state !== 'active' && state !== 'flushing') || config.source !== 'browser') return;
       try {
-        for (const entry of queue) if (entry.attempts === 0) entry.readyAt = performance.now();
+        const now = performance.now();
+        for (const entry of queue) if (entry.attempts === 0) entry.readyAt = now;
         const entries = select();
         if (
           entries.length === 0 ||
@@ -575,7 +609,8 @@ export function createClient(config: Configuration): InternalClient {
         )
           return;
         for (const entry of entries) {
-          entry.firstSent ??= performance.now();
+          if (entry.inFlight) continue;
+          entry.firstSent ??= now;
           entry.attempts += 1;
           retry(entry);
         }

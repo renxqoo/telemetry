@@ -44,7 +44,7 @@ export function createTracer(input: TracerOptions): Tracer {
     input.endpoints.length > 8 ||
     typeof input.writeToken !== 'string' ||
     !input.writeToken ||
-    /\s/.test(input.writeToken) ||
+    /[^\x21-\x7e]/.test(input.writeToken) ||
     !Number.isFinite(input.sampleRate) ||
     input.sampleRate < 0 ||
     input.sampleRate > 1
@@ -122,6 +122,13 @@ export function createTracer(input: TracerOptions): Tracer {
       Buffer.byteLength(value) > max
     )
       throw new Error('Invalid text');
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const low = value.charCodeAt(++index);
+        if (!(low >= 0xdc00 && low <= 0xdfff)) throw new Error('Invalid text');
+      } else if (code >= 0xdc00 && code <= 0xdfff) throw new Error('Invalid text');
+    }
     return value;
   }
   function copyValue(

@@ -1257,4 +1257,104 @@ describe('PostgreSQL storage public contract', () => {
       code: 'invalid_request',
     });
   });
+
+  it('regression: maintenance loops expired deletion batches within deadline and does not starve Phase 3 when a partition drop contends', async () => {
+    const expiredProject = randomUUID();
+    const auditIds = Array.from({ length: 5 }, () => randomUUID());
+    for (const auditId of auditIds) {
+      await admin.query(
+        `INSERT INTO telemetry.query_audit
+ (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
+ VALUES ($1,$2,'production','actor','req','events','digest','services',ARRAY['event'],now()-interval '2 hours',0,now()-interval '2 hours',now()-interval '1 hour')`,
+        [auditId, expiredProject],
+      );
+    }
+    const old = new Date(Date.now() - 4 * 86400000);
+    old.setUTCHours(0, 0, 0, 0);
+    const end = new Date(old.getTime() + 86400000);
+    const partition = `events_${old.toISOString().slice(0, 10).replaceAll('-', '')}`;
+    await admin.query(
+      `CREATE TABLE IF NOT EXISTS telemetry.${partition} PARTITION OF telemetry.telemetry_events FOR VALUES FROM ('${old.toISOString()}') TO ('${end.toISOString()}')`,
+    );
+    await admin.query(`ALTER TABLE telemetry.${partition} OWNER TO telemetry_owner`);
+    const locker = new Client({ connectionString });
+    await locker.connect();
+    try {
+      await locker.query('BEGIN');
+      await locker.query(`LOCK TABLE telemetry.${partition} IN ACCESS SHARE MODE`);
+      await expect(
+        maintain(connectionString!, { batchSize: 2, lockTimeoutMs: 25 }),
+      ).rejects.toMatchObject({ code: '55P03' });
+      const remainingAudits = await admin.query(
+        'SELECT count(*)::integer AS count FROM telemetry.query_audit WHERE project_id=$1',
+        [expiredProject],
+      );
+      expect(remainingAudits.rows[0].count).toBe(0);
+    } finally {
+      await locker.query('ROLLBACK').catch(() => undefined);
+      await locker.end();
+      await admin.query(`DROP TABLE IF EXISTS telemetry.${partition}`);
+    }
+  });
+
+  it('regression: maintenance session application_name stays within PostgreSQL 63-byte limit', async () => {
+    let observedLength = 0;
+    const lockKey = 'telemetry:maintain:v1';
+    const blocker = new Client({ connectionString });
+    await blocker.connect();
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [lockKey]);
+    try {
+      const pending = maintain(connectionString!, { deadlineAtMs: Date.now() + 2000 });
+      const found = await admin.query(
+        "SELECT application_name FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
+      );
+      for (const row of found.rows) {
+        observedLength = Math.max(observedLength, Buffer.byteLength(String(row.application_name)));
+      }
+      await pending;
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      await blocker.end();
+    }
+    const checkLength = await admin.query(
+      `SELECT octet_length('telemetry:maintenance-admin:' || $1 || ':12345678:12345678901') AS len`,
+      [String(Date.now())],
+    );
+    expect(checkLength.rows[0].len).toBeLessThanOrEqual(63);
+    expect(observedLength).toBeLessThanOrEqual(63);
+  });
+
+  it('regression: query timeout discards stalled connection instead of returning an open transaction to the pool', async () => {
+    const writer = createPostgresStore({
+      connectionString: connectionString!,
+      profile: 'development',
+      role: 'collector',
+      instanceId: 'qtimeout-pool',
+      nodeId: 'local',
+      maxConnections: 1,
+      statementTimeoutMs: 1000,
+      lockTimeoutMs: 1000,
+      poolWaitMs: 500,
+    });
+    stores.push(writer);
+    expect((await writer.readiness(operation())).ready).toBe(true);
+    const blocker = new Client({ connectionString });
+    await blocker.connect();
+    await blocker.query('BEGIN');
+    await blocker.query('LOCK TABLE telemetry.ingest_receipts IN ACCESS EXCLUSIVE MODE');
+    try {
+      await expect(
+        writer.writer.appendBatch(batch(), {
+          signal: new AbortController().signal,
+          deadlineAtMs: Date.now() + 80,
+        }),
+      ).rejects.toMatchObject({ code: 'storage_unavailable' });
+    } finally {
+      await blocker.query('ROLLBACK').catch(() => undefined);
+      await blocker.end();
+    }
+    const recovered = await writer.writer.appendBatch(batch(), operation());
+    expect(recovered.acknowledged[0].status).toBe('stored');
+  });
 });

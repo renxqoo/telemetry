@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createPostgresStore, maintain } from '../index.js';
+import { createPostgresStore, maintain, migrate } from '../index.js';
 import type { PostgresStoreOptions } from '../options.js';
 const base: PostgresStoreOptions = {
   connectionString: 'postgresql://localhost/test',
@@ -87,5 +87,45 @@ describe('storage admission contracts', () => {
     await expect(maintain(base.connectionString, { batchSize: 10001 })).rejects.toThrow(
       'batchSize',
     );
+  });
+  it('regression: duplicate sslmode, uselibpqcompat, and unsafe DSN parameter overrides are rejected', async () => {
+    expect(() =>
+      createPostgresStore({
+        ...base,
+        requireTls: true,
+        connectionString: 'postgresql://localhost/test?sslmode=verify-full&sslmode=no-verify',
+      }),
+    ).toThrow('Verified TLS');
+    expect(() =>
+      createPostgresStore({
+        ...base,
+        requireTls: true,
+        connectionString: 'postgresql://localhost/test?sslmode=verify-full&uselibpqcompat=true',
+      }),
+    ).toThrow('Verified TLS');
+    expect(() =>
+      createPostgresStore({
+        ...base,
+        requireTls: true,
+        connectionString: 'postgresql://localhost/test?SSLMODE=verify-full',
+      }),
+    ).toThrow('Verified TLS');
+    for (const param of [
+      'application_name=spoofed',
+      'options=-c%20statement_timeout=0',
+      'statement_timeout=0',
+      'query_timeout=0',
+      'idle_in_transaction_session_timeout=0',
+    ]) {
+      expect(() =>
+        createPostgresStore({
+          ...base,
+          connectionString: `postgresql://localhost/test?${param}`,
+        }),
+      ).toThrow();
+    }
+    await expect(
+      migrate('postgresql://localhost/test?sslmode=require', { requireTls: true }),
+    ).rejects.toThrow('Verified TLS');
   });
 });

@@ -544,3 +544,104 @@ it('bounds response memory and marks oversized export responses as partial', asy
   expect(await runCli(['export', ...filters, '--out', output], io)).toBe(3);
   expect(JSON.parse(await readFile(`${output}.manifest.json`, 'utf8')).complete).toBe(false);
 });
+it('regression: CLI rejects symlink credentials and symlink symbolicate inputs, sticks to healthy endpoints across pages, and detects trace cursor cycles and invalid instants', async () => {
+  const directory = await temp();
+  const realCreds = join(directory, 'real-creds.json');
+  await writeFile(
+    realCreds,
+    JSON.stringify({ token: `reader.${'s'.repeat(32)}`, endpoints: ['https://telemetry.example'] }),
+    { mode: 0o600 },
+  );
+  await chmod(realCreds, 0o600);
+  const linkCreds = join(directory, 'link-creds.json');
+  await symlink(realCreds, linkCreds);
+  const credIo = ioFixture();
+  credIo.env = {};
+  expect(await runCli(['doctor', '--credentials', linkCreds], credIo)).toBe(1);
+
+  await build(directory);
+  const realEvent = join(directory, 'real-event.json');
+  await writeFile(realEvent, JSON.stringify(event()));
+  const linkEvent = join(directory, 'link-event.json');
+  await symlink(realEvent, linkEvent);
+  const symIo = ioFixture();
+  symIo.env = {};
+  expect(await runCli(['symbolicate', '--input', linkEvent, '--build-dir', directory], symIo)).toBe(
+    1,
+  );
+
+  const hosts: string[] = [];
+  let pageNo = 0;
+  const stickyIo = ioFixture(
+    vi.fn<typeof fetch>(async (url) => {
+      const parsed = new URL(url as URL);
+      hosts.push(parsed.hostname);
+      if (parsed.hostname === 'dead-a.example') return new Response('', { status: 503 });
+      pageNo += 1;
+      return Response.json(page(pageNo === 1 ? 'cur-1' : null, [`m${pageNo}`]));
+    }),
+  );
+  stickyIo.env.TELEMETRY_ENDPOINTS = 'https://dead-a.example,https://live-b.example';
+  const exportOut = join(directory, 'sticky.ndjson');
+  expect(await runCli(['export', ...filters, '--out', exportOut], stickyIo)).toBe(0);
+  expect(hosts).toEqual(['dead-a.example', 'live-b.example', 'live-b.example']);
+
+  let traceStep = 0;
+  const cycleIo = ioFixture(
+    vi.fn<typeof fetch>(async () => {
+      traceStep += 1;
+      const cursor = traceStep % 2 === 1 ? 'cur-a' : 'cur-b';
+      const ts = `2026-11-01T00:00:0${Math.max(0, 9 - traceStep)}.000Z`;
+      return Response.json({
+        items: [
+          {
+            trace_id: 'a'.repeat(32),
+            span_id: `${traceStep}`.padStart(16, '0'),
+            service: 'api',
+            received_at: ts,
+            duration_ns: '10',
+            attributes: [],
+            events: [],
+            links: [],
+          },
+        ],
+        next_cursor: cursor,
+        scope: 'authorized_services',
+        consistency: 'primary_committed',
+        pagination: 'live-pagination',
+        range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
+        query_id: 'q1',
+      });
+    }),
+  );
+  expect(
+    await runCli(['traces', 'list', '--environment', 'production', '--format', 'ndjson'], cycleIo),
+  ).toBe(3);
+  expect(traceStep).toBeLessThanOrEqual(4);
+
+  const badInstantIo = ioFixture(
+    vi.fn<typeof fetch>(async () =>
+      Response.json({
+        items: [
+          {
+            trace_id: 'a'.repeat(32),
+            span_id: '1'.repeat(16),
+            service: 'api',
+            received_at: '2026-11-01',
+            duration_ns: '10',
+            attributes: [],
+            events: [],
+            links: [],
+          },
+        ],
+        next_cursor: null,
+        scope: 'authorized_services',
+        consistency: 'primary_committed',
+        pagination: 'live-pagination',
+        range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
+        query_id: 'q2',
+      }),
+    ),
+  );
+  expect(await runCli(['traces', 'list', '--environment', 'production'], badInstantIo)).toBe(1);
+});

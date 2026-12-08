@@ -30,6 +30,7 @@ const registryKey = Symbol.for('oneaster.telemetry.browser.listeners.v1');
 function listen(
   client: BrowserClient,
   internal: InternalClient,
+  transport: typeof fetch,
   key: string,
   captureGlobalErrors: boolean,
 ): () => void {
@@ -40,7 +41,13 @@ function listen(
     const groups = new Map<string, Subscription[]>();
     function dispatch(error: unknown, mechanism: 'window_error' | 'unhandled_rejection'): void {
       for (const subscriptions of groups.values()) {
-        const current = subscriptions.findLast((subscription) => subscription.captureGlobalErrors);
+        let current: Subscription | undefined;
+        for (let index = subscriptions.length - 1; index >= 0; index -= 1) {
+          if (subscriptions[index]!.captureGlobalErrors) {
+            current = subscriptions[index];
+            break;
+          }
+        }
         current?.capture(error, mechanism);
       }
     }
@@ -77,11 +84,29 @@ function listen(
       captureAdapted(client, error, undefined, mechanism, false);
     },
     visibility: () => {
-      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-        internal.supplementWithBeacon((endpoint, body) =>
-          navigator.sendBeacon(endpoint, new Blob([body], { type: 'application/json' })),
-        );
-      }
+      internal.supplementWithBeacon((endpoint, body) => {
+        const crossOrigin =
+          typeof location !== 'undefined' &&
+          location.origin !== 'null' &&
+          new URL(endpoint).origin !== location.origin;
+        if (crossOrigin) {
+          void Promise.resolve(
+            transport(endpoint, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body,
+              keepalive: true,
+              credentials: 'omit',
+              redirect: 'error',
+              cache: 'no-store',
+            }),
+          ).catch(() => undefined);
+          return true;
+        }
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function')
+          return navigator.sendBeacon(endpoint, new Blob([body], { type: 'application/json' }));
+        return false;
+      });
     },
   };
   const subscriptions = registry.groups.get(key) ?? [];
@@ -124,6 +149,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     listen(
       client,
       internal,
+      config.transport,
       JSON.stringify([options.projectKey, options.environment, options.service]),
       options.captureGlobalErrors !== false,
     ),

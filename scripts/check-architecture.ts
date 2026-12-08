@@ -126,8 +126,11 @@ try {
           }
           const serverRuntime =
             isBuiltin(imported) || /^(?:node:|bun:|(?:bun|pg|fastify)(?:\/|$))/.test(imported);
+          const forbiddenSdkRuntime = /^(?:pg|fastify)(?:\/|$)/.test(imported);
           if (module === 'protocol' && (serverRuntime || imported.startsWith('react')))
             failures.push(`${file}: protocol must be runtime independent`);
+          if (module === 'sdk' && forbiddenSdkRuntime)
+            failures.push(`${file}: SDK cannot import server framework ${imported}`);
           if (module === 'sdk' && !serverOnly) {
             const ownPrefix = `${workspaceInfo.name}/`;
             const target = imported.startsWith(ownPrefix)

@@ -10,6 +10,7 @@ const inventorySchema = z
     config_name: z.string().min(1),
     database_tls_secret: z.string().min(1),
     ingress_namespaces: z.array(z.string().min(1)).min(1),
+    monitoring_namespaces: z.array(z.string().min(1)).default([]),
     maintenance_secret: z.string().min(1),
     nodes: z
       .array(
@@ -109,7 +110,7 @@ for (const node of inventory.nodes) {
             ssl_cert_file: inventory.tls.cert,
             ssl_key_file: inventory.tls.key,
             archive_mode: 'on',
-            archive_command: `pgbackrest --stanza=${inventory.cluster} archive-push %p`,
+            archive_command: `pgbackrest --config=/etc/oneaster/pgbackrest.conf --stanza=${inventory.cluster} archive-push %p`,
             archive_timeout: '60s',
           },
         },
@@ -133,6 +134,7 @@ for (const node of inventory.nodes) {
         rewind: { username: 'rewind_user' },
       },
       pg_hba: [
+        'local all postgres peer',
         ...inventory.database_cidrs.flatMap((cidr) => [
           `hostssl replication replicator ${cidr} scram-sha-256`,
           `hostssl all all ${cidr} scram-sha-256`,
@@ -248,7 +250,7 @@ for (const role of ['collector', 'query'] as const) {
         template: {
           metadata: { labels: podLabels },
           spec: {
-            terminationGracePeriodSeconds: 20,
+            terminationGracePeriodSeconds: 25,
             automountServiceAccountToken: false,
             securityContext: {
               runAsNonRoot: true,
@@ -311,6 +313,13 @@ for (const role of ['collector', 'query'] as const) {
                   requests: { cpu: '2', memory: '2Gi' },
                   limits: { cpu: '2', memory: '2Gi' },
                 },
+                lifecycle: {
+                  preStop: {
+                    exec: {
+                      command: ['bun', '-e', 'await Bun.sleep(5000)'],
+                    },
+                  },
+                },
                 startupProbe: {
                   httpGet: { path: '/ready', port: 'http' },
                   periodSeconds: 2,
@@ -372,10 +381,23 @@ resources.push({
           { protocol: 'TCP', port: 4321 },
         ],
       },
+      ...(inventory.monitoring_namespaces.length
+        ? [
+            {
+              from: inventory.monitoring_namespaces.map((name) => ({
+                namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': name } },
+              })),
+              ports: [
+                { protocol: 'TCP', port: 4320 },
+                { protocol: 'TCP', port: 4321 },
+              ],
+            },
+          ]
+        : []),
     ],
   },
 });
-for (const slot of ['a', 'b'])
+for (const [index, slot] of (['a', 'b'] as const).entries())
   resources.push({
     apiVersion: 'batch/v1',
     kind: 'CronJob',
@@ -399,13 +421,32 @@ for (const slot of ['a', 'b'])
                 runAsGroup: 10001,
                 fsGroup: 10001,
               },
+              affinity: {
+                nodeAffinity: {
+                  requiredDuringSchedulingIgnoredDuringExecution: {
+                    nodeSelectorTerms: [
+                      {
+                        matchExpressions: [
+                          {
+                            key: 'topology.kubernetes.io/zone',
+                            operator: 'In',
+                            values: [inventory.nodes[index]!.zone],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
               containers: [
                 {
                   name: 'maintenance',
                   image: inventory.app_image,
                   command: ['bun', 'dist/scripts/maintain.js'],
+                  env: [{ name: 'TELEMETRY_REQUIRE_TLS', value: 'true' }],
                   envFrom: [{ secretRef: { name: inventory.maintenance_secret } }],
                   volumeMounts: [
+                    { name: 'tmp', mountPath: '/tmp' },
                     { name: 'database-tls', mountPath: '/etc/postgres', readOnly: true },
                   ],
                   securityContext: {
@@ -420,6 +461,7 @@ for (const slot of ['a', 'b'])
                 },
               ],
               volumes: [
+                { name: 'tmp', emptyDir: { medium: 'Memory', sizeLimit: '16Mi' } },
                 { name: 'database-tls', secret: { secretName: inventory.database_tls_secret } },
               ],
             },

@@ -1,6 +1,7 @@
 {
   "name": "@oneaster/telemetry-protocol",
   "version": "0.1.0",
+  "private": true,
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -10,6 +11,7 @@
     "./traces/codec": "./src/traces/codec.ts",
     "./traces/context": "./src/traces/context.ts",
     "./traces/json": "./src/traces/json.ts",
+    "./traces/otlp-json": "./src/traces/otlp-json.ts",
     "./traces/policy": "./src/traces/policy.ts",
     "./traces/types": "./src/traces/types.ts"
   },

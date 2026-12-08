@@ -30,12 +30,54 @@ groups:
         annotations:
           summary: Telemetry one hour failures exceed six times the error budget
       - alert: TelemetryIngestLatency
-        expr: histogram_quantile(0.99, sum by (le) (rate(telemetry_request_duration_seconds_bucket{route=~"/v1/(ingest/server|traces)"}[5m]))) > 1
+        expr: histogram_quantile(0.99, sum by (le) (rate(telemetry_request_duration_seconds_bucket{route=~"/v1/(ingest/(browser|server)|traces)"}[5m]))) > 1
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: Telemetry ingest p99 exceeds one second
+      - alert: TelemetryQueryLatency
+        expr: histogram_quantile(0.99, sum by (le) (rate(telemetry_request_duration_seconds_bucket{route=~"/v1/(events|errors|spans|traces/:trace_id|(events|errors)/:source/:id)"}[5m]))) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Telemetry query p99 exceeds two seconds
+      - alert: TelemetryStorageIntegrityError
+        expr: increase(telemetry_rejections_total{code="storage_integrity_error"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: Telemetry detected a PostgreSQL storage integrity violation
+      - alert: TelemetryConfirmationUnknown
+        expr: increase(telemetry_rejections_total{code="confirmation_unknown"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Telemetry write commit confirmation outcomes are unknown
+      - alert: TelemetryAuditUnavailable
+        expr: increase(telemetry_rejections_total{code="audit_unavailable"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Telemetry audited queries failed due to audit persistence unavailability
+      - alert: TelemetryStorageIncidents
+        expr: increase(telemetry_storage_incidents_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Telemetry PostgreSQL connection pool reported storage or cleanup incidents
+      - alert: TelemetryConfigReloadFailed
+        expr: increase(telemetry_config_reload_failures_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: Telemetry hot configuration reload failed and retained previous configuration
       - alert: TelemetryEndpointDown
         expr: up{job=~"telemetry-collector|telemetry-query"} == 0
         for: 30s
@@ -50,6 +92,13 @@ groups:
           severity: critical
         annotations:
           summary: External telemetry write or audited read failed
+      - alert: TelemetryTraceProbeFailed
+        expr: telemetry_probe_trace_success == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: External telemetry trace write or audited trace read failed
       - alert: TelemetryExternalProbeStale
         expr: time() - node_textfile_mtime_seconds{file=~".*telemetry[.]prom"} > 90
         for: 0m
@@ -57,3 +106,24 @@ groups:
           severity: critical
         annotations:
           summary: External telemetry probe stopped publishing results
+      - alert: TelemetryPostgresSyncReplicaMissing
+        expr: (count(pg_stat_replication_pg_wal_lsn_diff{sync_state=~"sync|quorum"} >= 0) or vector(0)) < 1
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: PostgreSQL primary has no active synchronous replica
+      - alert: TelemetryPostgresArchiveFailed
+        expr: increase(pg_stat_archiver_failed_count[5m]) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: PostgreSQL WAL archiving to pgBackRest failed
+      - alert: TelemetryPostgresBackupStale
+        expr: pgbackrest_backup_since_last_completion_seconds > 93600
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Latest pgBackRest backup is older than 26 hours

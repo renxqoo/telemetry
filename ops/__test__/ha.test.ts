@@ -23,6 +23,7 @@ async function scenario(options: {
   missingRecovery?: number[];
   outputHolders?: number;
   commandTimeout?: number;
+  confirmedSpans?: number;
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'oneaster-ha-gate-'));
   directories.push(directory);
@@ -65,13 +66,24 @@ if(process.argv[2]==='observe') {
     `import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 const events=new Map();
+const spans=new Map();
 globalThis.fetch=async(input,init)=>{
  const url=new URL(input instanceof Request?input.url:input);
+ if(init?.method==='POST'&&url.pathname==='/v1/traces') {
+  const payload=JSON.parse(init.body);
+  for(const rs of payload.resourceSpans) for(const ss of rs.scopeSpans) for(const span of ss.spans) spans.set(span.traceId,{trace_id:span.traceId,span_id:span.spanId,service:'api'});
+  return Response.json({});
+ }
  if(init?.method==='POST') {
   const batch=JSON.parse(init.body);
   const received_at='2026-11-01T00:00:00.000Z', retain_until='2026-12-01T00:00:00.000Z';
   for(const event of batch.events) events.set(event.id,{...event,project_id:'873f33a6-02cf-4110-96bd-fde46f4a63a3',environment:batch.environment,service:batch.service,source:'server',release:batch.release,build_id:batch.build_id,received_at,retain_until,policy_version:'1',clock_skew_ms:0});
   return Response.json({request_id:randomUUID(),project_id:'873f33a6-02cf-4110-96bd-fde46f4a63a3',environment:batch.environment,service:batch.service,source:'server',acknowledged:batch.events.map(event=>({id:event.id,status:'stored',received_at,retain_until}))});
+ }
+ if(url.pathname.startsWith('/v1/traces/')) {
+  const tid=url.pathname.split('/').at(-1);
+  const item=spans.get(tid);
+  return Response.json({items:item?[item]:[]});
  }
  const phase=readFileSync(${JSON.stringify(state)},'utf8');
  const id=url.pathname.split('/').at(-1);
@@ -102,6 +114,7 @@ globalThis.fetch=async(input,init)=>{
     recovery_budget_ms: 400,
     command_timeout_ms: options.commandTimeout ?? (options.holdOutput ? 100 : 1000),
     confirmed_events: options.confirmed ?? 20,
+    ...(options.confirmedSpans ? { confirmed_spans: options.confirmedSpans } : {}),
     ...(options.observe
       ? {
           observe: { binary: process.execPath, args: [commandFile, 'observe'] },
@@ -304,4 +317,69 @@ test('property: cleanup stops every process in a group that inherited the observ
     expect(descendants).toBe(outputHolders);
     expect(faultStarted).toBe(false);
   }
+});
+
+test('regression: HA script rejects non-root endpoints, preserves original fault failure message, and verifies traces when configured', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'oneaster-ha-reg-'));
+  directories.push(dir);
+  const badConfig = {
+    collector_endpoints: ['https://collector-a.example/prefix', 'https://collector-b.example'],
+    query_endpoints: ['https://query-a.example', 'https://query-b.example'],
+    project_id: '873f33a6-02cf-4110-96bd-fde46f4a63a3',
+    environment: 'test',
+    service: 'api',
+    release: 'v1',
+    build_id: 'ha-test',
+    event_name: 'availability_probe',
+    event_properties: {},
+    fault_domains: ['zone-a', 'zone-b', 'zone-c'],
+    fault: { binary: process.execPath, args: ['-e', ''] },
+    recover: { binary: process.execPath, args: ['-e', ''] },
+    observe: { binary: process.execPath, args: ['-e', ''] },
+    fault_target_domain: 'zone-a',
+    recovery_budget_ms: 400,
+    command_timeout_ms: 1000,
+    confirmed_events: 20,
+  };
+  const badPath = join(dir, 'bad.json');
+  await writeFile(badPath, JSON.stringify(badConfig));
+  const badRes = spawnSync(
+    process.execPath,
+    [resolve('scripts/ha.ts'), badPath, '--execute-faults', join(dir, 'bad-report.json')],
+    {
+      env: {
+        ...process.env,
+        TELEMETRY_HA_WRITE_TOKEN: `writer.${'w'.repeat(32)}`,
+        TELEMETRY_HA_READ_TOKEN: `reader.${'r'.repeat(32)}`,
+      },
+      timeout: 5000,
+      encoding: 'utf8',
+    },
+  );
+  expect(badRes.status).not.toBe(0);
+  expect(badRes.stderr).toContain('HTTPS');
+
+  const bothFail = await scenario({
+    observe: true,
+    fault: 'faulted',
+    recover: 'noop',
+    missingFault: [0],
+  });
+  expect(bothFail.result.status).not.toBe(0);
+  expect((bothFail.output as { failure?: string } | undefined)?.failure).toContain(
+    'Acknowledged events missing after fault',
+  );
+
+  const withTraces = await scenario({
+    observe: true,
+    fault: 'faulted',
+    confirmedSpans: 2,
+  });
+  expect(withTraces.result.status).toBe(0);
+  expect(withTraces.output).toMatchObject({
+    passed: true,
+    missing_confirmed_spans: 0,
+    missing_spans_after_fault: 0,
+    missing_spans_after_recovery: 0,
+  });
 });

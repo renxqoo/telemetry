@@ -4,6 +4,13 @@ import { utf8Bytes } from '../index.js';
 import { parseTraceJson } from './json.js';
 import { traceId, traceState } from './context.js';
 import {
+  TraceJsonError,
+  attributesToOtlp,
+  decimal as parseDecimal,
+  decodeTraceJsonResponse,
+  spanToOtlp,
+} from './otlp-json.js';
+import {
   traceDefaults,
   type Attributes,
   type AttributeValue,
@@ -39,32 +46,14 @@ function array(value: unknown): unknown[] {
   if (!Array.isArray(value) || value.some((item) => item === null)) throw new TraceDecodeError();
   return value;
 }
+export { attributesToOtlp, decodeTraceJsonResponse, spanToOtlp };
 export function decimal(value: unknown, signed = false): string {
-  if (value === undefined || value === null) return '0';
-  let result: bigint;
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value) || !Number.isInteger(value)) throw new TraceDecodeError();
-    result = BigInt(value);
-  } else if (typeof value === 'string' && value.length <= 128) {
-    const matched = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
-    if (!matched) throw new TraceDecodeError();
-    const exponent = Number(matched[4] ?? 0) - (matched[3]?.length ?? 0);
-    if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 128) throw new TraceDecodeError();
-    let digits = BigInt(`${matched[1]}${matched[2]}${matched[3] ?? ''}`);
-    if (exponent >= 0) digits *= 10n ** BigInt(exponent);
-    else {
-      const divisor = 10n ** BigInt(-exponent);
-      if (digits % divisor !== 0n) throw new TraceDecodeError();
-      digits /= divisor;
-    }
-    result = digits;
-  } else throw new TraceDecodeError();
-  if (
-    result < (signed ? -(1n << 63n) : 0n) ||
-    result > (signed ? (1n << 63n) - 1n : (1n << 64n) - 1n)
-  )
-    throw new TraceDecodeError();
-  return result.toString();
+  try {
+    return parseDecimal(value, signed);
+  } catch (error) {
+    if (error instanceof TraceJsonError) throw new TraceDecodeError(error.status);
+    throw error;
+  }
 }
 function text(value: unknown, max = Infinity): string {
   if (value === undefined || value === null) return '';
@@ -643,10 +632,9 @@ export function encodeTraceStatus(
   return binary ? statusType.encode(payload).finish() : payload;
 }
 export function decodeTraceResponse(body: Uint8Array, binary: boolean, count: number): number {
-  if (binary) validateWire(body, responseType);
-  const raw = binary
-    ? responseType.toObject(responseType.decode(body), { longs: String })
-    : parseTraceJson(new TextDecoder('utf-8', { fatal: true }).decode(body));
+  if (!binary) return decodeTraceJsonResponse(body, count);
+  validateWire(body, responseType);
+  const raw = responseType.toObject(responseType.decode(body), { longs: String });
   if (raw === null) throw new Error('invalid_response');
   const value = object(raw);
   if (Object.keys(value).some((key) => key !== 'partialSuccess'))
@@ -662,51 +650,4 @@ export function decodeTraceResponse(body: Uint8Array, binary: boolean, count: nu
   )
     throw new Error('invalid_response');
   return Number(rejected);
-}
-function valueToOtlp(value: AttributeValue): ObjectValue {
-  switch (value.type) {
-    case 'empty':
-      return {};
-    case 'array':
-      return { arrayValue: { values: value.value.map(valueToOtlp) } };
-    case 'kvlist':
-      return { kvlistValue: { values: attributesToOtlp(value.value) } };
-    default:
-      return { [`${value.type}Value`]: value.value };
-  }
-}
-export function attributesToOtlp(attributes: Attributes): object[] {
-  return attributes.map((item) => ({ key: item.key, value: valueToOtlp(item.value) }));
-}
-export function spanToOtlp(span: SpanData): object {
-  return {
-    traceId: span.trace_id,
-    spanId: span.span_id,
-    parentSpanId: span.parent_span_id ?? '',
-    traceState: span.trace_state,
-    name: span.name,
-    kind: span.kind,
-    flags: span.flags,
-    startTimeUnixNano: span.start_time_unix_nano,
-    endTimeUnixNano: span.end_time_unix_nano,
-    status: span.status,
-    attributes: attributesToOtlp(span.attributes),
-    droppedAttributesCount: span.dropped_attributes_count,
-    droppedEventsCount: span.dropped_events_count,
-    droppedLinksCount: span.dropped_links_count,
-    events: span.events.map((event) => ({
-      timeUnixNano: event.time_unix_nano,
-      name: event.name,
-      attributes: attributesToOtlp(event.attributes),
-      droppedAttributesCount: event.dropped_attributes_count,
-    })),
-    links: span.links.map((link) => ({
-      traceId: link.trace_id,
-      spanId: link.span_id,
-      traceState: link.trace_state,
-      flags: link.flags,
-      attributes: attributesToOtlp(link.attributes),
-      droppedAttributesCount: link.dropped_attributes_count,
-    })),
-  };
 }

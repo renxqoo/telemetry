@@ -51,6 +51,47 @@ async function identity(client: Client, nodeId: string): Promise<Backend> {
   return { ...result.rows[0], nodeId } as Backend;
 }
 
+const forbiddenDsnParams = new Set([
+  'application_name',
+  'statement_timeout',
+  'query_timeout',
+  'idle_in_transaction_session_timeout',
+  'idle_session_timeout',
+  'lock_timeout',
+  'client_min_messages',
+  'synchronous_commit',
+  'uselibpqcompat',
+]);
+const unsafeOptionPattern =
+  /(?:statement_timeout|lock_timeout|idle_in_transaction_session_timeout|idle_session_timeout|client_min_messages|synchronous_commit|application_name|search_path|default_transaction_read_only|\brole\b)/i;
+
+export function validateConnectionString(
+  connectionString: string,
+  requireTls?: boolean,
+  strictOptions = false,
+): void {
+  const parsed = new URL(connectionString);
+  const sslModes: string[] = [];
+  for (const [paramKey, paramValue] of parsed.searchParams.entries()) {
+    const normalized = paramKey.toLowerCase();
+    if (normalized === 'uselibpqcompat') {
+      if (requireTls) throw new Error('Verified TLS requires sslmode=verify-full');
+      throw new Error('Unsafe DSN parameter: uselibpqcompat');
+    }
+    if (normalized === 'options') {
+      if (strictOptions || unsafeOptionPattern.test(paramValue))
+        throw new Error('Unsafe DSN parameter: options');
+      continue;
+    }
+    if (forbiddenDsnParams.has(normalized)) throw new Error(`Unsafe DSN parameter: ${normalized}`);
+    if (paramKey === 'sslmode') sslModes.push(paramValue);
+    else if (normalized === 'sslmode' && requireTls)
+      throw new Error('Verified TLS requires sslmode=verify-full');
+  }
+  if (requireTls && (sslModes.length === 0 || sslModes.some((mode) => mode !== 'verify-full')))
+    throw new Error('Verified TLS requires sslmode=verify-full');
+}
+
 export function createConnections(
   input: PostgresStoreOptions,
   purpose: 'data' | 'maintenance' = 'data',
@@ -105,14 +146,11 @@ export function createConnections(
     nodes.some((node) => !node.id || !node.connectionString || !node.cleanupConnectionString)
   )
     throw new Error('Invalid physicalNodes');
-  if (input.requireTls) {
-    for (const connectionString of nodes.flatMap((node) => [
-      node.connectionString,
-      node.cleanupConnectionString,
-    ])) {
-      if (new URL(connectionString).searchParams.get('sslmode') !== 'verify-full')
-        throw new Error('Verified TLS requires sslmode=verify-full');
-    }
+  for (const connectionString of nodes.flatMap((node) => [
+    node.connectionString,
+    node.cleanupConnectionString,
+  ])) {
+    validateConnectionString(connectionString, input.requireTls, input.profile === 'ha');
   }
   type PhysicalNode = (typeof nodes)[number];
   const applicationPrefix =
@@ -121,8 +159,10 @@ export function createConnections(
   const all = new Set<Connection>();
   const connecting = new Set<Client>();
   const discovered = new Map<string, Backend>();
+  const unreconciled = new Set<string>(nodes.map((node) => node.id));
   const unresolved = new Map<string, string>();
   const cleaning = new Set<string>();
+  const cleanupBackoff = new Map<string, { failures: number; until: number }>();
   const pending = new Map<string, Backend>();
   const waiting = new Set<() => void>();
   let opening = 0;
@@ -196,6 +236,7 @@ export function createConnections(
         const tls = await client.query('SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()');
         if (!tls.rows[0]?.ssl) throw new StoreError('storage_unavailable');
       }
+      let isSuperuser = false;
       if (input.profile === 'ha') {
         const safe = await client.query(`SELECT rolsuper,rolbypassrls,rolconnlimit,
  pg_has_role(session_user,'telemetry_owner','MEMBER') AS owner,
@@ -214,31 +255,40 @@ export function createConnections(
           login.rolconnlimit > settings.maxCleanupConnections
         )
           throw new StoreError('storage_unavailable');
-      }
-      const loginRole = await client.query(
-        'SELECT rolsuper FROM pg_roles WHERE rolname=session_user',
-      );
-      if (input.profile === 'ha' || !loginRole.rows[0]?.rolsuper)
         await client.query('SET ROLE telemetry_cleanup');
+      } else {
+        const loginRole = await client.query(
+          'SELECT rolsuper FROM pg_roles WHERE rolname=session_user',
+        );
+        isSuperuser = Boolean(loginRole.rows[0]?.rolsuper);
+        if (!isSuperuser) await client.query('SET ROLE telemetry_cleanup');
+      }
+      const effectiveTimeout = Math.min(
+        settings.cleanupTimeoutMs,
+        Math.max(1, Math.floor(timeout)),
+      );
       await client.query(
-        `SET statement_timeout=${settings.cleanupTimeoutMs}; SET lock_timeout=${settings.lockTimeoutMs}`,
+        `SET statement_timeout=${effectiveTimeout}; SET lock_timeout=${Math.min(settings.lockTimeoutMs, effectiveTimeout)}`,
       );
       return client;
     } catch (error) {
+      await client.end().catch(() => undefined);
       cleanupActive.set(node.id, Math.max(0, (cleanupActive.get(node.id) ?? 1) - 1));
-      void client.end().catch(() => undefined);
       throw error;
     }
   }
 
   async function finishCleanup(client: Client) {
     const nodeId = cleanupOwners.get(client);
-    if (nodeId) cleanupActive.set(nodeId, Math.max(0, (cleanupActive.get(nodeId) ?? 1) - 1));
-    await client.end().catch(() => undefined);
-    wake();
+    try {
+      await client.end().catch(() => undefined);
+    } finally {
+      if (nodeId) cleanupActive.set(nodeId, Math.max(0, (cleanupActive.get(nodeId) ?? 1) - 1));
+      wake();
+    }
   }
 
-  async function cleanupBackend(backend: Backend): Promise<void> {
+  async function cleanupBackend(backend: Backend): Promise<boolean> {
     const node = nodes.find((node) => node.id === backend.nodeId);
     if (!node) throw new StoreError('storage_unavailable');
     const client = await cleanupClient(node);
@@ -255,9 +305,10 @@ export function createConnections(
         here.database !== backend.database
       )
         throw new Error('Cleanup physical target mismatch');
+      cleanupBackoff.delete(backend.nodeId);
       if (here.serverStarted !== backend.serverStarted) {
         pending.delete(key(backend));
-        return;
+        return true;
       }
       for (const terminate of [false, true]) {
         if (performance.now() >= expires) throw new Error('Cleanup deadline exceeded');
@@ -268,7 +319,7 @@ export function createConnections(
         );
         if (!result.rowCount) {
           pending.delete(key(backend));
-          return;
+          return true;
         }
       }
       while (performance.now() < expires) {
@@ -278,35 +329,100 @@ export function createConnections(
         );
         if (!still.rowCount) {
           pending.delete(key(backend));
-          return;
+          return true;
         }
         await new Promise<void>((resolve) =>
           setTimeout(resolve, Math.min(10, Math.max(1, expires - performance.now()))),
         );
       }
       incident('backend_cleanup_pending', backend.nodeId);
+      return false;
     } finally {
       if (timer) clearTimeout(timer);
       await finishCleanup(client);
     }
   }
 
-  function scheduleCleanup(backend: Backend) {
+  function scheduleCleanup(backend: Backend, force = false) {
     const backendKey = key(backend);
+    const backoff = cleanupBackoff.get(backend.nodeId);
     if (
       cleaning.has(backendKey) ||
+      (!force && backoff && performance.now() < backoff.until) ||
       (cleanupActive.get(backend.nodeId) ?? 0) >= settings.maxCleanupConnections
     )
       return;
     cleaning.add(backendKey);
+    let cleared = false;
     const task = cleanupBackend(backend)
-      .catch(() => incident('backend_cleanup_failed', backend.nodeId))
+      .then((removed) => {
+        cleared = removed;
+      })
+      .catch(() => {
+        const failures = (cleanupBackoff.get(backend.nodeId)?.failures ?? 0) + 1;
+        const delay = Math.min(2000, 100 * 2 ** Math.min(4, failures - 1));
+        cleanupBackoff.set(backend.nodeId, { failures, until: performance.now() + delay });
+        incident('backend_cleanup_failed', backend.nodeId);
+      })
       .finally(() => {
         cleanupTasks.delete(task);
         cleaning.delete(backendKey);
-        wake();
+        if (cleared) wake();
       });
     cleanupTasks.add(task);
+  }
+
+  async function scanNode(
+    node: PhysicalNode,
+    timeout = settings.cleanupTimeoutMs,
+  ): Promise<Backend> {
+    const client = await cleanupClient(node, timeout);
+    let here: Backend;
+    const discoveredResidues: Backend[] = [];
+    try {
+      here = await identity(client, node.id);
+      for (const [id, other] of discovered) {
+        if (id !== node.id && other.address === here.address && other.port === here.port) {
+          for (const [backendKey, backend] of pending)
+            if (backend.nodeId === id || backend.nodeId === node.id) pending.delete(backendKey);
+          discovered.delete(id);
+          discovered.delete(node.id);
+          unreconciled.add(id);
+          unreconciled.add(node.id);
+          throw new StoreError('storage_unavailable');
+        }
+      }
+      discovered.set(node.id, here);
+      const residues = await client.query(
+        `SELECT pid,backend_start::text AS started,datname AS database,usename AS username,application_name AS application
+ FROM pg_stat_activity WHERE starts_with(application_name,$1) AND datname=current_database() AND pid<>pg_backend_pid()`,
+        [applicationPrefix],
+      );
+      if (
+        purpose === 'maintenance' &&
+        residues.rows.some(
+          (residue) =>
+            Number(residue.application.slice(applicationPrefix.length).split(':')[0]) > Date.now(),
+        )
+      )
+        throw new StoreError('overloaded');
+      if (residues.rows.length > settings.maxConnections)
+        incident('startup_backend_budget_exceeded', node.id);
+      for (const residue of residues.rows) {
+        if ([...all].some((connection) => connection.backend.application === residue.application))
+          continue;
+        const backend = { ...here, ...residue } as Backend;
+        pending.set(key(backend), backend);
+        discoveredResidues.push(backend);
+      }
+      for (const [application, id] of unresolved)
+        if (id === node.id) unresolved.delete(application);
+      unreconciled.delete(node.id);
+    } finally {
+      await finishCleanup(client);
+    }
+    if (reconciled && !closing) for (const backend of discoveredResidues) scheduleCleanup(backend);
+    return here;
   }
 
   async function reconcile() {
@@ -315,52 +431,17 @@ export function createConnections(
       initialization = (async () => {
         for (const node of nodes) {
           if (closing) throw new StoreError('overloaded');
-          const client = await cleanupClient(node);
           try {
-            const here = await identity(client, node.id);
-            for (const [id, other] of discovered) {
-              if (id !== node.id && other.address === here.address && other.port === here.port) {
-                for (const [backendKey, backend] of pending)
-                  if (backend.nodeId === id || backend.nodeId === node.id)
-                    pending.delete(backendKey);
-                discovered.delete(id);
-                discovered.delete(node.id);
-                throw new StoreError('storage_unavailable');
-              }
-            }
-            discovered.set(node.id, here);
-            const residues = await client.query(
-              `SELECT pid,backend_start::text AS started,datname AS database,usename AS username,application_name AS application
- FROM pg_stat_activity WHERE starts_with(application_name,$1) AND datname=current_database() AND pid<>pg_backend_pid()`,
-              [applicationPrefix],
-            );
-            if (
-              purpose === 'maintenance' &&
-              residues.rows.some(
-                (residue) =>
-                  Number(residue.application.slice(applicationPrefix.length).split(':')[0]) >
-                  Date.now(),
-              )
-            )
-              throw new StoreError('overloaded');
-            if (residues.rows.length > settings.maxConnections)
-              incident('startup_backend_budget_exceeded', node.id);
-            for (const residue of residues.rows) {
-              if (
-                [...all].some(
-                  (connection) => connection.backend.application === residue.application,
-                )
-              )
-                continue;
-              const backend = { ...here, ...residue } as Backend;
-              pending.set(key(backend), backend);
-            }
-            for (const [application, id] of unresolved)
-              if (id === node.id) unresolved.delete(application);
-          } finally {
-            await finishCleanup(client);
+            await scanNode(node);
+          } catch (error) {
+            if (closing || input.profile !== 'ha') throw error;
+            if (error instanceof StoreError) throw error;
+            incident('physical_node_unavailable', node.id);
           }
         }
+        const reconciledCount = nodes.length - unreconciled.size;
+        if (input.profile === 'ha' && reconciledCount < Math.floor(nodes.length / 2) + 1)
+          throw new StoreError('storage_unavailable');
         for (const backend of pending.values()) {
           if (closing) throw new StoreError('overloaded');
           await cleanupBackend(backend);
@@ -438,11 +519,50 @@ export function createConnections(
       nodes.map(async (node) => {
         let client: Client | undefined;
         try {
-          client = await cleanupClient(node, timeout);
+          if (unreconciled.has(node.id)) {
+            await guardedWait(scanNode(node, timeout), value);
+          }
+          let abandoned = false;
+          let openedClient: Client | undefined;
+          const openingCleanup = cleanupClient(node, timeout).then((opened) => {
+            if (abandoned) {
+              void finishCleanup(opened);
+              return opened;
+            }
+            openedClient = opened;
+            return opened;
+          });
+          client = await guardedWait(openingCleanup, value, () => {
+            abandoned = true;
+            if (openedClient) {
+              const stale = openedClient;
+              openedClient = undefined;
+              void finishCleanup(stale);
+            }
+          });
+          openedClient = undefined;
           remaining(value);
           const here = await guardedWait(identity(client, node.id), value, () => {
             void client?.end().catch(() => undefined);
           });
+          const previous = discovered.get(node.id);
+          if (
+            previous &&
+            (previous.address !== here.address ||
+              previous.port !== here.port ||
+              previous.database !== here.database)
+          )
+            throw new StoreError('storage_unavailable');
+          for (const [id, other] of discovered) {
+            if (id !== node.id && other.address === here.address && other.port === here.port)
+              throw new StoreError('storage_unavailable');
+          }
+          if (previous && previous.serverStarted !== here.serverStarted) {
+            for (const [backendKey, item] of pending) {
+              if (item.nodeId === node.id && item.serverStarted !== here.serverStarted)
+                pending.delete(backendKey);
+            }
+          }
           discovered.set(node.id, here);
           remaining(value);
           const result = await guardedWait(
@@ -460,7 +580,8 @@ export function createConnections(
         }
       }),
     );
-    if (primary.length !== 1) throw new StoreError('storage_unavailable');
+    if (primary.length !== 1 || unreconciled.has(primary[0].id))
+      throw new StoreError('storage_unavailable');
     await reconcileUnresolved(primary[0], value);
     return primary[0];
   }
@@ -506,111 +627,121 @@ export function createConnections(
           return connection;
         }
       }
-      const node = await primaryNode(admission);
-      if (closing) throw new StoreError('overloaded');
-      remaining(admission);
-      const nodePending =
-        [...pending.values()].filter((backend) => backend.nodeId === node.id).length +
-        [...unresolved.values()].filter((nodeId) => nodeId === node.id).length;
-      const nodeConnections = [...all].filter(
-        (connection) => connection.backend.nodeId === node.id,
-      ).length;
-      if (nodePending >= settings.maxPendingCleanup) throw new StoreError('overloaded');
-      if (nodeConnections + opening + nodePending < settings.maxConnections) {
-        const application = `${applicationPrefix}${purpose === 'maintenance' ? `${value.options.deadlineAtMs}:` : ''}${generation}:${randomUUID().slice(0, 16)}`;
-        const client = newClient(
-          node.connectionString,
-          application,
-          Math.max(1, remaining(admission)),
-        );
-        opening++;
-        connecting.add(client);
-        let backend: Backend | undefined;
-        const establish = async () => {
-          try {
-            await client.connect();
-            backend = await identity(client, node.id);
-            const target = discovered.get(node.id);
-            if (
-              !target ||
-              target.address !== backend.address ||
-              target.port !== backend.port ||
-              target.database !== backend.database
-            )
-              throw new StoreError('storage_unavailable');
-            if (target.serverStarted !== backend.serverStarted) {
-              if (input.profile === 'ha') throw new StoreError('storage_unavailable');
-              for (const [backendKey, item] of pending) {
-                if (item.nodeId === node.id && item.serverStarted !== backend.serverStarted)
-                  pending.delete(backendKey);
+      if (all.size + opening < settings.maxConnections) {
+        const node = await primaryNode(admission);
+        if (closing) throw new StoreError('overloaded');
+        remaining(admission);
+        if (unreconciled.has(node.id)) throw new StoreError('storage_unavailable');
+        const nodePending =
+          [...pending.values()].filter((backend) => backend.nodeId === node.id).length +
+          [...unresolved.values()].filter((nodeId) => nodeId === node.id).length;
+        const nodeConnections = [...all].filter(
+          (connection) => connection.backend.nodeId === node.id,
+        ).length;
+        if (nodePending >= settings.maxPendingCleanup) throw new StoreError('overloaded');
+        if (nodeConnections + opening + nodePending < settings.maxConnections) {
+          const nonce =
+            purpose === 'maintenance'
+              ? randomUUID().replaceAll('-', '').slice(0, 11)
+              : randomUUID().slice(0, 16);
+          const application = `${applicationPrefix}${purpose === 'maintenance' ? `${value.options.deadlineAtMs}:` : ''}${generation}:${nonce}`;
+          const client = newClient(
+            node.connectionString,
+            application,
+            Math.max(1, remaining(admission)),
+          );
+          opening++;
+          connecting.add(client);
+          let backend: Backend | undefined;
+          let created: Connection | undefined;
+          const establish = async () => {
+            try {
+              await client.connect();
+              backend = await identity(client, node.id);
+              const target = discovered.get(node.id);
+              if (
+                !target ||
+                target.address !== backend.address ||
+                target.port !== backend.port ||
+                target.database !== backend.database
+              )
+                throw new StoreError('storage_unavailable');
+              if (target.serverStarted !== backend.serverStarted) {
+                if (input.profile === 'ha') throw new StoreError('storage_unavailable');
+                for (const [backendKey, item] of pending) {
+                  if (item.nodeId === node.id && item.serverStarted !== backend.serverStarted)
+                    pending.delete(backendKey);
+                }
+                discovered.set(node.id, backend);
               }
-              discovered.set(node.id, backend);
-            }
-            if (input.requireTls) {
-              const tls = await client.query(
-                'SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()',
-              );
-              if (!tls.rows[0]?.ssl) throw new StoreError('storage_unavailable');
-            }
-            if (input.profile === 'ha') {
-              const safe = await client.query(
-                `SELECT rolsuper,rolbypassrls,rolconnlimit,
+              if (input.requireTls) {
+                const tls = await client.query(
+                  'SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()',
+                );
+                if (!tls.rows[0]?.ssl) throw new StoreError('storage_unavailable');
+              }
+              if (input.profile === 'ha') {
+                const safe = await client.query(
+                  `SELECT rolsuper,rolbypassrls,rolconnlimit,
  pg_has_role(session_user,'telemetry_owner','MEMBER') AS owner,
  pg_has_role(session_user,'telemetry_cleanup','MEMBER') AS cleanup,
  pg_has_role(session_user,$1,'MEMBER') AS other
  FROM pg_roles WHERE rolname=session_user`,
-                [input.role === 'collector' ? 'telemetry_query' : 'telemetry_collector'],
+                  [input.role === 'collector' ? 'telemetry_query' : 'telemetry_collector'],
+                );
+                const login = safe.rows[0];
+                if (
+                  !login ||
+                  login.rolsuper ||
+                  login.rolbypassrls ||
+                  login.owner ||
+                  login.cleanup ||
+                  login.other ||
+                  login.rolconnlimit < 1 ||
+                  login.rolconnlimit > settings.maxConnections
+                )
+                  throw new StoreError('storage_unavailable');
+              }
+              await client.query(
+                `SET ROLE ${purpose === 'maintenance' ? 'telemetry_owner' : `telemetry_${input.role}`}; SET SESSION client_min_messages=warning`,
               );
-              const login = safe.rows[0];
+              const messages = await client.query(
+                "SELECT current_setting('client_min_messages') AS messages, r.rolsuper,r.rolbypassrls FROM pg_roles r WHERE rolname=current_user",
+              );
               if (
-                !login ||
-                login.rolsuper ||
-                login.rolbypassrls ||
-                login.owner ||
-                login.cleanup ||
-                login.other ||
-                login.rolconnlimit < 1 ||
-                login.rolconnlimit > settings.maxConnections
+                messages.rows[0]?.messages !== 'warning' ||
+                messages.rows[0]?.rolsuper ||
+                messages.rows[0]?.rolbypassrls
               )
                 throw new StoreError('storage_unavailable');
+              remaining(admission);
+              if (closing) throw new StoreError('overloaded');
+              const connection: Connection = { client, backend, broken: false, busy: true };
+              created = connection;
+              client.on('error', () => discard(connection));
+              client.on('end', () => discard(connection));
+              all.add(connection);
+              return connection;
+            } catch (error) {
+              void client.end().catch(() => undefined);
+              if (backend) {
+                pending.set(key(backend), backend);
+                scheduleCleanup(backend);
+              } else {
+                unresolved.set(application, node.id);
+              }
+              throw error instanceof StoreError ? error : new StoreError('storage_unavailable');
+            } finally {
+              opening--;
+              connecting.delete(client);
+              wake();
             }
-            await client.query(
-              `SET ROLE ${purpose === 'maintenance' ? 'telemetry_owner' : `telemetry_${input.role}`}; SET SESSION client_min_messages=warning`,
-            );
-            const messages = await client.query(
-              "SELECT current_setting('client_min_messages') AS messages, r.rolsuper,r.rolbypassrls FROM pg_roles r WHERE rolname=current_user",
-            );
-            if (
-              messages.rows[0]?.messages !== 'warning' ||
-              messages.rows[0]?.rolsuper ||
-              messages.rows[0]?.rolbypassrls
-            )
-              throw new StoreError('storage_unavailable');
-            remaining(admission);
-            if (closing) throw new StoreError('overloaded');
-            const connection: Connection = { client, backend, broken: false, busy: true };
-            client.on('error', () => discard(connection));
-            client.on('end', () => discard(connection));
-            all.add(connection);
-            return connection;
-          } catch (error) {
-            void client.end().catch(() => undefined);
-            if (backend) {
-              pending.set(key(backend), backend);
-              scheduleCleanup(backend);
-            } else {
-              unresolved.set(application, node.id);
-            }
-            throw error instanceof StoreError ? error : new StoreError('storage_unavailable');
-          } finally {
-            opening--;
-            connecting.delete(client);
-            wake();
-          }
-        };
-        return guardedWait(establish(), admission, () => {
-          void client.end().catch(() => undefined);
-        });
+          };
+          return guardedWait(establish(), admission, () => {
+            if (created) discard(created);
+            else void client.end().catch(() => undefined);
+          });
+        }
       }
       if (performance.now() >= expires || waiting.size >= settings.maxConnections)
         throw new StoreError('overloaded');
@@ -672,15 +803,12 @@ export function createConnections(
     value: Budget,
   ): Promise<QueryResult<Row>> {
     remaining(value);
-    return guardedWait(
-      connection.client.query<Row>({ text, values, query_timeout: remaining(value) } as {
-        text: string;
-        values: unknown[] | undefined;
-        query_timeout: number;
-      }),
-      value,
-      () => discard(connection),
-    );
+    const pendingQuery = connection.client.query<Row>({ text, values }).catch((error: unknown) => {
+      const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+      if (!/^[0-9A-Z]{5}$/.test(code)) discard(connection);
+      throw error;
+    });
+    return guardedWait(pendingQuery, value, () => discard(connection));
   }
 
   async function commit(connection: Connection, value: Budget): Promise<void> {
@@ -771,7 +899,7 @@ export function createConnections(
       for (const backend of pending.values()) {
         const backendKey = key(backend);
         if (attempted.has(backendKey)) continue;
-        scheduleCleanup(backend);
+        scheduleCleanup(backend, true);
         if (cleaning.has(backendKey)) attempted.add(backendKey);
       }
       if (!cleanupTasks.size) break;

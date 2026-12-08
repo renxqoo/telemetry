@@ -124,7 +124,7 @@ func validWriteToken(token string) bool {
 		return false
 	}
 	for _, r := range token {
-		if r < 32 || r == 127 || unicode.IsSpace(r) {
+		if r < 33 || r > 126 {
 			return false
 		}
 	}

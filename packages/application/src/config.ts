@@ -1,9 +1,41 @@
 import { createHash } from 'node:crypto';
+import { isIP } from 'node:net';
 import { z } from 'zod';
-import { isValidInstant, projectIdSchema, utf8Bytes } from '../../protocol/src/index.js';
+import {
+  isValidInstant,
+  projectIdSchema,
+  utf8Bytes,
+  validateEndpointUrl,
+} from '../../protocol/src/index.js';
 import { canonicalTrace } from '../../protocol/src/traces/canonical.js';
 import { traceBounds, type TracePolicy } from '../../protocol/src/traces/types.js';
 import { traceLimitsSchema, tracePolicySchema } from './trace-config.js';
+
+const maxTimerMs = 2147483647;
+const trustedProxyKeywords = new Set(['loopback', 'linklocal', 'uniquelocal']);
+
+function isValidTrustedProxy(value: string): boolean {
+  if (trustedProxyKeywords.has(value)) return true;
+  if (isIP(value) !== 0) return true;
+  const slash = value.indexOf('/');
+  if (slash <= 0 || slash !== value.lastIndexOf('/')) return false;
+  const address = value.slice(0, slash);
+  const prefixText = value.slice(slash + 1);
+  if (!/^\d{1,3}$/.test(prefixText)) return false;
+  const version = isIP(address);
+  if (version === 0) return false;
+  const prefix = Number(prefixText);
+  return version === 4 ? prefix <= 32 : prefix <= 128;
+}
+
+const configEndpoint = z.string().refine((value) => {
+  try {
+    validateEndpointUrl(value, { allowLoopbackHttp: true });
+    return true;
+  } catch {
+    return false;
+  }
+});
 
 const identifier = z
   .string()
@@ -82,6 +114,12 @@ const project = z.strictObject({
     events_per_second: z.number().positive().finite(),
     burst: z.number().int().min(20),
   }),
+  query_quota: z
+    .strictObject({
+      requests_per_second: z.number().positive().finite(),
+      burst: z.number().int().min(1),
+    })
+    .default({ requests_per_second: 100, burst: 200 }),
 });
 const schema = z
   .strictObject({
@@ -91,8 +129,8 @@ const schema = z
     not_before: instant,
     expires_at: instant,
     profile: z.enum(['development', 'ha']),
-    endpoints: z.array(z.url()).min(1),
-    trusted_proxies: z.array(z.string()),
+    endpoints: z.array(configEndpoint).min(1),
+    trusted_proxies: z.array(z.string().refine(isValidTrustedProxy)),
     limits: z.strictObject({
       traces: traceLimitsSchema,
       trace_queries: z
@@ -106,9 +144,9 @@ const schema = z
         })
         .default({ page_bytes: traceBounds.minPageBytes }),
       max_concurrent: z.number().int().positive(),
-      request_timeout_ms: z.number().int().positive(),
-      body_timeout_ms: z.number().int().positive(),
-      shutdown_timeout_ms: z.number().int().positive(),
+      request_timeout_ms: z.number().int().positive().max(maxTimerMs),
+      body_timeout_ms: z.number().int().positive().max(maxTimerMs),
+      shutdown_timeout_ms: z.number().int().positive().max(maxTimerMs),
       latency_buckets_ms: z
         .array(z.number().positive().finite())
         .min(1)

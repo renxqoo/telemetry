@@ -10,7 +10,8 @@
     "lint": "bun run scripts/check-architecture.ts && oxlint --type-aware --deny-warnings && bun fmt --check .",
     "format": "bun fmt .",
     "typecheck": "bun --bun tsc --noEmit",
-    "build": "bun run scripts/build.ts && bun --bun next build apps/smoke",
+    "build:runtime": "bun run scripts/build.ts",
+    "build": "bun run build:runtime && bun --bun next build apps/smoke",
     "dev": "bun --bun next dev apps/smoke --hostname 127.0.0.1 --port 4317",
     "start": "bun --bun next start apps/smoke --hostname 127.0.0.1 --port 4318",
     "test:unit": "bun --bun vitest run --coverage",
@@ -29,11 +30,8 @@
   "dependencies": {
     "@jridgewell/trace-mapping": "0.3.31",
     "fastify": "5.12.7",
-    "next": "16.4.6",
     "pg": "8.23.1",
     "protobufjs": "8.8.1",
-    "react": "19.3.1",
-    "react-dom": "19.3.1",
     "zod": "4.6.7"
   },
   "devDependencies": {
@@ -45,9 +43,12 @@
     "@types/react-dom": "19.3.0",
     "@vitest/coverage-v8": "5.0.5",
     "esbuild": "0.28.2",
+    "next": "16.4.6",
     "oxfmt": "0.75.0",
     "oxlint": "1.90.0",
     "oxlint-tsgolint": "7.0.2005",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "typescript": "7.0.2",
     "vitest": "5.0.5"
   },

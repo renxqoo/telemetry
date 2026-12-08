@@ -154,3 +154,106 @@ test.each([
     await expect(render(input)).rejects.toThrow('Six distinct ingress hostnames required');
   },
 );
+test('regression: rendered production manifests include pgBackRest config, local peer pg_hba, preStop drain, maintenance TLS/zones/tmp, monitoring NetworkPolicy, and full alerts/probe binary resolution', async () => {
+  const input = { ...inventory(), monitoring_namespaces: ['monitoring'] };
+  const { items } = await render(input);
+  const patroni = JSON.parse(
+    await readFile(join(directories.at(-1)!, 'a.patroni.json'), 'utf8'),
+  ) as {
+    bootstrap: { dcs: { postgresql: { parameters: { archive_command: string } } } };
+    postgresql: { pg_hba: string[] };
+  };
+  expect(patroni.bootstrap.dcs.postgresql.parameters.archive_command).toContain(
+    '--config=/etc/oneaster/pgbackrest.conf',
+  );
+  expect(patroni.postgresql.pg_hba[0]).toBe('local all postgres peer');
+
+  const workloads = items.filter((item) => item.kind === 'StatefulSet') as unknown as {
+    metadata: { name: string };
+    spec: {
+      template: {
+        spec: {
+          terminationGracePeriodSeconds: number;
+          containers: { lifecycle?: { preStop?: { exec?: { command?: string[] } } } }[];
+        };
+      };
+    };
+  }[];
+  for (const workload of workloads) {
+    expect(workload.spec.template.spec.terminationGracePeriodSeconds).toBeGreaterThanOrEqual(25);
+    expect(
+      workload.spec.template.spec.containers[0]?.lifecycle?.preStop?.exec?.command?.length,
+    ).toBeGreaterThan(0);
+  }
+
+  const jobs = items.filter((item) => item.kind === 'CronJob') as unknown as {
+    metadata: { name: string };
+    spec: {
+      jobTemplate: {
+        spec: {
+          template: {
+            spec: {
+              affinity?: {
+                nodeAffinity?: {
+                  requiredDuringSchedulingIgnoredDuringExecution?: {
+                    nodeSelectorTerms: { matchExpressions: { key: string; values: string[] }[] }[];
+                  };
+                };
+              };
+              containers: {
+                env?: { name: string; value: string }[];
+                volumeMounts?: { name: string; mountPath: string }[];
+              }[];
+              volumes?: { name: string; emptyDir?: unknown }[];
+            };
+          };
+        };
+      };
+    };
+  }[];
+  expect(jobs).toHaveLength(2);
+  for (const [index, job] of jobs.entries()) {
+    const podSpec = job.spec.jobTemplate.spec.template.spec;
+    expect(podSpec.containers[0]?.env).toContainEqual({
+      name: 'TELEMETRY_REQUIRE_TLS',
+      value: 'true',
+    });
+    expect(podSpec.containers[0]?.volumeMounts).toContainEqual({ name: 'tmp', mountPath: '/tmp' });
+    expect(podSpec.volumes?.some((v) => v.name === 'tmp' && v.emptyDir)).toBe(true);
+    const zones =
+      podSpec.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms.flatMap(
+        (term) => term.matchExpressions.flatMap((expr) => expr.values),
+      ) ?? [];
+    expect(zones).toEqual([input.nodes[index]!.zone]);
+  }
+
+  const netpol = items.find((item) => item.kind === 'NetworkPolicy') as unknown as {
+    spec: {
+      ingress: {
+        from: { namespaceSelector: { matchLabels: Record<string, string> } }[];
+        ports: { port: number }[];
+      }[];
+    };
+  };
+  const allowedNamespaces = netpol.spec.ingress.flatMap((rule) =>
+    rule.from.map((src) => src.namespaceSelector.matchLabels['kubernetes.io/metadata.name']),
+  );
+  expect(allowedNamespaces).toContain('monitoring');
+
+  const probeSh = await readFile(resolve('ops/production/probe.sh'), 'utf8');
+  expect(probeSh).toContain('TELEMETRY_BUN_BIN');
+  expect(probeSh).toContain('/usr/local/bin/bun');
+
+  const alerts = await readFile(resolve('ops/production/alerts.yml'), 'utf8');
+  expect(alerts).toContain('ingest/(browser|server)');
+  expect(alerts).toContain('TelemetryQueryLatency');
+  expect(alerts).toContain('TelemetryStorageIntegrityError');
+  expect(alerts).toContain('TelemetryConfirmationUnknown');
+  expect(alerts).toContain('telemetry_storage_incidents_total');
+  expect(alerts).toContain('telemetry_config_reload_failures_total');
+  expect(alerts).toContain(
+    '(count(pg_stat_replication_pg_wal_lsn_diff{sync_state=~"sync|quorum"} >= 0) or vector(0)) < 1',
+  );
+  expect(alerts).not.toContain('time() - pgbackrest_backup_since_last_completion_seconds');
+  expect(alerts).toContain('pgbackrest_backup_since_last_completion_seconds > 93600');
+});

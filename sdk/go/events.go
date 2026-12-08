@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -295,6 +296,7 @@ type Client struct {
 	closeResult    FlushResult
 	wake           chan struct{}
 	done           chan struct{}
+	activeFilters  atomic.Int32
 }
 
 func defaultLimits(input Limits) (Limits, error) {
@@ -828,15 +830,16 @@ func captureStackFrames(skip int) []ErrorFrame {
 	return result
 }
 
+var clientPkgPrefix = reflect.TypeFor[Client]().PkgPath() + "."
+
 func isInternalFrame(fn string) bool {
 	if strings.HasPrefix(fn, "runtime.") {
 		return true
 	}
-	const pkgPrefix = "github.com/renxqoo/telemetry/sdk/go."
-	if !strings.HasPrefix(fn, pkgPrefix) {
+	if !strings.HasPrefix(fn, clientPkgPrefix) {
 		return false
 	}
-	rest := fn[len(pkgPrefix):]
+	rest := fn[len(clientPkgPrefix):]
 	return !strings.HasPrefix(rest, "Test") && !strings.HasPrefix(rest, "Benchmark")
 }
 
@@ -1079,6 +1082,23 @@ func cloneEventSnapshot(event CaptureEvent) CaptureEvent {
 }
 
 func (c *Client) runFilter(event CaptureEvent) (allowed bool, panicked bool) {
+	if c.activeFilters.Load() > 0 {
+		var pcs [32]uintptr
+		n := runtime.Callers(2, pcs[:])
+		frames := runtime.CallersFrames(pcs[:n])
+		target := clientPkgPrefix + "(*Client).runFilter"
+		for {
+			frame, more := frames.Next()
+			if frame.Function == target {
+				return false, true
+			}
+			if !more {
+				break
+			}
+		}
+	}
+	c.activeFilters.Add(1)
+	defer c.activeFilters.Add(-1)
 	defer func() {
 		if recover() != nil {
 			allowed = false
@@ -1313,6 +1333,12 @@ func (c *Client) Flush(ctx context.Context) FlushResult {
 	}
 }
 
+func cloneFlushResult(res FlushResult) FlushResult {
+	res.AcknowledgedIDs = slices.Clone(res.AcknowledgedIDs)
+	res.PendingIDs = slices.Clone(res.PendingIDs)
+	return res
+}
+
 func (c *Client) Close(ctx context.Context) FlushResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1324,7 +1350,7 @@ func (c *Client) Close(ctx context.Context) FlushResult {
 		select {
 		case <-doneCh:
 			c.mu.Lock()
-			res := c.closeResult
+			res := cloneFlushResult(c.closeResult)
 			c.mu.Unlock()
 			return res
 		case <-ctx.Done():
@@ -1371,10 +1397,11 @@ func (c *Client) Close(ctx context.Context) FlushResult {
 			c.mu.Unlock()
 			<-c.done
 			c.mu.Lock()
+			c.writeToken = ""
 			res := c.buildFlushResultLocked(obs, nil, startDropped, false)
 			c.closeResult = res
 			c.mu.Unlock()
-			return res
+			return cloneFlushResult(res)
 		}
 		c.mu.Unlock()
 
@@ -1382,11 +1409,12 @@ func (c *Client) Close(ctx context.Context) FlushResult {
 		case <-obs.ch:
 		case <-c.done:
 			c.mu.Lock()
+			c.writeToken = ""
 			pending := c.pendingTrackedLocked(obs.tracked)
 			res := c.buildFlushResultLocked(obs, pending, startDropped, len(pending) > 0)
 			c.closeResult = res
 			c.mu.Unlock()
-			return res
+			return cloneFlushResult(res)
 		case <-ctx.Done():
 			c.mu.Lock()
 			pending := c.pendingTrackedLocked(obs.tracked)
@@ -1407,10 +1435,11 @@ func (c *Client) Close(ctx context.Context) FlushResult {
 			c.mu.Unlock()
 			<-c.done
 			c.mu.Lock()
+			c.writeToken = ""
 			res := c.buildFlushResultLocked(obs, pending, startDropped, len(pending) > 0)
 			c.closeResult = res
 			c.mu.Unlock()
-			return res
+			return cloneFlushResult(res)
 		}
 	}
 }
@@ -1554,10 +1583,14 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 		return nil, wait
 	}
 	eligible := make([]*eventEntry, 0, len(c.queue))
+	hasDueOrdinary := false
 	var nextWake time.Time
 	for _, item := range c.queue {
 		if !item.readyAt.After(now) {
 			eligible = append(eligible, item)
+			if item.attempts == 0 && item.event.Kind == "event" {
+				hasDueOrdinary = true
+			}
 		} else if nextWake.IsZero() || item.readyAt.Before(nextWake) {
 			nextWake = item.readyAt
 		}
@@ -1565,6 +1598,13 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 			exp := item.firstSent.Add(c.limits.RetryBudget)
 			if nextWake.IsZero() || exp.Before(nextWake) {
 				nextWake = exp
+			}
+		}
+	}
+	if hasDueOrdinary {
+		for _, item := range c.queue {
+			if item.readyAt.After(now) && item.attempts == 0 && item.event.Kind == "event" {
+				eligible = append(eligible, item)
 			}
 		}
 	}
@@ -1657,6 +1697,13 @@ func (c *Client) sendBatch(ctx context.Context, endpoint string, batch []*eventE
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return attemptResult{status: http.StatusTooManyRequests, retryAfter: retryAfter}
 		}
+		if resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden ||
+			resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode == http.StatusRequestEntityTooLarge ||
+			resp.StatusCode == http.StatusUnsupportedMediaType {
+			return attemptResult{status: resp.StatusCode}
+		}
 		return attemptResult{status: 0}
 	}
 	if resp.StatusCode == http.StatusOK {
@@ -1670,6 +1717,13 @@ func (c *Client) sendBatch(ctx context.Context, endpoint string, batch []*eventE
 	if !ok {
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return attemptResult{status: http.StatusTooManyRequests, retryAfter: retryAfter}
+		}
+		if resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden ||
+			resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode == http.StatusRequestEntityTooLarge ||
+			resp.StatusCode == http.StatusUnsupportedMediaType {
+			return attemptResult{status: resp.StatusCode}
 		}
 		if resp.StatusCode >= 500 {
 			return attemptResult{status: resp.StatusCode}
@@ -1818,7 +1872,7 @@ func (c *Client) handleResultLocked(batch []*eventEntry, res attemptResult) {
 		}
 		return
 	}
-	if res.status == http.StatusBadRequest {
+	if res.status == http.StatusBadRequest || res.status == http.StatusNotFound || res.status == http.StatusUnsupportedMediaType {
 		for _, item := range batch {
 			c.removeLocked(item, "invalid_request")
 		}

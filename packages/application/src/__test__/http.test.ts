@@ -84,6 +84,7 @@ function configuration(): Configuration {
         trace_policy: structuredClone(emptyTracePolicy),
         trace_quota: { spans_per_second: 2000, burst: 4000 },
         quota: { events_per_second: 1, burst: 20 },
+        query_quota: { requests_per_second: 100, burst: 200 },
       },
     ],
   };
@@ -1016,3 +1017,276 @@ it.each([
     }
   },
 );
+
+describe('production hardening regressions', () => {
+  it('regression: idle keep-alive socket closes instead of leaking after response', async () => {
+    const store = storeFixture();
+    const config = createConfigManager(configuration(), { now: () => now });
+    const app = createCollector({
+      store,
+      config,
+      now: () => now,
+      keepAliveTimeoutMs: 120,
+    } as Parameters<typeof createCollector>[0]);
+    apps.push(app);
+    const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
+    const socket = createConnection({ host: '127.0.0.1', port: Number(new URL(endpoint).port) });
+    socket.resume();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+      const closed = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 700);
+        socket.once('close', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+      socket.write('GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n');
+      expect(await closed).toBe(true);
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it('regression: slowloris header drip and slow-drip body close within body_timeout_ms', async () => {
+    const value = configuration();
+    value.limits.body_timeout_ms = 80;
+    value.limits.request_timeout_ms = 1500;
+    const { app } = setup(false, value);
+    const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
+    const port = Number(new URL(endpoint).port);
+
+    const headerSocket = createConnection({ host: '127.0.0.1', port });
+    headerSocket.resume();
+    let headerInterval: ReturnType<typeof setInterval> | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        headerSocket.once('connect', resolve);
+        headerSocket.once('error', reject);
+      });
+      const headerClosed = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 450);
+        headerSocket.once('close', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+      headerSocket.write('POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\n');
+      headerInterval = setInterval(() => {
+        if (!headerSocket.destroyed) headerSocket.write('X-Drip: 1\r\n');
+      }, 25);
+      expect(await headerClosed).toBe(true);
+    } finally {
+      clearInterval(headerInterval);
+      headerSocket.destroy();
+    }
+
+    const bodySocket = createConnection({ host: '127.0.0.1', port });
+    bodySocket.resume();
+    let bodyInterval: ReturnType<typeof setInterval> | undefined;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        bodySocket.once('connect', resolve);
+        bodySocket.once('error', reject);
+      });
+      const bodyClosed = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 450);
+        bodySocket.once('close', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+      bodySocket.write(
+        `POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nAuthorization: ${writeHeaders.authorization}\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{`,
+      );
+      bodyInterval = setInterval(() => {
+        if (!bodySocket.destroyed) bodySocket.write(' ');
+      }, 25);
+      expect(await bodyClosed).toBe(true);
+    } finally {
+      clearInterval(bodyInterval);
+      bodySocket.destroy();
+    }
+  });
+
+  it('regression: NUL byte in event and trace query filters returns 400 instead of 503', async () => {
+    const value = configuration();
+    value.projects[0]!.service_accounts[1]!.permissions.push('read:traces');
+    const { app, store } = setup(true, value);
+    const eventResponse = await app.inject({
+      url: '/v1/events?environment=production&request_id=abc%00def',
+      headers,
+    });
+    expect(eventResponse.statusCode).toBe(400);
+    expect(eventResponse.json().error.code).toBe('invalid_request');
+    expect(store.reader.findEvents).not.toHaveBeenCalled();
+
+    const spanResponse = await app.inject({
+      url: '/v1/spans?environment=production&name=op%00bad',
+      headers,
+    });
+    expect(spanResponse.statusCode).toBe(400);
+    expect(spanResponse.json().error.code).toBe('invalid_request');
+    expect(store.traces.findSpans).not.toHaveBeenCalled();
+  });
+
+  it('regression: storage_integrity_error is surfaced as non-retryable with its own metric', async () => {
+    const { app, store } = setup(true);
+    vi.mocked(store.reader.getEvent).mockRejectedValueOnce(
+      new StoreError('storage_integrity_error'),
+    );
+    const response = await app.inject({
+      url: `/v1/events/server/${id}?environment=production&service=web`,
+      headers,
+    });
+    expect(response.statusCode).toBe(503);
+    expect(response.json().error).toMatchObject({
+      code: 'storage_integrity_error',
+      retryable: false,
+    });
+    const metrics = (await app.inject({ url: '/metrics' })).body;
+    expect(metrics).toContain('telemetry_rejections_total{code="storage_integrity_error"} 1');
+  });
+
+  it('regression: public browser quota exhaustion does not block authenticated server ingest', async () => {
+    const { app } = setup();
+    for (let index = 0; index < 20; index += 1) {
+      const ok = await app.inject({
+        method: 'POST',
+        url: '/v1/ingest/browser',
+        headers: { origin: 'https://example.com' },
+        payload: envelope(true),
+      });
+      expect(ok.statusCode).toBe(200);
+    }
+    const browserLimited = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: { origin: 'https://example.com' },
+      payload: envelope(true),
+    });
+    expect(browserLimited.statusCode).toBe(429);
+    expect(browserLimited.headers['access-control-allow-origin']).toBe('https://example.com');
+    expect(browserLimited.headers['access-control-expose-headers']).toContain('Retry-After');
+
+    const serverOk = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/server',
+      headers: writeHeaders,
+      payload: envelope(false),
+    });
+    expect(serverOk.statusCode).toBe(200);
+  });
+
+  it('regression: cross-origin browser early errors include CORS headers and pre-parse rejects unregistered origins', async () => {
+    const { app } = setup();
+    const oversized = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: { origin: 'https://example.com', 'content-type': 'application/json' },
+      payload: JSON.stringify({ ...envelope(true), pad: 'x'.repeat(40000) }),
+    });
+    expect(oversized.statusCode).toBe(413);
+    expect(oversized.headers['access-control-allow-origin']).toBe('https://example.com');
+    expect(oversized.headers['access-control-expose-headers']).toContain('Retry-After');
+
+    const badJson = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: { origin: 'https://example.com', 'content-type': 'application/json' },
+      payload: '{bad',
+    });
+    expect(badJson.statusCode).toBe(400);
+    expect(badJson.headers['access-control-allow-origin']).toBe('https://example.com');
+
+    const evilMalformed = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
+      payload: '{bad',
+    });
+    expect(evilMalformed.statusCode).toBe(403);
+    expect(evilMalformed.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('regression: query API enforces authentication before validation and applies per-project query_quota', async () => {
+    const value = configuration();
+    Object.assign(value.projects[0]!, { query_quota: { requests_per_second: 1, burst: 2 } });
+    const { app } = setup(true, value);
+    const unauthBad = await app.inject({ url: '/v1/events?sql=1' });
+    expect(unauthBad.statusCode).toBe(401);
+    expect(
+      (await app.inject({ url: '/v1/events?environment=production', headers })).statusCode,
+    ).toBe(200);
+    expect(
+      (await app.inject({ url: '/v1/events?environment=production', headers })).statusCode,
+    ).toBe(200);
+    const limited = await app.inject({ url: '/v1/events?environment=production', headers });
+    expect(limited.statusCode).toBe(429);
+    expect(limited.json().error.code).toBe('quota_exceeded');
+  });
+
+  it('regression: empty /v1/traces requests consume trace quota and return gRPC code 8 on 429', async () => {
+    const value = configuration();
+    value.projects[0]!.service_accounts[0]!.permissions.push('write:traces');
+    value.limits.traces.max_spans = 1;
+    value.projects[0]!.trace_quota = { spans_per_second: 1, burst: 1 };
+    const { app } = setup(false, value);
+    const traceHeaders = {
+      ...writeHeaders,
+      'x-oneaster-environment': 'production',
+      'content-type': 'application/json',
+    };
+    const first = await app.inject({
+      method: 'POST',
+      url: '/v1/traces',
+      headers: traceHeaders,
+      payload: '{}',
+    });
+    expect(first.statusCode).toBe(200);
+    const second = await app.inject({
+      method: 'POST',
+      url: '/v1/traces',
+      headers: traceHeaders,
+      payload: '{}',
+    });
+    expect(second.statusCode).toBe(429);
+    expect(second.json().code).toBe(8);
+  });
+
+  it('regression: configuration rejects invalid trusted_proxies, credentialed endpoints, and overflowing timeouts', () => {
+    const badProxy = configuration();
+    badProxy.trusted_proxies = ['not-an-ip'];
+    expect(() => createConfigManager(badProxy, { now: () => now })).toThrow();
+
+    const badEndpoint = configuration();
+    badEndpoint.endpoints = ['https://user:pass@collector.example'];
+    expect(() => createConfigManager(badEndpoint, { now: () => now })).toThrow();
+
+    const badTimeout = configuration();
+    badTimeout.limits.request_timeout_ms = 2147483648;
+    expect(() => createConfigManager(badTimeout, { now: () => now })).toThrow();
+  });
+
+  it('regression: valid requests taking longer than body_timeout_ms but within request_timeout_ms succeed over TCP', async () => {
+    const value = configuration();
+    value.limits.body_timeout_ms = 80;
+    value.limits.request_timeout_ms = 1500;
+    const { app, store } = setup(false, value);
+    store.readiness = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      return { ready: true, details: {} };
+    });
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      const response = await fetch(`${base}/ready`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ready: true });
+    } finally {
+      await app.close();
+    }
+  });
+});

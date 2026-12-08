@@ -1,9 +1,9 @@
 import { utf8Bytes } from '../../../protocol/src/index.js';
 import {
-  decodeTraceResponse,
+  decodeTraceJsonResponse,
   attributesToOtlp,
   spanToOtlp,
-} from '../../../protocol/src/traces/codec.js';
+} from '../../../protocol/src/traces/otlp-json.js';
 import type { SpanData } from '../../../protocol/src/traces/types.js';
 import { maximumTimerDelayMs } from '../config.js';
 import { parseRetryAfterMs, readBoundedBytes } from '../transport.js';
@@ -44,7 +44,8 @@ export function createExporter(
     sequence = 0,
     stopped = false,
     closing = false,
-    running = false;
+    running = false,
+    authorizationFailed = false;
   let timer: ReturnType<typeof setTimeout> | undefined,
     controller: AbortController | undefined,
     batch: Batch | undefined,
@@ -200,20 +201,26 @@ export function createExporter(
             ]);
             if (stopped) break;
             const type = response.headers.get('content-type') ?? '';
-            if (!/^application\/(?:json|x-protobuf)(?:\s*;|$)/i.test(type))
-              throw new Error('invalid_response');
-            const rejected = decodeTraceResponse(
-              payload,
-              type.toLowerCase().startsWith('application/x-protobuf'),
-              current.entries.length,
-            );
+            if (!/^application\/json(?:\s*;|$)/i.test(type)) throw new Error('invalid_response');
+            const rejected = decodeTraceJsonResponse(payload, current.entries.length);
             settle(current.entries, current.entries.length - rejected, rejected);
             batch = undefined;
             continue;
           }
           void response.body?.cancel().catch(() => undefined);
-          if ([502, 503, 504].includes(status)) unknown = true;
-          else if (status !== 429) {
+          if ([500, 502, 503, 504].includes(status)) unknown = true;
+          else if (status === 401 || status === 403) {
+            authorizationFailed = true;
+            settle(
+              current.entries,
+              0,
+              current.unknown ? 0 : current.entries.length,
+              current.unknown ? current.entries.length : 0,
+            );
+            batch = undefined;
+            for (const queued of queue.slice()) settle([queued], 0, 1);
+            continue;
+          } else if (status !== 429) {
             settle(
               current.entries,
               0,
@@ -338,6 +345,10 @@ export function createExporter(
       };
       if (closing || stopped) {
         count('closing');
+        return;
+      }
+      if (authorizationFailed) {
+        count('authorization');
         return;
       }
       if (queue.length >= limits.queueCapacity || bytes + entry.bytes > limits.queueBytes) {

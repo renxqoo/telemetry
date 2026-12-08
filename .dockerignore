@@ -10,3 +10,6 @@ artifacts
 **/coverage
 **/test-results
 **/*.tsbuildinfo
+docs
+e2e
+sdk/go

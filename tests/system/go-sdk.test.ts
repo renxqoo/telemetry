@@ -115,7 +115,12 @@ describe('Go SDK to Collector PostgreSQL Query API closed loop', () => {
           },
           timeout: 30000,
         },
-      );
+      ).catch((error: unknown) => {
+        const execError = error as { stdout?: string; stderr?: string; message?: string };
+        throw new Error(
+          `${execError.message ?? 'go test failed'}\n${execError.stdout ?? ''}${execError.stderr ?? ''}`,
+        );
+      });
       rootSpan.end();
       const tsFlush = await tsTracer.close({ timeoutMs: 5000 });
       expect(tsFlush.confirmedSpans).toBe(1);

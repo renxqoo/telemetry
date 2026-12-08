@@ -19,6 +19,10 @@ export interface PostgresStoreOptions {
   onIncident?: (incident: { code: string; nodeId: string; pending: number }) => void;
 }
 
+export interface MigrationOptions {
+  requireTls?: boolean;
+}
+
 export interface MaintenanceOptions {
   prebuildDays?: number;
   batchSize?: number;

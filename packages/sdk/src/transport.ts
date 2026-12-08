@@ -49,9 +49,11 @@ export interface AttemptResult {
 
 export function parseRetryAfterMs(header: string | null): number {
   if (header === null || utf8Bytes(header) >= 128) return 0;
-  const seconds = /^\d+(?:\.\d+)?$/.test(header)
-    ? Number(header) * 1000
-    : Date.parse(header) - Date.now();
+  const trimmed = header.trim();
+  if (!trimmed) return 0;
+  const seconds = /^\d+(?:\.\d+)?$/.test(trimmed)
+    ? Number(trimmed) * 1000
+    : Date.parse(trimmed) - Date.now();
   return Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
 }
 
@@ -129,6 +131,7 @@ export async function sendAttempt(
     payload = await readBody(response, controller.signal);
   } catch (error) {
     if (response.status === 429) return quotaResult;
+    if ([401, 403, 404, 413, 415].includes(response.status)) return { status: response.status };
     throw error;
   }
   if (response.status === 200) {
@@ -150,10 +153,11 @@ export async function sendAttempt(
     return { status: 200, acknowledgement: data };
   }
   const result = errorSchema.safeParse(payload);
-  if (!result.success)
-    return response.status === 429
-      ? quotaResult
-      : { status: response.status >= 500 ? response.status : 0 };
+  if (!result.success) {
+    if (response.status === 429) return quotaResult;
+    if ([401, 403, 404, 413, 415].includes(response.status)) return { status: response.status };
+    return { status: response.status >= 500 ? response.status : 0 };
+  }
   const data = result.data;
   const seen = new Set<number>();
   for (const item of data.error.items ?? []) {

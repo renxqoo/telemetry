@@ -136,3 +136,86 @@ test('unavailable collectors fail without performing an unconfirmed read', async
   expect(fetch).toHaveBeenCalledTimes(2);
   for (const [, init] of fetch.mock.calls) expect(init?.method).toBe('POST');
 });
+
+test('regression: runProbe verifies trace OTLP write and audited trace read when traces probing is configured', async () => {
+  let storedEventId = '';
+  let storedTraceId = '';
+  let storedSpanId = '';
+  const calls: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn<typeof fetch>(async (input, init) => {
+      const url = input instanceof Request ? new URL(input.url) : new URL(input);
+      calls.push(`${init?.method ?? 'GET'} ${url.pathname}`);
+      if (init?.method === 'POST' && url.pathname === '/v1/ingest/server') {
+        if (typeof init.body !== 'string') throw new Error('Expected string body');
+        const payload = JSON.parse(init.body) as { events: { id: string }[] };
+        storedEventId = payload.events[0]!.id;
+        return Response.json({
+          request_id: randomUUID(),
+          project_id: project,
+          environment: 'production',
+          service: 'api',
+          source: 'server',
+          acknowledged: [
+            {
+              id: storedEventId,
+              status: 'stored',
+              received_at: '2026-11-01T00:00:00.000Z',
+              retain_until: '2026-12-01T00:00:00.000Z',
+            },
+          ],
+        });
+      }
+      if (url.pathname.startsWith('/v1/events/server/')) {
+        return Response.json({
+          id: storedEventId,
+          project_id: project,
+          environment: 'production',
+          service: 'api',
+          source: 'server',
+        });
+      }
+      if (init?.method === 'POST' && url.pathname === '/v1/traces') {
+        if (typeof init.body !== 'string') throw new Error('Expected string body');
+        const payload = JSON.parse(init.body) as {
+          resourceSpans: { scopeSpans: { spans: { traceId: string; spanId: string }[] }[] }[];
+        };
+        const span = payload.resourceSpans[0]!.scopeSpans[0]!.spans[0]!;
+        storedTraceId = span.traceId;
+        storedSpanId = span.spanId;
+        return Response.json({});
+      }
+      if (url.pathname === `/v1/traces/${storedTraceId}`) {
+        return Response.json({
+          items: [
+            {
+              trace_id: storedTraceId,
+              span_id: storedSpanId,
+              service: 'api',
+              name: 'probe.span',
+              received_at: '2026-11-01T00:00:00.000Z',
+              duration_ns: '1000',
+              attributes: [],
+              events: [],
+              links: [],
+            },
+          ],
+          next_cursor: null,
+          scope: 'authorized_services',
+          consistency: 'primary_committed',
+          pagination: 'live-pagination',
+          completeness: 'unknown',
+          range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
+          query_id: randomUUID(),
+        });
+      }
+      return Response.json({}, { status: 404 });
+    }),
+  );
+  const result = await runProbe({ ...configuration, traces: { span_name: 'probe.span' } }, secrets);
+  expect(result.success).toBe(true);
+  expect(result.traceSuccess).toBe(true);
+  expect(calls).toContain('POST /v1/traces');
+  expect(calls).toContain(`GET /v1/traces/${storedTraceId}`);
+});

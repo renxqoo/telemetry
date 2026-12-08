@@ -566,4 +566,55 @@ describe('export snapshot accounting', () => {
     warning.startSpan({ name: 'A' }).end();
     expect(await finish(warning)).toMatchObject({ confirmedSpans: 1, rejectedSpans: 0 });
   });
+  it('regression: lone UTF-16 surrogates are rejected locally instead of poisoning the OTLP JSON batch', async () => {
+    const bodies: string[] = [];
+    const t = tracer({
+      transport: async (_url, init) => {
+        bodies.push(typeof init?.body === 'string' ? init.body : '');
+        return Response.json({});
+      },
+    });
+    const span = t.startSpan({ name: 'A' });
+    span.setAttribute('bad', { type: 'string', value: 'broken\ud800surrogate' });
+    span.setAttribute('good', { type: 'string', value: 'ok' });
+    span.end();
+    expect(await finish(t)).toMatchObject({ confirmedSpans: 1, rejectedSpans: 0 });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).not.toContain('\\ud800');
+    expect(bodies[0]).toContain('good');
+  });
+  it('regression: tracer latches 401/403 authorization failures and retries 500 across endpoints', async () => {
+    const authTransport = vi.fn<typeof fetch>(async () => Response.json({}, { status: 401 }));
+    const authTracer = tracer({ transport: authTransport, limits: { retryBaseMs: 1 } });
+    authTracer.startSpan({ name: 'first' }).end();
+    const firstFlush = authTracer.flush({ timeoutMs: 500 });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await firstFlush).toMatchObject({
+      confirmedSpans: 0,
+      rejectedSpans: 1,
+    });
+    authTracer.startSpan({ name: 'second' }).end();
+    const secondFlush = authTracer.flush({ timeoutMs: 500 });
+    await vi.advanceTimersByTimeAsync(100);
+    await secondFlush;
+    expect(authTransport).toHaveBeenCalledTimes(1);
+    expect(authTracer.getDiagnostics().counts.authorization).toBe(1);
+    const authClose = authTracer.close({ timeoutMs: 500 });
+    await vi.advanceTimersByTimeAsync(100);
+    await authClose;
+
+    const seenUrls: string[] = [];
+    const retryTransport = vi.fn<typeof fetch>(async (url) => {
+      seenUrls.push(url instanceof URL ? url.href : url instanceof Request ? url.url : url);
+      return seenUrls.length === 1 ? Response.json({}, { status: 500 }) : Response.json({});
+    });
+    const retryTracer = tracer({
+      endpoints: ['https://a.example', 'https://b.example'],
+      transport: retryTransport,
+      limits: { retryBaseMs: 1, maxAttempts: 3 },
+    });
+    retryTracer.startSpan({ name: 'retry-500' }).end();
+    expect(await finish(retryTracer)).toMatchObject({ confirmedSpans: 1, rejectedSpans: 0 });
+    expect(seenUrls).toEqual(['https://a.example/v1/traces', 'https://b.example/v1/traces']);
+  });
 });

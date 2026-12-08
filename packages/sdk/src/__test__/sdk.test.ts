@@ -1074,12 +1074,12 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
 });
 
 describe('additional delivery boundaries', () => {
-  it('defers normal sends to the configured interval and caps batch event count', async () => {
+  it('flushes full batches immediately while deferring partial batches to the configured interval', async () => {
     const transport = accept();
     const client = browser({ transport });
     for (let index = 0; index < 25; index += 1) client.track('model_viewed');
     await settle(999);
-    expect(transport).not.toHaveBeenCalled();
+    expect(transport.mock.calls.map((call) => payload(call[1]).events.length)).toEqual([20]);
     await settle(1);
     expect(transport.mock.calls.map((call) => payload(call[1]).events.length)).toEqual([20, 5]);
   });
@@ -1337,5 +1337,123 @@ describe('framework and browser lifecycle', () => {
       'private-next-hook-authorization',
     ])
       expect(wireBody(transport.mock.calls[0][1])).not.toContain(sensitive);
+  });
+});
+
+describe('sdk production regressions', () => {
+  it('regression: steady ordinary events batch up to batchSize immediately and coalesce on flush interval', async () => {
+    const transport = accept();
+    const client = browser({
+      transport,
+      limits: { batchSize: 4, flushIntervalMs: 1000 },
+    });
+    for (let i = 0; i < 4; i += 1) {
+      client.track('model_viewed', { model_id: `m${i}` });
+      await settle(10);
+    }
+    await settle(10);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(payload(transport.mock.calls[0][1]).events).toHaveLength(4);
+
+    client.track('model_viewed', { model_id: 's1' });
+    await settle(200);
+    client.track('model_viewed', { model_id: 's2' });
+    await settle(810);
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(payload(transport.mock.calls[1][1]).events).toHaveLength(2);
+  });
+
+  it('regression: cross-origin pagehide uses keepalive fetch with credentials omit and supplements in-flight requests', async () => {
+    const target = new EventTarget();
+    vi.stubGlobal('window', target);
+    vi.stubGlobal('location', { origin: 'https://app.example' });
+    const beacon = vi.fn(() => true);
+    vi.stubGlobal('navigator', { sendBeacon: beacon });
+    let resolveInFlight!: (response: Response) => void;
+    const transport = vi.fn<typeof fetch>((_url, init) => {
+      if (init?.keepalive) return Promise.resolve(new Response(null, { status: 200 }));
+      return new Promise((resolve) => {
+        resolveInFlight = resolve;
+      });
+    });
+    const client = browser({
+      endpoints: ['https://collector.example/v1/ingest/browser'],
+      captureGlobalErrors: false,
+      transport,
+    });
+    const errorId = client.captureError(new Error('unload_error'));
+    await settle(1);
+    expect(transport).toHaveBeenCalledTimes(1);
+    target.dispatchEvent(new Event('pagehide'));
+    expect(beacon).not.toHaveBeenCalled();
+    expect(transport).toHaveBeenCalledTimes(2);
+    const keepaliveCall = transport.mock.calls[1]![1]!;
+    expect(keepaliveCall.keepalive).toBe(true);
+    expect(keepaliveCall.credentials).toBe('omit');
+    expect(payload(keepaliveCall).events.map((event) => event.id)).toEqual([errorId]);
+    resolveInFlight(new Response('bad', { status: 503 }));
+    await client.close({ timeoutMs: 0 });
+  });
+
+  it('regression: non-collector proxy 401/413/404 responses latch auth, split batch, or drop without blind retries', async () => {
+    const authTransport = vi.fn<typeof fetch>(
+      async () => new Response('<html>401 Unauthorized</html>', { status: 401 }),
+    );
+    const { projectKey: _k, captureGlobalErrors: _c, ...base } = options();
+    const authClient = createServerClient({
+      ...base,
+      writeToken: 'token-1234',
+      transport: authTransport,
+      limits: { retryBaseMs: 1, maxAttempts: 5 },
+    });
+    clients.push(authClient);
+    authClient.captureError(new Error('auth'));
+    await settle(50);
+    expect(authTransport).toHaveBeenCalledTimes(1);
+    expect(authClient.getDiagnostics().dropped.authorization).toBe(1);
+    expect(authClient.captureError(new Error('after'))).toBeNull();
+
+    const splitTransport = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = payload(init);
+      if (body.events.length > 1)
+        return new Response('<html>413 Request Entity Too Large</html>', { status: 413 });
+      return accept()(_url, init);
+    });
+    const splitClient = createServerClient({
+      ...base,
+      writeToken: 'token-1234',
+      transport: splitTransport,
+      limits: { retryBaseMs: 1, batchSize: 4 },
+    });
+    clients.push(splitClient);
+    splitClient.track('model_viewed', { model_id: 'a' });
+    splitClient.track('model_viewed', { model_id: 'b' });
+    const flushed = splitClient.flush({ timeoutMs: 500 });
+    await settle(100);
+    expect((await flushed).acknowledgedIds).toHaveLength(2);
+    expect(splitTransport).toHaveBeenCalledTimes(3);
+
+    const notFoundTransport = vi.fn<typeof fetch>(
+      async () => new Response('<html>404 Not Found</html>', { status: 404 }),
+    );
+    const notFoundClient = createServerClient({
+      ...base,
+      writeToken: 'token-1234',
+      transport: notFoundTransport,
+      limits: { retryBaseMs: 1, maxAttempts: 5 },
+    });
+    clients.push(notFoundClient);
+    notFoundClient.captureError(new Error('nf'));
+    await settle(50);
+    expect(notFoundTransport).toHaveBeenCalledTimes(1);
+  });
+
+  it('regression: server writeToken rejects whitespace and control characters', () => {
+    const { projectKey: _k, captureGlobalErrors: _c, ...base } = options();
+    for (const badToken of ['tok en', 'tok\x00en', 'tok\ten', 'tok\x7fen']) {
+      expect(() =>
+        createServerClient({ ...base, writeToken: badToken, transport: accept() }),
+      ).toThrow();
+    }
   });
 });

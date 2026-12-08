@@ -80,6 +80,7 @@ export function createTestConfiguration(origin = 'http://127.0.0.1:4317'): {
           trace_policy: structuredClone(emptyTracePolicy),
           trace_quota: { spans_per_second: 2000, burst: 4000 },
           quota: { events_per_second: 2000, burst: 4000 },
+          query_quota: { requests_per_second: 100, burst: 200 },
         },
       ],
     },

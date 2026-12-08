@@ -36,7 +36,7 @@ extract/inject 支持 W3C traceparent，注入格式为 00，仅传播 sampled �
 
 `limits` 默认队列 2048 span/8 MiB、批次 256 span/1 MiB、间隔 1 秒、最多 5 次尝试/30 秒预算、请求 5 秒、响应 64 KiB。recording 默认最多 1024 活动 span/8 MiB、单 span 256 KiB、resource/scope 64 KiB；属性/事件/link 数量、值字节、深度、节点均有上限，复制前增量计费。超限只拒绝新增内容并计诊断，不阻塞业务。end 释放 recording 配额；关闭后的存量 handle 在 end 时释放自身引用。队列包含在途和退避项。
 
-持续入队不会延后已安排的自动发送截止，flush 可提前调度，但发送仍受 Retry-After 约束。429 冷却独立于当前批次；当前批次因预算或尝试次数终止后，后续批次、新 span 和 flush/close 仍遵守实例冷却并保持当前端点。超长冷却通过有界分段定时器等待，close 截止仍可取消并清空队列。resource 的属性数量、节点和字节预算包含两个系统属性；默认最多配置 126 个用户 resource 属性，maxAttributes 至少为 2。初始化预算超限立即抛错。
+持续入队不会延后已安排的自动发送截止，flush 可提前调度，但发送仍受 Retry-After 约束。429 冷却独立于当前批次；当前批次因预算或尝试次数终止后，后续批次、新 span 和 flush/close 仍遵守实例冷却并保持当前端点。401/403 会锁定鉴权失败，清空队列并丢弃后续 span（计 `authorization`）；500 与 502/503/504 一并按未知结果轮换重试。超长冷却通过有界分段定时器等待，close 截止仍可取消并清空队列。resource 的属性数量、节点和字节预算包含两个系统属性；默认最多配置 126 个用户 resource 属性，maxAttributes 至少为 2。初始化预算超限立即抛错。`tracing/server` 仅发送和解析 OTLP JSON，不依赖 `protobufjs`。
 
 flush/close 的 timeoutMs 默认 5000，必须为 1–30000 的整数。flush 只观察调用时已结束且仍待处理的快照；不会包含后来结束的 span，不延长既有重试预算，也不绕过 Retry-After。返回不可变 `{confirmedSpans,rejectedSpans,unconfirmedSpans,pendingSpans,droppedSpans,timedOut}`，五类数量互斥并等于快照总数。partial success 只提供批次拒绝数量，不猜测具体失败 ID。网络未知后收到永久失败仍计 unconfirmed；有效 200（包括 partial）才能解决未知结果。
 

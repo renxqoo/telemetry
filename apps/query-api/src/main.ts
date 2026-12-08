@@ -1,8 +1,23 @@
-import { startService } from '../../../packages/application/src/runtime.js';
+import { emitLog, startService } from '../../../packages/application/src/runtime.js';
 import { createPostgresStore } from '../../../packages/storage-postgres/src/index.js';
+let service: Awaited<ReturnType<typeof startService>> | undefined;
+function failFatal(kind: string) {
+  emitLog('error', 'fatal_error', { service: 'query', kind });
+  process.exitCode = 1;
+  const timer = setTimeout(() => process.exit(1), 5000);
+  timer.unref();
+  void Promise.resolve(service?.close())
+    .catch(() => undefined)
+    .finally(() => process.exit(1));
+}
+process.once('unhandledRejection', () => failFatal('unhandled_rejection'));
+process.once('uncaughtException', () => failFatal('uncaught_exception'));
 try {
-  await startService('query', createPostgresStore);
-} catch {
-  process.stderr.write('Query API startup failed.\n');
+  service = await startService('query', createPostgresStore);
+} catch (error) {
+  emitLog('error', 'service_startup_failed', {
+    service: 'query',
+    reason: error instanceof Error ? error.name : 'unknown',
+  });
   process.exitCode = 1;
 }

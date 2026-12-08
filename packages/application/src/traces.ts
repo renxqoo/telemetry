@@ -70,7 +70,7 @@ export function sendTraceFailure(
         ? 16
         : status === 403
           ? 7
-          : status === 413
+          : status === 413 || status === 429
             ? 8
             : status === 415
               ? 12
@@ -192,7 +192,7 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
       consumeQuota(
         configuration,
         project.id,
-        decoded.total,
+        Math.max(1, decoded.total),
         project.trace_quota.spans_per_second,
         project.trace_quota.burst,
       );
@@ -271,13 +271,27 @@ export function registerTraceQueries(
   runtime: TraceRuntime,
   store: TelemetryStore,
   keys: CursorKey[],
+  consumeQueryQuota?: (
+    configuration: Configuration,
+    projectId: string,
+    cost: number,
+    rate: number,
+    burst: number,
+  ) => void,
 ) {
   const codec = cursorCodec<SpanPageKey>(keys, () => runtime.now());
   for (const detail of [false, true])
-    runtime.app.get(detail ? '/v1/traces/:trace_id' : '/v1/spans', async (request) => {
+    runtime.app.get(detail ? '/v1/traces/:trace_id' : '/v1/spans', async (request, reply) => {
       const configuration = runtime.context(request).configuration;
       const { project, account } = authenticate(configuration, request.headers.authorization);
       if (!account.permissions.includes('read:traces')) throw new HttpError('forbidden');
+      consumeQueryQuota?.(
+        configuration,
+        project.id,
+        1,
+        project.query_quota.requests_per_second,
+        project.query_quota.burst,
+      );
       const params = request.query as Record<string, unknown>;
       const allowed = [
         'environment',
@@ -297,6 +311,7 @@ export function registerTraceQueries(
             !allowed.includes(key) ||
             typeof value !== 'string' ||
             !value ||
+            value.includes('\0') ||
             Buffer.byteLength(value) > (key === 'cursor' ? 8192 : 256),
         )
       )
@@ -310,6 +325,7 @@ export function registerTraceQueries(
       const cursor = p.cursor ? codec.decode(p.cursor) : undefined;
       const from = p.from ?? cursor?.from ?? new Date(runtime.now() - 86400000).toISOString(),
         to = p.to ?? cursor?.to ?? new Date(runtime.now()).toISOString();
+      if (p.limit !== undefined && !/^\d+$/.test(p.limit)) throw new HttpError('invalid_request');
       const limit = p.limit === undefined ? 100 : Number(p.limit);
       if (
         !isValidInstant(from) ||
@@ -395,8 +411,9 @@ export function registerTraceQueries(
           : null,
         ...(detail ? { trace_id: query.trace_id, completeness: 'unknown' } : {}),
       };
-      if (Buffer.byteLength(JSON.stringify(result)) > query.pageBytes)
+      const serialized = JSON.stringify(result);
+      if (Buffer.byteLength(serialized) > query.pageBytes)
         throw new HttpError('storage_unavailable');
-      return result;
+      return reply.type('application/json; charset=utf-8').send(serialized);
     });
 }

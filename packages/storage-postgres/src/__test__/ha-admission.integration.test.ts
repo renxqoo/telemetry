@@ -22,6 +22,6 @@ it.each(scenarios)(
   'property: real TLS admission, cleanup and confirmation survive seed=$seed promote=$promote writers=$writers',
   { timeout: 60000 },
   async (scenario) => {
-    expect(await runTlsClusterProbe(scenario)).toHaveLength(11);
+    expect(await runTlsClusterProbe(scenario)).toHaveLength(12);
   },
 );

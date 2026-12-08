@@ -1,6 +1,15 @@
-import { read } from './normalize.js';
 import type { CaptureContext, InternalClient, TelemetryClient } from './types.js';
 import type { Mechanism } from '../../protocol/src/types.js';
+
+function read(value: unknown, key: PropertyKey): unknown {
+  try {
+    if ((typeof value === 'object' && value !== null) || typeof value === 'function')
+      return Reflect.get(value, key);
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
 
 const clientsKey = Symbol.for('oneaster.telemetry.adapters.v1');
 const adapterGlobal = globalThis as typeof globalThis & {

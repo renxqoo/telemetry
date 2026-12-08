@@ -26,7 +26,9 @@ jobs:
       - run: bun run lint
       - run: bun run typecheck
       - run: bun run build
+      - run: bun -e "for (const p of ['./dist/telemetry-sdk/server.js', './dist/telemetry-sdk/tracing/server.js']) await import(p);"
       - run: bun run test:go
+      - run: go vet -C sdk/go ./...
       - run: bun run test
         env:
           TELEMETRY_PG_BIN: /usr/lib/postgresql/18/bin
