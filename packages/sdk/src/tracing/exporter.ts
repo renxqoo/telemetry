@@ -1,3 +1,4 @@
+import { utf8Bytes } from '../../../protocol/src/index.js';
 import {
   decodeTraceResponse,
   attributesToOtlp,
@@ -5,6 +6,7 @@ import {
 } from '../../../protocol/src/traces/codec.js';
 import type { SpanData } from '../../../protocol/src/traces/types.js';
 import { maximumTimerDelayMs } from '../config.js';
+import { parseRetryAfterMs, readBoundedBytes } from '../transport.js';
 import type { TraceFlushResult, TracerLimits, TracerOptions } from './types.js';
 interface Entry {
   span: SpanData;
@@ -50,25 +52,10 @@ export function createExporter(
   let closePromise: Promise<TraceFlushResult> | undefined;
   let scheduledAt = Infinity;
   let cooldownUntil = 0;
-  function body(entries: Entry[]) {
-    const first = entries[0].span;
-    return JSON.stringify({
-      resourceSpans: [
-        {
-          resource: { attributes: attributesToOtlp(first.resource.attributes) },
-          scopeSpans: [
-            {
-              scope: {
-                name: first.scope.name,
-                version: first.scope.version,
-                attributes: attributesToOtlp(first.scope.attributes),
-              },
-              spans: entries.map((e) => spanToOtlp(e.span)),
-            },
-          ],
-        },
-      ],
-    });
+  function envelopeFrame(first: SpanData) {
+    const head = `{"resourceSpans":[{"resource":{"attributes":${JSON.stringify(attributesToOtlp(first.resource.attributes))}},"scopeSpans":[{"scope":${JSON.stringify({ name: first.scope.name, version: first.scope.version, attributes: attributesToOtlp(first.scope.attributes) })},"spans":[`;
+    const tail = ']}]}]}';
+    return { head, tail, overhead: utf8Bytes(head) + utf8Bytes(tail) };
   }
   function notify() {
     for (const observer of observers) observer.wake();
@@ -97,7 +84,11 @@ export function createExporter(
   }
   function schedule(delay = limits.flushIntervalMs) {
     if (stopped || running || !queue.length) return;
-    const deadline = Math.max(cooldownUntil, performance.now() + Math.max(0, delay));
+    const deadline = Math.max(
+      cooldownUntil,
+      batch?.ready ?? 0,
+      performance.now() + Math.max(0, delay),
+    );
     if (timer !== undefined && scheduledAt <= deadline) return;
     if (timer !== undefined) clearTimeout(timer);
     scheduledAt = deadline;
@@ -111,37 +102,6 @@ export function createExporter(
     );
     timer.unref?.();
   }
-  async function read(response: Response, signal: AbortSignal): Promise<Uint8Array> {
-    if (!response.body) return new Uint8Array();
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    const cancel = () => {
-      void reader.cancel().catch(() => undefined);
-    };
-    signal.addEventListener('abort', cancel, { once: true });
-    try {
-      for (;;) {
-        if (signal.aborted) throw new Error('aborted');
-        const next = await reader.read();
-        if (next.done) break;
-        size += next.value.length;
-        if (size > limits.responseBytes) throw new Error('too_large');
-        chunks.push(next.value);
-      }
-      const result = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) {
-        result.set(chunk, offset);
-        offset += chunk.length;
-      }
-      return result;
-    } finally {
-      signal.removeEventListener('abort', cancel);
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
-    }
-  }
   async function drain() {
     if (running || stopped) return;
     running = true;
@@ -151,22 +111,28 @@ export function createExporter(
         if (!batch) {
           const boundary = Math.min(Infinity, ...[...observers].map((o) => o.boundary));
           const entries: Entry[] = [];
+          const serialized: string[] = [];
+          const frame = envelopeFrame(queue[0].span);
+          let totalBytes = frame.overhead;
           for (const entry of queue) {
             if (entries.length >= limits.batchSize || (entries.length && entry.sequence > boundary))
               break;
-            const candidate = body([...entries, entry]);
-            if (new TextEncoder().encode(candidate).length > limits.batchBytes) {
+            const item = JSON.stringify(spanToOtlp(entry.span));
+            const itemBytes = utf8Bytes(item) + (entries.length ? 1 : 0);
+            if (totalBytes + itemBytes > limits.batchBytes) {
               if (!entries.length) {
                 settle([entry], 0, 0, 0, 1);
               }
               break;
             }
             entries.push(entry);
+            serialized.push(item);
+            totalBytes += itemBytes;
           }
           if (!entries.length) continue;
           batch = {
             entries,
-            body: body(entries),
+            body: `${frame.head}${serialized.join(',')}${frame.tail}`,
             first: performance.now(),
             attempts: 0,
             unknown: false,
@@ -228,10 +194,13 @@ export function createExporter(
             break;
           }
           if (status === 200) {
-            const payload = await Promise.race([read(response, signal), aborted]);
+            const payload = await Promise.race([
+              readBoundedBytes(response, signal, limits.responseBytes),
+              aborted,
+            ]);
             if (stopped) break;
             const type = response.headers.get('content-type') ?? '';
-            if (!/^application\/(?:json|x-protobuf)(?:;|$)/i.test(type))
+            if (!/^application\/(?:json|x-protobuf)(?:\s*;|$)/i.test(type))
               throw new Error('invalid_response');
             const rejected = decodeTraceResponse(
               payload,
@@ -254,13 +223,7 @@ export function createExporter(
             batch = undefined;
             continue;
           }
-          const header = response.headers.get('retry-after');
-          if (header) {
-            const value = /^\d+(?:\.\d+)?$/.test(header)
-              ? Number(header) * 1000
-              : Date.parse(header) - Date.now();
-            if (Number.isFinite(value)) retryAfter = Math.max(0, value);
-          }
+          retryAfter = parseRetryAfterMs(response.headers.get('retry-after'));
         } catch {
           unknown = true;
         } finally {
@@ -370,7 +333,7 @@ export function createExporter(
     enqueue(span: SpanData) {
       const entry: Entry = {
         span,
-        bytes: new TextEncoder().encode(JSON.stringify(span)).length,
+        bytes: utf8Bytes(JSON.stringify(span)),
         sequence: ++sequence,
       };
       if (closing || stopped) {

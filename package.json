@@ -23,9 +23,7 @@
     "db:maintain": "tsx scripts/maintain.ts",
     "test:load": "tsx scripts/load.ts",
     "test:ha": "tsx scripts/ha.ts",
-    "test:probe": "tsx ops/probe.ts",
-    "config:convert": "tsx scripts/convert-config.ts",
-    "db:finalize": "tsx scripts/migrate.ts --finalize"
+    "test:probe": "tsx ops/probe.ts"
   },
   "dependencies": {
     "@jridgewell/trace-mapping": "0.3.31",

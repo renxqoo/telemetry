@@ -205,7 +205,7 @@ for (const role of ['collector', 'query'] as const) {
         name: slotName,
         namespace: inventory.namespace,
         annotations: {
-          'nginx.ingress.kubernetes.io/proxy-body-size': '32k',
+          'nginx.ingress.kubernetes.io/proxy-body-size': role === 'collector' ? '4m' : '32k',
           'nginx.ingress.kubernetes.io/proxy-connect-timeout': '1',
           'nginx.ingress.kubernetes.io/proxy-read-timeout': '4',
           'nginx.ingress.kubernetes.io/proxy-send-timeout': '4',

@@ -386,6 +386,14 @@ export function createConnections(
         target.database !== here.database
       )
         throw new StoreError('storage_unavailable');
+      if (target.serverStarted !== here.serverStarted) {
+        if (input.profile === 'ha') throw new StoreError('storage_unavailable');
+        for (const [backendKey, item] of pending) {
+          if (item.nodeId === node.id && item.serverStarted !== here.serverStarted)
+            pending.delete(backendKey);
+        }
+        discovered.set(node.id, here);
+      }
       const residues = await guardedWait(
         client.query(
           `SELECT pid,backend_start::text AS started,datname AS database,usename AS username,application_name AS application
@@ -521,10 +529,17 @@ export function createConnections(
               !target ||
               target.address !== backend.address ||
               target.port !== backend.port ||
-              target.database !== backend.database ||
-              target.serverStarted !== backend.serverStarted
+              target.database !== backend.database
             )
               throw new StoreError('storage_unavailable');
+            if (target.serverStarted !== backend.serverStarted) {
+              if (input.profile === 'ha') throw new StoreError('storage_unavailable');
+              for (const [backendKey, item] of pending) {
+                if (item.nodeId === node.id && item.serverStarted !== backend.serverStarted)
+                  pending.delete(backendKey);
+              }
+              discovered.set(node.id, backend);
+            }
             if (input.requireTls) {
               const tls = await client.query(
                 'SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()',
@@ -631,6 +646,12 @@ export function createConnections(
     wake();
   }
 
+  function discardNode(nodeId: string) {
+    for (const connection of all) {
+      if (connection.backend.nodeId === nodeId && !connection.busy) discard(connection);
+    }
+  }
+
   function release(connection: Connection) {
     if (!connection.broken) {
       connection.busy = false;
@@ -674,6 +695,7 @@ export function createConnections(
     const unknownPromise = new Promise<never>((_, reject) => {
       rejectUnknown = reject;
     });
+    void unknownPromise.catch(() => undefined);
     connection.client.on('notice', markUnknown);
     connection.client.on('error', markUnknown);
     connection.client.on('end', markUnknown);
@@ -760,11 +782,11 @@ export function createConnections(
     acquire,
     release,
     discard,
+    discardNode,
     query,
     commit,
     close,
     settings,
-    pendingCount: () => pending.size,
   };
 }
 

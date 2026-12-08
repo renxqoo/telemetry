@@ -1,3 +1,4 @@
+import { utf8Bytes } from '../schema.js';
 import type { TraceStateRules } from './types.js';
 export interface SpanContext {
   readonly traceId: string;
@@ -18,22 +19,22 @@ export function traceId(value: unknown, length = 32): string {
 export function traceState(value: unknown): string {
   if (value === undefined || value === null || value === '') return '';
   if (typeof value !== 'string' || value.length > 512) throw new Error('invalid_tracestate');
-  const members = value.split(',');
   const keys = new Set<string>();
-  if (members.length > 32) throw new Error('invalid_tracestate');
-  return members
-    .map((member) => {
-      member = member.replace(/^[ \t]+|[ \t]+$/g, '');
-      const match =
-        /^([a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13})=([\x20-\x2b\x2d-\x3c\x3e-\x7e]{1,256})$/.exec(
-          member,
-        );
-      if (!match || keys.has(match[1]) || match[2].endsWith(' '))
-        throw new Error('invalid_tracestate');
-      keys.add(match[1]);
-      return `${match[1]}=${match[2]}`;
-    })
-    .join(',');
+  const normalized: string[] = [];
+  for (const raw of value.split(',')) {
+    const member = raw.replace(/^[ \t]+|[ \t]+$/g, '');
+    if (!member) continue;
+    if (normalized.length >= 32) throw new Error('invalid_tracestate');
+    const match =
+      /^([a-z][a-z0-9_*/-]{0,255}|[a-z0-9][a-z0-9_*/-]{0,240}@[a-z][a-z0-9_*/-]{0,13})=([\x20-\x2b\x2d-\x3c\x3e-\x7e]{1,256})$/.exec(
+        member,
+      );
+    if (!match || keys.has(match[1]) || match[2].endsWith(' '))
+      throw new Error('invalid_tracestate');
+    keys.add(match[1]);
+    normalized.push(`${match[1]}=${match[2]}`);
+  }
+  return normalized.join(',');
 }
 export function filterTraceState(value: string, rules: TraceStateRules = {}): string {
   return traceState(value)
@@ -46,7 +47,7 @@ export function filterTraceState(value: string, rules: TraceStateRules = {}): st
       return (
         Object.hasOwn(rules, key) &&
         rules[key].safe_values.includes(item) &&
-        new TextEncoder().encode(item).length <= rules[key].max_value_bytes
+        utf8Bytes(item) <= rules[key].max_value_bytes
       );
     })
     .join(',');

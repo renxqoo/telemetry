@@ -5,7 +5,7 @@
 ## 已实施范围
 
 - 独立 Span/AnyValue/Resource/Scope/Event/Link/Status 模型，OTLP JSON 与 Binary Protobuf、identity/gzip、数值精度、严格 JSON 与有界 wire 校验。官方 proto、固定来源 commit、SHA256 和许可证保存在 `packages/protocol/proto`，protobufjs 8.8.1 从校验后的来源生成 descriptor。没有引入 OTel SDK/API/exporter。
-- 配置 schema 2，显式 write:traces/read:traces，分层安全属性规则、静态名称/消息/版本/schemaURL 白名单、精确 tracestate 值规则、独立配额、采集/查询预算和 trace 保留期。离线转换保留事件策略与原帐号权限，不在线双收 schema 1/2。
+- 配置 schema 2，显式 write:traces/read:traces，分层安全属性规则、静态名称/消息/版本/schemaURL 白名单、精确 tracestate 值规则、独立配额、采集/查询预算和 trace 保留期。系统仅保留单一 schema 2 实现。
 - 独立 span 收据、分区 trace_spans 和 trace_query_audit，身份不包含 service。纳秒 start/end/duration 为受约束的 numeric(20,0)，kind/status 为 int32，flags 为 uint32 范围 bigint。有序批量写入、受限 SECURITY DEFINER nonce 确认、幂等/冲突/墓碑、读写 RLS、同步提交与查询审计，复用现有连接、超时和 unknown 保护。连续前缀分页先窄投影后有界批量取正文，审计提交前复核载荷字节、可信元数据和身份。
 - 自研 tracing/server SDK：密码学 ID、每实例 ALS、W3C 显式传播、确定性采样、单调时间、受限 recording/队列、同批重试、partial success、flush 快照互斥计数、close 清理。event/error 通过显式 traceId/spanId 关联，旧 trace_id 文本保持兼容。
 - Collector `/v1/traces`，Query `/v1/spans` 与 `/v1/traces/:trace_id`，CLI traces list/get、单页 JSON 和沿游标 NDJSON、独占文件输出、背压等待和不完整导出非零退出。无产品 UI 或自动插桩。
@@ -28,16 +28,9 @@ Golden JSON 是按规格人工编写的原始文本；Binary 从固定官方 pro
 
 独立只读审查发现并修正了 recording 预复制预算、有限大 double 摘要、base64 规范化、畸形 200 假确认、Binary 溢出、查询载荷长度复核、解压任务准入持有和环境长度边界。畸形 200 回归取得修复前 3 项失败证据，修复后通过；其他问题有审查者公开入口复现或对应行为用例。批量 SQL 与修正再次独立复核，无剩余阻断发现。
 
-## 本地迁移与回退流程
+## 数据库迁移
 
-配置、存储契约和数据库 schema 均使用 2；event HTTP schema_version 仍是 1。变更不把历史事件转换成 span，也不删除其数据。
-
-1. `bun run config:convert input-v1.json output-v2.json` 独占创建 0600 输出，保存原配置。新旧实例使用独立配置路径。
-2. 发布窗口内 `bun run db:migrate --prepare` 保留既有版本 1 记录并建立 2，新增 trace 对象；新实例只接受配置 2、readiness 只认可数据库 2。
-3. 切入口后核对配置 revision/digest、event 成功率、trace 实际写读、旧实例活动请求为零。旧实例排空后，同一窗口执行 `bun run db:finalize`，仅保留版本 2 并收紧 CHECK。默认 `db:migrate` 直接收口，适合独立开发环境。
-4. 必须回退旧事件入口时，先暂停 trace 写入口，`bun run db:migrate --event-rollback` 有界恢复版本 1 记录，保留 2 和全部 span 数据。trace 查询及维护仍由新版程序承担，前向修复后再 finalize；不运行旧 migrate、不删除 trace 表、不用旧备份覆盖已确认数据。
-
-兼容窗口采用现有方案的一次发布排空窗口，目标不超过 30 分钟；观测不达标回退入口并取消开通 trace，不无限延长双配置。生产执行仍需独立部署授权，本轮只在临时 PostgreSQL 做迁移与回归。
+配置、存储契约和数据库 schema 均已收敛为单一版本 2（event HTTP `schema_version` 仍为 1）。运行 `bun run db:migrate` 幂等建立并维持 schema 2，不再保留 v1 离线配置转换器或 v1/v2 双版本迁移窗口。
 
 ## 检查结果
 

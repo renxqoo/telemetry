@@ -105,8 +105,15 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       value,
     );
     const row = result.rows[0];
-    if (row.recovery || row.messages !== 'warning' || row.sync !== 'on')
+    if (row.recovery) {
+      connections.discard(connection);
+      connections.discardNode(connection.backend.nodeId);
       throw new StoreError('storage_unavailable');
+    }
+    if (row.messages !== 'warning' || row.sync !== 'on') {
+      connections.discard(connection);
+      throw new StoreError('storage_unavailable');
+    }
     if (
       options.profile === 'ha' &&
       (row.fsync !== 'on' || row.full_page_writes !== 'on' || !row.standbys || !row.sync_available)
@@ -116,7 +123,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
 
   async function transaction<T>(
     operation: OperationOptions,
-    reading: boolean,
+    readTarget: 'telemetry_events' | 'trace_spans' | null,
     work: (connection: Connection, value: Budget) => Promise<T>,
   ): Promise<T> {
     const value = budget(operation);
@@ -133,7 +140,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       try {
         await connections.query(
           connection,
-          reading ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE' : 'BEGIN',
+          readTarget ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE' : 'BEGIN',
           undefined,
           dataBudget,
         );
@@ -145,10 +152,10 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           undefined,
           dataBudget,
         );
-        if (reading)
+        if (readTarget)
           await connections.query(
             connection,
-            'LOCK TABLE ONLY telemetry.telemetry_events, ONLY telemetry.trace_spans IN ACCESS SHARE MODE',
+            `LOCK TABLE ONLY telemetry.${readTarget} IN ACCESS SHARE MODE`,
             undefined,
             dataBudget,
           );
@@ -161,6 +168,18 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
         ended = true;
         return result;
       } catch (error) {
+        const code = error instanceof Error && 'code' in error ? String(error.code) : '';
+        if (
+          code === '25006' ||
+          code === '57P01' ||
+          code === '57P02' ||
+          code === '57P03' ||
+          code.startsWith('08')
+        ) {
+          connections.discard(connection);
+          if (code === '25006' || code === '57P01' || code === '57P02' || code === '57P03')
+            connections.discardNode(connection.backend.nodeId);
+        }
         if (begun && !commitStarted && !connection.broken) {
           try {
             await connections.query(connection, 'ROLLBACK', undefined, value);
@@ -169,7 +188,6 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             connections.discard(connection);
           }
         }
-        const code = error instanceof Error && 'code' in error ? String(error.code) : '';
         if (attempt === 0 && ended && (code === '40P01' || code === '40001')) {
           remaining(dataBudget);
           continue;
@@ -209,7 +227,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
         ]);
       ids.add(event.payload.id);
     }
-    return transaction(operation, false, async (connection, value) => {
+    return transaction(operation, null, async (connection, value) => {
       await scope(
         connection,
         value,
@@ -316,13 +334,26 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       }
       const existing = await connections.query(
         connection,
-        `SELECT r.event_id FROM telemetry.ingest_receipts r
+        `SELECT r.event_id, r.retain_until <= clock_timestamp() AS expired FROM telemetry.ingest_receipts r
  WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=ANY($5::text[])
  AND NOT EXISTS (SELECT 1 FROM telemetry.telemetry_events e WHERE e.event_id=ANY($5::text[]) AND e.project_id=r.project_id AND e.environment=r.environment AND e.service=r.service AND e.source=r.source AND e.event_id=r.event_id AND e.received_at=r.first_received_at AND e.kind=r.kind)`,
         [current.projectId, current.environment, current.service, current.source, [...ids]],
         value,
       );
-      if (existing.rowCount) throw new StoreError('storage_integrity_error');
+      if (existing.rowCount) {
+        const missingExpired = new Set(
+          existing.rows.filter((row) => row.expired).map((row) => row.event_id as string),
+        );
+        if (missingExpired.size === existing.rowCount) {
+          const items = events.flatMap((event, index) =>
+            missingExpired.has(event.payload.id)
+              ? [{ index, id: event.payload.id, reason: 'retention_expired' }]
+              : [],
+          );
+          throw new StoreError('event_expired', 'not_committed', items);
+        }
+        throw new StoreError('storage_integrity_error');
+      }
       const acknowledged: Acknowledgement[] = events.map((event) => {
         const row = receiptById.get(event.payload.id)!;
         return {
@@ -347,76 +378,80 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
   ): Promise<T> {
     if (options.role !== 'query') throw new StoreError('forbidden');
     validateAccess(access);
-    return transaction(operation, true, async (connection, value) => {
-      await scope(
-        connection,
-        value,
-        access.projectId,
-        access.environment,
-        access.allowedServices,
-        'allowedKinds' in access ? access.allowedKinds : ['span'],
-      );
-      const clock = await connections.query(
-        connection,
-        'SELECT clock_timestamp() AS now',
-        undefined,
-        value,
-      );
-      const asOf = new Date(clock.rows[0].now).toISOString();
-      const { result, count } = await work(connection, value, asOf);
-      try {
-        if (!('allowedKinds' in access)) {
-          await connections.query(
-            connection,
-            `INSERT INTO telemetry.trace_query_audit(audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,as_of,row_count,created_at,retain_until) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp(),clock_timestamp()+($11::integer*interval '1 day'))`,
-            [
-              randomUUID(),
-              access.projectId,
-              access.environment,
-              access.actorKeyId,
-              access.requestId,
-              access.queryKind,
-              access.queryDigest,
-              createHash('sha256')
-                .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
-                .digest('hex'),
-              asOf,
-              count,
-              access.auditRetentionDays,
-            ],
-            value,
-          );
-        } else {
-          await connections.query(
-            connection,
-            `INSERT INTO telemetry.query_audit
+    return transaction(
+      operation,
+      'allowedKinds' in access ? 'telemetry_events' : 'trace_spans',
+      async (connection, value) => {
+        await scope(
+          connection,
+          value,
+          access.projectId,
+          access.environment,
+          access.allowedServices,
+          'allowedKinds' in access ? access.allowedKinds : ['span'],
+        );
+        const clock = await connections.query(
+          connection,
+          'SELECT clock_timestamp() AS now',
+          undefined,
+          value,
+        );
+        const asOf = new Date(clock.rows[0].now).toISOString();
+        const { result, count } = await work(connection, value, asOf);
+        try {
+          if (!('allowedKinds' in access)) {
+            await connections.query(
+              connection,
+              `INSERT INTO telemetry.trace_query_audit(audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,as_of,row_count,created_at,retain_until) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp(),clock_timestamp()+($11::integer*interval '1 day'))`,
+              [
+                randomUUID(),
+                access.projectId,
+                access.environment,
+                access.actorKeyId,
+                access.requestId,
+                access.queryKind,
+                access.queryDigest,
+                createHash('sha256')
+                  .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
+                  .digest('hex'),
+                asOf,
+                count,
+                access.auditRetentionDays,
+              ],
+              value,
+            );
+          } else {
+            await connections.query(
+              connection,
+              `INSERT INTO telemetry.query_audit
  (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,clock_timestamp(),clock_timestamp()+($12::integer*interval '1 day'))`,
-            [
-              randomUUID(),
-              access.projectId,
-              access.environment,
-              access.actorKeyId,
-              access.requestId,
-              access.queryKind,
-              access.queryDigest,
-              createHash('sha256')
-                .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
-                .digest('hex'),
-              access.allowedKinds,
-              asOf,
-              count,
-              access.auditRetentionDays,
-            ],
-            value,
-          );
+              [
+                randomUUID(),
+                access.projectId,
+                access.environment,
+                access.actorKeyId,
+                access.requestId,
+                access.queryKind,
+                access.queryDigest,
+                createHash('sha256')
+                  .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
+                  .digest('hex'),
+                access.allowedKinds,
+                asOf,
+                count,
+                access.auditRetentionDays,
+              ],
+              value,
+            );
+          }
+        } catch (error) {
+          if (error instanceof StoreError && error.outcome === 'unknown') throw error;
+          throw new StoreError('audit_unavailable');
         }
-      } catch (error) {
-        if (error instanceof StoreError && error.outcome === 'unknown') throw error;
-        throw new StoreError('audit_unavailable');
-      }
-      return result;
-    });
+        return result;
+      },
+    );
   }
 
   async function find(
@@ -606,11 +641,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             `SELECT version,
  (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.span_receipts'::regclass,'telemetry.trace_spans'::regclass,'telemetry.trace_query_audit'::regclass]))
  AND (SELECT p.prosecdef AND p.proowner='telemetry_owner'::regrole AND p.proconfig @> ARRAY['search_path=pg_catalog']::text[] AND NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') FROM pg_proc p WHERE p.oid='telemetry.confirm_span_receipts(jsonb,uuid)'::regprocedure)
- AND CASE WHEN $1='collector' THEN has_table_privilege(current_user,'telemetry.trace_spans','SELECT,INSERT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT,INSERT') AND has_function_privilege(current_user,'telemetry.confirm_span_receipts(jsonb,uuid)','EXECUTE') AND NOT has_column_privilege(current_user,'telemetry.span_receipts','payload_digest','UPDATE')
+ AND CASE WHEN $1='collector' THEN has_table_privilege(current_user,'telemetry.trace_spans','SELECT,INSERT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT,INSERT') AND has_function_privilege(current_user,'telemetry.confirm_span_receipts(jsonb,uuid)','EXECUTE') AND NOT has_column_privilege(current_user,'telemetry.span_receipts','payload_digest','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.span_receipts','DELETE')
  ELSE has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.trace_query_audit','INSERT') END AS trace_ready,
  to_regclass('telemetry.events_'||to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYYMMDD')) IS NOT NULL AND to_regclass('telemetry.spans_'||to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYYMMDD')) IS NOT NULL AS partition_ready,
  (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass])) AS policies_ready,
- CASE WHEN $1='collector' THEN has_table_privilege(current_user,'telemetry.telemetry_events','SELECT,INSERT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT,INSERT') AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE')
+ CASE WHEN $1='collector' THEN has_table_privilege(current_user,'telemetry.telemetry_events','SELECT,INSERT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT,INSERT') AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT') END AS privileges_ready
  FROM telemetry.schema_version WHERE version=2`,
             [options.role],

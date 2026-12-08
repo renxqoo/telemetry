@@ -227,6 +227,19 @@ export function createClient(config: Configuration): InternalClient {
       return;
     }
     if (result.status === 413) {
+      const items = result.error?.error.items;
+      if (items?.length) {
+        const invalid = new Set(items.map((item) => item.index));
+        for (const [index, entry] of entries.entries()) {
+          if (invalid.has(index)) remove(entry, 'payload_too_large');
+          else if (entry.regrouped) remove(entry, 'regroup_limit');
+          else {
+            entry.regrouped = true;
+            retry(entry);
+          }
+        }
+        return;
+      }
       for (const entry of entries) {
         if (entries.length === 1 || entry.split) remove(entry, 'payload_too_large');
         else {
@@ -302,16 +315,37 @@ export function createClient(config: Configuration): InternalClient {
       count('error_reserve');
       return null;
     }
-    while (
+    if (
       queue.length >= config.limits.queueCapacity ||
       queuedBytes + bytes > config.limits.queueBytes
     ) {
-      const evictable = queue.find((entry) => !entry.inFlight && entry.event.kind === 'event');
-      if (snapshot.kind !== 'error' || !evictable) {
+      if (snapshot.kind !== 'error' || bytes > config.limits.queueBytes) {
         count('queue_capacity');
         return null;
       }
-      remove(evictable, 'evicted_event');
+      const evictables: Entry[] = [];
+      let projectedCount = queue.length;
+      let projectedBytes = queuedBytes;
+      for (const entry of queue) {
+        if (
+          projectedCount < config.limits.queueCapacity &&
+          projectedBytes + bytes <= config.limits.queueBytes
+        )
+          break;
+        if (!entry.inFlight && entry.event.kind === 'event') {
+          evictables.push(entry);
+          projectedCount -= 1;
+          projectedBytes -= entry.bytes;
+        }
+      }
+      if (
+        projectedCount >= config.limits.queueCapacity ||
+        projectedBytes + bytes > config.limits.queueBytes
+      ) {
+        count('queue_capacity');
+        return null;
+      }
+      for (const entry of evictables) remove(entry, 'evicted_event');
     }
     queue.push({
       event: snapshot,

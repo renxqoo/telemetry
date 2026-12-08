@@ -106,7 +106,7 @@ it('still closes a stalled incomplete body within its receive timeout and releas
       timer = setTimeout(() => reject(new Error('Incomplete body was not closed')), 500);
     });
     socket.write(
-      'POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{',
+      `POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${fixture.writeToken}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{`,
     );
     await closed;
     const metrics = await fetch(`${endpoint}/metrics`);

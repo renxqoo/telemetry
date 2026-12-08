@@ -1,0 +1,183 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { runProbe } from '../probe.js';
+import { arb, forAllAsync } from '../../tests/support/property.js';
+
+const directories: string[] = [];
+afterEach(async () => {
+  await Promise.all(directories.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+describe('ops probe and render property invariants', () => {
+  it('property: runProbe partitions timeout budgets across 1..4 blackholed endpoints to reach a trailing healthy endpoint', async () => {
+    await forAllAsync(
+      arb.int(1, 3),
+      async (blackholeCount) => {
+        const servers: ReturnType<typeof createServer>[] = [];
+        const sockets = new Set<import('node:net').Socket>();
+        const startServer = async (
+          handler: (
+            req: import('node:http').IncomingMessage,
+            res: import('node:http').ServerResponse,
+          ) => void,
+        ) => {
+          const server = createServer(handler);
+          server.on('connection', (s) => {
+            sockets.add(s);
+            s.once('close', () => sockets.delete(s));
+          });
+          await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+          servers.push(server);
+          const addr = server.address() as { port: number };
+          return `http://127.0.0.1:${addr.port}`;
+        };
+        const projectId = '11111111-1111-4111-8111-111111111111';
+        let savedId = '';
+        try {
+          const blackholes: string[] = [];
+          for (let i = 0; i < blackholeCount; i++) {
+            blackholes.push(await startServer((_req, _res) => undefined));
+          }
+          const healthyCollector = await startServer((req, res) => {
+            let body = '';
+            req.on('data', (c) => (body += c));
+            req.on('end', () => {
+              const parsed = JSON.parse(body) as { events: { id: string }[] };
+              savedId = parsed.events[0]!.id;
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(
+                JSON.stringify({
+                  request_id: '00000000-0000-4000-8000-000000000001',
+                  project_id: projectId,
+                  environment: 'prod',
+                  source: 'server',
+                  service: 'probe',
+                  acknowledged: [
+                    {
+                      id: savedId,
+                      status: 'stored',
+                      received_at: '2026-11-01T00:00:00.000Z',
+                      retain_until: '2026-12-01T00:00:00.000Z',
+                    },
+                  ],
+                }),
+              );
+            });
+          });
+          const healthyQuery = await startServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: savedId,
+                project_id: projectId,
+                environment: 'prod',
+                service: 'probe',
+                source: 'server',
+              }),
+            );
+          });
+          const result = await runProbe(
+            {
+              collector_endpoints: [...blackholes, healthyCollector],
+              query_endpoints: [healthyQuery],
+              project_id: projectId,
+              environment: 'prod',
+              service: 'probe',
+              release: '1',
+              build_id: '1',
+              event_name: 'probe_ping',
+              timeouts: { total_ms: 2500, write_ms: 1500 },
+            },
+            { writeToken: `writer.${'w'.repeat(32)}`, readToken: `reader.${'r'.repeat(32)}` },
+          );
+          expect(result.success).toBe(true);
+        } finally {
+          for (const s of sockets) s.destroy();
+          await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
+        }
+      },
+      { seed: 701, runs: 3 },
+    );
+  });
+
+  it('property: ops/render guarantees collector 4m body limit, query 32k limit, Patroni <=30s recovery, and safe watchdog margins', async () => {
+    await forAllAsync(
+      arb.record({
+        cluster: arb.string('abcdefghijklmnopqrstuvwxyz', 3, 10),
+        zonePrefix: arb.string('abcdefghijklmnopqrstuvwxyz', 2, 6),
+      }),
+      async ({ cluster, zonePrefix }) => {
+        const dir = await mkdtemp(join(tmpdir(), 'ops-prop-'));
+        directories.push(dir);
+        const inv = {
+          cluster,
+          namespace: cluster,
+          app_image: `registry.example/${cluster}@sha256:${'b'.repeat(64)}`,
+          config_name: 'telemetry-config',
+          database_tls_secret: 'database-tls',
+          ingress_namespaces: ['ingress'],
+          maintenance_secret: 'maintenance',
+          nodes: ['a', 'b', 'c'].map((slot) => ({
+            name: slot,
+            zone: `${zonePrefix}-${slot}`,
+            host: `db-${slot}.example`,
+            etcd_host: `etcd-${slot}.example`,
+            collector_secret: `collector-${slot}`,
+            query_secret: `query-${slot}`,
+            collector_host: `collector-${slot}.example`,
+            query_host: `query-${slot}.example`,
+            ingress_class: `edge-${slot}`,
+            ingress_tls_secret: `edge-${slot}`,
+          })),
+          database_cidrs: ['10.0.0.0/8'],
+          tls: { ca: '/tls/ca.crt', cert: '/tls/server.crt', key: '/tls/server.key' },
+          postgres_bin: '/usr/lib/postgresql/18/bin',
+          data_directory: '/var/lib/postgresql/18/data',
+          backup: { repository: '/backup' },
+        };
+        const invPath = join(dir, 'inventory.json');
+        await writeFile(invPath, JSON.stringify(inv));
+        execFileSync(
+          process.execPath,
+          ['--import', 'tsx', resolve('ops/render.ts'), invPath, dir],
+          {
+            timeout: 5000,
+            stdio: 'pipe',
+          },
+        );
+        const apps = JSON.parse(await readFile(join(dir, 'applications.json'), 'utf8')) as {
+          items: {
+            kind: string;
+            metadata: { name: string; annotations?: Record<string, string> };
+          }[];
+        };
+        const ingresses = apps.items.filter((item) => item.kind === 'Ingress');
+        expect(ingresses).toHaveLength(6);
+        for (const ingress of ingresses) {
+          const expectedSize = ingress.metadata.name.startsWith('collector-') ? '4m' : '32k';
+          expect(
+            ingress.metadata.annotations?.['nginx.ingress.kubernetes.io/proxy-body-size'],
+          ).toBe(expectedSize);
+        }
+        const patroni = JSON.parse(await readFile(join(dir, 'a.patroni.json'), 'utf8')) as {
+          bootstrap: { dcs: { loop_wait: number; ttl: number; primary_start_timeout: number } };
+          watchdog: { mode: string; safety_margin: number };
+        };
+        expect(
+          patroni.bootstrap.dcs.loop_wait * 2 + patroni.bootstrap.dcs.primary_start_timeout,
+        ).toBeLessThanOrEqual(30);
+        const deviceTimeout =
+          patroni.watchdog.safety_margin === -1
+            ? Math.floor(patroni.bootstrap.dcs.ttl / 2)
+            : patroni.bootstrap.dcs.ttl - patroni.watchdog.safety_margin;
+        expect(deviceTimeout).toBeGreaterThan(0);
+        expect(deviceTimeout * 2).toBeLessThanOrEqual(patroni.bootstrap.dcs.ttl);
+      },
+      { seed: 702, runs: 5 },
+    );
+  });
+});

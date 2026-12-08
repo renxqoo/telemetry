@@ -47,34 +47,56 @@ export interface AttemptResult {
   retryAfterMs?: number;
 }
 
-async function readBody(response: Response, signal: AbortSignal): Promise<unknown> {
-  if (!response.body) throw new Error('Missing response body');
+export function parseRetryAfterMs(header: string | null): number {
+  if (header === null || utf8Bytes(header) >= 128) return 0;
+  const seconds = /^\d+(?:\.\d+)?$/.test(header)
+    ? Number(header) * 1000
+    : Date.parse(header) - Date.now();
+  return Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+}
+
+export async function readBoundedBytes(
+  response: Response,
+  signal: AbortSignal,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const chunks: Uint8Array[] = [];
   let size = 0;
-  let body = '';
   const onAbort = () => {
     void reader.cancel().catch(() => undefined);
   };
   signal.addEventListener('abort', onAbort, { once: true });
   if (signal.aborted) onAbort();
   try {
-    while (true) {
+    for (;;) {
+      if (signal.aborted) throw new Error('Aborted');
       const chunk = await reader.read();
+      if (signal.aborted) throw new Error('Aborted');
       if (chunk.done) break;
       size += chunk.value.byteLength;
-      if (size > 65536) throw new Error('Oversized response');
-      body += decoder.decode(chunk.value, { stream: true });
+      if (size > maxBytes) throw new Error('Oversized response');
+      chunks.push(chunk.value);
     }
-    body += decoder.decode();
-    return JSON.parse(body);
-  } catch (error) {
-    await reader.cancel().catch(() => undefined);
-    throw error;
+    const result = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      result.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return result;
   } finally {
     signal.removeEventListener('abort', onAbort);
+    await reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
+}
+
+async function readBody(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.body) throw new Error('Missing response body');
+  const bytes = await readBoundedBytes(response, signal, 65536);
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
 export async function sendAttempt(
@@ -99,14 +121,7 @@ export async function sendAttempt(
     redirect: 'error',
     cache: 'no-store',
   });
-  const retryAfter = response.headers.get('retry-after');
-  let retryAfterMs = 0;
-  if (retryAfter !== null && utf8Bytes(retryAfter) < 128) {
-    const seconds = /^\d+(?:\.\d+)?$/.test(retryAfter)
-      ? Number(retryAfter) * 1000
-      : Date.parse(retryAfter) - Date.now();
-    if (Number.isFinite(seconds)) retryAfterMs = Math.max(0, seconds);
-  }
+  let retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
   const quotaResult: AttemptResult = { status: 429, retryAfterMs };
   if (response.status === 429) onRateLimit(retryAfterMs);
   let payload: unknown;

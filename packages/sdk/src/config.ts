@@ -1,5 +1,10 @@
-import { canonicalize, parseEnvelope, utf8Bytes } from '../../protocol/src/index.js';
-import { projectIdSchema } from '../../protocol/src/schema.js';
+import {
+  canonicalize,
+  parseEnvelope,
+  projectIdSchema,
+  utf8Bytes,
+  validateEndpointUrl,
+} from '../../protocol/src/index.js';
 import type { Envelope, Source } from '../../protocol/src/types.js';
 import type {
   BrowserOptions,
@@ -82,37 +87,14 @@ export function configuration(
   )
     throw new Error('Expected one to eight endpoints');
   const endpoints = [...options.endpoints];
+  const allowRelativeOrigin =
+    source === 'browser' ? (typeof location !== 'undefined' ? location.origin : '') : undefined;
   for (const [index, endpoint] of endpoints.entries()) {
-    if (
-      typeof endpoint !== 'string' ||
-      utf8Bytes(endpoint) > 2048 ||
-      Array.from(endpoint).some(
-        (character) =>
-          character === '\\' || character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-      ) ||
-      (source === 'browser' && endpoint.startsWith('/') && !endpoint.startsWith('//')
-        ? endpoint.includes('?') || endpoint.includes('#')
-        : !/^https?:\/\//.test(endpoint))
-    )
+    try {
+      endpoints[index] = validateEndpointUrl(endpoint, { allowRelativeOrigin });
+    } catch {
       throw new Error('Invalid telemetry endpoint');
-    const relative = source === 'browser' && endpoint.startsWith('/');
-    const origin = relative && typeof location !== 'undefined' ? location.origin : undefined;
-    if (relative && (!origin || origin === 'null')) throw new Error('Invalid telemetry endpoint');
-    const endpointBase = origin ? new URL(origin) : undefined;
-    const parsed = new URL(endpoint, endpointBase);
-    if (
-      parsed.username ||
-      parsed.password ||
-      parsed.hash ||
-      parsed.search ||
-      !['http:', 'https:'].includes(parsed.protocol) ||
-      (endpointBase && parsed.origin !== endpointBase.origin) ||
-      (!relative &&
-        parsed.protocol === 'http:' &&
-        !['127.0.0.1', '[::1]', 'localhost'].includes(parsed.hostname))
-    )
-      throw new Error('Invalid telemetry endpoint');
-    if (relative) endpoints[index] = parsed.href;
+    }
   }
   if (
     source === 'server' &&

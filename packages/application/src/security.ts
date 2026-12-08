@@ -4,6 +4,38 @@ import type { Envelope, Source, TelemetryEvent } from '../../protocol/src/types.
 import type { Configuration, ProjectConfiguration, PropertyRule } from './config.js';
 import { HttpError } from './errors.js';
 
+export function createTokenBucket() {
+  const buckets = new Map<string, { tokens: number; at: number; revision: number }>();
+  return {
+    prune(projectIds: readonly string[]) {
+      const active = new Set(projectIds);
+      for (const key of buckets.keys()) if (!active.has(key)) buckets.delete(key);
+    },
+    consume(
+      projectId: string,
+      revision: number,
+      now: number,
+      cost: number,
+      rate: number,
+      burst: number,
+    ) {
+      const prior = buckets.get(projectId);
+      const bucket = prior?.revision === revision ? prior : { tokens: burst, at: now, revision };
+      bucket.tokens = Math.min(burst, bucket.tokens + (Math.max(0, now - bucket.at) * rate) / 1000);
+      bucket.at = now;
+      buckets.set(projectId, bucket);
+      if (bucket.tokens < cost)
+        throw new HttpError(
+          'quota_exceeded',
+          'not_committed',
+          undefined,
+          Math.ceil(((cost - bucket.tokens) * 1000) / rate),
+        );
+      bucket.tokens -= cost;
+    },
+  };
+}
+
 export function hash(value: unknown): string {
   return createHash('sha256').update(canonicalize(value)).digest('hex');
 }

@@ -1,0 +1,415 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createBrowserClient } from '../browser.js';
+import { maximumTimerDelayMs } from '../config.js';
+import { createServerClient } from '../server.js';
+import { parseRetryAfterMs, readBoundedBytes } from '../transport.js';
+import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
+
+function ackResponse(body: string) {
+  const parsed = JSON.parse(body) as {
+    environment: string;
+    service: string;
+    project_key?: string;
+    events: { id: string }[];
+  };
+  return Response.json({
+    request_id: '00000000-0000-4000-8000-000000000001',
+    project_id: '11111111-1111-4111-8111-111111111111',
+    environment: parsed.environment,
+    source: parsed.project_key ? 'browser' : 'server',
+    service: parsed.service,
+    acknowledged: parsed.events.map((event) => ({
+      id: event.id,
+      status: 'stored',
+      received_at: '2026-11-01T00:00:00.000Z',
+      retain_until: '2026-12-01T00:00:00.000Z',
+    })),
+  });
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe('event SDK property invariants and bug regressions', () => {
+  it('property: strict Error privacy never touches message/stack getters and never leaks private strings even after mutation', async () => {
+    await forAllAsync(
+      arb.record({
+        secret: arb.string('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 10, 18),
+        errName: arb.constantFrom('TypeError', 'RangeError', 'CustomError', 'Bad Name!', ''),
+        mutateField: arb.constantFrom('name', 'message', 'none'),
+        tid: arb.hex(32, true, true),
+        sid: arb.hex(16, true, true),
+      }),
+      async ({ secret, errName, mutateField, tid, sid }) => {
+        const sent: string[] = [];
+        const client = createServerClient({
+          endpoints: ['https://collector.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          errorCodes: ['E_SAFE'],
+          safeMessages: { E_SAFE: 'safe_text' },
+          transport: async (_url, init) => {
+            const body = (init?.body as string | undefined) ?? '';
+            sent.push(body);
+            return ackResponse(body);
+          },
+        });
+        try {
+          let touched = false;
+          const poisoned = { name: errName, code: 'E_SAFE' };
+          Object.defineProperty(poisoned, 'message', {
+            get() {
+              touched = true;
+              return `priv_${secret}`;
+            },
+          });
+          Object.defineProperty(poisoned, 'stack', {
+            get() {
+              touched = true;
+              return `Error: priv_${secret}\n    at fn (/app.js:1:1)`;
+            },
+          });
+          const id1 = client.captureError(poisoned, { traceId: tid, spanId: sid });
+          expect(id1).toBeTruthy();
+          expect(touched).toBe(false);
+          const nativeErr = new Error(`priv_${secret}`);
+          void nativeErr.stack;
+          if (mutateField === 'name') nativeErr.name = 'RenamedError';
+          if (mutateField === 'message') nativeErr.message = 'short';
+          const id2 = client.captureError(nativeErr);
+          expect(id2).toBeTruthy();
+          await client.flush({ timeoutMs: 2000 });
+          expect(sent.join('\n')).not.toContain(secret);
+          const payload = JSON.parse(sent[0]!) as {
+            events: {
+              context?: { trace_id?: string; span_id?: string };
+              error?: { frames: unknown[] };
+            }[];
+          };
+          expect(payload.events[0]?.context).toEqual({
+            trace_id: tid.toLowerCase(),
+            span_id: sid.toLowerCase(),
+          });
+          expect(payload.events.every((e) => e.error?.frames.length === 0)).toBe(true);
+        } finally {
+          await client.close({ timeoutMs: 100 });
+        }
+      },
+      { seed: 301, runs: 40 },
+    );
+  });
+
+  it('property: non-destructive error eviction never drops ordinary events when an incoming error still cannot fit, and preserves all queue invariants', async () => {
+    await forAllAsync(
+      arb.record({
+        queueCapacity: arb.int(4, 10),
+        errorReserve: arb.int(1, 3),
+        queueBytes: arb.int(700, 1400),
+        ops: arb.array(
+          arb.record({
+            kind: arb.constantFrom('event', 'error'),
+            size: arb.int(1, 220),
+          }),
+          8,
+          24,
+        ),
+      }),
+      async ({ queueCapacity, errorReserve, queueBytes, ops }) => {
+        const client = createServerClient({
+          endpoints: ['https://collector.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: { v: { type: 'string' } } },
+          errorProperties: { operation: { type: 'string' } },
+          limits: {
+            queueCapacity,
+            errorReserve: Math.min(errorReserve, queueCapacity - 1),
+            queueBytes,
+            flushIntervalMs: 60000,
+          },
+          transport: () => new Promise<Response>(() => undefined),
+        });
+        try {
+          for (const op of ops) {
+            const before = client.getDiagnostics();
+            const evBefore = before.dropped.evicted_event ?? 0;
+            const id =
+              op.kind === 'event'
+                ? client.track('e', { v: 'x'.repeat(op.size) })
+                : client.captureError(new Error('m'), { operation: 'y'.repeat(op.size) });
+            const after = client.getDiagnostics();
+            expect(after.queuedEvents).toBeLessThanOrEqual(queueCapacity);
+            expect(after.queuedBytes).toBeLessThanOrEqual(queueBytes);
+            expect(after.queuedBytes).toBeGreaterThanOrEqual(0);
+            if (op.kind === 'error' && id === null) {
+              expect(after.dropped.evicted_event ?? 0).toBe(evBefore);
+            }
+          }
+        } finally {
+          await client.close({ timeoutMs: 1 });
+        }
+      },
+      { seed: 302, runs: 50 },
+    );
+  });
+
+  it('property: wall-clock rollbacks never extend dedupe windows or stall automatic flushing', async () => {
+    await forAllAsync(
+      arb.int(60000, 3600000),
+      async (rollbackMs) => {
+        vi.useFakeTimers();
+        let wall = Date.UTC(2026, 10, 1, 12, 0, 0);
+        vi.setSystemTime(wall);
+        const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => wall);
+        const client = createServerClient({
+          endpoints: ['https://collector.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          limits: { dedupeWindowMs: 100, flushIntervalMs: 50 },
+          transport: async (_url, init) => ackResponse((init?.body as string | undefined) ?? ''),
+        });
+        try {
+          const shared = new Error('repeat');
+          const first = client.captureError(shared);
+          wall -= rollbackMs;
+          await vi.advanceTimersByTimeAsync(150);
+          const second = client.captureError(shared);
+          expect(first).toBeTruthy();
+          expect(second).toBeTruthy();
+          expect(second).not.toBe(first);
+          await vi.advanceTimersByTimeAsync(200);
+          expect(client.getDiagnostics().queuedEvents).toBe(0);
+        } finally {
+          dateSpy.mockRestore();
+          await client.close({ timeoutMs: 10 });
+          vi.useRealTimers();
+        }
+      },
+      { seed: 303, runs: 15 },
+    );
+  });
+
+  it('property: 429 malformed or huge Retry-After never rotates endpoints and 413 items drop only offending indices', async () => {
+    await forAllAsync(
+      arb.record({
+        header: arb.constantFrom('999999999999', 'not-a-date', '1', '0', 'x'.repeat(200)),
+        badIndex: arb.int(0, 2),
+      }),
+      async ({ header, badIndex }) => {
+        expect(parseRetryAfterMs(header)).toBeGreaterThanOrEqual(0);
+        expect(Number.isFinite(parseRetryAfterMs(header))).toBe(true);
+        const abortCtrl = new AbortController();
+        const streaming = new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{"partial":'));
+              setTimeout(() => abortCtrl.abort(), 5);
+            },
+          }),
+        );
+        await expect(readBoundedBytes(streaming, abortCtrl.signal, 65536)).rejects.toThrow(
+          'Aborted',
+        );
+        const seenUrls: string[] = [];
+        const throttled = createServerClient({
+          endpoints: ['https://a.example/v1/ingest/server', 'https://b.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: {} },
+          limits: { maxAttempts: 2, retryBaseMs: 1, retryMaxMs: 2, retryBudgetMs: 200 },
+          transport: async (url) => {
+            seenUrls.push(url instanceof URL ? url.href : (url as string));
+            return new Response('not-json', {
+              status: 429,
+              headers: {
+                'retry-after': header === '999999999999' ? String(maximumTimerDelayMs) : header,
+              },
+            });
+          },
+        });
+        try {
+          throttled.track('e', {});
+          await throttled.flush({ timeoutMs: 40 });
+          expect(seenUrls.every((u) => u === 'https://a.example/v1/ingest/server')).toBe(true);
+        } finally {
+          await throttled.close({ timeoutMs: 1 });
+        }
+        let calls = 0;
+        const splitClient = createServerClient({
+          endpoints: ['https://a.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: {} },
+          limits: { maxAttempts: 3, retryBaseMs: 1, retryMaxMs: 2, flushIntervalMs: 60000 },
+          transport: async (_url, init) => {
+            calls++;
+            const body = (init?.body as string | undefined) ?? '';
+            const parsed = JSON.parse(body) as { events: { id: string }[] };
+            if (calls === 1) {
+              return Response.json(
+                {
+                  request_id: '00000000-0000-4000-8000-000000000002',
+                  error: {
+                    code: 'payload_too_large',
+                    message: 'too large',
+                    retryable: false,
+                    outcome: 'not_committed',
+                    items: [
+                      {
+                        index: badIndex,
+                        id: parsed.events[badIndex]!.id,
+                        reason: 'event_too_large',
+                      },
+                    ],
+                  },
+                },
+                { status: 413 },
+              );
+            }
+            return ackResponse(body);
+          },
+        });
+        try {
+          const ids = [
+            splitClient.track('e', {})!,
+            splitClient.track('e', {})!,
+            splitClient.track('e', {})!,
+          ];
+          const flushed = await splitClient.flush({ timeoutMs: 1000 });
+          expect(flushed.acknowledgedIds.sort()).toEqual(
+            ids.filter((_, i) => i !== badIndex).sort(),
+          );
+          expect(splitClient.getDiagnostics().dropped.payload_too_large).toBe(1);
+        } finally {
+          await splitClient.close({ timeoutMs: 10 });
+        }
+      },
+      { seed: 304, runs: 15 },
+    );
+  });
+
+  it('property: eventFilter always receives undefined this, frozen snapshot, rejects recursion, and handles non-boolean returns', async () => {
+    await forAllAsync(
+      arb.constantFrom<unknown>(true, false, null, 1, 'yes', {}, Promise.resolve(true), 'throw'),
+      async (outcome) => {
+        let thisWasUndefined = false;
+        let mutationThrew = false;
+        let recursiveResult: string | null = 'unset';
+        const client = createServerClient({
+          endpoints: ['https://collector.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: { k: { type: 'string' } } },
+          eventFilter: function (this: unknown, event) {
+            thisWasUndefined = this === undefined;
+            try {
+              (event.properties as Record<string, unknown>).k = 'mutated';
+            } catch {
+              mutationThrew = true;
+            }
+            recursiveResult = client.track('e', { k: 'nested' });
+            if (outcome === 'throw') throw new Error('boom');
+            return outcome as boolean;
+          },
+          transport: async (_url, init) => ackResponse((init?.body as string | undefined) ?? ''),
+        });
+        try {
+          const id = client.track('e', { k: 'ok' });
+          expect(thisWasUndefined).toBe(true);
+          expect(mutationThrew).toBe(true);
+          expect(recursiveResult).toBeNull();
+          if (outcome === true) expect(id).toBeTruthy();
+          else expect(id).toBeNull();
+        } finally {
+          await client.close({ timeoutMs: 50 });
+        }
+      },
+      { seed: 305, runs: 20 },
+    );
+  });
+
+  it('property: multiple browser clients preserve Beacon routing and existing global error subscriptions', async () => {
+    forAll(
+      arb.array(arb.boolean(), 2, 4),
+      (flags) => {
+        const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
+        const beacons: string[] = [];
+        vi.stubGlobal('window', {
+          addEventListener(type: string, fn: (...args: unknown[]) => void) {
+            const set = listeners.get(type) ?? new Set();
+            set.add(fn);
+            listeners.set(type, set);
+          },
+          removeEventListener(type: string, fn: (...args: unknown[]) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+        });
+        vi.stubGlobal('document', {
+          visibilityState: 'hidden',
+          addEventListener(type: string, fn: (...args: unknown[]) => void) {
+            const set = listeners.get(type) ?? new Set();
+            set.add(fn);
+            listeners.set(type, set);
+          },
+          removeEventListener(type: string, fn: (...args: unknown[]) => void) {
+            listeners.get(type)?.delete(fn);
+          },
+        });
+        vi.stubGlobal('navigator', {
+          sendBeacon(url: string) {
+            beacons.push(url);
+            return true;
+          },
+        });
+        const clients = flags.map((captureGlobalErrors, index) =>
+          createBrowserClient({
+            endpoints: [`https://c${index}.example/v1/ingest/browser`],
+            projectKey: 'pub_shared',
+            environment: 'production',
+            service: 'web',
+            release: '1',
+            buildId: 'b1',
+            events: { e: {} },
+            captureGlobalErrors,
+            limits: { flushIntervalMs: 60000 },
+            transport: () => new Promise<Response>(() => undefined),
+          }),
+        );
+        try {
+          for (const client of clients) client.track('e', {});
+          for (const fn of listeners.get('pagehide') ?? []) fn();
+          expect(beacons).toEqual([`https://c${clients.length - 1}.example/v1/ingest/browser`]);
+          const expectedErrorIndex = flags.lastIndexOf(true);
+          if (expectedErrorIndex >= 0) {
+            for (const fn of listeners.get('error') ?? []) fn({ error: new Error('boom') });
+            expect(clients[expectedErrorIndex]!.getDiagnostics().queuedEvents).toBe(2);
+          }
+        } finally {
+          for (const client of clients) void client.close({ timeoutMs: 1 });
+          vi.unstubAllGlobals();
+        }
+      },
+      { seed: 306, runs: 25 },
+    );
+  });
+});

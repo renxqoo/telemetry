@@ -15,7 +15,7 @@ interface TraceRuntime {
   transaction<T>(
     this: void,
     operation: OperationOptions,
-    reading: boolean,
+    readTarget: 'telemetry_events' | 'trace_spans' | null,
     work: (connection: Connection, value: Budget) => Promise<T>,
   ): Promise<T>;
   scope(
@@ -78,39 +78,47 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
         if (safeSpanBytes(item.payload) > traceBounds.maxSafeSpanBytes)
           throw new StoreError('invalid_request');
       if (!batch.spans.length) return { rejectedSpans: 0 };
-      return transaction(operation, false, async (connection, value) => {
+      const groups = new Map<string, typeof batch.spans>();
+      for (const span of batch.spans) {
+        const key = `${span.payload.trace_id}:${span.payload.span_id}`;
+        const items = groups.get(key) ?? [];
+        items.push(span);
+        groups.set(key, items);
+      }
+      const ordered = [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      let rejected = 0,
+        duplicates = 0,
+        conflicts = 0,
+        expired = 0;
+      const candidates = ordered.flatMap(([, items]) => {
+        if (new Set(items.map((item) => item.digest)).size > 1) {
+          rejected += items.length;
+          conflicts += items.length;
+          return [];
+        }
+        const item = items[0];
+        return [
+          {
+            trace_id: item.payload.trace_id,
+            span_id: item.payload.span_id,
+            service: item.service,
+            digest: item.digest,
+          },
+        ];
+      });
+      if (!candidates.length)
+        return {
+          rejectedSpans: rejected,
+          duplicateSpans: duplicates,
+          conflictSpans: conflicts,
+          expiredSpans: expired,
+        };
+      return transaction(operation, null, async (connection, value) => {
         await scope(connection, value, batch.projectId, batch.environment, batch.allowedServices, [
           'span',
         ]);
         const operationId = randomUUID();
         const nonce = randomUUID();
-        const groups = new Map<string, typeof batch.spans>();
-        for (const span of batch.spans) {
-          const key = `${span.payload.trace_id}:${span.payload.span_id}`;
-          const items = groups.get(key) ?? [];
-          items.push(span);
-          groups.set(key, items);
-        }
-        const ordered = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
-        let rejected = 0,
-          duplicates = 0,
-          conflicts = 0;
-        const candidates = ordered.flatMap(([, items]) => {
-          if (new Set(items.map((item) => item.digest)).size > 1) {
-            rejected += items.length;
-            conflicts += items.length;
-            return [];
-          }
-          const item = items[0];
-          return [
-            {
-              trace_id: item.payload.trace_id,
-              span_id: item.payload.span_id,
-              service: item.service,
-              digest: item.digest,
-            },
-          ];
-        });
         const input = JSON.stringify(candidates);
         await query(
           connection,
@@ -147,6 +155,10 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
         const receipts = new Map(rows.rows.map((row) => [`${row.trace_id}:${row.span_id}`, row]));
         const accepted: typeof batch.spans = [];
         const fresh: typeof batch.spans = [];
+        let txRejected = rejected,
+          txDuplicates = duplicates,
+          txConflicts = conflicts,
+          txExpired = expired;
         for (const candidate of candidates) {
           const key = `${candidate.trace_id}:${candidate.span_id}`,
             items = groups.get(key)!;
@@ -157,20 +169,21 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
             receipt.service !== candidate.service ||
             !receipt.alive
           ) {
-            rejected += items.length;
+            txRejected += items.length;
             if (
               !receipt ||
               receipt.payload_digest !== candidate.digest ||
               receipt.service !== candidate.service
             )
-              conflicts += items.length;
+              txConflicts += items.length;
+            else txExpired += items.length;
             continue;
           }
           accepted.push(items[0]);
           if (receipt.first_operation_id === operationId) {
             fresh.push(items[0]);
-            duplicates += items.length - 1;
-          } else duplicates += items.length;
+            txDuplicates += items.length - 1;
+          } else txDuplicates += items.length;
         }
         if (fresh.length)
           await query(
@@ -193,23 +206,40 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
             ],
             value,
           );
-        const missing = await query(
-          connection,
-          `SELECT 1 FROM jsonb_to_recordset($1::jsonb) AS x(trace_id text,span_id text) JOIN telemetry.span_receipts r ON r.trace_id=x.trace_id AND r.span_id=x.span_id WHERE r.project_id=$2 AND r.environment=$3 AND NOT EXISTS(SELECT 1 FROM telemetry.trace_spans s WHERE s.project_id=r.project_id AND s.environment=r.environment AND s.trace_id=r.trace_id AND s.span_id=r.span_id AND s.service=r.service AND s.received_at=r.first_received_at)`,
-          [
-            JSON.stringify(
-              accepted.map((item) => ({
-                trace_id: item.payload.trace_id,
-                span_id: item.payload.span_id,
-              })),
-            ),
-            batch.projectId,
-            batch.environment,
-          ],
-          value,
-        );
-        if (missing.rowCount) throw new StoreError('storage_integrity_error');
-        return { rejectedSpans: rejected, duplicateSpans: duplicates, conflictSpans: conflicts };
+        const missing = accepted.length
+          ? await query(
+              connection,
+              `SELECT r.trace_id,r.span_id,r.retain_until<=clock_timestamp() AS expired FROM jsonb_to_recordset($1::jsonb) AS x(trace_id text,span_id text) JOIN telemetry.span_receipts r ON r.trace_id=x.trace_id AND r.span_id=x.span_id WHERE r.project_id=$2 AND r.environment=$3 AND NOT EXISTS(SELECT 1 FROM telemetry.trace_spans s WHERE s.project_id=r.project_id AND s.environment=r.environment AND s.trace_id=r.trace_id AND s.span_id=r.span_id AND s.service=r.service AND s.received_at=r.first_received_at)`,
+              [
+                JSON.stringify(
+                  accepted.map((item) => ({
+                    trace_id: item.payload.trace_id,
+                    span_id: item.payload.span_id,
+                  })),
+                ),
+                batch.projectId,
+                batch.environment,
+              ],
+              value,
+            )
+          : { rows: [], rowCount: 0 };
+        if (missing.rowCount) {
+          if (missing.rows.some((row) => !row.expired))
+            throw new StoreError('storage_integrity_error');
+          for (const row of missing.rows) {
+            const key = `${row.trace_id}:${row.span_id}`;
+            const items = groups.get(key)!;
+            txRejected += items.length;
+            txExpired += items.length;
+            txDuplicates = Math.max(0, txDuplicates - items.length);
+          }
+        }
+        return {
+          rejectedSpans: txRejected,
+          duplicateSpans: txDuplicates,
+          conflictSpans: txConflicts,
+          expiredSpans: txExpired,
+        };
       });
     },
     async findSpans(

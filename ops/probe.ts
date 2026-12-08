@@ -2,18 +2,15 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { z } from 'zod';
+import { validateEndpointUrl } from '../packages/protocol/src/index.js';
 import { createServerClient } from '../packages/sdk/src/server.js';
-const endpoint = z.url().refine((value) => {
-  const url = new URL(value);
-  return (
-    !url.username &&
-    !url.password &&
-    !url.search &&
-    !url.hash &&
-    url.pathname === '/' &&
-    (url.protocol === 'https:' ||
-      (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))
-  );
+const endpoint = z.string().refine((value) => {
+  try {
+    validateEndpointUrl(value, { requireRootPath: true });
+    return true;
+  } catch {
+    return false;
+  }
 });
 const schema = z.strictObject({
   collector_endpoints: z.array(endpoint).min(1).max(8),

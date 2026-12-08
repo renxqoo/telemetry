@@ -538,22 +538,11 @@ describe('trace HTTP SDK PostgreSQL API CLI closed loop', () => {
       manager.update(restore);
     }
   });
-  it('runs an explicit schema version compatibility window without deleting confirmed data', async () => {
+  it('re-running schema v2 migration is idempotent and preserves confirmed spans', async () => {
     const before = await admin.query(
       'SELECT count(*) AS count FROM telemetry.trace_spans WHERE project_id=$1',
       [fixture.projectId],
     );
-    await admin.query(
-      'ALTER TABLE telemetry.schema_version DROP CONSTRAINT schema_version_version_check; ALTER TABLE telemetry.schema_version ADD CONSTRAINT schema_version_version_check CHECK(version IN (1,2)); INSERT INTO telemetry.schema_version VALUES (1)',
-    );
-    await migrate(database!, { finalize: false });
-    expect(
-      (await admin.query('SELECT version FROM telemetry.schema_version ORDER BY version')).rows,
-    ).toEqual([{ version: 1 }, { version: 2 }]);
-    await migrate(database!, { rollbackEvents: true });
-    expect(
-      (await admin.query('SELECT version FROM telemetry.schema_version ORDER BY version')).rows,
-    ).toEqual([{ version: 1 }, { version: 2 }]);
     await migrate(database!);
     expect((await admin.query('SELECT version FROM telemetry.schema_version')).rows).toEqual([
       { version: 2 },

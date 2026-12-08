@@ -1,5 +1,5 @@
 import { utf8Bytes } from '../index.js';
-import { filterTraceState } from './context.js';
+import { filterTraceState, traceState } from './context.js';
 import type {
   AttributeRule,
   Attributes,
@@ -73,10 +73,11 @@ export function projectSpan(span: SpanData, policy: TracePolicy): SafeSpan {
     return fallback;
   }
   function state(value: string): string {
-    const safe = filterTraceState(value, policy.tracestate_rules);
+    const normalized = traceState(value);
+    const safe = filterTraceState(normalized, policy.tracestate_rules);
     count(
       'tracestate',
-      (value ? value.split(',').length : 0) - (safe ? safe.split(',').length : 0),
+      (normalized ? normalized.split(',').length : 0) - (safe ? safe.split(',').length : 0),
     );
     return safe;
   }

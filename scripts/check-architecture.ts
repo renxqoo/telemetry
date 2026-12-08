@@ -3,19 +3,28 @@ import path from 'node:path';
 import * as ts from 'typescript/unstable/ast';
 import { API } from 'typescript/unstable/async';
 import { createVirtualFileSystem } from 'typescript/unstable/fs';
-async function files(directory: string): Promise<string[]> {
+async function files(directory: string, includeTests = false): Promise<string[]> {
   const entries = await readdir(directory, { withFileTypes: true });
   return (
     await Promise.all(
       entries
-        .filter((entry) => !['node_modules', 'dist', '__test__'].includes(entry.name))
+        .filter(
+          (entry) =>
+            !['node_modules', 'dist'].includes(entry.name) &&
+            (includeTests || entry.name !== '__test__'),
+        )
         .map(async (entry) =>
           entry.isDirectory()
-            ? files(path.join(directory, entry.name))
+            ? files(path.join(directory, entry.name), includeTests)
             : [path.join(directory, entry.name)],
         ),
     )
   ).flat();
+}
+function testDirectory(file: string): string | undefined {
+  const marker = `${path.sep}__test__${path.sep}`;
+  const index = file.lastIndexOf(marker);
+  return index >= 0 ? file.slice(0, index + marker.length) : undefined;
 }
 function dependencies(source: ts.SourceFile): Set<string> {
   const imports = new Set<string>();
@@ -59,15 +68,19 @@ const workspaces = new Map(
       };
       if (typeof manifest.name !== 'string' || !manifest.name)
         throw new Error('Missing workspace name');
-      const sources = (await files(root)).filter((file) => /\.[cm]?[jt]sx?$/.test(file));
-      return [module, { root, name: manifest.name, sources }] as const;
+      const allSources = (await files(root, true)).filter((file) => /\.[cm]?[jt]sx?$/.test(file));
+      const sources = allSources.filter((file) => !testDirectory(file));
+      const tests = allSources.filter((file) => Boolean(testDirectory(file)));
+      return [module, { root, name: manifest.name, sources, tests }] as const;
     }),
   ),
 );
 const inputs = Object.fromEntries(
   await Promise.all(
     [...workspaces.values()].flatMap((workspace) =>
-      workspace.sources.map(async (file) => [file, await readFile(file, 'utf8')] as const),
+      [...workspace.sources, ...workspace.tests].map(
+        async (file) => [file, await readFile(file, 'utf8')] as const,
+      ),
     ),
   ),
 );
@@ -88,10 +101,12 @@ try {
   try {
     const project = snapshot.getProject(configFile);
     if (!project) throw new Error('Cannot parse architecture inputs');
-    for (const [module, forbidden] of Object.entries(restrictions))
-      for (const file of workspaces.get(module)!.sources) {
+    for (const [module, forbidden] of Object.entries(restrictions)) {
+      const workspaceInfo = workspaces.get(module)!;
+      for (const file of workspaceInfo.sources) {
         const source = await project.program.getSourceFile(file);
         if (!source) throw new Error(`Cannot parse ${file}`);
+        const serverOnly = /\/(?:server|next\/server|tracing\/[^/]+)\.[cm]?[jt]sx?$/.test(file);
         for (const imported of dependencies(source)) {
           const resolved =
             imported.startsWith('.') || path.isAbsolute(imported)
@@ -109,15 +124,34 @@ try {
           }
           if (module === 'protocol' && /^(node:|pg$|fastify$|react)/.test(imported))
             failures.push(`${file}: protocol must be runtime independent`);
+          if (module === 'sdk' && !serverOnly && /^(node:|pg$|fastify$)/.test(imported))
+            failures.push(`${file}: SDK browser graph imports ${imported}`);
           if (
             module === 'sdk' &&
-            !/\/(server|next-server)\./.test(file) &&
-            /^(node:|pg$|fastify$)/.test(imported)
+            !serverOnly &&
+            (imported.includes('/tracing/') ||
+              imported.startsWith('./tracing/') ||
+              resolved?.includes(`${path.sep}tracing${path.sep}`))
           )
-            failures.push(`${file}: SDK browser graph imports ${imported}`);
+            failures.push(`${file}: SDK browser graph imports server tracing ${imported}`);
           if (imported.includes('/__test__/')) failures.push(`${file}: private test dependency`);
         }
       }
+      for (const file of workspaceInfo.tests) {
+        const source = await project.program.getSourceFile(file);
+        if (!source) throw new Error(`Cannot parse ${file}`);
+        const ownTestDir = testDirectory(file)!;
+        for (const imported of dependencies(source)) {
+          if (!imported.includes('/__test__/')) continue;
+          const resolved =
+            imported.startsWith('.') || path.isAbsolute(imported)
+              ? path.resolve(path.dirname(file), imported)
+              : undefined;
+          if (!resolved || !resolved.startsWith(ownTestDir))
+            failures.push(`${file}: cross-module private test dependency ${imported}`);
+        }
+      }
+    }
   } finally {
     await snapshot.dispose();
   }

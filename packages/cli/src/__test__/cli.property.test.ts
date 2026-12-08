@@ -1,0 +1,215 @@
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import type { StoredEvent } from '../../../protocol/src/types.js';
+import { withBuildArtifacts } from '../artifacts.js';
+import { runCli, symbolicateEvent } from '../index.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
+
+describe('CLI property invariants and bug regressions', () => {
+  it('property: uppercase and v1-v8 project UUIDs pass stored-event validation while year 0000 instants reject', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cli-prop-'));
+    try {
+      await writeFile(
+        join(dir, '.telemetry-build.json'),
+        JSON.stringify({ service: 'web', release: '1', build_id: 'b1', files: {} }),
+      );
+      await forAllAsync(
+        arb.record({
+          projectId: arb.uuidAnyVersion(true),
+          eventId: arb.uuidV4(false),
+        }),
+        async ({ projectId, eventId }) => {
+          const validEvent: StoredEvent = {
+            id: eventId,
+            occurred_at: '2026-11-01T00:00:00.000Z',
+            kind: 'event',
+            name: 'model_viewed',
+            properties: {},
+            clock_skew_ms: 5,
+            project_id: projectId,
+            environment: 'production',
+            service: 'web',
+            source: 'server',
+            release: '1',
+            build_id: 'b1',
+            received_at: '2026-11-01T00:00:00.005Z',
+            retain_until: '2026-12-01T00:00:00.005Z',
+            policy_version: '1',
+          };
+          const out = await symbolicateEvent(validEvent, dir);
+          expect(out.project_id).toBe(projectId);
+          await expect(
+            symbolicateEvent({ ...validEvent, received_at: '0000-01-01T00:00:00.000Z' }, dir),
+          ).rejects.toThrow();
+        },
+        { seed: 601, runs: 50 },
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('property: 5xx failover is bounded to one round across endpoints, 4xx/429 stops immediately, and every failed body is cancelled', async () => {
+    await forAllAsync(
+      arb.record({
+        endpointCount: arb.int(2, 6),
+        failStatus: arb.constantFrom(500, 502, 503, 504),
+        terminalStatus: arb.constantFrom(400, 401, 403, 404, 429),
+        healthyIndex: arb.int(0, 5),
+      }),
+      async ({ endpointCount, failStatus, terminalStatus, healthyIndex }) => {
+        const endpoints = Array.from({ length: endpointCount }, (_, i) => `https://q${i}.example`);
+        const good = healthyIndex % endpointCount;
+        let cancelled = 0;
+        let attempts = 0;
+        const makeBody = () =>
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('{}'));
+            },
+            cancel() {
+              cancelled++;
+            },
+          });
+        const stdout: string[] = [];
+        const statusOk = await runCli(['doctor'], {
+          env: {
+            TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+            TELEMETRY_ENDPOINTS: endpoints.join(','),
+          },
+          stdout: (t) => {
+            stdout.push(t);
+          },
+          stderr: () => undefined,
+          fetch: async (url) => {
+            const href = url instanceof URL ? url.href : (url as string);
+            const idx = endpoints.findIndex((ep) => href.startsWith(ep));
+            attempts++;
+            if (idx < good) return new Response(makeBody(), { status: failStatus });
+            return Response.json({
+              api_version: '1',
+              project_id: '11111111-1111-4111-8111-111111111111',
+            });
+          },
+        });
+        expect(statusOk).toBe(0);
+        expect(attempts).toBe(good + 1);
+        expect(cancelled).toBe(good);
+        let stopAttempts = 0;
+        let stopCancelled = 0;
+        const statusStop = await runCli(['doctor'], {
+          env: {
+            TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+            TELEMETRY_ENDPOINTS: endpoints.join(','),
+          },
+          stdout: () => undefined,
+          stderr: () => undefined,
+          fetch: async () => {
+            stopAttempts++;
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode('err'));
+                },
+                cancel() {
+                  stopCancelled++;
+                },
+              }),
+              { status: terminalStatus },
+            );
+          },
+        });
+        expect(statusStop).toBe(1);
+        expect(stopAttempts).toBe(1);
+        expect(stopCancelled).toBe(1);
+      },
+      { seed: 602, runs: 40 },
+    );
+  });
+
+  it('property: --cursor is forwarded on events/errors list and rejected on export', async () => {
+    await forAllAsync(
+      arb.record({
+        kind: arb.constantFrom('events', 'errors'),
+        cursor: arb.string(
+          'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-',
+          8,
+          24,
+        ),
+      }),
+      async ({ kind, cursor }) => {
+        const seen: string[] = [];
+        const code = await runCli([kind, 'list', '--environment', 'prod', '--cursor', cursor], {
+          env: {
+            TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+            TELEMETRY_ENDPOINTS: 'https://q.example',
+          },
+          stdout: () => undefined,
+          stderr: () => undefined,
+          fetch: async (url) => {
+            seen.push(url instanceof URL ? url.href : (url as string));
+            return Response.json({ items: [], next_cursor: null });
+          },
+        });
+        expect(code).toBe(0);
+        expect(new URL(seen[0]!).searchParams.get('cursor')).toBe(cursor);
+        const exportCode = await runCli(
+          [
+            'export',
+            '--environment',
+            'prod',
+            '--from',
+            '2026-11-01T00:00:00.000Z',
+            '--to',
+            '2026-11-02T00:00:00.000Z',
+            '--out',
+            '/tmp/unused',
+            '--cursor',
+            cursor,
+          ],
+          {
+            env: {
+              TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+              TELEMETRY_ENDPOINTS: 'https://q.example',
+            },
+            stdout: () => undefined,
+            stderr: () => undefined,
+            fetch: async () => Response.json({}),
+          },
+        );
+        expect(exportCode).toBe(2);
+      },
+      { seed: 603, runs: 30 },
+    );
+  });
+
+  it('property: withBuildArtifacts rejects parent traversal, absolute paths, and symlink escapes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cli-artifacts-'));
+    const outside = await mkdtemp(join(tmpdir(), 'cli-outside-'));
+    try {
+      const secretFile = join(outside, 'secret.map');
+      await writeFile(secretFile, '{}');
+      await symlink(secretFile, join(root, 'escape.map'));
+      await forAllAsync(
+        arb.constantFrom(
+          '../outside.map',
+          '../../etc/passwd',
+          '/etc/passwd',
+          'escape.map',
+          'a/../../secret.map',
+        ),
+        async (badPath) => {
+          await expect(
+            withBuildArtifacts(root, async (read) => read(badPath, 1024)),
+          ).rejects.toThrow();
+        },
+        { seed: 604, runs: 15 },
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+});

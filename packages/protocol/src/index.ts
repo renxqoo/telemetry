@@ -1,8 +1,24 @@
-import { envelopeSchema, eventSchema, utf8Bytes } from './schema.js';
+import {
+  envelopeSchema,
+  eventSchema,
+  isValidInstant,
+  projectIdSchema,
+  utf8Bytes,
+  uuidSchema,
+  validateEndpointUrl,
+  type EndpointValidationOptions,
+} from './schema.js';
 import type { Envelope, ErrorItem, Source, TelemetryEvent } from './types.js';
 
 export * from './types.js';
-export { utf8Bytes };
+export {
+  isValidInstant,
+  projectIdSchema,
+  utf8Bytes,
+  uuidSchema,
+  validateEndpointUrl,
+  type EndpointValidationOptions,
+};
 
 export class ProtocolError extends Error {
   readonly code: string;
@@ -92,9 +108,17 @@ export function parseEnvelope(input: unknown, source: Source): Envelope {
     snapshot.schema_version !== '1'
   )
     throw new ProtocolError('unsupported_schema');
+  if (source !== 'browser' && source !== 'server') throw new ProtocolError('invalid_request');
+  if (
+    typeof snapshot === 'object' &&
+    snapshot !== null &&
+    'events' in snapshot &&
+    Array.isArray(snapshot.events) &&
+    snapshot.events.length > 20
+  )
+    throw new ProtocolError('payload_too_large');
   const result = envelopeSchema.safeParse(snapshot);
-  if (!result.success || (source !== 'browser' && source !== 'server'))
-    throw new ProtocolError('invalid_request');
+  if (!result.success) throw new ProtocolError('invalid_request');
   const envelope = result.data;
   if ((source === 'browser') !== (envelope.project_key !== undefined))
     throw new ProtocolError('invalid_request');

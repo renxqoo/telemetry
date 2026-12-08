@@ -23,9 +23,7 @@ CREATE OR REPLACE FUNCTION telemetry.sync_replica_available() RETURNS boolean
  $$;
 REVOKE ALL ON FUNCTION telemetry.sync_replica_available() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.sync_replica_available() TO telemetry_collector,telemetry_query;
-CREATE TABLE IF NOT EXISTS telemetry.schema_version (version integer PRIMARY KEY CHECK (version = 1));
-ALTER TABLE telemetry.schema_version DROP CONSTRAINT IF EXISTS schema_version_version_check;
-ALTER TABLE telemetry.schema_version ADD CONSTRAINT schema_version_version_check CHECK(version IN (1,2));
+CREATE TABLE IF NOT EXISTS telemetry.schema_version (version integer PRIMARY KEY CHECK (version = 2));
 INSERT INTO telemetry.schema_version VALUES (2) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS telemetry.ingest_receipts (
  project_id text NOT NULL, environment text NOT NULL, service text NOT NULL,
@@ -59,6 +57,7 @@ CREATE INDEX IF NOT EXISTS telemetry_release_idx ON telemetry.telemetry_events
  (project_id,environment,service,release,received_at DESC);
 CREATE INDEX IF NOT EXISTS telemetry_fingerprint_idx ON telemetry.telemetry_events
  (project_id,environment,fingerprint,received_at DESC) WHERE kind='error';
+CREATE INDEX IF NOT EXISTS telemetry_retain_idx ON telemetry.telemetry_events (retain_until);
 CREATE INDEX IF NOT EXISTS receipts_expiry_idx ON telemetry.ingest_receipts (tombstone_until);
 CREATE TABLE IF NOT EXISTS telemetry.query_audit (
  audit_id uuid PRIMARY KEY, project_id text NOT NULL, environment text NOT NULL,
@@ -115,15 +114,12 @@ GRANT SELECT ON telemetry.ingest_receipts, telemetry.telemetry_events TO telemet
 GRANT INSERT ON telemetry.query_audit TO telemetry_query;
 ${traceSchema}
 RESET ROLE;
-GRANT telemetry_owner TO telemetry_maintainer;
+GRANT telemetry_owner, telemetry_cleanup TO telemetry_maintainer;
 GRANT pg_read_all_stats TO telemetry_owner;
 GRANT pg_read_all_stats, pg_signal_backend TO telemetry_cleanup;
 `;
 
-export async function migrate(
-  connectionString: string,
-  options: { finalize?: boolean; rollbackEvents?: boolean } = { finalize: true },
-): Promise<void> {
+export async function migrate(connectionString: string): Promise<void> {
   const client = new Client({
     connectionString,
     application_name: 'telemetry:migrate',
@@ -155,12 +151,6 @@ export async function migrate(
         throw new Error(`Unsafe role ${role}`);
     }
     await client.query(schema);
-    if (options.rollbackEvents)
-      await client.query('INSERT INTO telemetry.schema_version VALUES (1) ON CONFLICT DO NOTHING');
-    if (options.finalize !== false && !options.rollbackEvents)
-      await client.query(
-        'DELETE FROM telemetry.schema_version WHERE version=1; ALTER TABLE telemetry.schema_version DROP CONSTRAINT schema_version_version_check; ALTER TABLE telemetry.schema_version ADD CONSTRAINT schema_version_version_check CHECK(version=2)',
-      );
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK').catch(() => undefined);
@@ -192,6 +182,7 @@ export async function maintain(
       instanceId: 'maintain',
       nodeId: 'maintenance',
       lockTimeoutMs: lockTimeout,
+      requireTls: options.requireTls,
     },
     'maintenance',
   );
@@ -216,109 +207,162 @@ export async function maintain(
       query: (text: string, values?: unknown[]) =>
         connections.query(connection!, text, values, value),
     };
-    await client.query('BEGIN');
-    begun = true;
-    await client.query('SET LOCAL synchronous_commit=on; SET LOCAL client_min_messages=warning');
-    await client.query(
-      "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true)",
-      [String(lockTimeout), String(remaining(value))],
-    );
-    const lock = await client.query(
-      "SELECT pg_try_advisory_xact_lock(hashtextextended('telemetry:maintain:v1',0)) AS acquired",
-    );
-    if (!lock.rows[0].acquired) {
-      await client.query('ROLLBACK');
+    async function runPhase(
+      work: (now: string, day: Date) => Promise<boolean | void>,
+    ): Promise<boolean> {
+      begun = false;
+      commitStarted = false;
+      ended = false;
+      await client.query('BEGIN');
+      begun = true;
+      await client.query('SET LOCAL synchronous_commit=on; SET LOCAL client_min_messages=warning');
+      await client.query(
+        "SELECT set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true)",
+        [String(lockTimeout), String(remaining(value))],
+      );
+      const lock = await client.query(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('telemetry:maintain:v1',0)) AS acquired",
+      );
+      if (!lock.rows[0].acquired) {
+        await client.query('ROLLBACK');
+        ended = true;
+        return false;
+      }
+      result.acquired = true;
+      const nowRow = await client.query('SELECT clock_timestamp() AS now');
+      const now = new Date(nowRow.rows[0].now).toISOString();
+      const day = new Date(now);
+      day.setUTCHours(0, 0, 0, 0);
+      const mutated = await work(now, day);
+      if (mutated === false) {
+        await client.query('ROLLBACK');
+        ended = true;
+        return true;
+      }
+      const safe = await client.query(
+        "SELECT current_setting('synchronous_commit') AS sync,current_setting('client_min_messages') AS messages",
+      );
+      if (safe.rows[0].sync !== 'on' || safe.rows[0].messages !== 'warning')
+        throw new StoreError('storage_unavailable');
+      commitStarted = true;
+      await connections.commit(connection!, value);
       ended = true;
-      return result;
+      return true;
     }
-    result.acquired = true;
-    const now = await client.query('SELECT clock_timestamp() AS now');
-    const day = new Date(now.rows[0].now);
-    day.setUTCHours(0, 0, 0, 0);
-    for (const [prefix, parent] of [
-      ['events', 'telemetry_events'],
-      ['spans', 'trace_spans'],
-    ]) {
-      for (let offset = -1; offset <= prebuildDays; offset++) {
-        if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
-        const start = new Date(day.getTime() + offset * 86400000);
-        const end = new Date(start.getTime() + 86400000);
-        const name = `${prefix}_${start.toISOString().slice(0, 10).replaceAll('-', '')}`;
+    const candidatesToDrop: string[] = [];
+    const phase1Acquired = await runPhase(async (now, day) => {
+      let created = 0;
+      for (const [prefix, parent] of [
+        ['events', 'telemetry_events'],
+        ['spans', 'trace_spans'],
+      ]) {
+        for (let offset = -1; offset <= prebuildDays; offset++) {
+          if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
+          const start = new Date(day.getTime() + offset * 86400000);
+          const end = new Date(start.getTime() + 86400000);
+          const name = `${prefix}_${start.toISOString().slice(0, 10).replaceAll('-', '')}`;
+          const exists = await client.query(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='telemetry' AND c.relname=$1",
+            [name],
+          );
+          if (!exists.rowCount) {
+            await client.query(
+              `CREATE TABLE telemetry.${name} (LIKE telemetry.${parent} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`,
+            );
+            await client.query(
+              `ALTER TABLE telemetry.${name} ENABLE ROW LEVEL SECURITY; ALTER TABLE telemetry.${name} FORCE ROW LEVEL SECURITY; CREATE POLICY maintenance ON telemetry.${name} TO telemetry_owner USING (true) WITH CHECK (true); REVOKE ALL ON telemetry.${name} FROM PUBLIC`,
+            );
+            await client.query(
+              `ALTER TABLE telemetry.${parent} ATTACH PARTITION telemetry.${name} FOR VALUES FROM ('${start.toISOString()}') TO ('${end.toISOString()}')`,
+            );
+            created++;
+          }
+        }
+        const parts = await client.query(
+          'SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent=$1::regclass',
+          [`telemetry.${parent}`],
+        );
+        for (const part of parts.rows) {
+          if (!/^(?:events|spans)_[0-9]{8}$/.test(part.relname))
+            throw new Error('Unexpected partition name');
+          if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
+          const stamp = String(part.relname).split('_')[1];
+          const partitionDate = `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}`;
+          if (new Date(`${partitionDate}T00:00:00Z`).getTime() < day.getTime() - 86400000) {
+            const empty = await client.query(
+              `SELECT NOT EXISTS (SELECT 1 FROM telemetry.${part.relname} WHERE retain_until>$1 LIMIT 1) AS expired`,
+              [now],
+            );
+            if (empty.rows[0].expired) candidatesToDrop.push(String(part.relname));
+          }
+        }
+      }
+      result.partitionsCreated += created;
+      return created > 0;
+    });
+    if (!phase1Acquired) return result;
+    for (const partName of candidatesToDrop) {
+      if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
+      let dropped = false;
+      const acquired = await runPhase(async (now) => {
         const exists = await client.query(
           "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='telemetry' AND c.relname=$1",
-          [name],
+          [partName],
         );
-        if (!exists.rowCount) {
-          await client.query(
-            `CREATE TABLE telemetry.${name} PARTITION OF telemetry.${parent} FOR VALUES FROM ('${start.toISOString()}') TO ('${end.toISOString()}')`,
-          );
-          await client.query(
-            `ALTER TABLE telemetry.${name} ENABLE ROW LEVEL SECURITY; ALTER TABLE telemetry.${name} FORCE ROW LEVEL SECURITY; CREATE POLICY maintenance ON telemetry.${name} TO telemetry_owner USING (true) WITH CHECK (true); REVOKE ALL ON telemetry.${name} FROM PUBLIC`,
-          );
-          result.partitionsCreated++;
-        }
-      }
-      const parts = await client.query(
-        'SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent=$1::regclass',
-        [`telemetry.${parent}`],
-      );
-      for (const part of parts.rows) {
-        if (!/^(?:events|spans)_[0-9]{8}$/.test(part.relname))
-          throw new Error('Unexpected partition name');
-        if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
+        if (!exists.rowCount) return false;
         const empty = await client.query(
-          `SELECT NOT EXISTS (SELECT 1 FROM telemetry.${part.relname} WHERE retain_until>$1 LIMIT 1) AS expired`,
-          [now.rows[0].now],
+          `SELECT NOT EXISTS (SELECT 1 FROM telemetry.${partName} WHERE retain_until>$1 LIMIT 1) AS expired`,
+          [now],
         );
-        const stamp = String(part.relname).split('_')[1];
-        const partitionDate = `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}`;
-        if (
-          empty.rows[0].expired &&
-          new Date(`${partitionDate}T00:00:00Z`).getTime() < day.getTime() - 86400000
-        ) {
-          await client.query(`DROP TABLE telemetry.${part.relname}`);
-          result.partitionsDropped++;
-        }
-      }
+        if (!empty.rows[0].expired) return false;
+        await client.query(`DROP TABLE IF EXISTS telemetry.${partName}`);
+        dropped = true;
+        return true;
+      });
+      if (!acquired) return result;
+      if (dropped) result.partitionsDropped++;
     }
-    const removedSpans = await client.query(
-      'WITH doomed AS (SELECT tableoid,ctid FROM telemetry.trace_spans WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_spans s USING doomed d WHERE s.tableoid=d.tableoid AND s.ctid=d.ctid',
-      [now.rows[0].now, batchSize],
-    );
-    result.spansDeleted = removedSpans.rowCount ?? 0;
-    const removedReceipts = await client.query(
-      'WITH doomed AS (SELECT r.ctid FROM telemetry.span_receipts r WHERE tombstone_until<=$1 AND NOT EXISTS (SELECT 1 FROM telemetry.trace_spans s WHERE s.project_id=r.project_id AND s.environment=r.environment AND s.trace_id=r.trace_id AND s.span_id=r.span_id) LIMIT $2) DELETE FROM telemetry.span_receipts r USING doomed d WHERE r.ctid=d.ctid',
-      [now.rows[0].now, batchSize],
-    );
-    result.spanReceiptsDeleted = removedReceipts.rowCount ?? 0;
-    const events = await client.query(
-      'WITH doomed AS (SELECT tableoid,ctid FROM telemetry.telemetry_events WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.telemetry_events e USING doomed d WHERE e.tableoid=d.tableoid AND e.ctid=d.ctid',
-      [now.rows[0].now, batchSize],
-    );
-    result.eventsDeleted = events.rowCount ?? 0;
-    const receipts = await client.query(
-      'WITH doomed AS (SELECT r.ctid FROM telemetry.ingest_receipts r WHERE tombstone_until<=$1 AND NOT EXISTS (SELECT 1 FROM telemetry.telemetry_events e WHERE e.project_id=r.project_id AND e.environment=r.environment AND e.service=r.service AND e.source=r.source AND e.event_id=r.event_id) LIMIT $2) DELETE FROM telemetry.ingest_receipts r USING doomed d WHERE r.ctid=d.ctid',
-      [now.rows[0].now, batchSize],
-    );
-    result.receiptsDeleted = receipts.rowCount ?? 0;
-    const traceAudits = await client.query(
-      'WITH doomed AS (SELECT ctid FROM telemetry.trace_query_audit WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_query_audit a USING doomed d WHERE a.ctid=d.ctid',
-      [now.rows[0].now, batchSize],
-    );
-    result.traceAuditsDeleted = traceAudits.rowCount ?? 0;
-    const audits = await client.query(
-      'WITH doomed AS (SELECT ctid FROM telemetry.query_audit WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.query_audit a USING doomed d WHERE a.ctid=d.ctid',
-      [now.rows[0].now, batchSize],
-    );
-    result.auditsDeleted = audits.rowCount ?? 0;
-    const safe = await client.query(
-      "SELECT current_setting('synchronous_commit') AS sync,current_setting('client_min_messages') AS messages",
-    );
-    if (safe.rows[0].sync !== 'on' || safe.rows[0].messages !== 'warning')
-      throw new StoreError('storage_unavailable');
-    commitStarted = true;
-    await connections.commit(connection, value);
-    ended = true;
+    await runPhase(async (now) => {
+      const removedSpans = await client.query(
+        'WITH doomed AS (SELECT tableoid,ctid FROM telemetry.trace_spans WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_spans s USING doomed d WHERE s.tableoid=d.tableoid AND s.ctid=d.ctid',
+        [now, batchSize],
+      );
+      result.spansDeleted = removedSpans.rowCount ?? 0;
+      const removedReceipts = await client.query(
+        'WITH doomed AS (SELECT r.ctid FROM telemetry.span_receipts r WHERE tombstone_until<=$1 AND NOT EXISTS (SELECT 1 FROM telemetry.trace_spans s WHERE s.project_id=r.project_id AND s.environment=r.environment AND s.trace_id=r.trace_id AND s.span_id=r.span_id) LIMIT $2) DELETE FROM telemetry.span_receipts r USING doomed d WHERE r.ctid=d.ctid',
+        [now, batchSize],
+      );
+      result.spanReceiptsDeleted = removedReceipts.rowCount ?? 0;
+      const events = await client.query(
+        'WITH doomed AS (SELECT tableoid,ctid FROM telemetry.telemetry_events WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.telemetry_events e USING doomed d WHERE e.tableoid=d.tableoid AND e.ctid=d.ctid',
+        [now, batchSize],
+      );
+      result.eventsDeleted = events.rowCount ?? 0;
+      const receipts = await client.query(
+        'WITH doomed AS (SELECT r.ctid FROM telemetry.ingest_receipts r WHERE tombstone_until<=$1 AND NOT EXISTS (SELECT 1 FROM telemetry.telemetry_events e WHERE e.project_id=r.project_id AND e.environment=r.environment AND e.service=r.service AND e.source=r.source AND e.event_id=r.event_id) LIMIT $2) DELETE FROM telemetry.ingest_receipts r USING doomed d WHERE r.ctid=d.ctid',
+        [now, batchSize],
+      );
+      result.receiptsDeleted = receipts.rowCount ?? 0;
+      const traceAudits = await client.query(
+        'WITH doomed AS (SELECT ctid FROM telemetry.trace_query_audit WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_query_audit a USING doomed d WHERE a.ctid=d.ctid',
+        [now, batchSize],
+      );
+      result.traceAuditsDeleted = traceAudits.rowCount ?? 0;
+      const audits = await client.query(
+        'WITH doomed AS (SELECT ctid FROM telemetry.query_audit WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.query_audit a USING doomed d WHERE a.ctid=d.ctid',
+        [now, batchSize],
+      );
+      result.auditsDeleted = audits.rowCount ?? 0;
+      return (
+        result.spansDeleted +
+          result.spanReceiptsDeleted +
+          result.eventsDeleted +
+          result.receiptsDeleted +
+          result.traceAuditsDeleted +
+          result.auditsDeleted >
+        0
+      );
+    });
     return result;
   } catch (error) {
     if (!connection && error instanceof StoreError && error.code === 'overloaded') return result;

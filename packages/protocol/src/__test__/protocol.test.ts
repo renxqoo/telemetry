@@ -130,10 +130,16 @@ describe('protocol v1', () => {
     code(
       () =>
         parseEnvelope(
-          { ...envelope(), events: Array.from({ length: 21 }, () => event()) },
+          {
+            ...envelope(),
+            events: Array.from({ length: 21 }, (_, index) => ({
+              ...event(),
+              id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+            })),
+          },
           'browser',
         ),
-      'invalid_request',
+      'payload_too_large',
     );
   });
   it('enforces error kind, frame coordinates and event/batch JSON byte limits', () => {

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
+import { utf8Bytes, validateEndpointUrl } from '../../../protocol/src/index.js';
 import { traceState } from '../../../protocol/src/traces/context.js';
 import {
   traceDefaults,
@@ -53,37 +54,38 @@ export function createTracer(input: TracerOptions): Tracer {
     [input.service, 64],
     [input.environment, 32],
   ] as const)
-    if (typeof value !== 'string' || !value || Buffer.byteLength(value) > maximum)
+    if (typeof value !== 'string' || !value || value.includes('\0') || utf8Bytes(value) > maximum)
       throw new Error('Invalid tracer scope');
   const endpoints = [...input.endpoints];
   for (const value of endpoints) {
-    const url = new URL(value);
-    if (
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      url.pathname !== '/' ||
-      (url.protocol !== 'https:' &&
-        !(url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)))
-    )
+    try {
+      validateEndpointUrl(value, { requireRootPath: true });
+    } catch {
       throw new Error('Invalid tracer endpoint');
+    }
   }
   const options: TracerOptions = {
     ...input,
     endpoints,
     traceStateRules: structuredClone(input.traceStateRules ?? {}),
   };
-  for (const [key, rule] of Object.entries(options.traceStateRules!))
+  for (const [key, rule] of Object.entries(options.traceStateRules!)) {
+    if (
+      !rule ||
+      typeof rule !== 'object' ||
+      !Array.isArray(rule.safe_values) ||
+      !rule.safe_values.length ||
+      !Number.isInteger(rule.max_value_bytes) ||
+      rule.max_value_bytes < 1 ||
+      rule.max_value_bytes > 256
+    )
+      throw new Error('Invalid tracestate rule');
     for (const value of rule.safe_values) {
-      traceState(`${key}=${value}`);
-      if (
-        !Number.isInteger(rule.max_value_bytes) ||
-        rule.max_value_bytes < 1 ||
-        rule.max_value_bytes > 256
-      )
+      if (typeof value !== 'string' || !value || utf8Bytes(value) > rule.max_value_bytes)
         throw new Error('Invalid tracestate rule');
+      traceState(`${key}=${value}`);
     }
+  }
   const limits = { ...tracerDefaults, ...input.limits };
   for (const value of Object.values(limits))
     if (!Number.isSafeInteger(value) || value < 1) throw new Error('Invalid tracer limits');
@@ -113,7 +115,12 @@ export function createTracer(input: TracerOptions): Tracer {
     contexts = 0,
     closed = false;
   function safeText(value: string, max: number) {
-    if (typeof value !== 'string' || value.length > max || Buffer.byteLength(value) > max)
+    if (
+      typeof value !== 'string' ||
+      value.includes('\0') ||
+      value.length > max ||
+      Buffer.byteLength(value) > max
+    )
       throw new Error('Invalid text');
     return value;
   }
@@ -344,15 +351,25 @@ export function createTracer(input: TracerOptions): Tracer {
         try {
           next.attributes = copyAttributes(start.attributes ?? [], 0, initialBudget);
         } catch {
-          next.dropped_attributes_count = start.attributes?.length ?? 1;
+          next.dropped_attributes_count = Math.min(4294967295, start.attributes?.length ?? 1);
           count('invalid_attributes');
         }
         if ((start.links?.length ?? 0) > limits.maxLinks) {
-          next.dropped_links_count = start.links!.length;
+          next.dropped_links_count = Math.min(4294967295, start.links!.length);
           count('invalid_links');
         } else
           for (const link of start.links ?? [])
             try {
+              if (!link || typeof link !== 'object') throw new Error('Invalid link');
+              if (
+                !Number.isInteger(link.flags) ||
+                link.flags < 0 ||
+                link.flags > 4294967295 ||
+                !Number.isInteger(link.dropped_attributes_count) ||
+                link.dropped_attributes_count < 0 ||
+                link.dropped_attributes_count > 4294967295
+              )
+                throw new Error('Invalid link');
               const linkContext = validateContext(
                 {
                   traceId: link.trace_id,
@@ -364,14 +381,15 @@ export function createTracer(input: TracerOptions): Tracer {
                 options.traceStateRules,
               );
               next.links.push({
-                ...link,
                 trace_id: linkContext.traceId,
                 span_id: linkContext.spanId,
                 trace_state: linkContext.traceState,
-                attributes: copyAttributes(link.attributes, 0, initialBudget),
+                flags: link.flags,
+                attributes: copyAttributes(link.attributes ?? [], 0, initialBudget),
+                dropped_attributes_count: link.dropped_attributes_count,
               });
             } catch {
-              next.dropped_links_count++;
+              next.dropped_links_count = Math.min(4294967295, next.dropped_links_count + 1);
               count('invalid_links');
             }
         if (commit(next)) active++;
@@ -391,7 +409,15 @@ export function createTracer(input: TracerOptions): Tracer {
       try {
         const next = { ...span };
         work(next);
-        if (!commit(next) && drop) span[drop] = Math.min(4294967295, span[drop] + 1);
+        if (!commit(next) && drop) {
+          const fallback = { ...span, [drop]: Math.min(4294967295, span[drop] + 1) };
+          const size = Buffer.byteLength(JSON.stringify(fallback));
+          if (size <= limits.maxSpanBytes && recording - charged + size <= limits.recordingBytes) {
+            recording += size - charged;
+            charged = size;
+            span = fallback;
+          }
+        }
       } catch {
         count('invalid_update');
       }
@@ -418,7 +444,7 @@ export function createTracer(input: TracerOptions): Tracer {
               throw new Error('Attribute count');
             next.attributes = [...next.attributes.filter((a) => a.key !== key), item];
           } catch {
-            next.dropped_attributes_count++;
+            next.dropped_attributes_count = Math.min(4294967295, next.dropped_attributes_count + 1);
             count('invalid_attributes');
           }
         }, 'dropped_attributes_count');
@@ -447,7 +473,7 @@ export function createTracer(input: TracerOptions): Tracer {
               },
             ];
           } catch {
-            next.dropped_events_count++;
+            next.dropped_events_count = Math.min(4294967295, next.dropped_events_count + 1);
             count('invalid_events');
           }
         }, 'dropped_events_count');

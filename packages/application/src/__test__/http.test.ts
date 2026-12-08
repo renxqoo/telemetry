@@ -577,7 +577,7 @@ describe('collector authentication and ingestion', () => {
         socket.once('error', reject);
       });
       socket.write(
-        'POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{',
+        `POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nAuthorization: ${writeHeaders.authorization}\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{`,
       );
       await vi.waitFor(async () => {
         const metrics = await fetch(`${endpoint}/metrics`);
@@ -735,11 +735,17 @@ describe('audited queries and signed cursors', () => {
         })
       ).statusCode,
     ).toBe(404);
+    expect(store.reader.getEvent).toHaveBeenCalledTimes(1);
+    expect(store.reader.getEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ service: 'worker' }),
+      expect.objectContaining({ allowedServices: ['web'] }),
+      expect.anything(),
+    );
     expect(
       (await app.inject({ url: `/v1/errors/server/${id}?environment=production`, headers }))
         .statusCode,
     ).toBe(400);
-    expect(store.reader.getEvent).not.toHaveBeenCalled();
+    expect(store.reader.getEvent).toHaveBeenCalledTimes(1);
   });
   it('maps audited expired/absent results to 410/404 and does not mask audit failure', async () => {
     const { app, store } = setup(true);

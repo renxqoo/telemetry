@@ -12,7 +12,7 @@ export function read(value: unknown, key: PropertyKey): unknown {
   return undefined;
 }
 
-export function clip(value: string, maximum: number): string {
+function clip(value: string, maximum: number): string {
   let result = '';
   let length = 0;
   for (const character of value) {
@@ -45,7 +45,10 @@ export function safeProperties(
         continue;
       }
       if (typeof value !== rule.type) return null;
-      if (typeof value === 'string' && utf8Bytes(value) > Math.min(rule.maxBytes ?? 256, 256))
+      if (
+        typeof value === 'string' &&
+        (value.includes('\0') || utf8Bytes(value) > Math.min(rule.maxBytes ?? 256, 256))
+      )
         return null;
       if (
         typeof value === 'number' &&
@@ -80,29 +83,31 @@ export function normalizeContext(
     ['sessionId', 'session_id', 128],
     ['route', 'route', 256],
   ] as const;
+  let rawSpan: string | undefined;
+  let rawTrace: string | undefined;
   for (const [key, wireKey, maximum] of mappings) {
     const value =
       read(input, key) ?? (key === 'userId' ? userId : key === 'sessionId' ? sessionId : undefined);
     if (value === undefined) continue;
-    if (typeof value !== 'string') throw new Error('Invalid capture context');
+    if (typeof value !== 'string' || value.includes('\0'))
+      throw new Error('Invalid capture context');
+    if (key === 'spanId') rawSpan = value;
+    if (key === 'traceId') rawTrace = value;
     const clean = key === 'route' ? value.split(/[?#]/, 1)[0] : value;
     result[wireKey] = clip(clean, maximum);
     truncated ||= result[wireKey] !== value;
   }
-  if (read(input, 'spanId') !== undefined) {
-    const span = read(input, 'spanId'),
-      trace = read(input, 'traceId');
+  if (rawSpan !== undefined) {
     if (
-      typeof span !== 'string' ||
-      typeof trace !== 'string' ||
-      !/^[a-fA-F0-9]{16}$/.test(span) ||
-      /^0+$/.test(span) ||
-      !/^[a-fA-F0-9]{32}$/.test(trace) ||
-      /^0+$/.test(trace)
+      rawTrace === undefined ||
+      !/^[a-fA-F0-9]{16}$/.test(rawSpan) ||
+      /^0+$/.test(rawSpan) ||
+      !/^[a-fA-F0-9]{32}$/.test(rawTrace) ||
+      /^0+$/.test(rawTrace)
     )
       throw new Error('Invalid span context');
-    result.span_id = span.toLowerCase();
-    result.trace_id = trace.toLowerCase();
+    result.span_id = rawSpan.toLowerCase();
+    result.trace_id = rawTrace.toLowerCase();
   }
   return { context: result, truncated };
 }

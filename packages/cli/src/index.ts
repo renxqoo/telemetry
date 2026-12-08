@@ -1,9 +1,15 @@
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { open, readFile } from 'node:fs/promises';
+import { open } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
-import { validateEvent } from '../../protocol/src/index.js';
+import {
+  isValidInstant,
+  projectIdSchema,
+  uuidSchema,
+  validateEndpointUrl,
+  validateEvent,
+} from '../../protocol/src/index.js';
 import type { SpanPage } from '../../protocol/src/traces/types.js';
 import type { EventPage, StoredEvent } from '../../protocol/src/types.js';
 import { withBuildArtifacts } from './artifacts.js';
@@ -58,7 +64,7 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
       'symbolicate',
     ].includes(command)
   )
-    throw new CliError('Expected events/errors list/get, export, symbolicate or doctor.', 2);
+    throw new CliError('Expected events/errors/traces list/get, export, symbolicate or doctor.', 2);
   const allowed = command.startsWith('traces ')
     ? [
         'environment',
@@ -86,7 +92,7 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
           ? [...filters, 'kind', 'out', 'credentials']
           : command.endsWith('get')
             ? ['environment', 'service', 'source', 'id', 'credentials']
-            : [...filters, 'credentials'];
+            : [...filters, 'cursor', 'credentials'];
   for (let index = offset; index < argv.length; index += 2) {
     const key = argv[index]?.replace(/^--/, '');
     const value = argv[index + 1];
@@ -135,25 +141,21 @@ async function credentials(
       2,
     );
   for (const value of endpoints as string[]) {
-    let url: URL;
     try {
-      url = new URL(value);
+      validateEndpointUrl(value, { requireRootPath: true });
     } catch {
-      throw new CliError('Invalid endpoint.', 2);
-    }
-    if (
-      url.username ||
-      url.password ||
-      url.search ||
-      url.hash ||
-      url.pathname !== '/' ||
-      (url.protocol !== 'https:' &&
-        !(url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)))
-    )
+      let validUrl = false;
+      try {
+        new URL(value);
+        validUrl = true;
+      } catch {}
       throw new CliError(
-        'Endpoints require HTTPS or loopback HTTP and no embedded credentials.',
+        validUrl
+          ? 'Endpoints require HTTPS or loopback HTTP and no embedded credentials.'
+          : 'Invalid endpoint.',
         2,
       );
+    }
   }
   return { token, endpoints: endpoints as string[] };
 }
@@ -163,7 +165,7 @@ function ensure(options: Record<string, string>, keys: string[]): void {
 }
 function query(options: Record<string, string>): URLSearchParams {
   const params = new URLSearchParams();
-  for (const key of filters) if (options[key]) params.set(key, options[key]!);
+  for (const key of [...filters, 'cursor']) if (options[key]) params.set(key, options[key]!);
   return params;
 }
 async function request(
@@ -198,17 +200,16 @@ async function request(
           const chunk = await reader.read();
           if (chunk.done) break;
           bytes += chunk.value.byteLength;
-          if (bytes > 8 * 1024 * 1024) {
-            await reader.cancel();
-            throw new Error('Response too large');
-          }
+          if (bytes > 8 * 1024 * 1024) throw new CliError('Response exceeded maximum size.');
           chunks.push(chunk.value);
         }
       } finally {
+        await reader.cancel().catch(() => undefined);
         reader.releaseLock();
       }
       return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
-    } catch {
+    } catch (error) {
+      if (error instanceof CliError) throw error;
       throw new CliError('Endpoint returned invalid JSON.');
     }
   }
@@ -237,15 +238,17 @@ function isStoredEvent(value: unknown): value is StoredEvent {
   }
   return (
     typeof event.project_id === 'string' &&
-    /^[a-f0-9-]{36}$/.test(event.project_id) &&
+    projectIdSchema.safeParse(event.project_id).success &&
     ['browser', 'server'].includes(event.source) &&
     ['environment', 'service', 'release', 'build_id', 'policy_version'].every(
       (key) =>
         typeof event[key as keyof StoredEvent] === 'string' &&
         event[key as keyof StoredEvent] !== '',
     ) &&
-    Number.isFinite(Date.parse(event.received_at)) &&
-    Number.isFinite(Date.parse(event.retain_until)) &&
+    typeof event.received_at === 'string' &&
+    isValidInstant(event.received_at) &&
+    typeof event.retain_until === 'string' &&
+    isValidInstant(event.retain_until) &&
     Number.isFinite(event.clock_skew_ms)
   );
 }
@@ -504,15 +507,17 @@ export async function runCli(argv: string[], overrides: Partial<CliIO> = {}): Pr
     const { command, options } = argumentsFor(argv);
     if (command === 'symbolicate') {
       ensure(options, ['input', 'build-dir']);
-      const event = JSON.parse(await readFile(options.input!, 'utf8')) as StoredEvent;
-      if (
-        !event ||
-        typeof event.service !== 'string' ||
-        typeof event.release !== 'string' ||
-        typeof event.build_id !== 'string' ||
-        (event.error && !Array.isArray(event.error.frames))
-      )
-        throw new CliError('Invalid input event.', 2);
+      const handle = await open(options.input!, 'r');
+      let raw: string;
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.size > 1024 * 1024)
+          throw new CliError('Invalid stored input event.', 2);
+        raw = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
+      const event = JSON.parse(raw) as StoredEvent;
       await io.stdout(`${JSON.stringify(await symbolicateEvent(event, options['build-dir']!))}\n`);
       return 0;
     }
@@ -523,7 +528,10 @@ export async function runCli(argv: string[], overrides: Partial<CliIO> = {}): Pr
     if (command === 'doctor') path = '/v1/doctor';
     else if (command.endsWith('get')) {
       ensure(options, ['environment', 'service', 'source', 'id']);
-      if (!['browser', 'server'].includes(options.source!) || !/^[a-f0-9-]{36}$/.test(options.id!))
+      if (
+        !['browser', 'server'].includes(options.source!) ||
+        !uuidSchema.safeParse(options.id).success
+      )
         throw new CliError('Invalid event identity.', 2);
       const params = new URLSearchParams({
         environment: options.environment!,

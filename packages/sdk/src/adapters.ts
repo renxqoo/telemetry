@@ -12,7 +12,7 @@ export function registerClient(client: TelemetryClient, internal: InternalClient
   clients.set(client, internal);
 }
 
-export function expectedControlFlow(error: unknown): boolean {
+function expectedControlFlow(error: unknown): boolean {
   if (read(error, 'name') === 'AbortError') return true;
   const digest = read(error, 'digest');
   if (typeof digest !== 'string') return false;

@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { sendAttempt } from '../packages/sdk/src/transport.js';
+import { validateEndpointUrl } from '../packages/protocol/src/index.js';
 import type { Envelope } from '../packages/protocol/src/types.js';
 const command = z.strictObject({ binary: z.string().min(1), args: z.array(z.string()) });
 const schema = z.strictObject({
@@ -43,9 +44,11 @@ if (
 )
   throw new Error('Three distinct fault domains required');
 for (const endpoint of [...configuration.collector_endpoints, ...configuration.query_endpoints]) {
-  const url = new URL(endpoint);
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
+  try {
+    validateEndpointUrl(endpoint, { allowLoopbackHttp: false });
+  } catch {
     throw new Error('HA endpoints require credential-free HTTPS');
+  }
 }
 const writeToken = process.env.TELEMETRY_HA_WRITE_TOKEN,
   readToken = process.env.TELEMETRY_HA_READ_TOKEN;

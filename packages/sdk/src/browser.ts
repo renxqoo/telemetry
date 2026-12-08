@@ -108,7 +108,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     close: internal.close,
     getDiagnostics: internal.getDiagnostics,
     setUser(id) {
-      if (id !== null && (typeof id !== 'string' || utf8Bytes(id) > 128))
+      if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
         throw new Error('Invalid telemetry user ID');
       userId = id ?? undefined;
       internal.setBrowserContext(userId, sessionId);

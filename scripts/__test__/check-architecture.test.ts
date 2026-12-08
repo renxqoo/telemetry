@@ -29,7 +29,9 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 async function check(module: string, source: string, file = 'probe.ts') {
-  await writeFile(join(directory, 'packages', module, 'src', file), source);
+  const fullPath = join(directory, 'packages', module, 'src', file);
+  await mkdir(join(fullPath, '..'), { recursive: true });
+  await writeFile(fullPath, source);
   return spawnSync('bun', ['run', checker], { cwd: directory, encoding: 'utf8', timeout: 3000 });
 }
 
@@ -79,11 +81,33 @@ it.each([
   ['application', "import type { TelemetryStore } from '@oneaster/storage-contract';", 'probe.ts'],
   ['storage-postgres', "import { StoreError } from '@oneaster/storage-contract';", 'probe.ts'],
   ['sdk', "import { AsyncLocalStorage } from 'node:async_hooks';", 'server.ts'],
+  ['sdk', "import { AsyncLocalStorage } from 'node:async_hooks';", 'next/server.ts'],
+  ['sdk', "import { AsyncLocalStorage } from 'node:async_hooks';", 'tracing/server.ts'],
   ['sdk', 'const example = "from \'@oneaster/telemetry-application\'";', 'probe.ts'],
 ])('allows the current %s boundary for %s', async (module, source, file) => {
   const result = await check(module, source, file);
   expect(result.status).toBe(0);
   expect(result.stdout).toContain('Architecture boundaries passed');
+});
+
+it.each([
+  ['browser importing node', 'sdk', "import crypto from 'node:crypto';", 'browser.ts'],
+  [
+    'browser importing tracing',
+    'sdk',
+    "import { createTracer } from './tracing/server.js';",
+    'browser.ts',
+  ],
+  ['next/client importing node', 'sdk', "import fs from 'node:fs';", 'next/client.ts'],
+  [
+    'cross-module private test import',
+    'sdk',
+    "import '../../protocol/src/__test__/helper.js';",
+    '__test__/cross.test.ts',
+  ],
+])('rejects %s boundary violations', async (_name, module, source, file) => {
+  const result = await check(module, source, file);
+  expect(result.status).not.toBe(0);
 });
 
 it.each([

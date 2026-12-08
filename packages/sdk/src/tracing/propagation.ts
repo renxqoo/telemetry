@@ -41,13 +41,21 @@ export function extractTraceContext(
       !match ||
       match[1] === 'ff' ||
       (match[1] === '00' && match[5]) ||
-      (match[5] && !match[5].startsWith('-'))
+      (match[5] && !/^-[\x21-\x7e]+$/.test(match[5]))
     )
       return;
     let state = '';
     try {
-      const raw = get('tracestate');
-      state = traceState(Array.isArray(raw) ? raw.join(',') : raw);
+      const raw =
+        headers instanceof Headers
+          ? headers.get('tracestate')
+          : Object.entries(headers)
+              .filter(([key]) => key.toLowerCase() === 'tracestate')
+              .flatMap(([, value]) =>
+                Array.isArray(value) ? value : value === undefined ? [] : [value],
+              )
+              .join(',');
+      state = traceState(raw);
     } catch {}
     return validateContext(
       {

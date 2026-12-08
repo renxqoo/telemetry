@@ -166,7 +166,12 @@ export interface TraceStore {
   appendSpans(
     batch: CanonicalSpans,
     options: OperationOptions,
-  ): Promise<{ rejectedSpans: number; duplicateSpans?: number; conflictSpans?: number }>;
+  ): Promise<{
+    rejectedSpans: number;
+    duplicateSpans?: number;
+    conflictSpans?: number;
+    expiredSpans?: number;
+  }>;
   findSpans(
     query: SpanQuery,
     access: TraceQueryAccess,

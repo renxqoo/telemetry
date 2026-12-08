@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS telemetry.trace_spans (
 ) PARTITION BY RANGE(received_at);
 CREATE INDEX IF NOT EXISTS span_page_idx ON telemetry.trace_spans(project_id,environment,received_at DESC,trace_id DESC,span_id DESC);
 CREATE INDEX IF NOT EXISTS span_trace_idx ON telemetry.trace_spans(project_id,environment,trace_id,received_at DESC,span_id DESC);
-CREATE INDEX IF NOT EXISTS span_service_idx ON telemetry.trace_spans(project_id,environment,service,received_at DESC);
+CREATE INDEX IF NOT EXISTS span_service_idx ON telemetry.trace_spans(project_id,environment,service,received_at DESC,trace_id DESC,span_id DESC);
+CREATE INDEX IF NOT EXISTS span_retain_idx ON telemetry.trace_spans(retain_until);
 CREATE INDEX IF NOT EXISTS span_expiry_idx ON telemetry.span_receipts(tombstone_until);
 ALTER TABLE telemetry.span_receipts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE telemetry.span_receipts FORCE ROW LEVEL SECURITY;
@@ -38,9 +39,20 @@ DO $$ DECLARE relation text; BEGIN
 END $$;
 CREATE OR REPLACE FUNCTION telemetry.confirm_span_receipts(keys jsonb,nonce uuid) RETURNS integer
  LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog AS $$
-DECLARE touched integer;
+DECLARE touched integer; expected integer; valid_count integer;
 BEGIN
- IF jsonb_typeof(keys)<>'array' OR jsonb_array_length(keys)>${traceBounds.maxSpans} OR NULLIF(current_setting('telemetry.project_id',true),'') IS NULL OR NULLIF(current_setting('telemetry.environment',true),'') IS NULL THEN RAISE EXCEPTION 'Invalid confirmation scope'; END IF;
+ IF keys IS NULL OR nonce IS NULL OR jsonb_typeof(keys) IS DISTINCT FROM 'array'
+  OR jsonb_array_length(keys)>${traceBounds.maxSpans}
+  OR NULLIF(current_setting('telemetry.project_id',true),'') IS NULL
+  OR NULLIF(current_setting('telemetry.environment',true),'') IS NULL THEN
+  RAISE EXCEPTION 'Invalid confirmation scope';
+ END IF;
+ expected := jsonb_array_length(keys);
+ SELECT count(DISTINCT (k.trace_id,k.span_id)) INTO valid_count
+  FROM jsonb_to_recordset(keys) AS k(trace_id text,span_id text)
+  WHERE k.trace_id ~ '^[a-f0-9]{32}$' AND k.trace_id <> repeat('0',32)
+  AND k.span_id ~ '^[a-f0-9]{16}$' AND k.span_id <> repeat('0',16);
+ IF valid_count <> expected THEN RAISE EXCEPTION 'Invalid confirmation keys'; END IF;
  PERFORM 1 FROM telemetry.span_receipts r JOIN jsonb_to_recordset(keys) AS k(trace_id text,span_id text) ON r.trace_id=k.trace_id AND r.span_id=k.span_id
  WHERE r.project_id=current_setting('telemetry.project_id',true) AND r.environment=current_setting('telemetry.environment',true) ORDER BY r.trace_id,r.span_id FOR UPDATE OF r;
  UPDATE telemetry.span_receipts r SET confirmation_nonce=nonce FROM jsonb_to_recordset(keys) AS k(trace_id text,span_id text)

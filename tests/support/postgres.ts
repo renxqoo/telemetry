@@ -64,17 +64,31 @@ export async function startPostgres(): Promise<{
       'start',
     ]);
     started = true;
+    const stopInstance = () => {
+      const fast = spawnSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'fast', '-w', 'stop'], {
+        encoding: 'utf8',
+      });
+      if (fast.status !== 0) run('pg_ctl', ['-D', data, '-m', 'immediate', '-w', 'stop']);
+    };
     return {
       url: `postgresql://telemetry_test_admin@127.0.0.1:${port}/postgres`,
       directory,
       bin,
       stop: async () => {
-        run('pg_ctl', ['-D', data, '-m', 'immediate', '-w', 'stop']);
+        stopInstance();
         await rm(directory, { recursive: true, force: true });
       },
     };
   } catch (error) {
-    if (started) run('pg_ctl', ['-D', data, '-m', 'immediate', '-w', 'stop']);
+    if (started) {
+      const fast = spawnSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'fast', '-w', 'stop'], {
+        encoding: 'utf8',
+      });
+      if (fast.status !== 0)
+        spawnSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', '-w', 'stop'], {
+          encoding: 'utf8',
+        });
+    }
     let log = '';
     try {
       log = await readFile(join(directory, 'postgres.log'), 'utf8');

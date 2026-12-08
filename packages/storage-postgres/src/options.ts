@@ -24,6 +24,7 @@ export interface MaintenanceOptions {
   batchSize?: number;
   deadlineAtMs?: number;
   lockTimeoutMs?: number;
+  requireTls?: boolean;
 }
 
 export interface MaintenanceResult {

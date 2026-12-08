@@ -1,4 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { isValidInstant, uuidSchema } from '../../protocol/src/index.js';
+import { traceId } from '../../protocol/src/traces/context.js';
 import type { SpanPageKey, PageKey } from '../../storage-contract/src/index.js';
 import { HttpError } from './errors.js';
 export interface CursorKey {
@@ -57,18 +59,23 @@ export function cursorCodec<T extends PageKey | SpanPageKey = PageKey>(
           typeof payload.binding !== 'string' ||
           typeof payload.from !== 'string' ||
           typeof payload.to !== 'string' ||
+          !isValidInstant(payload.from) ||
+          !isValidInstant(payload.to) ||
           !payload.after ||
           typeof payload.after.received_at !== 'string' ||
+          !isValidInstant(payload.after.received_at) ||
           ('trace_id' in payload.after
-            ? !/^[a-f0-9]{32}$/.test(String(payload.after.trace_id)) ||
+            ? traceId(payload.after.trace_id) !== payload.after.trace_id ||
               !('span_id' in payload.after) ||
-              !/^[a-f0-9]{16}$/.test(String(payload.after.span_id))
+              traceId(payload.after.span_id, 16) !== payload.after.span_id
             : !('service' in payload.after) ||
               typeof payload.after.service !== 'string' ||
+              !payload.after.service ||
+              payload.after.service.includes('\0') ||
               !('source' in payload.after) ||
               !['browser', 'server'].includes(String(payload.after.source)) ||
               !('id' in payload.after) ||
-              !/^[a-f0-9-]{36}$/.test(String(payload.after.id)))
+              !uuidSchema.safeParse(payload.after.id).success)
         )
           throw new Error();
         return payload;

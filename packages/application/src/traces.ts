@@ -4,6 +4,7 @@ import { canonicalTrace } from '../../protocol/src/traces/canonical.js';
 import { gunzip } from 'node:zlib';
 import { promisify } from 'node:util';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import { isValidInstant } from '../../protocol/src/index.js';
 import {
   decodeTraces,
   TraceDecodeError,
@@ -20,7 +21,7 @@ import type {
   TraceQueryAccess,
 } from '../../storage-contract/src/index.js';
 import type { Configuration } from './config.js';
-import { authenticate, hash } from './security.js';
+import { authenticate, createTokenBucket, hash } from './security.js';
 import { HttpError } from './errors.js';
 import { cursorCodec, type CursorKey } from './cursor.js';
 const unzip = promisify(gunzip);
@@ -36,7 +37,8 @@ export type TraceMetric =
   | 'decoded_bytes'
   | 'decode_seconds'
   | 'decode_operations'
-  | 'write_seconds';
+  | 'write_seconds'
+  | 'unknown';
 interface TraceRuntime {
   app: FastifyInstance;
   now(): number;
@@ -104,13 +106,14 @@ function traceAuthorization(runtime: TraceRuntime, request: FastifyRequest) {
     )
   )
     throw new HttpError('unsupported_media');
-  const encoding = request.headers['content-encoding'];
-  if (encoding !== undefined && !['identity', 'gzip'].includes(String(encoding)))
+  const rawEncoding = request.headers['content-encoding'];
+  const encoding = rawEncoding === undefined ? undefined : String(rawEncoding).toLowerCase();
+  if (encoding !== undefined && !['identity', 'gzip'].includes(encoding))
     throw new HttpError('unsupported_media');
   return { configuration, project, account, environment, encoding };
 }
 export function registerTraceCollector(runtime: TraceRuntime, store: TelemetryStore) {
-  const buckets = new Map<string, { tokens: number; at: number; revision: number }>();
+  const buckets = createTokenBucket();
   void runtime.app.register(async (app) => {
     const identities = new WeakMap<FastifyRequest, ReturnType<typeof traceAuthorization>>();
     app.addHook('onRequest', async (request) => {
@@ -186,35 +189,28 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
         throw new HttpError('forbidden');
       if (decoded.environments.some((value) => value !== environment))
         throw new HttpError('invalid_request');
-      for (const key of buckets.keys())
-        if (!configuration.projects.some((p) => p.id === key)) buckets.delete(key);
-      const prior = buckets.get(project.id);
-      const quota = project.trace_quota;
-      const now = runtime.now();
-      const bucket =
-        prior?.revision === configuration.revision
-          ? prior
-          : { tokens: quota.burst, at: now, revision: configuration.revision };
-      bucket.tokens = Math.min(
-        quota.burst,
-        bucket.tokens + (Math.max(0, now - bucket.at) * quota.spans_per_second) / 1000,
+      buckets.prune(configuration.projects.map((p) => p.id));
+      buckets.consume(
+        project.id,
+        configuration.revision,
+        runtime.now(),
+        decoded.total,
+        project.trace_quota.spans_per_second,
+        project.trace_quota.burst,
       );
-      bucket.at = now;
-      buckets.set(project.id, bucket);
-      if (bucket.tokens < decoded.total)
-        throw new HttpError(
-          'quota_exceeded',
-          'not_committed',
-          undefined,
-          Math.ceil(((decoded.total - bucket.tokens) * 1000) / quota.spans_per_second),
-        );
-      bucket.tokens -= decoded.total;
+      const reasons = {
+        invalid_span: decoded.rejectedReasons.invalid_span,
+        span_too_large: decoded.rejectedReasons.span_too_large,
+        identity_conflict: 0,
+        span_expired: 0,
+      };
       let rejected = decoded.rejected,
         warning = false;
       const spans = decoded.candidates.flatMap(({ service, span }) => {
         const payload = projectSpan(span, project.trace_policy);
         if (safeSpanBytes(payload) > limits.max_safe_span_bytes) {
           rejected++;
+          reasons.span_too_large++;
           return [];
         }
         warning ||= Object.keys(payload.collector_dropped).length > 0;
@@ -248,6 +244,8 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
           true,
         );
         rejected += result.rejectedSpans;
+        reasons.identity_conflict += result.conflictSpans ?? 0;
+        reasons.span_expired += result.expiredSpans ?? 0;
         runtime.traceMetric('duplicate', result.duplicateSpans ?? 0);
         runtime.traceMetric('conflict', result.conflictSpans ?? 0);
         runtime.traceMetric('write_seconds', (performance.now() - writeStarted) / 1000);
@@ -263,7 +261,7 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
         ),
       );
       const binary = binaryRequest(request);
-      const payload = encodeTraceResponse(binary, rejected, warning);
+      const payload = encodeTraceResponse(binary, rejected, warning, reasons);
       return reply
         .header('X-Request-Id', request.id)
         .type(binary ? 'application/x-protobuf' : 'application/json')
@@ -301,7 +299,7 @@ export function registerTraceQueries(
             !allowed.includes(key) ||
             typeof value !== 'string' ||
             !value ||
-            Buffer.byteLength(value) > 8192,
+            Buffer.byteLength(value) > (key === 'cursor' ? 8192 : 256),
         )
       )
         throw new HttpError('invalid_request');
@@ -315,13 +313,9 @@ export function registerTraceQueries(
       const from = p.from ?? cursor?.from ?? new Date(runtime.now() - 86400000).toISOString(),
         to = p.to ?? cursor?.to ?? new Date(runtime.now()).toISOString();
       const limit = p.limit === undefined ? 100 : Number(p.limit);
-      const instant = (value: string) =>
-        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
-        Number.isFinite(Date.parse(value)) &&
-        new Date(value).toISOString() === value;
       if (
-        !instant(from) ||
-        !instant(to) ||
+        !isValidInstant(from) ||
+        !isValidInstant(to) ||
         Date.parse(to) <= Date.parse(from) ||
         Date.parse(to) - Date.parse(from) > 7 * 86400000 ||
         !Number.isInteger(limit) ||
@@ -395,7 +389,7 @@ export function registerTraceQueries(
       const page = await runtime.operation(request, (options) =>
         store.traces.findSpans(query, access, options),
       );
-      if (detail && !page.items.length) throw new HttpError('not_found');
+      if (detail && !cursor && !page.items.length) throw new HttpError('not_found');
       const result = {
         ...page,
         next_cursor: page.next_cursor

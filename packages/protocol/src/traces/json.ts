@@ -1,6 +1,7 @@
 export function parseTraceJson(text: string, maxDepth = 64, maxNodes = 200000): unknown {
   let position = 0,
     nodes = 0;
+  const primitive = /(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/y;
   function whitespace() {
     while (/[ \t\r\n]/.test(text[position] ?? '') && position < text.length) position++;
   }
@@ -60,9 +61,8 @@ export function parseTraceJson(text: string, maxDepth = 64, maxNodes = 200000): 
         if (separator !== ',') throw new Error('invalid_json');
       }
     }
-    const matched = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(
-      text.slice(position),
-    );
+    primitive.lastIndex = position;
+    const matched = primitive.exec(text);
     if (!matched) throw new Error('invalid_json');
     position += matched[0].length;
     return JSON.parse(matched[0]);

@@ -1,16 +1,22 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { TracePolicy } from '../../protocol/src/traces/types.js';
+import { isValidInstant, projectIdSchema, utf8Bytes } from '../../protocol/src/index.js';
+import { canonicalTrace } from '../../protocol/src/traces/canonical.js';
+import { traceBounds, type TracePolicy } from '../../protocol/src/traces/types.js';
 import { traceLimitsSchema, tracePolicySchema } from './trace-config.js';
-import { projectIdSchema } from '../../protocol/src/schema.js';
 
 const identifier = z
   .string()
   .regex(/^[a-z][a-z0-9_.-]*$/)
   .max(64);
-const instant = z.iso.datetime({ precision: 3 });
+const instant = z.string().refine(isValidInstant);
 const strings = z
-  .array(z.string().min(1))
+  .array(
+    z
+      .string()
+      .min(1)
+      .refine((value) => !value.includes('\0')),
+  )
   .min(1)
   .refine((v) => new Set(v).size === v.length);
 const property = z
@@ -51,11 +57,14 @@ const project = z.strictObject({
   error_policy: z.strictObject({
     properties: propertyMap,
     codes: z.array(identifier),
-    safe_messages: z.array(z.string().max(256)),
+    safe_messages: z.array(z.string().refine((v) => !v.includes('\0') && utf8Bytes(v) <= 256)),
   }),
   browser_keys: z.array(
     z.strictObject({
-      key: z.string().min(1).max(128),
+      key: z
+        .string()
+        .min(1)
+        .refine((v) => !v.includes('\0') && utf8Bytes(v) <= 128),
       environment: z.string(),
       service: z.string(),
       origins: z.array(origin).min(1),
@@ -66,7 +75,7 @@ const project = z.strictObject({
   trace_quota: z
     .strictObject({
       spans_per_second: z.number().positive().finite(),
-      burst: z.number().int().min(512),
+      burst: z.number().int().min(1),
     })
     .default({ spans_per_second: 2000, burst: 4000 }),
   quota: z.strictObject({
@@ -87,8 +96,15 @@ const schema = z
     limits: z.strictObject({
       traces: traceLimitsSchema,
       trace_queries: z
-        .strictObject({ page_bytes: z.number().int().min(4194304).max(8388608).default(4194304) })
-        .default({ page_bytes: 4194304 }),
+        .strictObject({
+          page_bytes: z
+            .number()
+            .int()
+            .min(traceBounds.minPageBytes)
+            .max(traceBounds.maxPageBytes)
+            .default(traceBounds.minPageBytes),
+        })
+        .default({ page_bytes: traceBounds.minPageBytes }),
       max_concurrent: z.number().int().positive(),
       request_timeout_ms: z.number().int().positive(),
       body_timeout_ms: z.number().int().positive(),
@@ -182,7 +198,9 @@ export function createConfigManager(
     freeze(result);
     return Object.freeze({
       value: result,
-      digest: createHash('sha256').update(JSON.stringify(result)).digest('hex'),
+      digest: createHash('sha256')
+        .update(canonicalTrace(JSON.parse(JSON.stringify(result))))
+        .digest('hex'),
     });
   }
   let active = parse(input);
@@ -216,40 +234,4 @@ export function createConfigManager(
       };
     },
   };
-}
-
-export function convertConfigurationV1(input: unknown): Configuration {
-  if (
-    !input ||
-    typeof input !== 'object' ||
-    Array.isArray(input) ||
-    (input as { schema_version?: unknown }).schema_version !== '1'
-  )
-    throw new Error('Expected schema 1 configuration');
-  const value = structuredClone(input) as Record<string, unknown>;
-  const limits = value.limits as Record<string, unknown>;
-  const projects = value.projects as Record<string, unknown>[];
-  if (
-    !limits ||
-    !Array.isArray(projects) ||
-    'traces' in limits ||
-    'trace_queries' in limits ||
-    'trace_days' in (value.retention as object) ||
-    projects.some(
-      (project) =>
-        'trace_policy' in project ||
-        'trace_quota' in project ||
-        (project.service_accounts as { permissions: string[] }[]).some((account) =>
-          account.permissions.some(
-            (permission) => !['write:server', 'read:events', 'read:errors'].includes(permission),
-          ),
-        ),
-    )
-  )
-    throw new Error('Invalid schema 1 configuration');
-  return schema.parse({
-    ...value,
-    schema_version: '2',
-    limits: { ...limits, traces: { max_concurrent: Math.min(10, Number(limits.max_concurrent)) } },
-  });
 }

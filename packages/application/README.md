@@ -95,4 +95,4 @@ GET /v1/spans 与 GET /v1/traces/:trace_id 使用 read:traces、固定筛选、�
 
 /metrics 包含固定名字的 telemetry_traces_*_total 接收/接受/拒绝/重复/冲突、投影删除、未支持扩展、压缩/解压字节、解码/写入时长计数，以及 telemetry_active_trace_requests；无 trace ID、操作名、属性或秘密标签。
 
-完整字段、默认限制和安全策略见 [链路协议](../../docs/design/TRACES-SPEC.md)。旧配置须通过 `bun run config:convert input-v1.json output-v2.json` 离线转换，不提供在线双格式解析。
+完整字段、默认限制和安全策略见 [链路协议](../../docs/design/TRACES-SPEC.md)。系统仅接受 schema 2 配置。

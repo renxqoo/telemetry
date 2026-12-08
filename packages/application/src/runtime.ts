@@ -116,7 +116,10 @@ export async function startService(
     clearInterval(poll);
     process.off('SIGINT', signal);
     process.off('SIGTERM', signal);
-    const timeout = configuration.limits.shutdown_timeout_ms;
+    let timeout = configuration.limits.shutdown_timeout_ms;
+    try {
+      timeout = config.current().value.limits.shutdown_timeout_ms;
+    } catch {}
     const deadlineAtMs = Date.now() + timeout;
     const controller = new AbortController();
     const expired = new Promise<void>((resolve) =>
@@ -132,7 +135,27 @@ export async function startService(
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
       if (app) await Promise.race([app.close(), expired]);
-      await Promise.race([store.close({ signal: controller.signal, deadlineAtMs }), expired]);
+      if (controller.signal.aborted) {
+        const storeTimeout = Math.min(timeout, 2000);
+        const storeController = new AbortController();
+        const storeExpired = new Promise<void>((resolve) =>
+          storeController.signal.addEventListener('abort', () => resolve(), { once: true }),
+        );
+        const storeTimer = setTimeout(() => storeController.abort(), storeTimeout);
+        try {
+          await Promise.race([
+            store.close({
+              signal: storeController.signal,
+              deadlineAtMs: Date.now() + storeTimeout,
+            }),
+            storeExpired,
+          ]);
+        } finally {
+          clearTimeout(storeTimer);
+        }
+      } else {
+        await Promise.race([store.close({ signal: controller.signal, deadlineAtMs }), expired]);
+      }
     } finally {
       clearTimeout(timer);
     }
