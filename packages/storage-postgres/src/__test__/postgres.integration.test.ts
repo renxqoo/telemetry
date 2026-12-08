@@ -152,10 +152,13 @@ describe('PostgreSQL storage public contract', () => {
       id: data.events[0].payload.id,
     };
     const found = await reader.reader.getEvent(key, access({ queryKind: 'event' }), operation());
-    expect(found).toMatchObject({
-      status: 'found',
-      event: { properties: { count: 1 }, policy_version: 'p1' },
-    });
+    expect(found.status).toBe('found');
+    if (found.status === 'found') {
+      expect(JSON.parse(found.eventJson)).toMatchObject({
+        properties: { count: 1 },
+        policy_version: 'p1',
+      });
+    }
     const absent = await reader.reader.getEvent(
       { ...key, id: conflicting.events[1].payload.id },
       access({ queryKind: 'event' }),
@@ -243,23 +246,30 @@ describe('PostgreSQL storage public contract', () => {
     await writer.writer.appendBatch(secret, operation());
     const allowed = access({ projectId: localProject });
     const first = await reader.reader.findEvents(range(2), allowed, operation());
-    expect(first.items.map((item) => item.id)).toEqual(['page-c', 'page-b']);
-    expect(first.next_cursor).not.toBeNull();
+    expect((JSON.parse(first.itemsJson) as { id: string }[]).map((item) => item.id)).toEqual([
+      'page-c',
+      'page-b',
+    ]);
+    expect(first.nextCursor).not.toBeNull();
     const next = await reader.reader.findEvents(
-      { ...range(2), after: JSON.parse(first.next_cursor!) },
+      { ...range(2), after: first.nextCursor! },
       allowed,
       operation(),
     );
-    expect(next.items.map((item) => item.id)).toEqual(['page-a']);
-    expect(next.next_cursor).toBeNull();
+    expect((JSON.parse(next.itemsJson) as { id: string }[]).map((item) => item.id)).toEqual([
+      'page-a',
+    ]);
+    expect(next.nextCursor).toBeNull();
     expect(
-      (
-        await reader.reader.findErrors(
-          range(),
-          access({ projectId: localProject, queryKind: 'errors', allowedKinds: ['error'] }),
-          operation(),
-        )
-      ).items,
+      JSON.parse(
+        (
+          await reader.reader.findErrors(
+            range(),
+            access({ projectId: localProject, queryKind: 'errors', allowedKinds: ['error'] }),
+            operation(),
+          )
+        ).itemsJson,
+      ),
     ).toEqual([]);
     expect(
       await reader.reader.getEvent(
@@ -322,23 +332,30 @@ describe('PostgreSQL storage public contract', () => {
       });
       const requested = range(1);
       const first = await reader.reader.findEvents(requested, access({ projectId }), operation());
-      expect(first.items.map((event) => event.id)).toEqual(keys.slice(0, 1));
-      expect(first.next_cursor).toBeTypeOf('string');
+      expect((JSON.parse(first.itemsJson) as { id: string }[]).map((event) => event.id)).toEqual(
+        keys.slice(0, 1),
+      );
+      expect(first.nextCursor).not.toBeNull();
       await blocker.query('SELECT pg_advisory_unlock(529117)');
       expect((await pending).acknowledged[0]?.id).toBe(lateId);
       const next = await reader.reader.findEvents(
-        { ...requested, after: JSON.parse(first.next_cursor!) },
+        { ...requested, after: first.nextCursor! },
         access({ projectId }),
         operation(),
       );
-      expect(next.items.map((event) => event.id)).toEqual(keys.slice(1));
-      expect(next.next_cursor).toBeNull();
+      expect((JSON.parse(next.itemsJson) as { id: string }[]).map((event) => event.id)).toEqual(
+        keys.slice(1),
+      );
+      expect(next.nextCursor).toBeNull();
       const fresh = await reader.reader.findEvents(
         { ...requested, limit: 3 },
         access({ projectId }),
         operation(),
       );
-      expect(fresh.items.map((event) => event.id)).toEqual([lateId, ...keys]);
+      expect((JSON.parse(fresh.itemsJson) as { id: string }[]).map((event) => event.id)).toEqual([
+        lateId,
+        ...keys,
+      ]);
     } finally {
       await blocker.end();
       await pending.catch(() => undefined);
@@ -497,18 +514,20 @@ describe('PostgreSQL storage public contract', () => {
       'UPDATE telemetry.ingest_receipts SET first_received_at=$1 WHERE project_id=$2 AND event_id=$3',
       [`${day}T12:00:00.000Z`, project, data.events[0].payload.id],
     );
-    expect(
-      await reader.reader.getEvent(
-        {
-          environment: 'production',
-          service: 'api',
-          source: 'server',
-          id: data.events[0].payload.id,
-        },
-        access({ queryKind: 'event' }),
-        operation(),
-      ),
-    ).toMatchObject({ status: 'found', event: { clock_skew_ms: 1250 } });
+    const skewFound = await reader.reader.getEvent(
+      {
+        environment: 'production',
+        service: 'api',
+        source: 'server',
+        id: data.events[0].payload.id,
+      },
+      access({ queryKind: 'event' }),
+      operation(),
+    );
+    expect(skewFound.status).toBe('found');
+    if (skewFound.status === 'found') {
+      expect(JSON.parse(skewFound.eventJson)).toMatchObject({ clock_skew_ms: 1250 });
+    }
   });
 
   it('a process replacement reconciles the complete precision identity of its prior backend', async () => {
@@ -1247,12 +1266,12 @@ describe('PostgreSQL storage public contract', () => {
       await writer.writer.appendBatch(data, operation());
     }
     const allowed = access({ projectId: localProject });
-    expect((await reader.reader.findEvents(range(101), allowed, operation())).items).toHaveLength(
-      101,
-    );
-    expect((await reader.reader.findEvents(range(500), allowed, operation())).items).toHaveLength(
-      500,
-    );
+    expect(
+      JSON.parse((await reader.reader.findEvents(range(101), allowed, operation())).itemsJson),
+    ).toHaveLength(101);
+    expect(
+      JSON.parse((await reader.reader.findEvents(range(500), allowed, operation())).itemsJson),
+    ).toHaveLength(500);
     await expect(reader.reader.findEvents(range(501), allowed, operation())).rejects.toMatchObject({
       code: 'invalid_request',
     });

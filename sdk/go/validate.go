@@ -57,7 +57,7 @@ func validateEndpointURL(raw string, requireRootPath bool) (string, error) {
 	if slash := strings.IndexByte(afterScheme, '/'); slash >= 0 {
 		authority = afterScheme[:slash]
 	}
-	if authority == "" || strings.Contains(authority, "@") {
+	if authority == "" || strings.Contains(authority, "@") || strings.HasSuffix(authority, ":") {
 		return "", errInvalidConfig
 	}
 	parsed, err := url.Parse(raw)
@@ -197,7 +197,19 @@ func isValidProjectID(value string) bool {
 			return false
 		}
 	}
-	return true
+	if strings.EqualFold(value, "00000000-0000-0000-0000-000000000000") ||
+		strings.EqualFold(value, "ffffffff-ffff-ffff-ffff-ffffffffffff") {
+		return true
+	}
+	if value[14] < '1' || value[14] > '8' {
+		return false
+	}
+	switch value[19] {
+	case '8', '9', 'a', 'b', 'A', 'B':
+		return true
+	default:
+		return false
+	}
 }
 
 func isValidInstant(value string) bool {

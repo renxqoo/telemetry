@@ -1,7 +1,7 @@
 import type { CaptureContext, InternalClient, TelemetryClient } from './types.js';
 import type { Mechanism } from '../../protocol/src/types.js';
 
-function read(value: unknown, key: PropertyKey): unknown {
+export function read(value: unknown, key: PropertyKey): unknown {
   try {
     if ((typeof value === 'object' && value !== null) || typeof value === 'function')
       return Reflect.get(value, key);

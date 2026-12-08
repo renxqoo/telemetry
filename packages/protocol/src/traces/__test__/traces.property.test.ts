@@ -1,7 +1,7 @@
 import protobuf from 'protobufjs/light.js';
 import { describe, expect, it } from 'vitest';
 import descriptor from '../descriptor.json';
-import { canonicalTrace } from '../canonical.js';
+import { canonicalTrace, canonicalTraceSpan } from '../canonical.js';
 import {
   attributesToOtlp,
   decodeTraceResponse,
@@ -11,7 +11,9 @@ import {
   TraceDecodeError,
 } from '../codec.js';
 import { filterTraceState, traceState } from '../context.js';
-import { projectSpan, ruleAllows } from '../policy.js';
+import { decodeTraceJsonResponse } from '../otlp-json.js';
+import { parseTraceJson } from '../json.js';
+import { createSpanProjector, projectSpan, ruleAllows } from '../policy.js';
 import {
   emptyTracePolicy,
   traceDefaults,
@@ -771,5 +773,146 @@ describe('OTLP trace codec, digest, and privacy policy properties', () => {
       },
       { seed: 210, runs: 100 },
     );
+  });
+
+  it('property: decodeTraceJsonResponse rejects unknown keys inside partialSuccess across arbitrary key names', () => {
+    forAll(
+      arb.record({
+        extraKey: arb.string('abcdefghijklmnopqrstuvwxyz_', 3, 18),
+        count: arb.int(1, 256),
+      }),
+      ({ extraKey, count }) => {
+        const key =
+          extraKey === 'rejectedSpans' || extraKey === 'errorMessage'
+            ? `${extraKey}_extra`
+            : extraKey;
+        const raw = new TextEncoder().encode(
+          JSON.stringify({ partialSuccess: { [key]: String(count) } }),
+        );
+        expect(() => decodeTraceJsonResponse(raw, count)).toThrow();
+        expect(() => decodeTraceResponse(raw, false, count)).toThrow();
+      },
+      { seed: 211, runs: 80 },
+    );
+  });
+
+  it('property: bytesValue NUL and arrayValue wire errors after node-limit overflow always raise 400 TraceDecodeError', () => {
+    forAll(
+      arb.record({
+        traceId: arb.hex(32, true, false),
+        spanId: arb.hex(16, true, false),
+        extraItems: arb.int(2, 6),
+      }),
+      ({ traceId, spanId, extraItems }) => {
+        const nulBytesPayload = new TextEncoder().encode(
+          JSON.stringify({
+            resourceSpans: [
+              {
+                resource: {
+                  attributes: [{ key: 'service.name', value: { stringValue: 'api' } }],
+                },
+                scopeSpans: [
+                  {
+                    scope: { name: 's' },
+                    spans: [
+                      {
+                        traceId,
+                        spanId,
+                        name: 'op',
+                        startTimeUnixNano: '1',
+                        endTimeUnixNano: '2',
+                        attributes: [{ key: 'b', value: { bytesValue: 'AAAA\0' } }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        expect(() => decodeTraces(nulBytesPayload, false, traceDefaults)).toThrow(TraceDecodeError);
+        const arrayValues = [
+          ...Array.from({ length: extraItems }, () => ({ stringValue: 'ok' })),
+          { intValue: 'not-an-int' },
+        ];
+        const overflowThenWirePayload = new TextEncoder().encode(
+          JSON.stringify({
+            resourceSpans: [
+              {
+                resource: {
+                  attributes: [{ key: 'service.name', value: { stringValue: 'api' } }],
+                },
+                scopeSpans: [
+                  {
+                    scope: { name: 's' },
+                    spans: [
+                      {
+                        traceId,
+                        spanId,
+                        name: 'op',
+                        startTimeUnixNano: '1',
+                        endTimeUnixNano: '2',
+                        attributes: [
+                          { key: 'arr', value: { arrayValue: { values: arrayValues } } },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+        );
+        expect(() =>
+          decodeTraces(overflowThenWirePayload, false, {
+            ...traceDefaults,
+            max_value_nodes: extraItems,
+          }),
+        ).toThrow(TraceDecodeError);
+      },
+      { seed: 212, runs: 50 },
+    );
+  });
+
+  it('property: canonicalTraceSpan matches canonicalTrace and createSpanProjector matches projectSpan across arbitrary spans', () => {
+    forAll(
+      spanArb(),
+      ({ span }) => {
+        const fastCanon = canonicalTraceSpan(
+          span,
+          canonicalTrace(span.resource),
+          canonicalTrace(span.scope),
+        );
+        expect(fastCanon).toBe(canonicalTrace(span));
+        const policy = Object.freeze({
+          ...emptyTracePolicy,
+          span_names: [span.name],
+          scope_names: [span.scope.name],
+          scope_versions: [span.scope.version],
+        });
+        const projector = createSpanProjector(policy);
+        const batchOut = projector(span);
+        const direct = projectSpan(span, policy);
+        expect(batchOut.payload).toEqual(direct);
+        expect(batchOut.serializedPayload).toBe(JSON.stringify(direct));
+        expect(batchOut.serializedBytes).toBe(Buffer.byteLength(batchOut.serializedPayload));
+      },
+      { seed: 213, runs: 80 },
+    );
+  });
+
+  it('property: canonicalTrace rejects cycles/deep-nesting/non-plain-objects and parseTraceJson handles large arrays', () => {
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    expect(() => canonicalTrace(cycle)).toThrow();
+    let deep: unknown = 1;
+    for (let i = 0; i < 40; i++) deep = [deep];
+    expect(() => canonicalTrace(deep)).toThrow();
+    expect(() => canonicalTrace(new Map())).toThrow();
+    const bigArray = `[${Array.from({ length: 10000 }, (_, i) => i).join(',')}]`;
+    const parsed = parseTraceJson(bigArray) as number[];
+    expect(parsed).toHaveLength(10000);
+    expect(parsed[0]).toBe(0);
+    expect(parsed[9999]).toBe(9999);
   });
 });

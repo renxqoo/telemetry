@@ -240,8 +240,6 @@ describe('capture filtering', () => {
   it('sends only accepted snapshots through Beacon without evaluating the filter again', async () => {
     const target = new EventTarget();
     vi.stubGlobal('window', target);
-    const sendBeacon = vi.fn<(url: string, body: Blob) => boolean>(() => true);
-    vi.stubGlobal('navigator', { sendBeacon });
     const transport = accept();
     let enabled = true;
     const eventFilter = vi.fn(
@@ -252,17 +250,18 @@ describe('capture filtering', () => {
     const id = client.track('action', { status: 'ok' });
     enabled = false;
     target.dispatchEvent(new Event('pagehide'));
-    expect(sendBeacon).toHaveBeenCalledTimes(1);
-    const body = JSON.parse(await sendBeacon.mock.calls[0][1].text()) as Envelope;
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(transport.mock.calls[0]![1]!.keepalive).toBe(true);
+    expect(transport.mock.calls[0]![1]!.credentials).toBe('omit');
+    const body = JSON.parse(transport.mock.calls[0]![1]!.body as string) as Envelope;
     expect(body.events.map((event) => event.id)).toEqual([id]);
     expect(eventFilter).toHaveBeenCalledTimes(2);
-    expect(transport).not.toHaveBeenCalled();
     expect(await client.close({ timeoutMs: 0 })).toMatchObject({
       acknowledgedIds: [],
       pendingIds: [id],
     });
     target.dispatchEvent(new Event('pagehide'));
-    expect(sendBeacon).toHaveBeenCalledTimes(1);
+    expect(transport).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
   });
 

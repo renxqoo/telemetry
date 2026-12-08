@@ -141,9 +141,31 @@ func (r *hijackFlushRecorder) Flush() {
 	r.f.Flush()
 }
 
+func unwrapHijacker(w http.ResponseWriter) (http.Hijacker, bool) {
+	type rwUnwrapper interface {
+		Unwrap() http.ResponseWriter
+	}
+	cur := w
+	for i := 0; i < 64 && cur != nil; i++ {
+		if h, ok := cur.(http.Hijacker); ok {
+			return h, true
+		}
+		u, ok := cur.(rwUnwrapper)
+		if !ok {
+			break
+		}
+		next := u.Unwrap()
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return nil, false
+}
+
 func wrapResponseWriter(w http.ResponseWriter) (*statusRecorder, http.ResponseWriter) {
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	h, okH := w.(http.Hijacker)
+	h, okH := unwrapHijacker(w)
 	f, okF := w.(http.Flusher)
 	switch {
 	case okH && okF:
@@ -262,8 +284,9 @@ func HTTPMiddleware(opts MiddlewareOptions) func(http.Handler) http.Handler {
 				if spanName == "" {
 					spanName = "HTTP"
 				}
-				attrs := []Attribute{
-					StringAttr("http.request.method", clipUTF8(r.Method, opts.Tracer.limits.MaxValueBytes)),
+				attrs := make([]Attribute, 0, 2)
+				if r.Method != "" && !strings.ContainsRune(r.Method, 0) {
+					attrs = append(attrs, StringAttr("http.request.method", clipUTF8(r.Method, opts.Tracer.limits.MaxValueBytes)))
 				}
 				if route != "" {
 					attrs = append(attrs, StringAttr("http.route", clipUTF8(route, opts.Tracer.limits.MaxValueBytes)))

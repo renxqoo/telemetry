@@ -3,14 +3,22 @@ import {
   canonicalize,
   isValidInstant,
   parseEnvelope,
+  parseEnvelopeWithCanonicals,
   projectIdSchema,
   ProtocolError,
+  readBoundedBytes,
   utf8Bytes,
   uuidSchema,
   validateEndpointUrl,
   validateEvent,
 } from '../index.js';
-import { arb, forAll, type Arbitrary, type Rng } from '../../../../tests/support/property.js';
+import {
+  arb,
+  forAll,
+  forAllAsync,
+  type Arbitrary,
+  type Rng,
+} from '../../../../tests/support/property.js';
 
 function jsonValue(depth = 0): Arbitrary<unknown> {
   const leaf = arb.oneOf<unknown>(
@@ -295,6 +303,139 @@ describe('protocol property invariants and bug regressions', () => {
         expect(uuidSchema.safeParse(v4Lower.toUpperCase()).success).toBe(false);
       },
       { seed: 107, runs: 100 },
+    );
+  });
+
+  it('property: validateEndpointUrl rejects dot-segments under requireRootPath and non-canonical loopback IPv4 forms', () => {
+    forAll(
+      arb.record({
+        host: arb.string('abcdefghijklmnopqrstuvwxyz0123456789', 2, 10),
+        port: arb.int(1024, 65000),
+        dotPath: arb.constantFrom('/.', '/..', '/./', '/../', '/a/../', '/a/./'),
+        nonCanonicalLoopback: arb.constantFrom(
+          '0x7f000001',
+          '0x7f.0.0.1',
+          '2130706433',
+          '0177.0.0.1',
+          '127.1',
+          '127.0.1',
+        ),
+      }),
+      ({ host, port, dotPath, nonCanonicalLoopback }) => {
+        expect(() =>
+          validateEndpointUrl(`https://${host}.example:${port}${dotPath}`, {
+            requireRootPath: true,
+          }),
+        ).toThrow();
+        expect(() => validateEndpointUrl(`http://${nonCanonicalLoopback}:${port}/`)).toThrow();
+        expect(() =>
+          validateEndpointUrl(`http://${nonCanonicalLoopback}:${port}`, { requireRootPath: true }),
+        ).toThrow();
+      },
+      { seed: 108, runs: 80 },
+    );
+  });
+
+  it('property: parseEnvelopeWithCanonicals matches canonicalize byte-for-byte and utf8Bytes matches TextEncoder', () => {
+    const encoder = new TextEncoder();
+    forAll(
+      arb.record({
+        id: arb.uuidV4(false),
+        text: arb.utf8String(0, 64),
+        num: arb.constantFrom(0, -0, 1, -42, 3.14159, Number.MAX_SAFE_INTEGER),
+        boolVal: arb.boolean(),
+        traceId: arb.hex(32, true, true),
+        spanId: arb.hex(16, true, true),
+      }),
+      ({ id, text, num, boolVal, traceId, spanId }) => {
+        expect(utf8Bytes(text)).toBe(encoder.encode(text).byteLength);
+        const withLoneSurrogate = `${text}\ud800${text}\udfff`;
+        expect(utf8Bytes(withLoneSurrogate)).toBe(encoder.encode(withLoneSurrogate).byteLength);
+        const raw = {
+          schema_version: '1',
+          environment: 'production',
+          service: 'api',
+          release: '1.0.0',
+          build_id: 'b1',
+          events: [
+            {
+              id,
+              occurred_at: '2026-11-01T12:34:56.789Z',
+              kind: 'event',
+              name: 'prop_event',
+              properties: { z_text: text, a_num: num, m_bool: boolVal, n_null: null },
+              context: { trace_id: traceId, span_id: spanId },
+            },
+          ],
+        };
+        const { envelope, eventCanonicals } = parseEnvelopeWithCanonicals(raw, 'server');
+        expect(eventCanonicals).toHaveLength(1);
+        expect(eventCanonicals[0]).toBe(canonicalize(envelope.events[0]));
+        expect(envelope.events[0]!.context?.trace_id).toBe(traceId.toLowerCase());
+        expect(envelope.events[0]!.context?.span_id).toBe(spanId.toLowerCase());
+      },
+      { seed: 109, runs: 100 },
+    );
+    expect(() => parseEnvelopeWithCanonicals('a'.repeat(40000), 'server')).toThrow(ProtocolError);
+    try {
+      parseEnvelopeWithCanonicals('a'.repeat(40000), 'server');
+    } catch (error) {
+      expect((error as ProtocolError).code).toBe('payload_too_large');
+    }
+    try {
+      parseEnvelopeWithCanonicals({ events: [], schema_version: '99' }, 'server');
+    } catch (error) {
+      expect((error as ProtocolError).code).toBe('unsupported_schema');
+    }
+    try {
+      parseEnvelopeWithCanonicals(
+        {
+          schema_version: '1',
+          environment: 'production',
+          service: 'api',
+          release: '1',
+          build_id: 'b',
+          events: Array.from({ length: 21 }, () => ({})),
+        },
+        'server',
+      );
+    } catch (error) {
+      expect((error as ProtocolError).code).toBe('payload_too_large');
+    }
+  });
+
+  it('property: readBoundedBytes rejects aborted streams and enforces byte limits with or without content-length', async () => {
+    await forAllAsync(
+      arb.record({
+        limit: arb.int(8, 128),
+        chunkCount: arb.int(2, 6),
+        useHeader: arb.boolean(),
+      }),
+      async ({ limit, chunkCount, useHeader }) => {
+        const oversize = new Uint8Array(limit + 1).fill(65);
+        const response = new Response(oversize, {
+          headers: useHeader ? { 'content-length': String(oversize.byteLength) } : {},
+        });
+        await expect(readBoundedBytes(response, limit)).rejects.toThrow('Oversized response');
+        const controller = new AbortController();
+        let sent = 0;
+        const stalled = new Response(
+          new ReadableStream<Uint8Array>({
+            pull(stream) {
+              if (sent < chunkCount - 1) {
+                sent += 1;
+                stream.enqueue(Uint8Array.of(97));
+              } else {
+                setTimeout(() => controller.abort(), 2);
+              }
+            },
+          }),
+        );
+        await expect(readBoundedBytes(stalled, limit + 1024, controller.signal)).rejects.toThrow(
+          'Aborted',
+        );
+      },
+      { seed: 110, runs: 25 },
     );
   });
 });

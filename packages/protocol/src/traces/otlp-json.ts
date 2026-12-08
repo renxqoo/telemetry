@@ -1,6 +1,7 @@
 import { parseTraceJson } from './json.js';
 import type { Attributes, AttributeValue, SpanData } from './types.js';
 type ObjectValue = Record<string, unknown>;
+const fatalUtf8 = new TextDecoder('utf-8', { fatal: true });
 export class TraceJsonError extends Error {
   constructor(
     message = 'Invalid trace request.',
@@ -16,6 +17,11 @@ export function decimal(value: unknown, signed = false): string {
     if (!Number.isFinite(value) || !Number.isInteger(value)) throw new TraceJsonError();
     result = BigInt(value);
   } else if (typeof value === 'string' && value.length <= 128) {
+    if (/^\d{1,19}$/.test(value)) {
+      result = BigInt(value);
+      if (result <= (signed ? (1n << 63n) - 1n : (1n << 64n) - 1n)) return result.toString();
+      throw new TraceJsonError();
+    }
     const matched = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
     if (!matched) throw new TraceJsonError();
     const exponent = Number(matched[4] ?? 0) - (matched[3]?.length ?? 0);
@@ -41,14 +47,17 @@ function objectValue(value: unknown): ObjectValue {
   if (typeof value !== 'object' || Array.isArray(value)) throw new TraceJsonError();
   return value as ObjectValue;
 }
-export function decodeTraceJsonResponse(body: Uint8Array, count: number): number {
-  const raw = parseTraceJson(new TextDecoder('utf-8', { fatal: true }).decode(body));
+export function validateTraceResponseObject(raw: unknown, count: number): number {
   if (raw === null) throw new Error('invalid_response');
   const value = objectValue(raw);
-  if (Object.keys(value).some((key) => key !== 'partialSuccess'))
-    throw new Error('invalid_response');
+  for (const key of Object.keys(value)) {
+    if (key !== 'partialSuccess') throw new Error('invalid_response');
+  }
   if (value.partialSuccess === undefined || value.partialSuccess === null) return 0;
   const partial = objectValue(value.partialSuccess);
+  for (const key of Object.keys(partial)) {
+    if (key !== 'rejectedSpans' && key !== 'errorMessage') throw new Error('invalid_response');
+  }
   const rejected = BigInt(decimal(partial.rejectedSpans));
   if (
     rejected > BigInt(count) ||
@@ -58,6 +67,9 @@ export function decodeTraceJsonResponse(body: Uint8Array, count: number): number
   )
     throw new Error('invalid_response');
   return Number(rejected);
+}
+export function decodeTraceJsonResponse(body: Uint8Array, count: number): number {
+  return validateTraceResponseObject(parseTraceJson(fatalUtf8.decode(body)), count);
 }
 function valueToOtlp(value: AttributeValue): ObjectValue {
   switch (value.type) {

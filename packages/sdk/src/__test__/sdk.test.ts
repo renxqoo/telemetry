@@ -1152,23 +1152,20 @@ describe('additional delivery boundaries', () => {
         listeners.delete(name);
       },
     });
-    const beacon = vi.fn(() => true);
-    vi.stubGlobal('navigator', { sendBeacon: beacon });
     const transport = accept();
     const client = browser({ captureGlobalErrors: true, transport });
     const id = client.track('model_viewed');
     listeners.get('visibilitychange')?.({} as Event);
-    expect(beacon).toHaveBeenCalledTimes(1);
-    expect(beacon.mock.calls[0]).toHaveLength(2);
-    const blob = beacon.mock.calls[0] as unknown as [string, Blob];
-    expect(blob[1].type).toBe('application/json');
-    const wire = JSON.parse(await blob[1].text()) as Envelope;
-    expect(wire.events[0].id).toBe(id);
+    expect(transport).toHaveBeenCalledTimes(1);
+    const keepaliveInit = transport.mock.calls[0]![1]!;
+    expect(keepaliveInit.keepalive).toBe(true);
+    expect(keepaliveInit.credentials).toBe('omit');
+    expect(payload(keepaliveInit).events[0].id).toBe(id);
     const result = await client.close({ timeoutMs: 0 });
     expect(result.acknowledgedIds).toEqual([]);
     expect(result.pendingIds).toEqual([id]);
     expect(result.droppedCount).toBe(1);
-    expect(transport).not.toHaveBeenCalled();
+    expect(transport).toHaveBeenCalledTimes(1);
     expect(listeners.size).toBe(0);
   });
 });
@@ -1181,8 +1178,6 @@ describe('framework and browser lifecycle', () => {
       const document = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
       vi.stubGlobal('window', target);
       vi.stubGlobal('document', document);
-      const beacon = vi.fn(() => true);
-      vi.stubGlobal('navigator', { sendBeacon: beacon });
       const transport = accept();
       const client = browser({ captureGlobalErrors: false, transport });
       const id = client.track('model_viewed');
@@ -1191,25 +1186,22 @@ describe('framework and browser lifecycle', () => {
         Object.assign(new Event('unhandledrejection'), { reason: new Error('private') }),
       );
       (eventName === 'pagehide' ? target : document).dispatchEvent(new Event(eventName));
-      expect(beacon).toHaveBeenCalledTimes(1);
-      const [, blob] = beacon.mock.calls[0] as unknown as [string, Blob];
-      expect((JSON.parse(await blob.text()) as Envelope).events.map((event) => event.id)).toEqual([
-        id,
-      ]);
+      expect(transport).toHaveBeenCalledTimes(1);
+      const keepaliveInit = transport.mock.calls[0]![1]!;
+      expect(keepaliveInit.keepalive).toBe(true);
+      expect(keepaliveInit.credentials).toBe('omit');
+      expect(payload(keepaliveInit).events.map((event) => event.id)).toEqual([id]);
       expect(client.getDiagnostics().queuedEvents).toBe(1);
-      expect(transport).not.toHaveBeenCalled();
       await client.close({ timeoutMs: 0 });
       target.dispatchEvent(new Event('pagehide'));
       document.dispatchEvent(new Event('visibilitychange'));
-      expect(beacon).toHaveBeenCalledTimes(1);
+      expect(transport).toHaveBeenCalledTimes(1);
       expect(vi.getTimerCount()).toBe(0);
     },
   );
   it('regression: the latest manual-only instance must receive Beacon without disabling an earlier automatic error subscriber', async () => {
     const target = new EventTarget();
     vi.stubGlobal('window', target);
-    const beacon = vi.fn(() => true);
-    vi.stubGlobal('navigator', { sendBeacon: beacon });
     const firstTransport = accept();
     const secondTransport = accept();
     const first = browser({ captureGlobalErrors: true, transport: firstTransport });
@@ -1222,19 +1214,21 @@ describe('framework and browser lifecycle', () => {
     );
     expect(secondTransport).not.toHaveBeenCalled();
     target.dispatchEvent(new Event('pagehide'));
-    expect(beacon).toHaveBeenCalledTimes(1);
-    const secondBlob = (beacon.mock.calls[0] as unknown as [string, Blob])[1];
-    expect(
-      (JSON.parse(await secondBlob.text()) as Envelope).events.map((event) => event.id),
-    ).toEqual([secondId]);
+    expect(secondTransport).toHaveBeenCalledTimes(1);
+    expect(secondTransport.mock.calls[0]![1]!.keepalive).toBe(true);
+    expect(secondTransport.mock.calls[0]![1]!.credentials).toBe('omit');
+    expect(payload(secondTransport.mock.calls[0]![1]).events.map((event) => event.id)).toEqual([
+      secondId,
+    ]);
     await second.close({ timeoutMs: 0 });
     const firstId = first.track('model_viewed');
     target.dispatchEvent(new Event('pagehide'));
-    expect(beacon).toHaveBeenCalledTimes(2);
-    const firstBlob = (beacon.mock.calls[1] as unknown as [string, Blob])[1];
-    expect(
-      (JSON.parse(await firstBlob.text()) as Envelope).events.map((event) => event.id),
-    ).toEqual([firstId]);
+    expect(firstTransport).toHaveBeenCalledTimes(2);
+    expect(firstTransport.mock.calls[1]![1]!.keepalive).toBe(true);
+    expect(firstTransport.mock.calls[1]![1]!.credentials).toBe('omit');
+    expect(payload(firstTransport.mock.calls[1]![1]).events.map((event) => event.id)).toEqual([
+      firstId,
+    ]);
     await first.close({ timeoutMs: 0 });
     expect(vi.getTimerCount()).toBe(0);
   });

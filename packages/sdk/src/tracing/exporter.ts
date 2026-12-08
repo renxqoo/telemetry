@@ -1,4 +1,4 @@
-import { utf8Bytes } from '../../../protocol/src/index.js';
+import { readBoundedBytes, utf8Bytes } from '../../../protocol/src/index.js';
 import {
   decodeTraceJsonResponse,
   attributesToOtlp,
@@ -6,7 +6,7 @@ import {
 } from '../../../protocol/src/traces/otlp-json.js';
 import type { SpanData } from '../../../protocol/src/traces/types.js';
 import { maximumTimerDelayMs } from '../config.js';
-import { parseRetryAfterMs, readBoundedBytes } from '../transport.js';
+import { parseRetryAfterMs } from '../transport.js';
 import type { TraceFlushResult, TracerLimits, TracerOptions } from './types.js';
 interface Entry {
   span: SpanData;
@@ -110,7 +110,10 @@ export function createExporter(
       while (queue.length && !stopped) {
         if (performance.now() < cooldownUntil) break;
         if (!batch) {
-          const boundary = Math.min(Infinity, ...[...observers].map((o) => o.boundary));
+          let boundary = Infinity;
+          for (const observer of observers)
+            if (observer.entries.size > 0 && observer.boundary < boundary)
+              boundary = observer.boundary;
           const entries: Entry[] = [];
           const serialized: string[] = [];
           const frame = envelopeFrame(queue[0].span);
@@ -196,7 +199,7 @@ export function createExporter(
           }
           if (status === 200) {
             const payload = await Promise.race([
-              readBoundedBytes(response, signal, limits.responseBytes),
+              readBoundedBytes(response, limits.responseBytes, signal),
               aborted,
             ]);
             if (stopped) break;
@@ -357,7 +360,14 @@ export function createExporter(
       }
       queue.push(entry);
       bytes += entry.bytes;
-      schedule(observers.size ? 0 : limits.flushIntervalMs);
+      schedule(
+        observers.size || queue.length >= limits.batchSize || bytes >= limits.batchBytes
+          ? 0
+          : limits.flushIntervalMs,
+      );
+    },
+    isAuthorizationFailed() {
+      return authorizationFailed;
     },
     flush(options?: { timeoutMs?: number }) {
       const timeout = timeoutValue(options);

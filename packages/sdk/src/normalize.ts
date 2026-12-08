@@ -1,16 +1,9 @@
 import { utf8Bytes } from '../../protocol/src/index.js';
 import type { ErrorData, EventContext, Mechanism, Properties } from '../../protocol/src/types.js';
+import { read } from './adapters.js';
 import type { CaptureContext, PropertyDefinitions } from './types.js';
 
-export function read(value: unknown, key: PropertyKey): unknown {
-  try {
-    if ((typeof value === 'object' && value !== null) || typeof value === 'function')
-      return Reflect.get(value, key);
-  } catch {
-    return undefined;
-  }
-  return undefined;
-}
+export { read };
 
 function clip(value: string, maximum: number): string {
   let result = '';

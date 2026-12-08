@@ -764,6 +764,11 @@ func (t *Tracer) StartSpan(ctx context.Context, opts StartSpanOptions) (context.
 		t.mu.Unlock()
 		return derivedCtx, span
 	}
+	if t.authFailed {
+		t.counts["authorization"]++
+		t.mu.Unlock()
+		return derivedCtx, span
+	}
 	if (flags & 1) == 0 {
 		t.counts["sampled_out"]++
 		t.mu.Unlock()
@@ -931,7 +936,7 @@ func (s *Span) recordingLocked() bool {
 	}
 	s.tracer.mu.Lock()
 	defer s.tracer.mu.Unlock()
-	return !s.tracer.closing && !s.tracer.stopped
+	return !s.tracer.closing && !s.tracer.stopped && !s.tracer.authFailed
 }
 
 func (s *Span) bumpDroppedLocked(field *uint32) {
@@ -1423,6 +1428,11 @@ func (t *Tracer) settleLocked(entries []*spanQueueEntry, confirmed, rejected, un
 		t.counts["dropped"] += dropped
 	}
 	t.notifyObserversLocked()
+	for obs := range t.observers {
+		if len(obs.entries) == 0 {
+			delete(t.observers, obs)
+		}
+	}
 }
 
 func (t *Tracer) loop() {
@@ -1569,7 +1579,14 @@ func (t *Tracer) waitUntilReadyLocked(now time.Time) time.Duration {
 	if t.batch != nil && t.batch.readyAt.After(ready) {
 		ready = t.batch.readyAt
 	}
-	if t.batch == nil && !t.closing && len(t.observers) == 0 && len(t.queue) < t.limits.BatchSize && t.queuedBytes+t.envelopeOverhead < t.limits.BatchBytes {
+	hasPendingObserver := false
+	for obs := range t.observers {
+		if len(obs.entries) > 0 {
+			hasPendingObserver = true
+			break
+		}
+	}
+	if t.batch == nil && !t.closing && !hasPendingObserver && len(t.queue) < t.limits.BatchSize && t.queuedBytes+t.envelopeOverhead < t.limits.BatchBytes {
 		flushTarget := t.queue[0].enqueuedAt.Add(t.limits.FlushInterval)
 		if flushTarget.After(ready) {
 			ready = flushTarget
@@ -1590,7 +1607,7 @@ func (t *Tracer) waitUntilReadyLocked(now time.Time) time.Duration {
 func (t *Tracer) buildNextBatchLocked(now time.Time) bool {
 	var boundary uint64 = math.MaxUint64
 	for obs := range t.observers {
-		if obs.boundary < boundary {
+		if len(obs.entries) > 0 && obs.boundary < boundary {
 			boundary = obs.boundary
 		}
 	}

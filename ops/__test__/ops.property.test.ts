@@ -214,4 +214,99 @@ describe('ops probe and render property invariants', () => {
       { seed: 702, runs: 5 },
     );
   });
+
+  it('property: production alerts cover all trace routes and runProbe rejects unknown partialSuccess keys', async () => {
+    const alerts = await readFile(resolve('ops/production/alerts.yml'), 'utf8');
+    const routeRegexes = [...alerts.matchAll(/route=~"([^"]+)"/g)].map(
+      (match) => new RegExp(`^(?:${match[1]!})$`),
+    );
+    expect(routeRegexes.length).toBeGreaterThanOrEqual(2);
+    for (const route of ['/v1/ingest/server', '/v1/traces', '/v1/spans', '/v1/traces/:trace_id'])
+      expect(routeRegexes.some((pattern) => pattern.test(route))).toBe(true);
+
+    const servers: ReturnType<typeof createServer>[] = [];
+    const sockets = new Set<import('node:net').Socket>();
+    try {
+      const server = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('end', () => {
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+          if (req.method === 'POST' && url.pathname === '/v1/ingest/server') {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+              environment: string;
+              service: string;
+              events: { id: string }[];
+            };
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                request_id: '00000000-0000-4000-8000-000000000001',
+                project_id: '11111111-1111-4111-8111-111111111111',
+                environment: body.environment,
+                source: 'server',
+                service: body.service,
+                acknowledged: body.events.map((e) => ({
+                  id: e.id,
+                  status: 'stored',
+                  received_at: '2026-11-01T00:00:00.000Z',
+                  retain_until: '2026-12-01T00:00:00.000Z',
+                })),
+              }),
+            );
+            return;
+          }
+          if (req.method === 'GET' && url.pathname.startsWith('/v1/events/server/')) {
+            const id = url.pathname.split('/').pop()!;
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id,
+                project_id: '11111111-1111-4111-8111-111111111111',
+                environment: 'prod',
+                service: 'probe',
+                source: 'server',
+              }),
+            );
+            return;
+          }
+          if (req.method === 'POST' && url.pathname === '/v1/traces') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ partialSuccess: { rejected_spans: '1' } }));
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+      server.on('connection', (s) => {
+        sockets.add(s);
+        s.once('close', () => sockets.delete(s));
+      });
+      servers.push(server);
+      await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+      const port = (server.address() as { port: number }).port;
+      const endpoint = `http://127.0.0.1:${port}`;
+      const probeResult = await runProbe(
+        {
+          collector_endpoints: [endpoint],
+          query_endpoints: [endpoint],
+          project_id: '11111111-1111-4111-8111-111111111111',
+          environment: 'prod',
+          service: 'probe',
+          release: '1',
+          build_id: '1',
+          event_name: 'probe_ping',
+          traces: { span_name: 'probe.span' },
+          timeouts: { total_ms: 2000, write_ms: 1000 },
+        },
+        { writeToken: `writer.${'w'.repeat(32)}`, readToken: `reader.${'r'.repeat(32)}` },
+      );
+      expect(probeResult.traceSuccess).toBe(false);
+      expect(probeResult.success).toBe(false);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r()))));
+    }
+  });
 });

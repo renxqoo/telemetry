@@ -1,18 +1,81 @@
 import * as z from 'zod/mini';
 
-const encoder = new TextEncoder();
-
 export function utf8Bytes(value: string): number {
-  return encoder.encode(value).byteLength;
+  const len = value.length;
+  let bytes = 0;
+  for (let i = 0; i < len; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+const daysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function digit(value: string, index: number): number {
+  const code = value.charCodeAt(index) - 48;
+  return code >= 0 && code <= 9 ? code : -1;
 }
 
 export function isValidInstant(value: string): boolean {
-  return (
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
-    !value.startsWith('0000-') &&
-    Number.isFinite(Date.parse(value)) &&
-    new Date(value).toISOString() === value
-  );
+  if (
+    value.length !== 24 ||
+    value.charCodeAt(4) !== 45 ||
+    value.charCodeAt(7) !== 45 ||
+    value.charCodeAt(10) !== 84 ||
+    value.charCodeAt(13) !== 58 ||
+    value.charCodeAt(16) !== 58 ||
+    value.charCodeAt(19) !== 46 ||
+    value.charCodeAt(23) !== 90
+  )
+    return false;
+  const y0 = digit(value, 0),
+    y1 = digit(value, 1),
+    y2 = digit(value, 2),
+    y3 = digit(value, 3);
+  const m0 = digit(value, 5),
+    m1 = digit(value, 6);
+  const d0 = digit(value, 8),
+    d1 = digit(value, 9);
+  const h0 = digit(value, 11),
+    h1 = digit(value, 12);
+  const n0 = digit(value, 14),
+    n1 = digit(value, 15);
+  const s0 = digit(value, 17),
+    s1 = digit(value, 18);
+  const f0 = digit(value, 20),
+    f1 = digit(value, 21),
+    f2 = digit(value, 22);
+  if ((y0 | y1 | y2 | y3 | m0 | m1 | d0 | d1 | h0 | h1 | n0 | n1 | s0 | s1 | f0 | f1 | f2) < 0)
+    return false;
+  const year = y0 * 1000 + y1 * 100 + y2 * 10 + y3;
+  if (year < 1) return false;
+  const month = m0 * 10 + m1;
+  if (month < 1 || month > 12) return false;
+  const day = d0 * 10 + d1;
+  let maxDay = daysInMonth[month - 1]!;
+  if (month === 2 && ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0)) maxDay = 29;
+  if (day < 1 || day > maxDay) return false;
+  const hour = h0 * 10 + h1;
+  const minute = n0 * 10 + n1;
+  const second = s0 * 10 + s1;
+  return hour <= 23 && minute <= 59 && second <= 59;
 }
 
 export interface EndpointValidationOptions {
@@ -30,24 +93,36 @@ export function validateEndpointUrl(
     typeof value !== 'string' ||
     utf8Bytes(value) > 2048 ||
     value.includes('?') ||
-    value.includes('#') ||
-    /\s/.test(value) ||
-    Array.from(value).some(
-      (character) =>
-        character === '\\' || character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-    )
+    value.includes('#')
   )
     throw new Error('Invalid endpoint');
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 32 || code === 92 || code === 127 || (code >= 0x80 && /\s/.test(value[i]!)))
+      throw new Error('Invalid endpoint');
+  }
   const relative = allowRelativeOrigin !== undefined && value.startsWith('/');
+  let rawHost = '';
+  let rawPath = '';
   if (relative) {
     if (value.startsWith('//') || !allowRelativeOrigin || allowRelativeOrigin === 'null')
       throw new Error('Invalid endpoint');
+    rawPath = value;
   } else {
     if (!/^https?:\/\//.test(value)) throw new Error('Invalid endpoint');
     const afterScheme = value.slice(value.indexOf('://') + 3);
     const slash = afterScheme.indexOf('/');
     const authority = slash >= 0 ? afterScheme.slice(0, slash) : afterScheme;
+    rawPath = slash >= 0 ? afterScheme.slice(slash) : '';
     if (authority.includes('@')) throw new Error('Invalid endpoint');
+    if (authority.startsWith('[')) {
+      const close = authority.indexOf(']');
+      if (close < 0) throw new Error('Invalid endpoint');
+      rawHost = authority.slice(0, close + 1).toLowerCase();
+    } else {
+      const colon = authority.indexOf(':');
+      rawHost = (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
+    }
   }
   const base = relative ? new URL(allowRelativeOrigin) : undefined;
   const parsed = new URL(value, base);
@@ -58,24 +133,64 @@ export function validateEndpointUrl(
     parsed.search ||
     !['http:', 'https:'].includes(parsed.protocol) ||
     (base && parsed.origin !== base.origin) ||
-    (requireRootPath && parsed.pathname !== '/') ||
+    (requireRootPath && (parsed.pathname !== '/' || (rawPath !== '' && rawPath !== '/'))) ||
     (!relative &&
       parsed.protocol === 'http:' &&
-      (!allowLoopbackHttp || !['127.0.0.1', '[::1]', 'localhost'].includes(parsed.hostname)))
+      (!allowLoopbackHttp ||
+        !['127.0.0.1', '[::1]', 'localhost'].includes(parsed.hostname) ||
+        !['127.0.0.1', '[::1]', 'localhost'].includes(rawHost)))
   )
     throw new Error('Invalid endpoint');
   return relative ? parsed.href : value;
 }
 
-function text(maximum: number, minimum = 0) {
-  return z
-    .string()
-    .check(
-      z.refine(
-        (value) =>
-          !value.includes('\0') && utf8Bytes(value) >= minimum && utf8Bytes(value) <= maximum,
-      ),
-    );
+export async function readBoundedBytes(
+  response: Response,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const declared = response.headers.get('content-length');
+  if (declared !== null) {
+    const parsed = Number(declared);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error('Oversized response');
+    }
+  }
+  if (signal?.aborted) throw new Error('Aborted');
+  const reader = response.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  try {
+    for (;;) {
+      if (signal?.aborted) throw new Error('Aborted');
+      const { done, value } = await reader.read();
+      if (signal?.aborted) throw new Error('Aborted');
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) throw new Error('Oversized response');
+      chunks.push(value);
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const combined = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return combined;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 }
 
 export const uuidSchema = z
@@ -83,100 +198,3 @@ export const uuidSchema = z
   .check(z.regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/));
 export const projectIdSchema = z.uuid();
 export const timestampSchema = z.string().check(z.refine(isValidInstant));
-const safeNumber = z
-  .number()
-  .check(
-    z.refine(
-      (value) =>
-        Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)),
-    ),
-  );
-const position = z.number().check(z.refine(Number.isSafeInteger));
-const propertiesSchema = z
-  .pipe(
-    z
-      .unknown()
-      .check(
-        z.refine(
-          (value) =>
-            typeof value === 'object' && value !== null && !Object.hasOwn(value, '__proto__'),
-        ),
-      ),
-    z.record(
-      z.string().check(z.refine((key) => !key.includes('\0'))),
-      z.union([text(256), safeNumber, z.boolean(), z.null()]),
-    ),
-  )
-  .check(
-    z.refine(
-      (value) => Object.keys(value).length <= 32 && utf8Bytes(JSON.stringify(value)) <= 2048,
-    ),
-  );
-const contextSchema = z
-  .strictObject({
-    request_id: z.optional(text(128)),
-    trace_id: z.optional(text(128)),
-    span_id: z.optional(text(16, 16)),
-    user_id: z.optional(text(128)),
-    session_id: z.optional(text(128)),
-    route: z.optional(text(256)),
-  })
-  .check(
-    z.refine(
-      (value) =>
-        value.span_id === undefined ||
-        (typeof value.trace_id === 'string' &&
-          /^[a-fA-F0-9]{32}$/.test(value.trace_id) &&
-          !/^0+$/.test(value.trace_id) &&
-          /^[a-fA-F0-9]{16}$/.test(value.span_id) &&
-          !/^0+$/.test(value.span_id)),
-    ),
-  );
-const frameSchema = z.strictObject({
-  file: text(512, 1),
-  function: z.optional(text(128)),
-  line: z.optional(position.check(z.gte(1))),
-  column: z.optional(position.check(z.gte(0))),
-});
-const errorSchema = z.strictObject({
-  type: text(64, 1).check(z.regex(/^[A-Za-z][A-Za-z0-9_.-]*$/)),
-  mechanism: z.enum([
-    'manual',
-    'window_error',
-    'unhandled_rejection',
-    'react_boundary',
-    'next_request',
-    'handled_result',
-  ]),
-  handled: z.boolean(),
-  code: z.optional(text(64, 1)),
-  safe_message: z.optional(text(256)),
-  frames: z.array(frameSchema).check(z.maxLength(30)),
-});
-export const eventSchema = z
-  .strictObject({
-    id: uuidSchema,
-    occurred_at: timestampSchema,
-    kind: z.enum(['event', 'error']),
-    name: text(64, 1).check(z.regex(/^[a-z][a-z0-9_.-]*$/)),
-    properties: propertiesSchema,
-    context: z.optional(contextSchema),
-    truncated: z.optional(z.boolean()),
-    sample_rate: z.optional(z.number().check(z.gt(0), z.lte(1))),
-    error: z.optional(errorSchema),
-  })
-  .check(
-    z.refine((value) =>
-      value.kind === 'error' ? value.error !== undefined : value.error === undefined,
-    ),
-  );
-
-export const envelopeSchema = z.strictObject({
-  schema_version: z.literal('1'),
-  project_key: z.optional(text(128, 1)),
-  environment: text(32, 1),
-  service: text(64, 1),
-  release: text(128, 1),
-  build_id: text(128, 1),
-  events: z.array(eventSchema).check(z.minLength(1), z.maxLength(20)),
-});

@@ -1,8 +1,56 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { canonicalize } from '../../protocol/src/index.js';
+import { canonicalize, utf8Bytes } from '../../protocol/src/index.js';
 import type { Envelope, Source, TelemetryEvent } from '../../protocol/src/types.js';
-import type { Configuration, ProjectConfiguration, PropertyRule } from './config.js';
+import {
+  compileConfig,
+  type CompiledAccount,
+  type Configuration,
+  type ProjectConfiguration,
+  type PropertyRule,
+} from './config.js';
 import { HttpError } from './errors.js';
+
+interface BunHasher {
+  update(data: string | Uint8Array): unknown;
+  digest(): Uint8Array;
+  digest(encoding: 'hex'): string;
+}
+const bunCryptoHasher = (
+  globalThis as { Bun?: { CryptoHasher?: new (algorithm: string) => BunHasher } }
+).Bun?.CryptoHasher;
+const dummyDigest = Buffer.alloc(32);
+const bearerTokenPattern = /^Bearer ([A-Za-z0-9_-]{1,64})\.([^\s]+)$/;
+const windowsDrivePattern = /^[A-Za-z]:[\\/]/;
+const schemePattern = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+const nodeSchemePattern = /^node:[A-Za-z0-9_./-]+(?:[?#].*)?$/;
+const webpackSchemePattern = /^webpack(?:-internal)?:\/\//;
+const allowedFrameSchemes = new Set([
+  'http',
+  'https',
+  'file',
+  'node',
+  'webpack',
+  'webpack-internal',
+]);
+
+export function sha256Hex(input: string | Uint8Array): string {
+  if (bunCryptoHasher) {
+    const hasher = new bunCryptoHasher('sha256');
+    hasher.update(input);
+    return hasher.digest('hex');
+  }
+  return createHash('sha256').update(input).digest('hex');
+}
+
+function sha256Bytes(input: string): Buffer {
+  if (bunCryptoHasher) {
+    const hasher = new bunCryptoHasher('sha256');
+    hasher.update(input);
+    const raw = hasher.digest();
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  return createHash('sha256').update(input).digest();
+}
 
 function quotaState(rate: number, burst: number, at: bigint) {
   const [significand = '', exponent = '0'] = rate.toString().split('e');
@@ -56,25 +104,23 @@ export function createTokenBucket(now = () => process.hrtime.bigint()) {
 }
 
 export function hash(value: unknown): string {
-  return createHash('sha256').update(canonicalize(value)).digest('hex');
+  return sha256Hex(canonicalize(value));
 }
-export function authenticate(configuration: Configuration, authorization: string | undefined) {
-  const token = /^Bearer ([A-Za-z0-9_-]{1,64})\.([^\s]+)$/.exec(authorization ?? '');
-  const actual = createHash('sha256')
-    .update(token?.[2] ?? '')
-    .digest();
-  let matched:
-    | { project: ProjectConfiguration; account: ProjectConfiguration['service_accounts'][number] }
-    | undefined;
-  for (const project of configuration.projects)
-    for (const account of project.service_accounts) {
-      const equal = timingSafeEqual(actual, Buffer.from(account.secret_sha256, 'hex'));
-      if (equal && account.key_id === token?.[1] && Buffer.byteLength(token[2]!, 'utf8') >= 32)
-        matched = { project, account };
-    }
-  if (!matched) throw new HttpError('unauthenticated');
-  return matched;
+
+export function authenticateAccount(
+  configuration: Configuration,
+  authorization: string | undefined,
+): CompiledAccount {
+  const token = bearerTokenPattern.exec(authorization ?? '');
+  const secret = token?.[2] ?? '';
+  const actual = sha256Bytes(secret);
+  const compiled = compileConfig(configuration);
+  const entry = token ? compiled.serviceAccountsByKeyId.get(token[1]!) : undefined;
+  const equal = timingSafeEqual(actual, entry ? entry.secretDigest : dummyDigest);
+  if (!entry || !equal || utf8Bytes(secret) < 32) throw new HttpError('unauthenticated');
+  return entry;
 }
+
 function permitted(value: unknown, rule: PropertyRule): boolean {
   if (value === null) return rule.nullable;
   if (typeof value !== rule.type) return false;
@@ -84,24 +130,25 @@ function permitted(value: unknown, rule: PropertyRule): boolean {
     ((rule.min === undefined || value >= rule.min) && (rule.max === undefined || value <= rule.max))
   );
 }
+
 function frameFile(value: string): string | undefined {
   const file = value.trim();
   if (!file || file.includes('eval at')) return undefined;
-  for (const character of file) {
-    const code = character.charCodeAt(0);
+  for (let i = 0; i < file.length; i += 1) {
+    const code = file.charCodeAt(i);
     if (code < 32 || code === 127) return undefined;
   }
-  if (/^[A-Za-z]:[\\/]/.test(file)) return file.split(/[?#]/, 1)[0];
-  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(file)?.[1]?.toLowerCase();
+  if (windowsDrivePattern.test(file)) return file.split(/[?#]/, 1)[0];
+  const scheme = schemePattern.exec(file)?.[1]?.toLowerCase();
   if (scheme) {
-    if (!['http', 'https', 'file', 'node', 'webpack', 'webpack-internal'].includes(scheme))
-      return undefined;
-    if (scheme === 'node' && !/^node:[A-Za-z0-9_./-]+(?:[?#].*)?$/.test(file)) return undefined;
-    if (scheme.startsWith('webpack') && !/^webpack(?:-internal)?:\/\//.test(file)) return undefined;
+    if (!allowedFrameSchemes.has(scheme)) return undefined;
+    if (scheme === 'node' && !nodeSchemePattern.test(file)) return undefined;
+    if (scheme.startsWith('webpack') && !webpackSchemePattern.test(file)) return undefined;
     try {
       const url = new URL(file);
       if (url.username || url.password) return undefined;
-      if (['http', 'https', 'file'].includes(scheme)) return url.pathname || undefined;
+      if (scheme === 'http' || scheme === 'https' || scheme === 'file')
+        return url.pathname || undefined;
       return file.split(/[?#]/, 1)[0];
     } catch {
       return undefined;
@@ -111,39 +158,95 @@ function frameFile(value: string): string | undefined {
   return file.split(/[?#]/, 1)[0] || undefined;
 }
 
+const projectPolicyCache = new WeakMap<
+  ProjectConfiguration,
+  { codes: Set<string>; safeMessages: Set<string> }
+>();
+
+function compiledProjectPolicy(project: ProjectConfiguration) {
+  const frozen = Object.isFrozen(project);
+  if (frozen) {
+    const cached = projectPolicyCache.get(project);
+    if (cached) return cached;
+  }
+  const compiled = {
+    codes: new Set(project.error_policy.codes),
+    safeMessages: new Set(project.error_policy.safe_messages),
+  };
+  if (frozen) projectPolicyCache.set(project, compiled);
+  return compiled;
+}
+
 export function projectEvents(envelope: Envelope, project: ProjectConfiguration): TelemetryEvent[] {
+  const policy = compiledProjectPolicy(project);
   const failures: { index: number; id: string; reason: string }[] = [];
-  const result = envelope.events.map((event, index) => {
+  const rawEvents = envelope.events;
+  const result: TelemetryEvent[] = [];
+  for (let index = 0; index < rawEvents.length; index += 1) {
+    const event = rawEvents[index]!;
     const rules =
       event.kind === 'error'
         ? project.error_policy.properties
         : Object.hasOwn(project.events, event.name)
           ? project.events[event.name]
           : undefined;
-    if (
-      !rules ||
-      Object.entries(event.properties).some(
-        ([key, value]) => !Object.hasOwn(rules, key) || !permitted(value, rules[key]!),
-      ) ||
-      (event.error?.code !== undefined && !project.error_policy.codes.includes(event.error.code))
-    )
+    let valid = Boolean(rules);
+    if (valid && rules) {
+      for (const key in event.properties) {
+        if (!Object.hasOwn(event.properties, key)) continue;
+        if (!Object.hasOwn(rules, key) || !permitted(event.properties[key], rules[key]!)) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (valid && event.error?.code !== undefined && !policy.codes.has(event.error.code)) {
+      valid = false;
+    }
+    if (!valid) {
       failures.push({ index, id: event.id, reason: 'unregistered_event_or_property' });
-    const projected = structuredClone(event);
-    if (
-      projected.error?.safe_message !== undefined &&
-      !project.error_policy.safe_messages.includes(projected.error.safe_message)
-    )
-      delete projected.error.safe_message;
-    if (projected.error)
-      projected.error.frames = projected.error.frames.flatMap((frame) => {
-        const file = frameFile(frame.file);
-        return file ? [{ ...frame, file }] : [];
+      continue;
+    }
+    if (!event.error) {
+      result.push({
+        ...event,
+        properties: { ...event.properties },
+        ...(event.context ? { context: { ...event.context } } : {}),
       });
-    return projected;
-  });
+      continue;
+    }
+    const frames: TelemetryEvent['error'] extends infer E
+      ? E extends { frames: infer F }
+        ? F
+        : never
+      : never = [];
+    for (let i = 0; i < event.error.frames.length; i += 1) {
+      const frame = event.error.frames[i]!;
+      const file = frameFile(frame.file);
+      if (file) frames.push({ ...frame, file });
+    }
+    const projectedError: NonNullable<TelemetryEvent['error']> = {
+      type: event.error.type,
+      ...(event.error.code !== undefined ? { code: event.error.code } : {}),
+      ...(event.error.safe_message !== undefined &&
+      policy.safeMessages.has(event.error.safe_message)
+        ? { safe_message: event.error.safe_message }
+        : {}),
+      handled: event.error.handled,
+      mechanism: event.error.mechanism,
+      frames,
+    };
+    result.push({
+      ...event,
+      properties: { ...event.properties },
+      ...(event.context ? { context: { ...event.context } } : {}),
+      error: projectedError,
+    });
+  }
   if (failures.length) throw new HttpError('invalid_event', 'not_committed', failures);
   return result;
 }
+
 export function fingerprint(
   projectId: string,
   envelope: Envelope,

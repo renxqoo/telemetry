@@ -437,8 +437,8 @@ try {
     (traceRate > 0 && writtenSpans !== observedSpans) ||
     (result.ingest.p99_ms ?? Infinity) > 1000 ||
     (result.query.p99_ms ?? Infinity) > 2000 ||
-    (traceRate > 0 && (summary(traceWriteLatencies).p99_ms ?? Infinity) > 1000) ||
-    (traceQueryRate > 0 && (summary(traceQueryLatencies).p99_ms ?? Infinity) > 2000)
+    (traceRate > 0 && (result.trace_ingest?.p99_ms ?? Infinity) > 1000) ||
+    (traceQueryRate > 0 && (result.trace_query?.p99_ms ?? Infinity) > 2000)
   )
     process.exitCode = 1;
 } finally {

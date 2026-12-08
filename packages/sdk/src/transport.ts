@@ -1,5 +1,5 @@
 import * as z from 'zod/mini';
-import { canonicalize, utf8Bytes } from '../../protocol/src/index.js';
+import { canonicalize, readBoundedBytes, utf8Bytes } from '../../protocol/src/index.js';
 import { projectIdSchema, timestampSchema, uuidSchema } from '../../protocol/src/schema.js';
 import type { ApiErrorBody, Envelope, IngestResponse, Source } from '../../protocol/src/types.js';
 
@@ -57,47 +57,9 @@ export function parseRetryAfterMs(header: string | null): number {
   return Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
 }
 
-export async function readBoundedBytes(
-  response: Response,
-  signal: AbortSignal,
-  maxBytes: number,
-): Promise<Uint8Array> {
-  if (!response.body) return new Uint8Array();
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const onAbort = () => {
-    void reader.cancel().catch(() => undefined);
-  };
-  signal.addEventListener('abort', onAbort, { once: true });
-  if (signal.aborted) onAbort();
-  try {
-    for (;;) {
-      if (signal.aborted) throw new Error('Aborted');
-      const chunk = await reader.read();
-      if (signal.aborted) throw new Error('Aborted');
-      if (chunk.done) break;
-      size += chunk.value.byteLength;
-      if (size > maxBytes) throw new Error('Oversized response');
-      chunks.push(chunk.value);
-    }
-    const result = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-      result.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return result;
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
-}
-
 async function readBody(response: Response, signal: AbortSignal): Promise<unknown> {
   if (!response.body) throw new Error('Missing response body');
-  const bytes = await readBoundedBytes(response, signal, 65536);
+  const bytes = await readBoundedBytes(response, 65536, signal);
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
@@ -131,7 +93,8 @@ export async function sendAttempt(
     payload = await readBody(response, controller.signal);
   } catch (error) {
     if (response.status === 429) return quotaResult;
-    if ([401, 403, 404, 413, 415].includes(response.status)) return { status: response.status };
+    if ([400, 401, 403, 404, 413, 415].includes(response.status))
+      return { status: response.status };
     throw error;
   }
   if (response.status === 200) {
@@ -155,7 +118,8 @@ export async function sendAttempt(
   const result = errorSchema.safeParse(payload);
   if (!result.success) {
     if (response.status === 429) return quotaResult;
-    if ([401, 403, 404, 413, 415].includes(response.status)) return { status: response.status };
+    if ([400, 401, 403, 404, 413, 415].includes(response.status))
+      return { status: response.status };
     return { status: response.status >= 500 ? response.status : 0 };
   }
   const data = result.data;

@@ -303,4 +303,132 @@ describe('CLI property invariants and bug regressions', () => {
       await rm(outside, { recursive: true, force: true });
     }
   });
+
+  it('property: CLI trims TELEMETRY_ENDPOINTS, enforces strict UUIDv4 on get, reports >8MiB body distinctly, rejects all-zero trace/span IDs, and caps symbolicate input size', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cli-hardening-'));
+    try {
+      const oversized = join(dir, 'huge.json');
+      await writeFile(oversized, 'x'.repeat(1024 * 1024 + 10));
+      let symStderr = '';
+      const symCode = await runCli(['symbolicate', '--input', oversized, '--build-dir', dir], {
+        stdout: () => undefined,
+        stderr: (text) => {
+          symStderr += text;
+        },
+      });
+      expect(symCode).toBe(2);
+      expect(symStderr).toContain('Invalid stored input event.');
+
+      await forAllAsync(
+        arb.record({
+          spaces: arb.int(1, 3),
+          badId: arb.constantFrom(
+            '11111111-1111-1111-8111-111111111111',
+            '11111111-1111-4111-0111-111111111111',
+            'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA',
+            'not-a-uuid',
+          ),
+        }),
+        async ({ spaces, badId }) => {
+          const pad = ' '.repeat(spaces);
+          const seen: string[] = [];
+          const okCode = await runCli(['doctor'], {
+            env: {
+              TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+              TELEMETRY_ENDPOINTS: `${pad}https://a.example${pad},${pad}https://b.example${pad}`,
+            },
+            stdout: () => undefined,
+            stderr: () => undefined,
+            fetch: async (url) => {
+              seen.push(url instanceof URL ? url.href : (url as string));
+              return Response.json({
+                api_version: '1',
+                project_id: '11111111-1111-4111-8111-111111111111',
+              });
+            },
+          });
+          expect(okCode).toBe(0);
+          expect(seen).toEqual(['https://a.example/v1/doctor']);
+
+          const badGetCode = await runCli(
+            [
+              'events',
+              'get',
+              '--environment',
+              'prod',
+              '--service',
+              'web',
+              '--source',
+              'server',
+              '--id',
+              badId,
+            ],
+            {
+              env: {
+                TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+                TELEMETRY_ENDPOINTS: 'https://a.example',
+              },
+              stdout: () => undefined,
+              stderr: () => undefined,
+              fetch: async () => Response.json({}),
+            },
+          );
+          expect(badGetCode).toBe(2);
+
+          let zeroStderr = '';
+          const zeroTraceCode = await runCli(['traces', 'list', '--environment', 'prod'], {
+            env: {
+              TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+              TELEMETRY_ENDPOINTS: 'https://a.example',
+            },
+            stdout: () => undefined,
+            stderr: (text) => {
+              zeroStderr += text;
+            },
+            fetch: async () =>
+              Response.json({
+                items: [
+                  {
+                    trace_id: '0'.repeat(32),
+                    span_id: '0'.repeat(16),
+                    service: 'web',
+                    received_at: '2026-11-01T00:00:00.000Z',
+                    duration_ns: '1',
+                    attributes: [],
+                    events: [],
+                    links: [],
+                  },
+                ],
+                next_cursor: null,
+                scope: 'authorized_services',
+                consistency: 'primary_committed',
+                pagination: 'live-pagination',
+                range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
+                query_id: 'q1',
+              }),
+          });
+          expect(zeroTraceCode).toBe(1);
+          expect(zeroStderr).toContain('invalid trace page');
+        },
+        { seed: 607, runs: 8 },
+      );
+
+      let bigStderr = '';
+      const bigCode = await runCli(['doctor'], {
+        env: {
+          TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+          TELEMETRY_ENDPOINTS: 'https://a.example',
+        },
+        stdout: () => undefined,
+        stderr: (text) => {
+          bigStderr += text;
+        },
+        fetch: async () => new Response('a'.repeat(8 * 1024 * 1024 + 1)),
+      });
+      expect(bigCode).toBe(1);
+      expect(bigStderr).toContain('Response exceeded maximum size.');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

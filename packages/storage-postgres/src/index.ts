@@ -1,19 +1,20 @@
 import { createTraceStore } from './traces.js';
-import type { TraceQueryAccess } from '../../storage-contract/src/index.js';
+import type {
+  CanonicalBatch,
+  EventKey,
+  EventQuery,
+  OperationOptions,
+  QueryAccess,
+  SerializedEventLookup,
+  SerializedEventPage,
+  TelemetryStore,
+  TraceQueryAccess,
+  WriteReceipt,
+} from '../../storage-contract/src/index.js';
+import { StoreError } from '../../storage-contract/src/index.js';
+import type { Acknowledgement } from '../../protocol/src/types.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import {
-  StoreError,
-  type CanonicalBatch,
-  type EventKey,
-  type EventLookup,
-  type EventQuery,
-  type OperationOptions,
-  type QueryAccess,
-  type TelemetryStore,
-  type WriteReceipt,
-} from '../../storage-contract/src/index.js';
-import type { EventPage, StoredEvent, Acknowledgement } from '../../protocol/src/types.js';
 import {
   budget,
   createConnections,
@@ -31,25 +32,15 @@ export type {
   MigrationOptions,
 } from './options.js';
 
-const projection = `project_id,environment,service,source,event_id AS id,occurred_at,kind,name,properties,
- context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version`;
+const coalesceFallback = Symbol('coalesce_fallback');
+const maxCoalescedEvents = 200;
 
-function eventFromRow(row: Record<string, unknown>): StoredEvent {
-  const event = {
-    ...row,
-    clock_skew_ms:
-      new Date(row.received_at as string).getTime() - new Date(row.occurred_at as string).getTime(),
-  } as Record<string, unknown>;
-  for (const name of ['occurred_at', 'received_at', 'retain_until'])
-    event[name] = new Date(row[name] as string).toISOString();
-  for (const name of ['context', 'error', 'fingerprint', 'truncated', 'sample_rate'])
-    if (event[name] === null) delete event[name];
-  return event as unknown as StoredEvent;
-}
-
-function strings(values: string[]): string {
-  return `{${values.map((value) => `"${value.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`).join(',')}}`;
-}
+const appendEventsSql =
+  'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)';
+const findEventsSql =
+  'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)';
+const getEventSql =
+  'SELECT status,event_json FROM telemetry.get_event_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)';
 
 function validateAccess(access: QueryAccess | TraceQueryAccess) {
   const allowedKinds = 'allowedKinds' in access ? access.allowedKinds : ['span'];
@@ -80,37 +71,33 @@ function validateAccess(access: QueryAccess | TraceQueryAccess) {
 export function createPostgresStore(options: PostgresStoreOptions): TelemetryStore {
   const connections = createConnections(options);
   const { settings } = connections;
-
-  async function scope(
-    connection: Connection,
-    value: Budget,
-    projectId: string,
-    environment: string,
-    services: string[],
-    kinds: string[],
-  ) {
-    await connections.query(
-      connection,
-      `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),
- set_config('telemetry.services',$3,true),set_config('telemetry.kinds',$4,true)`,
-      [projectId, environment, strings(services), strings(kinds)],
-      value,
-    );
-  }
+  const requireHa = options.profile === 'ha';
 
   async function verify(connection: Connection, value: Budget) {
-    const result = await connections.query(
-      connection,
-      `SELECT current_setting('synchronous_commit') AS sync,
+    const result = requireHa
+      ? await connections.query(
+          connection,
+          `SELECT current_setting('synchronous_commit') AS sync,
  current_setting('client_min_messages') AS messages,current_setting('fsync') AS fsync,
  current_setting('full_page_writes') AS full_page_writes,current_setting('synchronous_standby_names') AS standbys,
  pg_is_in_recovery() AS recovery,
  telemetry.sync_replica_available() AS sync_available`,
-      undefined,
-      value,
-    );
+          undefined,
+          value,
+          'telemetry_verify_session_ha',
+        )
+      : await connections.query(
+          connection,
+          `SELECT current_setting('synchronous_commit') AS sync,
+ current_setting('client_min_messages') AS messages,
+ pg_is_in_recovery() AS recovery`,
+          undefined,
+          value,
+          'telemetry_verify_session_dev',
+        );
     const row = result.rows[0];
     if (row.recovery) {
+      connection.transportFailed = true;
       connections.discard(connection);
       connections.discardNode(connection.backend.nodeId);
       throw new StoreError('storage_unavailable');
@@ -120,7 +107,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       throw new StoreError('storage_unavailable');
     }
     if (
-      options.profile === 'ha' &&
+      requireHa &&
       (row.fsync !== 'on' || row.full_page_writes !== 'on' || !row.standbys || !row.sync_available)
     )
       throw new StoreError('storage_unavailable');
@@ -129,7 +116,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
   async function transaction<T>(
     operation: OperationOptions,
     readTarget: 'telemetry_events' | 'trace_spans' | null,
-    work: (connection: Connection, value: Budget) => Promise<T>,
+    work: (connection: Connection, value: Budget) => Promise<{ result: T; verified: boolean }>,
+    onCommitStart?: () => void,
   ): Promise<T> {
     const value = budget(operation);
     let dataBudget: Budget | undefined;
@@ -143,47 +131,43 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       let commitStarted = false;
       let ended = false;
       try {
-        await connections.query(
-          connection,
-          readTarget ? 'BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE' : 'BEGIN',
-          undefined,
-          dataBudget,
-        );
-        begun = true;
         const sqlBudget = Math.min(settings.statementTimeoutMs, remaining(dataBudget));
-        await connections.query(
-          connection,
-          `SET LOCAL statement_timeout=${sqlBudget}; SET LOCAL lock_timeout=${Math.min(settings.lockTimeoutMs, sqlBudget)}; SET LOCAL synchronous_commit=on; SET LOCAL client_min_messages=warning`,
-          undefined,
-          dataBudget,
-        );
-        if (readTarget)
-          await connections.query(
-            connection,
-            `LOCK TABLE ONLY telemetry.${readTarget} IN ACCESS SHARE MODE`,
-            undefined,
-            dataBudget,
-          );
-        const result = await work(connection, dataBudget);
-        await verify(connection, dataBudget);
+        const lockBudget = Math.min(settings.lockTimeoutMs, sqlBudget);
+        const setupSql = readTarget
+          ? `BEGIN ISOLATION LEVEL REPEATABLE READ; SET LOCAL transaction_read_only=off; SET LOCAL statement_timeout=${sqlBudget}; SET LOCAL lock_timeout=${lockBudget}; SET LOCAL synchronous_commit=on; SET LOCAL client_min_messages=warning; LOCK TABLE ONLY telemetry.${readTarget} IN ACCESS SHARE MODE`
+          : `BEGIN; SET LOCAL statement_timeout=${sqlBudget}; SET LOCAL lock_timeout=${lockBudget}; SET LOCAL synchronous_commit=on; SET LOCAL client_min_messages=warning`;
+        begun = true;
+        await connections.query(connection, setupSql, undefined, dataBudget);
+        const { result, verified } = await work(connection, dataBudget);
+        if (!verified) await verify(connection, dataBudget);
         if (remaining(value) <= settings.responseReserveMs)
           throw new StoreError('storage_unavailable');
         commitStarted = true;
+        onCommitStart?.();
         await connections.commit(connection, value);
         ended = true;
         return result;
       } catch (error) {
         const code = error instanceof Error && 'code' in error ? String(error.code) : '';
-        if (
+        const message = error instanceof Error ? error.message : '';
+        if (message === 'storage_in_recovery') {
+          connection.transportFailed = true;
+          connections.discard(connection);
+          connections.discardNode(connection.backend.nodeId);
+        } else if (message === 'storage_unsafe_session') {
+          connections.discard(connection);
+        } else if (
+          code === '0A000' ||
           code === '25006' ||
           code === '57P01' ||
           code === '57P02' ||
           code === '57P03' ||
           code.startsWith('08')
         ) {
+          connection.transportFailed = true;
           connections.discard(connection);
           connections.discardNode(connection.backend.nodeId);
-        } else if (connection.broken) {
+        } else if (connection.transportFailed) {
           connections.discardNode(connection.backend.nodeId);
         }
         if (begun && !commitStarted && !connection.broken) {
@@ -194,16 +178,554 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             connections.discard(connection);
           }
         }
+        if (error === coalesceFallback) throw error;
         if (attempt === 0 && ended && (code === '40P01' || code === '40001')) {
           remaining(dataBudget);
           continue;
         }
         if (error instanceof StoreError) throw error;
+        if (code === 'P0001') {
+          if (message === 'storage_integrity_error')
+            throw new StoreError('storage_integrity_error');
+          if (message === 'audit_unavailable') throw new StoreError('audit_unavailable');
+        }
         throw new StoreError('storage_unavailable', commitStarted ? 'unknown' : 'not_committed');
       } finally {
         if (begun && !ended) connections.discard(connection);
         connections.release(connection);
       }
+    }
+  }
+
+  function buildEventArrays(sorted: CanonicalBatch['events']) {
+    const idArr: string[] = [];
+    const kindArr: string[] = [];
+    const digestArr: string[] = [];
+    const occurredArr: string[] = [];
+    const nameArr: string[] = [];
+    const propArr: string[] = [];
+    const ctxArr: (string | null)[] = [];
+    const errArr: (string | null)[] = [];
+    const fpArr: (string | null)[] = [];
+    const truncArr: (boolean | null)[] = [];
+    const srArr: (number | null)[] = [];
+    for (let i = 0; i < sorted.length; i++) {
+      const item = sorted[i]!;
+      const p = item.payload;
+      idArr.push(p.id);
+      kindArr.push(p.kind);
+      digestArr.push(item.digest);
+      occurredArr.push(p.occurred_at);
+      nameArr.push(p.name);
+      propArr.push(JSON.stringify(p.properties));
+      ctxArr.push(p.context !== undefined ? JSON.stringify(p.context) : null);
+      errArr.push(p.error !== undefined ? JSON.stringify(p.error) : null);
+      fpArr.push(item.fingerprint ?? null);
+      truncArr.push(p.truncated ?? null);
+      srArr.push(p.sample_rate ?? null);
+    }
+    return {
+      idArr,
+      kindArr,
+      digestArr,
+      occurredArr,
+      nameArr,
+      propArr,
+      ctxArr,
+      errArr,
+      fpArr,
+      truncArr,
+      srArr,
+    };
+  }
+
+  async function appendBatchSolo(
+    batch: CanonicalBatch,
+    operation: OperationOptions,
+  ): Promise<WriteReceipt> {
+    const { scope: current, events } = batch;
+    const sorted = [...events].sort((a, b) =>
+      a.payload.id < b.payload.id ? -1 : a.payload.id > b.payload.id ? 1 : 0,
+    );
+    const {
+      idArr,
+      kindArr,
+      digestArr,
+      occurredArr,
+      nameArr,
+      propArr,
+      ctxArr,
+      errArr,
+      fpArr,
+      truncArr,
+      srArr,
+    } = buildEventArrays(sorted);
+
+    try {
+      return await transaction(operation, null, async (connection, value) => {
+        const operationId = randomUUID();
+        const nonce = randomUUID();
+        const fastRes = await connections.query(
+          connection,
+          appendEventsSql,
+          [
+            current.projectId,
+            current.environment,
+            current.service,
+            current.source,
+            current.release,
+            current.buildId,
+            current.policyVersion,
+            current.retentionDays,
+            current.receiptDays,
+            operationId,
+            nonce,
+            idArr,
+            kindArr,
+            digestArr,
+            occurredArr,
+            nameArr,
+            propArr,
+            ctxArr,
+            errArr,
+            fpArr,
+            truncArr,
+            srArr,
+            requireHa,
+          ],
+          value,
+          'telemetry_append_events_tx',
+        );
+        const fastRow = fastRes.rows[0]!;
+        if (fastRow.fast) {
+          const receivedAtIso = new Date(fastRow.received_at).toISOString();
+          const retainUntilIso = new Date(fastRow.retain_until).toISOString();
+          const acknowledged: Acknowledgement[] = [];
+          for (let i = 0; i < events.length; i++) {
+            acknowledged.push({
+              id: events[i]!.payload.id,
+              status: 'stored',
+              received_at: receivedAtIso,
+              retain_until: retainUntilIso,
+            });
+          }
+          return { result: { acknowledged }, verified: true };
+        }
+
+        await connections.query(
+          connection,
+          `WITH locked AS (
+ SELECT project_id,environment,service,source,event_id FROM telemetry.ingest_receipts
+ WHERE project_id=$1 AND environment=$2 AND service=$3 AND source=$4 AND event_id=ANY($5::text[]) AND first_operation_id<>$7::uuid
+ ORDER BY event_id COLLATE "C" FOR UPDATE)
+ UPDATE telemetry.ingest_receipts r SET confirmation_nonce=$6::uuid FROM locked l
+ WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=l.event_id`,
+          [
+            current.projectId,
+            current.environment,
+            current.service,
+            current.source,
+            idArr,
+            nonce,
+            operationId,
+          ],
+          value,
+        );
+        const inserted = await connections.query(
+          connection,
+          `SELECT r.event_id,r.kind,r.payload_digest,r.first_received_at,r.retain_until,r.first_operation_id,clock_timestamp() AS now
+ FROM telemetry.ingest_receipts r
+ WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=ANY($5::text[])`,
+          [current.projectId, current.environment, current.service, current.source, idArr],
+          value,
+        );
+        const receiptById = new Map(inserted.rows.map((row) => [row.event_id as string, row]));
+        const asOf = inserted.rows[0] ? new Date(inserted.rows[0].now).getTime() : Date.now();
+        const conflicts = events.flatMap((event, index) => {
+          const row = receiptById.get(event.payload.id);
+          if (!row) throw new StoreError('storage_unavailable');
+          return row.payload_digest !== event.digest || row.kind !== event.payload.kind
+            ? [{ index, id: event.payload.id, reason: 'payload_mismatch' }]
+            : [];
+        });
+        if (conflicts.length) throw new StoreError('event_conflict', 'not_committed', conflicts);
+        const expired = events.flatMap((event, index) =>
+          new Date(receiptById.get(event.payload.id)!.retain_until).getTime() <= asOf
+            ? [{ index, id: event.payload.id, reason: 'retention_expired' }]
+            : [],
+        );
+        if (expired.length) throw new StoreError('event_expired', 'not_committed', expired);
+        const freshSorted = sorted.filter(
+          (event) => receiptById.get(event.payload.id)!.first_operation_id === operationId,
+        );
+        if (freshSorted.length) {
+          const ins = await connections.query(
+            connection,
+            `INSERT INTO telemetry.telemetry_events
+ (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until)
+ SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,u.occurred_at,$6,$7,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,r.policy_version,r.retain_until
+ FROM unnest($1::text[],$9::timestamptz[],$10::text[],$11::jsonb[],$12::jsonb[],$13::jsonb[],$14::text[],$15::boolean[],$16::double precision[])
+  AS u(id,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate)
+ JOIN telemetry.ingest_receipts r ON r.project_id=$2 AND r.environment=$3 AND r.service=$4 AND r.source=$5 AND r.event_id=u.id
+ WHERE r.first_operation_id=$8::uuid`,
+            [
+              freshSorted.map((e) => e.payload.id),
+              current.projectId,
+              current.environment,
+              current.service,
+              current.source,
+              current.release,
+              current.buildId,
+              operationId,
+              freshSorted.map((e) => e.payload.occurred_at),
+              freshSorted.map((e) => e.payload.name),
+              freshSorted.map((e) => JSON.stringify(e.payload.properties)),
+              freshSorted.map((e) =>
+                e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
+              ),
+              freshSorted.map((e) =>
+                e.payload.error !== undefined ? JSON.stringify(e.payload.error) : null,
+              ),
+              freshSorted.map((e) => e.fingerprint ?? null),
+              freshSorted.map((e) => e.payload.truncated ?? null),
+              freshSorted.map((e) => e.payload.sample_rate ?? null),
+            ],
+            value,
+          );
+          if (ins.rowCount !== freshSorted.length) throw new StoreError('storage_integrity_error');
+        }
+        const duplicateEvents = events.filter(
+          (event) => receiptById.get(event.payload.id)!.first_operation_id !== operationId,
+        );
+        if (duplicateEvents.length) {
+          const receivedTimes = [
+            ...new Set(
+              duplicateEvents.map((event) =>
+                new Date(receiptById.get(event.payload.id)!.first_received_at).toISOString(),
+              ),
+            ),
+          ].sort();
+          const present = await connections.query(
+            connection,
+            `SELECT e.event_id, e.received_at, e.kind FROM telemetry.telemetry_events e
+ WHERE e.project_id=$1 AND e.environment=$2 AND e.service=$3 AND e.source=$4
+ AND e.received_at>=$5::timestamptz AND e.received_at<=$6::timestamptz
+ AND e.received_at=ANY($7::timestamptz[]) AND e.event_id=ANY($8::text[])`,
+            [
+              current.projectId,
+              current.environment,
+              current.service,
+              current.source,
+              receivedTimes[0],
+              receivedTimes.at(-1)!,
+              receivedTimes,
+              duplicateEvents.map((e) => e.payload.id),
+            ],
+            value,
+          );
+          const presentKeys = new Set(
+            present.rows.map(
+              (row) => `${row.event_id}:${new Date(row.received_at).getTime()}:${row.kind}`,
+            ),
+          );
+          const missingIds = duplicateEvents
+            .map((event) => event.payload.id)
+            .filter((id) => {
+              const row = receiptById.get(id)!;
+              return !presentKeys.has(
+                `${id}:${new Date(row.first_received_at).getTime()}:${row.kind}`,
+              );
+            });
+          if (missingIds.length) {
+            const checked = await connections.query(
+              connection,
+              'SELECT clock_timestamp() AS now',
+              undefined,
+              value,
+            );
+            const checkedAt = new Date(checked.rows[0].now).getTime();
+            const missingExpired = new Set(
+              missingIds.filter(
+                (id) => new Date(receiptById.get(id)!.retain_until).getTime() <= checkedAt,
+              ),
+            );
+            if (missingExpired.size === missingIds.length) {
+              const items = events.flatMap((event, index) =>
+                missingExpired.has(event.payload.id)
+                  ? [{ index, id: event.payload.id, reason: 'retention_expired' }]
+                  : [],
+              );
+              throw new StoreError('event_expired', 'not_committed', items);
+            }
+            throw new StoreError('storage_integrity_error');
+          }
+        }
+        const acknowledged: Acknowledgement[] = events.map((event) => {
+          const row = receiptById.get(event.payload.id)!;
+          return {
+            id: event.payload.id,
+            status: row.first_operation_id === operationId ? 'stored' : 'already_present',
+            received_at: new Date(row.first_received_at).toISOString(),
+            retain_until: new Date(row.retain_until).toISOString(),
+          };
+        });
+        return { result: { acknowledged }, verified: false };
+      });
+    } catch (error) {
+      if (
+        requireHa &&
+        error instanceof StoreError &&
+        (error.code === 'event_conflict' || error.code === 'event_expired') &&
+        error.items?.length
+      ) {
+        const rejectIds = error.items
+          .map((item) => item.id)
+          .filter((id): id is string => typeof id === 'string')
+          .sort();
+        if (rejectIds.length) {
+          await transaction(operation, null, async (connection, value) => {
+            await connections.query(
+              connection,
+              `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',ARRAY[$3::text]::text,true),set_config('telemetry.kinds','{"event","error"}',true)`,
+              [current.projectId, current.environment, current.service],
+              value,
+            );
+            await connections.query(
+              connection,
+              `WITH locked AS (
+ SELECT event_id FROM telemetry.ingest_receipts
+ WHERE project_id=$1 AND environment=$2 AND service=$3 AND source=$4 AND event_id=ANY($5::text[])
+ ORDER BY event_id COLLATE "C" FOR UPDATE)
+ UPDATE telemetry.ingest_receipts r SET confirmation_nonce=$6::uuid FROM locked l
+ WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=l.event_id`,
+              [
+                current.projectId,
+                current.environment,
+                current.service,
+                current.source,
+                rejectIds,
+                randomUUID(),
+              ],
+              value,
+            );
+            return { result: undefined, verified: false };
+          });
+        }
+      }
+      throw error;
+    }
+  }
+
+  interface EventWaiter {
+    batch: CanonicalBatch;
+    operation: OperationOptions;
+    resolve: (receipt: WriteReceipt) => void;
+    reject: (error: unknown) => void;
+    timer: ReturnType<typeof setTimeout>;
+    onAbort: () => void;
+    settled: boolean;
+  }
+  interface EventLane {
+    queue: EventWaiter[];
+    active: number;
+  }
+  const eventLanes = new Map<string, EventLane>();
+  const maxEventFlushers = settings.maxConnections;
+  let storeClosing = false;
+
+  function cleanupEventWaiter(waiter: EventWaiter) {
+    clearTimeout(waiter.timer);
+    waiter.operation.signal.removeEventListener('abort', waiter.onAbort);
+  }
+
+  async function drainEventLane(laneKey: string, lane: EventLane) {
+    lane.active += 1;
+    try {
+      while (lane.queue.length > 0 && !storeClosing) {
+        const group: EventWaiter[] = [];
+        const seenIds = new Set<string>();
+        let totalEvents = 0;
+        let idx = 0;
+        while (idx < lane.queue.length) {
+          const waiter = lane.queue[idx]!;
+          if (waiter.settled) {
+            lane.queue.splice(idx, 1);
+            continue;
+          }
+          if (waiter.operation.signal.aborted || Date.now() >= waiter.operation.deadlineAtMs) {
+            lane.queue.splice(idx, 1);
+            waiter.settled = true;
+            cleanupEventWaiter(waiter);
+            waiter.reject(new StoreError('storage_unavailable'));
+            continue;
+          }
+          if (
+            group.length > 0 &&
+            (group.length >= 32 || totalEvents + waiter.batch.events.length > maxCoalescedEvents)
+          )
+            break;
+          let collides = false;
+          for (let j = 0; j < waiter.batch.events.length; j++) {
+            if (seenIds.has(waiter.batch.events[j]!.payload.id)) {
+              collides = true;
+              break;
+            }
+          }
+          if (collides) {
+            idx += 1;
+            continue;
+          }
+          lane.queue.splice(idx, 1);
+          waiter.settled = true;
+          cleanupEventWaiter(waiter);
+          for (let j = 0; j < waiter.batch.events.length; j++) {
+            seenIds.add(waiter.batch.events[j]!.payload.id);
+          }
+          group.push(waiter);
+          totalEvents += waiter.batch.events.length;
+        }
+        if (!group.length) break;
+        if (group.length === 1) {
+          const single = group[0]!;
+          try {
+            single.resolve(await appendBatchSolo(single.batch, single.operation));
+          } catch (error) {
+            single.reject(error);
+          }
+          continue;
+        }
+        const scope = group[0]!.batch.scope;
+        const combined: CanonicalBatch['events'] = [];
+        let minDeadline = Infinity;
+        for (let i = 0; i < group.length; i++) {
+          const w = group[i]!;
+          if (w.operation.deadlineAtMs < minDeadline) minDeadline = w.operation.deadlineAtMs;
+          for (let j = 0; j < w.batch.events.length; j++) combined.push(w.batch.events[j]!);
+        }
+        combined.sort((a, b) =>
+          a.payload.id < b.payload.id ? -1 : a.payload.id > b.payload.id ? 1 : 0,
+        );
+        const arrays = buildEventArrays(combined);
+        const groupController = new AbortController();
+        let commitStarted = false;
+        const aborted = new Set<EventWaiter>();
+        const listeners: { signal: AbortSignal; fn: () => void }[] = [];
+        for (let i = 0; i < group.length; i++) {
+          const w = group[i]!;
+          const fn = () => {
+            aborted.add(w);
+            if (!commitStarted || aborted.size === group.length) groupController.abort();
+          };
+          w.operation.signal.addEventListener('abort', fn, { once: true });
+          listeners.push({ signal: w.operation.signal, fn });
+          if (w.operation.signal.aborted) fn();
+        }
+        const detach = () => {
+          for (let i = 0; i < listeners.length; i++) {
+            const entry = listeners[i]!;
+            entry.signal.removeEventListener('abort', entry.fn);
+          }
+        };
+        try {
+          const outcome = await transaction(
+            { signal: groupController.signal, deadlineAtMs: minDeadline },
+            null,
+            async (connection, value) => {
+              const fastRes = await connections.query(
+                connection,
+                appendEventsSql,
+                [
+                  scope.projectId,
+                  scope.environment,
+                  scope.service,
+                  scope.source,
+                  scope.release,
+                  scope.buildId,
+                  scope.policyVersion,
+                  scope.retentionDays,
+                  scope.receiptDays,
+                  randomUUID(),
+                  randomUUID(),
+                  arrays.idArr,
+                  arrays.kindArr,
+                  arrays.digestArr,
+                  arrays.occurredArr,
+                  arrays.nameArr,
+                  arrays.propArr,
+                  arrays.ctxArr,
+                  arrays.errArr,
+                  arrays.fpArr,
+                  arrays.truncArr,
+                  arrays.srArr,
+                  requireHa,
+                ],
+                value,
+                'telemetry_append_events_tx',
+              );
+              const fastRow = fastRes.rows[0]!;
+              if (!fastRow.fast) throw coalesceFallback;
+              return {
+                verified: true,
+                result: {
+                  receivedAtIso: new Date(fastRow.received_at).toISOString(),
+                  retainUntilIso: new Date(fastRow.retain_until).toISOString(),
+                },
+              };
+            },
+            () => {
+              commitStarted = true;
+            },
+          );
+          detach();
+          for (let i = 0; i < group.length; i++) {
+            const w = group[i]!;
+            if (aborted.has(w)) {
+              w.reject(new StoreError('confirmation_unknown', 'unknown'));
+              continue;
+            }
+            const acks: Acknowledgement[] = [];
+            for (let j = 0; j < w.batch.events.length; j++) {
+              acks.push({
+                id: w.batch.events[j]!.payload.id,
+                status: 'stored',
+                received_at: outcome.receivedAtIso,
+                retain_until: outcome.retainUntilIso,
+              });
+            }
+            w.resolve({ acknowledged: acks });
+          }
+        } catch (error) {
+          detach();
+          if (error === coalesceFallback || (!commitStarted && aborted.size > 0)) {
+            const live: EventWaiter[] = [];
+            for (let i = 0; i < group.length; i++) {
+              const w = group[i]!;
+              if (aborted.has(w)) {
+                w.reject(new StoreError('storage_unavailable', 'not_committed'));
+              } else {
+                live.push(w);
+              }
+            }
+            for (let i = 0; i < live.length; i++) {
+              const w = live[i]!;
+              if (w.operation.signal.aborted || Date.now() >= w.operation.deadlineAtMs) {
+                w.reject(new StoreError('storage_unavailable', 'not_committed'));
+                continue;
+              }
+              try {
+                w.resolve(await appendBatchSolo(w.batch, w.operation));
+              } catch (soloError) {
+                w.reject(soloError);
+              }
+            }
+          } else {
+            for (let i = 0; i < group.length; i++) group[i]!.reject(error);
+          }
+        }
+      }
+    } finally {
+      lane.active -= 1;
+      if (lane.active === 0 && lane.queue.length === 0) eventLanes.delete(laneKey);
     }
   }
 
@@ -226,286 +748,82 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     positiveInteger(current.receiptDays, 'receiptDays', 3660);
     const ids = new Set<string>();
     for (let index = 0; index < events.length; index++) {
-      const event = events[index];
+      const event = events[index]!;
       if (ids.has(event.payload.id) || !/^[a-f0-9]{64}$/.test(event.digest))
         throw new StoreError('invalid_request', 'not_committed', [
           { index, id: event.payload.id, reason: 'invalid_identity' },
         ]);
       ids.add(event.payload.id);
     }
-    return transaction(operation, null, async (connection, value) => {
-      await scope(
-        connection,
-        value,
-        current.projectId,
-        current.environment,
-        [current.service],
-        ['event', 'error'],
+    remaining(budget(operation));
+    const leftMs = operation.deadlineAtMs - Date.now();
+    if (
+      storeClosing ||
+      settings.maxConnections < 2 ||
+      settings.poolWaitMs < 50 ||
+      leftMs < Math.max(settings.statementTimeoutMs * 2, 1000)
+    ) {
+      return appendBatchSolo(batch, operation);
+    }
+    const laneKey = JSON.stringify([
+      current.projectId,
+      current.environment,
+      current.service,
+      current.source,
+      current.release,
+      current.buildId,
+      current.policyVersion,
+      current.retentionDays,
+      current.receiptDays,
+    ]);
+    let lane = eventLanes.get(laneKey);
+    if (!lane) {
+      lane = { queue: [], active: 0 };
+      eventLanes.set(laneKey, lane);
+    }
+    if (lane.queue.length >= settings.maxConnections * 4) throw new StoreError('overloaded');
+    return new Promise<WriteReceipt>((resolve, reject) => {
+      const waiter: EventWaiter = {
+        batch,
+        operation,
+        resolve,
+        reject,
+        settled: false,
+        timer: undefined as unknown as ReturnType<typeof setTimeout>,
+        onAbort: () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          clearTimeout(waiter.timer);
+          const pos = lane.queue.indexOf(waiter);
+          if (pos >= 0) lane.queue.splice(pos, 1);
+          reject(new StoreError('storage_unavailable'));
+        },
+      };
+      waiter.timer = setTimeout(
+        () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          operation.signal.removeEventListener('abort', waiter.onAbort);
+          const pos = lane.queue.indexOf(waiter);
+          if (pos >= 0) lane.queue.splice(pos, 1);
+          reject(new StoreError('overloaded'));
+        },
+        Math.max(1, Math.min(settings.poolWaitMs, leftMs)),
       );
-      const operationId = randomUUID();
-      const nonce = randomUUID();
-      await connections.query(
-        connection,
-        `WITH t AS (SELECT date_trunc('milliseconds',clock_timestamp()) AS now), incoming AS (
- SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(id text,kind text,digest text))
- INSERT INTO telemetry.ingest_receipts AS r
- (project_id,environment,service,source,event_id,kind,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version)
- SELECT $2,$3,$4,$5,x.id,x.kind,x.digest,t.now,t.now+($6::integer*interval '24 hours'),t.now+(($6::integer+$7::integer)*interval '24 hours'),$8::uuid,$9::uuid,$10
- FROM incoming x CROSS JOIN t ORDER BY x.id
- ON CONFLICT DO NOTHING`,
-        [
-          JSON.stringify(
-            events.map((event) => ({
-              id: event.payload.id,
-              kind: event.payload.kind,
-              digest: event.digest,
-            })),
-          ),
-          current.projectId,
-          current.environment,
-          current.service,
-          current.source,
-          current.retentionDays,
-          current.receiptDays,
-          operationId,
-          nonce,
-          current.policyVersion,
-        ],
-        value,
-      );
-      const inserted = await connections.query(
-        connection,
-        `WITH locked AS (
- SELECT project_id,environment,service,source,event_id FROM telemetry.ingest_receipts
- WHERE project_id=$1 AND environment=$2 AND service=$3 AND source=$4 AND event_id=ANY($5::text[]) ORDER BY event_id FOR UPDATE)
- UPDATE telemetry.ingest_receipts r SET confirmation_nonce=$6::uuid FROM locked l
- WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=ANY($5::text[])
- AND r.project_id=l.project_id AND r.environment=l.environment AND r.service=l.service AND r.source=l.source AND r.event_id=l.event_id
- RETURNING r.event_id,r.kind,r.payload_digest,r.first_received_at,r.retain_until,r.first_operation_id`,
-        [current.projectId, current.environment, current.service, current.source, [...ids], nonce],
-        value,
-      );
-      const receiptById = new Map(inserted.rows.map((row) => [row.event_id as string, row]));
-      const now = await connections.query(
-        connection,
-        'SELECT clock_timestamp() AS now',
-        undefined,
-        value,
-      );
-      const asOf = new Date(now.rows[0].now).getTime();
-      const conflicts = events.flatMap((event, index) => {
-        const row = receiptById.get(event.payload.id);
-        if (!row) throw new StoreError('storage_unavailable');
-        return row.payload_digest !== event.digest || row.kind !== event.payload.kind
-          ? [{ index, id: event.payload.id, reason: 'payload_mismatch' }]
-          : [];
-      });
-      if (conflicts.length) throw new StoreError('event_conflict', 'not_committed', conflicts);
-      const expired = events.flatMap((event, index) =>
-        new Date(receiptById.get(event.payload.id)!.retain_until).getTime() <= asOf
-          ? [{ index, id: event.payload.id, reason: 'retention_expired' }]
-          : [],
-      );
-      if (expired.length) throw new StoreError('event_expired', 'not_committed', expired);
-      const fresh = events.filter(
-        (event) => receiptById.get(event.payload.id)!.first_operation_id === operationId,
-      );
-      if (fresh.length) {
-        await connections.query(
-          connection,
-          `INSERT INTO telemetry.telemetry_events
- (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until)
- SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,x.occurred_at,$6,$7,x.name,x.properties,x.context,x.error,x.fingerprint,x.truncated,x.sample_rate,r.policy_version,r.retain_until
- FROM jsonb_to_recordset($1::jsonb) AS x(id text,occurred_at timestamptz,name text,properties jsonb,context jsonb,error jsonb,fingerprint text,truncated boolean,sample_rate double precision)
- JOIN telemetry.ingest_receipts r ON r.project_id=$2 AND r.environment=$3 AND r.service=$4 AND r.source=$5 AND r.event_id=x.id
- WHERE r.first_operation_id=$8::uuid AND r.event_id=ANY($9::text[]) ORDER BY x.id`,
-          [
-            JSON.stringify(
-              fresh.map((event) => ({
-                ...event.payload,
-                ...(event.fingerprint ? { fingerprint: event.fingerprint } : {}),
-              })),
-            ),
-            current.projectId,
-            current.environment,
-            current.service,
-            current.source,
-            current.release,
-            current.buildId,
-            operationId,
-            fresh.map((event) => event.payload.id),
-          ],
-          value,
-        );
-      }
-      const receivedTimes = [
-        ...new Set(
-          events.map((event) =>
-            new Date(receiptById.get(event.payload.id)!.first_received_at).toISOString(),
-          ),
-        ),
-      ].sort();
-      const present = await connections.query(
-        connection,
-        `SELECT e.event_id, e.received_at, e.kind FROM telemetry.telemetry_events e
- WHERE e.project_id=$1 AND e.environment=$2 AND e.service=$3 AND e.source=$4
- AND e.received_at>=$5::timestamptz AND e.received_at<=$6::timestamptz
- AND e.received_at=ANY($7::timestamptz[]) AND e.event_id=ANY($8::text[])`,
-        [
-          current.projectId,
-          current.environment,
-          current.service,
-          current.source,
-          receivedTimes[0],
-          receivedTimes.at(-1)!,
-          receivedTimes,
-          [...ids],
-        ],
-        value,
-      );
-      const presentKeys = new Set(
-        present.rows.map(
-          (row) => `${row.event_id}:${new Date(row.received_at).getTime()}:${row.kind}`,
-        ),
-      );
-      const missingIds = events
-        .map((event) => event.payload.id)
-        .filter((id) => {
-          const row = receiptById.get(id)!;
-          return !presentKeys.has(`${id}:${new Date(row.first_received_at).getTime()}:${row.kind}`);
-        });
-      if (missingIds.length) {
-        const checked = await connections.query(
-          connection,
-          'SELECT clock_timestamp() AS now',
-          undefined,
-          value,
-        );
-        const checkedAt = new Date(checked.rows[0].now).getTime();
-        const missingExpired = new Set(
-          missingIds.filter(
-            (id) => new Date(receiptById.get(id)!.retain_until).getTime() <= checkedAt,
-          ),
-        );
-        if (missingExpired.size === missingIds.length) {
-          const items = events.flatMap((event, index) =>
-            missingExpired.has(event.payload.id)
-              ? [{ index, id: event.payload.id, reason: 'retention_expired' }]
-              : [],
-          );
-          throw new StoreError('event_expired', 'not_committed', items);
-        }
-        throw new StoreError('storage_integrity_error');
-      }
-      const acknowledged: Acknowledgement[] = events.map((event) => {
-        const row = receiptById.get(event.payload.id)!;
-        return {
-          id: event.payload.id,
-          status: row.first_operation_id === operationId ? 'stored' : 'already_present',
-          received_at: new Date(row.first_received_at).toISOString(),
-          retain_until: new Date(row.retain_until).toISOString(),
-        };
-      });
-      return { acknowledged };
+      operation.signal.addEventListener('abort', waiter.onAbort, { once: true });
+      lane.queue.push(waiter);
+      if (lane.active < maxEventFlushers) void drainEventLane(laneKey, lane);
     });
   }
 
-  async function audited<T>(
-    access: QueryAccess | TraceQueryAccess,
-    operation: OperationOptions,
-    work: (
-      connection: Connection,
-      value: Budget,
-      asOf: string,
-    ) => Promise<{ result: T; count: number }>,
-  ): Promise<T> {
-    if (options.role !== 'query') throw new StoreError('forbidden');
-    validateAccess(access);
-    return transaction(
-      operation,
-      'allowedKinds' in access ? 'telemetry_events' : 'trace_spans',
-      async (connection, value) => {
-        await scope(
-          connection,
-          value,
-          access.projectId,
-          access.environment,
-          access.allowedServices,
-          'allowedKinds' in access ? access.allowedKinds : ['span'],
-        );
-        const clock = await connections.query(
-          connection,
-          'SELECT clock_timestamp() AS now',
-          undefined,
-          value,
-        );
-        const asOf = new Date(clock.rows[0].now).toISOString();
-        const { result, count } = await work(connection, value, asOf);
-        try {
-          if (!('allowedKinds' in access)) {
-            await connections.query(
-              connection,
-              `WITH t AS (SELECT clock_timestamp() AS now)
- INSERT INTO telemetry.trace_query_audit(audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,as_of,row_count,created_at,retain_until)
- SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,t.now,t.now+($11::integer*interval '24 hours') FROM t`,
-              [
-                randomUUID(),
-                access.projectId,
-                access.environment,
-                access.actorKeyId,
-                access.requestId,
-                access.queryKind,
-                access.queryDigest,
-                createHash('sha256')
-                  .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
-                  .digest('hex'),
-                asOf,
-                count,
-                access.auditRetentionDays,
-              ],
-              value,
-            );
-          } else {
-            await connections.query(
-              connection,
-              `WITH t AS (SELECT clock_timestamp() AS now)
- INSERT INTO telemetry.query_audit
- (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
- SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,t.now,t.now+($12::integer*interval '24 hours') FROM t`,
-              [
-                randomUUID(),
-                access.projectId,
-                access.environment,
-                access.actorKeyId,
-                access.requestId,
-                access.queryKind,
-                access.queryDigest,
-                createHash('sha256')
-                  .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
-                  .digest('hex'),
-                access.allowedKinds,
-                asOf,
-                count,
-                access.auditRetentionDays,
-              ],
-              value,
-            );
-          }
-        } catch (error) {
-          if (error instanceof StoreError && error.outcome === 'unknown') throw error;
-          throw new StoreError('audit_unavailable');
-        }
-        return result;
-      },
-    );
-  }
-
-  async function find(
+  async function findInternal(
     query: EventQuery,
     access: QueryAccess,
     operation: OperationOptions,
     errors: boolean,
-  ): Promise<EventPage> {
+  ): Promise<SerializedEventPage> {
+    if (options.role !== 'query') throw new StoreError('forbidden');
+    validateAccess(access);
     if (
       errors &&
       (access.queryKind !== 'errors' ||
@@ -524,149 +842,148 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       Date.parse(query.to) - Date.parse(query.from) > 7 * 86400000
     )
       throw new StoreError('invalid_request');
-    return audited(access, operation, async (connection, value, asOf) => {
-      const values: unknown[] = [
-        access.projectId,
-        access.environment,
-        access.allowedServices,
-        access.allowedKinds,
-        query.from,
-        query.to,
-        asOf,
-      ];
-      const conditions = [
-        'project_id=$1',
-        'environment=$2',
-        'service=ANY($3::text[])',
-        'kind=ANY($4::text[])',
-        'received_at>=$5::timestamptz',
-        'received_at<$6::timestamptz',
-        'retain_until>$7::timestamptz',
-      ];
-      const filters = {
-        service: 'service',
-        source: 'source',
-        name: 'name',
-        release: 'release',
-        request_id: "context->>'request_id'",
-        trace_id: "context->>'trace_id'",
-        span_id: "context->>'span_id'",
-        user_id: "context->>'user_id'",
-        code: "error->>'code'",
-        fingerprint: 'fingerprint',
-      };
-      for (const key of Object.keys(filters) as (keyof typeof filters)[]) {
-        if (query[key] !== undefined) {
-          values.push(query[key]);
-          conditions.push(`${filters[key]}=$${values.length}`);
-        }
-      }
-      if (query.after) {
-        values.push(
-          query.after.received_at,
-          query.after.service,
-          query.after.source,
-          query.after.id,
+    const servicesDigest = createHash('sha256')
+      .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
+      .digest('hex');
+    return transaction<SerializedEventPage>(
+      operation,
+      'telemetry_events',
+      async (connection, value) => {
+        const res = await connections.query(
+          connection,
+          findEventsSql,
+          [
+            access.projectId,
+            access.environment,
+            access.allowedServices,
+            access.allowedKinds,
+            query.from,
+            query.to,
+            query.limit,
+            query.service ?? null,
+            query.source ?? null,
+            query.name ?? null,
+            query.release ?? null,
+            query.request_id ?? null,
+            query.trace_id ?? null,
+            query.span_id ?? null,
+            query.user_id ?? null,
+            query.code ?? null,
+            query.fingerprint ?? null,
+            query.after?.received_at ?? null,
+            query.after?.service ?? null,
+            query.after?.source ?? null,
+            query.after?.id ?? null,
+            access.actorKeyId,
+            access.requestId,
+            access.queryKind,
+            access.queryDigest,
+            servicesDigest,
+            access.auditRetentionDays,
+            requireHa,
+          ],
+          value,
+          'telemetry_find_events_tx',
         );
-        const n = values.length;
-        conditions.push(
-          `(received_at,service,source,event_id)<($${n - 3}::timestamptz,$${n - 2}::text,$${n - 1}::text,$${n}::text)`,
-        );
-      }
-      values.push(query.limit + 1);
-      const rows = await connections.query(
-        connection,
-        `SELECT ${projection} FROM telemetry.telemetry_events WHERE ${conditions.join(' AND ')} ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT $${values.length}`,
-        values,
-        value,
-      );
-      const more = rows.rows.length > query.limit;
-      const items = rows.rows.slice(0, query.limit).map(eventFromRow);
-      const last = items.at(-1);
-      return {
-        result: {
-          items,
-          next_cursor:
-            more && last
-              ? JSON.stringify({
-                  received_at: last.received_at,
-                  service: last.service,
-                  source: last.source,
-                  id: last.id,
-                })
-              : null,
-          query_id: randomUUID(),
-          consistency: 'primary_committed',
-          range: { from: query.from, to: query.to },
-          pagination: 'live-pagination',
-        } as EventPage,
-        count: items.length,
-      };
-    });
+        const row = res.rows[0]!;
+        const nextCursor =
+          row.has_more && row.last_received_at
+            ? {
+                received_at: new Date(row.last_received_at).toISOString(),
+                service: String(row.last_service),
+                source: row.last_source as 'browser' | 'server',
+                id: String(row.last_id),
+              }
+            : null;
+        return {
+          verified: true,
+          result: {
+            itemsJson: String(row.items_json),
+            nextCursor,
+            queryId: randomUUID(),
+            consistency: 'primary_committed',
+            range: { from: query.from, to: query.to },
+          },
+        };
+      },
+    );
   }
 
   async function getEvent(
     key: EventKey,
     access: QueryAccess,
     operation: OperationOptions,
-  ): Promise<EventLookup> {
+  ): Promise<SerializedEventLookup> {
+    if (options.role !== 'query') throw new StoreError('forbidden');
+    validateAccess(access);
     if (access.queryKind !== 'event' && access.queryKind !== 'error')
       throw new StoreError('forbidden');
-    return audited<EventLookup>(access, operation, async (connection, value, asOf) => {
-      if (key.environment !== access.environment || !access.allowedServices.includes(key.service))
-        return { result: { status: 'absent' }, count: 0 };
-      const identity = [
-        access.projectId,
-        access.environment,
-        key.service,
-        key.source,
-        key.id,
-        access.allowedKinds,
-      ];
-      const receipt = await connections.query(
-        connection,
-        `SELECT first_received_at,retain_until,kind FROM telemetry.ingest_receipts
- WHERE project_id=$1 AND environment=$2 AND service=$3 AND source=$4 AND event_id=$5 AND kind=ANY($6::text[])`,
-        identity,
-        value,
-      );
-      if (!receipt.rows[0]) return { result: { status: 'absent' }, count: 0 };
-      if (new Date(receipt.rows[0].retain_until).getTime() <= Date.parse(asOf))
-        return { result: { status: 'expired' }, count: 0 };
-      const event = await connections.query(
-        connection,
-        `SELECT ${projection} FROM telemetry.telemetry_events
- WHERE project_id=$1 AND environment=$2 AND service=$3 AND source=$4 AND event_id=$5 AND kind=ANY($6::text[])
- AND received_at=$7::timestamptz AND retain_until>$8::timestamptz`,
-        [...identity, receipt.rows[0].first_received_at, asOf],
-        value,
-      );
-      if (event.rowCount !== 1 || event.rows[0].kind !== receipt.rows[0].kind)
-        throw new StoreError('storage_integrity_error');
-      return { result: { status: 'found', event: eventFromRow(event.rows[0]) }, count: 1 };
-    });
+    const servicesDigest = createHash('sha256')
+      .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
+      .digest('hex');
+    return transaction<SerializedEventLookup>(
+      operation,
+      'telemetry_events',
+      async (connection, value) => {
+        const res = await connections.query(
+          connection,
+          getEventSql,
+          [
+            access.projectId,
+            access.environment,
+            access.allowedServices,
+            access.allowedKinds,
+            key.environment,
+            key.service,
+            key.source,
+            key.id,
+            access.actorKeyId,
+            access.requestId,
+            access.queryKind,
+            access.queryDigest,
+            servicesDigest,
+            access.auditRetentionDays,
+            requireHa,
+          ],
+          value,
+          'telemetry_get_event_tx',
+        );
+        const row = res.rows[0]!;
+        if (row.status === 'found')
+          return { verified: true, result: { status: 'found', eventJson: String(row.event_json) } };
+        if (row.status === 'expired') return { verified: true, result: { status: 'expired' } };
+        return { verified: true, result: { status: 'absent' } };
+      },
+    );
   }
+
+  const traceStore = createTraceStore({
+    role: options.role,
+    requireHa,
+    maxConnections: settings.maxConnections,
+    poolWaitMs: settings.poolWaitMs,
+    statementTimeoutMs: settings.statementTimeoutMs,
+    coalesceFallback,
+    validateAccess,
+    transaction,
+    query: connections.query,
+    verify,
+  });
 
   return {
     capabilities: {
       driver: 'postgresql',
       contractVersion: 2,
-      durability: options.profile === 'ha' ? 'fault_domain_sync' : 'single_node',
+      durability: requireHa ? 'fault_domain_sync' : 'single_node',
       idempotency: 'strict_receipt',
       readConsistency: 'primary_committed',
       auditedReadBarrier: true,
     },
-    traces: createTraceStore({
-      role: options.role,
-      transaction,
-      scope,
-      query: connections.query,
-      audited,
-    }),
+    traces: traceStore.store,
     writer: { appendBatch },
     reader: {
-      findEvents: (query, access, operation) => find(query, access, operation, false),
-      findErrors: (query, access, operation) => find(query, access, operation, true),
+      findEvents: (query, access, operation) => findInternal(query, access, operation, false),
+      findErrors: (query, access, operation) => findInternal(query, access, operation, true),
       getEvent,
     },
     readiness: async (operation) => {
@@ -689,7 +1006,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.span_receipts'::regclass,'telemetry.trace_spans'::regclass,'telemetry.trace_query_audit'::regclass]))
  AND (SELECT p.prosecdef AND p.proowner='telemetry_owner'::regrole AND p.proconfig @> ARRAY['search_path=pg_catalog']::text[] AND NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') FROM pg_proc p WHERE p.oid='telemetry.confirm_span_receipts(jsonb,uuid)'::regprocedure)
  AND (SELECT count(*)=3 FROM pg_index WHERE indisvalid AND indisready AND indrelid='telemetry.trace_spans'::regclass
-      AND indexrelid IN (to_regclass('telemetry.span_page_idx'),to_regclass('telemetry.span_trace_idx'),to_regclass('telemetry.span_service_idx')))
+      AND (indisprimary OR indexrelid IN (to_regclass('telemetry.span_trace_idx'),to_regclass('telemetry.span_service_idx'))))
  AND (SELECT count(*)=3 FROM pg_policy WHERE
       (polrelid IN ('telemetry.trace_spans'::regclass,'telemetry.span_receipts'::regclass)
        AND polname=CASE WHEN $1='collector' THEN 'span_collector' ELSE 'span_query' END)
@@ -697,8 +1014,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  AND CASE WHEN $1='collector' THEN
    has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.trace_spans','INSERT')
    AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','INSERT')
-   AND has_function_privilege(current_user,'telemetry.confirm_span_receipts(jsonb,uuid)','EXECUTE') AND NOT has_column_privilege(current_user,'telemetry.span_receipts','payload_digest','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.span_receipts','DELETE')
- ELSE has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.trace_query_audit','INSERT') END AS trace_ready,
+   AND has_function_privilege(current_user,'telemetry.confirm_span_receipts(jsonb,uuid)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean)','EXECUTE')
+   AND NOT has_column_privilege(current_user,'telemetry.span_receipts','payload_digest','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.span_receipts','DELETE')
+ ELSE has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.trace_query_audit','INSERT')
+   AND has_function_privilege(current_user,'telemetry.find_spans_tx(text,text,text[],timestamptz,timestamptz,integer,integer,text,text,text,text,integer,numeric,numeric,timestamptz,text,text,text,text,text,text,text,integer,boolean)','EXECUTE') END AS trace_ready,
  (SELECT count(*)=2 FROM pg_inherits WHERE NOT inhdetachpending AND
    ((inhparent='telemetry.telemetry_events'::regclass AND inhrelid=to_regclass('telemetry.events_'||today.suffix))
    OR (inhparent='telemetry.trace_spans'::regclass AND inhrelid=to_regclass('telemetry.spans_'||today.suffix)))) AS partition_ready,
@@ -707,7 +1027,10 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.telemetry_events','INSERT')
    AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','INSERT')
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
- ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT') END AS privileges_ready
+   AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean)','EXECUTE')
+ ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
+   AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE') END AS privileges_ready
  FROM telemetry.schema_version CROSS JOIN today WHERE version=2`,
             [options.role],
             value,
@@ -742,6 +1065,19 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
         };
       }
     },
-    close: (operation) => connections.close(operation),
+    close: async (operation) => {
+      storeClosing = true;
+      for (const lane of eventLanes.values()) {
+        for (const waiter of lane.queue.splice(0)) {
+          if (!waiter.settled) {
+            waiter.settled = true;
+            cleanupEventWaiter(waiter);
+            waiter.reject(new StoreError('overloaded'));
+          }
+        }
+      }
+      traceStore.rejectQueued();
+      await connections.close(operation);
+    },
   };
 }

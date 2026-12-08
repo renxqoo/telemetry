@@ -5,7 +5,8 @@ import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { sendAttempt } from '../packages/sdk/src/transport.js';
-import { validateEndpointUrl } from '../packages/protocol/src/index.js';
+import { readBoundedBytes, validateEndpointUrl } from '../packages/protocol/src/index.js';
+import { decodeTraceJsonResponse } from '../packages/protocol/src/traces/otlp-json.js';
 import type { Envelope } from '../packages/protocol/src/types.js';
 const command = z.strictObject({ binary: z.string().min(1), args: z.array(z.string()) });
 const schema = z.strictObject({
@@ -183,29 +184,9 @@ function nonZeroHex(bytes: number): string {
   }
 }
 async function readBoundedResponse(response: Response, signal: AbortSignal): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('Missing HA response body');
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  const abort = () => {
-    void reader.cancel().catch(() => undefined);
-  };
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) abort();
-  try {
-    for (;;) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      bytes += chunk.value.byteLength;
-      if (bytes > configuration.response_bytes) throw new Error('HA response too large');
-      chunks.push(chunk.value);
-    }
-    return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
-  } finally {
-    signal.removeEventListener('abort', abort);
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
+  if (!response.body) throw new Error('Missing HA response body');
+  const bytes = await readBoundedBytes(response, configuration.response_bytes, signal);
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 async function ingestSpan(): Promise<void> {
   const traceId = nonZeroHex(16);
@@ -267,14 +248,12 @@ async function ingestSpan(): Promise<void> {
       });
       if (!response.ok) {
         await response.body?.cancel();
-        if (response.status >= 400 && response.status < 500) break;
+        if (response.status >= 400 && response.status < 500 && response.status !== 429) break;
         continue;
       }
-      const parsed = JSON.parse(await readBoundedResponse(response, signal)) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const partial = (parsed as { partialSuccess?: { rejectedSpans?: string | number } })
-        .partialSuccess;
-      if (!signal.aborted && Number(partial?.rejectedSpans ?? 0) === 0) {
+      if (!response.body) continue;
+      const bodyBytes = await readBoundedBytes(response, configuration.response_bytes, signal);
+      if (!signal.aborted && decodeTraceJsonResponse(bodyBytes, 1) === 0) {
         acknowledgedSpans.push({ traceId, spanId });
         return;
       }
@@ -370,7 +349,7 @@ async function ingest(): Promise<void> {
         acknowledged.add(id);
         return;
       }
-      if (result.status >= 400 && result.status < 500) break;
+      if (result.status >= 400 && result.status < 500 && result.status !== 429) break;
     } catch {
       continue;
     } finally {
@@ -399,30 +378,7 @@ async function verifyConfirmed(): Promise<number> {
           await response.body?.cancel();
           continue;
         }
-        const reader = response.body?.getReader();
-        if (!reader) continue;
-        const chunks: Uint8Array[] = [];
-        let bytes = 0;
-        const abort = () => {
-          void reader.cancel().catch(() => undefined);
-        };
-        signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) abort();
-        let body: string;
-        try {
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) break;
-            bytes += chunk.value.byteLength;
-            if (bytes > configuration.response_bytes) throw new Error('HA response too large');
-            chunks.push(chunk.value);
-          }
-          body = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
-        } finally {
-          signal.removeEventListener('abort', abort);
-          await reader.cancel().catch(() => undefined);
-          reader.releaseLock();
-        }
+        const body = await readBoundedResponse(response, signal);
         const event = JSON.parse(body) as {
           id?: string;
           project_id?: string;

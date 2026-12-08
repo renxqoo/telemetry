@@ -65,21 +65,43 @@ interface EventWriter {
 }
 
 interface EventReader {
-  findEvents(query: EventQuery, access: QueryAccess, options: OperationOptions): Promise<EventPage>;
-  findErrors(query: ErrorQuery, access: QueryAccess, options: OperationOptions): Promise<EventPage>;
-  getEvent(key: EventKey, access: QueryAccess, options: OperationOptions): Promise<EventLookup>;
+  findEvents(
+    query: EventQuery,
+    access: QueryAccess,
+    options: OperationOptions,
+  ): Promise<SerializedEventPage>;
+  findErrors(
+    query: ErrorQuery,
+    access: QueryAccess,
+    options: OperationOptions,
+  ): Promise<SerializedEventPage>;
+  getEvent(
+    key: EventKey,
+    access: QueryAccess,
+    options: OperationOptions,
+  ): Promise<SerializedEventLookup>;
+}
+
+interface TraceStore {
+  appendSpans(batch: CanonicalSpans, options: OperationOptions): Promise<SpanAppendResult>;
+  findSpans(
+    query: SpanQuery,
+    access: TraceQueryAccess,
+    options: OperationOptions,
+  ): Promise<SerializedSpanPage>;
 }
 
 interface TelemetryStore {
   capabilities: StoreCapabilities;
   writer: EventWriter;
   reader: EventReader;
+  traces: TraceStore;
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
 }
 ```
 
-CanonicalBatch 包含已认证 scope、不可变规范载荷摘要、安全投影和策略版本；不能接受浏览器自行声明的可信 scope。WriteReceipt 为逐事件确认信息。EventLookup 明确区分 found、expired 与 absent；权限和依赖错误使用分类异常，不能用 null 代替。
+CanonicalBatch 包含已认证 scope、不可变规范载荷摘要、安全投影和策略版本；不能接受浏览器自行声明的可信 scope。WriteReceipt 为逐事件确认信息。读取接口采用单一序列化通道（`SerializedEventPage` / `SerializedEventLookup` / `SerializedSpanPage`），在数据库单事务内产出规范 JSON 负载供 Query API 直接透传；`SerializedEventLookup` 明确区分 found（含 `eventJson`）、expired 与 absent；权限和依赖错误使用分类异常，不能用 null 代替。
 
 QueryAccess 包含当前已授权项目、环境、非空 allowedServices 与 allowedKinds 集合、权限类别、服务帐号、请求 ID 和审计描述。allowedKinds 由当前权限与端点共同确定：events 端点要求 read:events，允许 event/error；errors 端点要求 read:errors，固定只允许 error，调用方不能自行扩大。列表筛选与授权集合求交，省略 service 不扩大授权；详情和过期收据查找也应用相同服务与类别限制。
 
@@ -108,7 +130,7 @@ fingerprint v1 使用项目、环境、服务、来源、release、错误类型�
 | 表 | 关键字段、键与约束 | 依据 |
 | --- | --- | --- |
 | ingest_receipts | 主键 project_id / environment / service / source / event_id；kind、payload_digest、first_received_at、retain_until、tombstone_until、first_operation_id、confirmation_nonce、policy_version；另设身份加 kind 的唯一约束 | 唯一事件身份、类别授权、冲突检查、固定保留期与重复确认屏障 |
-| telemetry_events | project_id / environment / service / source / received_at / event_id 复合主键；occurred_at、release、build_id、kind、name、properties、context、error、fingerprint、policy_version、retain_until | 不可变事件与有界检索；按 received_at UTC 日分区 |
+| telemetry_events | project_id / environment / received_at / service / source / event_id 复合主键；occurred_at、release、build_id、kind、name、properties、context、error、fingerprint、policy_version、retain_until | 不可变事件与有界检索；按 received_at UTC 日分区，主键顺序直接服务默认分页 |
 | query_audit | audit_id、project_id、environment、actor_key_id、request_id、query_kind、query_digest、as_of、row_count、created_at、retain_until | 查询访问记录、到期判定时刻和同一事务中的同步写入屏障 |
 
 source、kind 设检查约束；事件与收据的 kind 均非空且不可变。事件通过包含完整身份与 kind 的复合外键引用收据，保证类别一致；收据身份主键仍不包含 kind，同身份改换类别仍是载荷冲突。收据保留 kind 到 tombstone_until，事件物理删除后仍可执行类别授权。
@@ -119,11 +141,11 @@ source、kind 设检查约束；事件与收据的 kind 均非空且不可变。
 
 首批索引：
 
-- project/environment/received_at/service/source/event_id 支持默认分页。
-- project/environment/service/source/event_id 支持详情定位，在同一 REPEATABLE READ 快照内先读收据取得分区日期，再访问事件。
-- project/environment/request_id/received_at 的非空部分索引支持请求排查。
-- project/environment/service/release/received_at 支持发布筛选。
-- project/environment/fingerprint/received_at 的 error 部分索引支持分组排查。
+- 复合主键 `(project_id, environment, received_at, service, source, event_id)` 直接支持默认分页，无需额外冗余时间分页二级索引。
+- `ingest_receipts` 主键 `(project_id, environment, service, source, event_id)` 支持详情定位，在同一 REPEATABLE READ 快照内先读收据取得分区时间，再按分区裁剪访问事件。
+- `(project_id, environment, request_id, received_at)` 非空部分索引支持请求排查；`(project_id, environment, fingerprint, received_at)` 与 `(project_id, environment, received_at, service, source, event_id)` 的 `kind = 'error'` 部分索引支持错误分组与错误分页；`(project_id, environment, service, release, received_at)` 支持发布筛选。
+- 保留到期清理（`retain_until` / `tombstone_until`）使用 BRIN 索引降低写入放大。
+- 所有行级策略（RLS）使用 `(SELECT current_setting(...))` / `=ANY((SELECT ...)::text[])` InitPlan 形式，保证每条语句仅求值一次会话设置。
 
 不默认对所有 JSON 属性建立 GIN，也不以原始消息全文检索作为首期能力。trace_id、user_id 等索引按验证负载补充；所有收益要用真实查询计划与写入成本核对。
 
@@ -132,9 +154,9 @@ source、kind 设检查约束；事件与收据的 kind 均非空且不可变。
 ## 6. 批量写入事务与提交确认
 
 1. 认证并规范化整批事件；重复的批内身份提前拒绝。生成本次 operation_id 与确认 nonce。
-2. 借出一个专用数据库连接，BEGIN，设置本地 scope、同步提交、client_min_messages=warning 和语句/锁等待预算；按完整事件身份排序，减少多事件批次的交叉锁死。
-3. 逐身份或用等价有序批量 SQL 争取收据。唯一冲突后比较摘要；不同摘要或到期收据产生明确分类错误。当前未到期重复收据更新 confirmation_nonce，保持首次字段不变。
-4. 新收据写入 first_operation_id、kind，并创建相同 kind 的安全事件。以返回的 first_operation_id 区分本次新建与既有收据，不依赖 xmax 等内部 MVCC 字段。重复收据核对原事件存在且类别一致，不覆盖原数据。
+2. 高并发同 scope（同项目、环境、服务、来源、release、build_id、策略版本和保留天数）且批间无重复事件 ID 的写入可通过有界同步 group commit 合并器在单次同步事务中批量提交（每批最多 32 个等待者且不超过 200 条事件），低并发零人为等待；遇到重复、冲突或提交前取消时回滚合并事务并在同一 flusher 槽位内逐个隔离重放存活请求，不放大连接池占用，不株连无辜兄弟批次。
+3. 借出一个专用数据库连接，先执行 `BEGIN` 与本地参数配置，再调用单入口 `append_events_tx` 完成 RLS scope 设置、收据写入和事件写入（按 `event_id` 升序排列减少并发死锁）。全量新事件快路直接一次插入收据与事件，不对 `ingest_receipts` 做额外 UPDATE，零死元组放大；若存在重复或冲突（`fast = false`），转慢路对既有收据按 `COLLATE "C"` 顺序加锁更新 `confirmation_nonce`、核对摘要与到期、补充插入新事件并核对重复事件存在性。HA 模式下遇到 409/410 冲突或过期时，回滚混合批次后通过独立同步事务更新冲突收据 `confirmation_nonce` 以过同步复制屏障。
+4. 新收据写入 `first_operation_id`、`kind`，并创建相同 `kind` 的安全事件。以返回的 `first_operation_id` 区分本次新建与既有收据，不依赖 `xmax` 等内部 MVCC 字段。重复收据核对原事件存在且类别一致，不覆盖原数据。
 5. 任一冲突或失败回滚整批。死锁、序列化失败等已确定回滚的错误可在总预算内重试事务一次；其他驱动错误不盲目重试。所有事务语句使用同一连接。[node-postgres 事务规则](https://node-postgres.com/features/transactions)
 6. 提交前核验同步设置与 client_min_messages=warning，安装独立提交截止与 notice 保护后进入 COMMIT 阶段，等待主库与至少一个异区同步备库持久化确认。新写入和全重复批次都产生 WAL，不允许无写入的重复快路。
 7. 收到有效提交完成且未发生不安全的复制取消警告、断连或截止时间超出后，才构造 200。无法证明确认则返回 confirmation_unknown 或断开，客户端按原 ID 重试。
@@ -185,7 +207,7 @@ TCP 断开和客户端池销毁不证明数据库后端退出。连接建立时�
 
 ## 7. 查询事务、分页与审计
 
-reader 在一个连接中 BEGIN ISOLATION LEVEL REPEATABLE READ READ WRITE → 设置语句/锁预算 → LOCK TABLE ONLY telemetry_events IN ACCESS SHARE MODE → 设置当前 scope → 读取一次 clock_timestamp() 固定 as_of → 执行主库查询 → INSERT query_audit → 受保护的同步 COMMIT → 返回结果。父表锁须在首条 SELECT 或数据修改语句之前取得，包括用于 set_config 的 SELECT。查询需要写审计，不能使用 READ ONLY 事务；审计提交也适用第 6 节的独立截止与消息保护。未完成审计或同步屏障时，不返回正文或到期/不存在结论。[PostgreSQL 隔离级别](https://www.postgresql.org/docs/18/transaction-iso.html)、[事务锁与快照顺序](https://www.postgresql.org/docs/18/sql-lock.html)
+reader 在一个连接中执行 `BEGIN ISOLATION LEVEL REPEATABLE READ` + `SET LOCAL transaction_read_only=off` 与语句/锁预算设置，再调用单入口 SQL 函数（`find_events_tx` / `get_event_tx` / `find_spans_tx`）依次完成目标信号父表 `ACCESS SHARE` 锁、RLS scope 设置、固定 `clock_timestamp()` 作为 `as_of`、静态计划查询与 C 级 `string_agg` JSON 拼接、载荷字节与完整性校验、`INSERT` 审计与运行设置核验，最后经受保护的同步 `COMMIT` 返回序列化 JSON 结果。省略 `to` 时默认取 `now + 1 ms` 作为半开区间上界（`received_at < to`），确保当前毫秒内刚提交的数据立即可见。查询需要写审计，不能使用 READ ONLY 事务；审计提交也适用第 6 节的独立截止与消息保护。未完成审计或同步屏障时，不返回正文或到期/不存在结论。[PostgreSQL 隔离级别](https://www.postgresql.org/docs/18/transaction-iso.html)、[事务锁与快照顺序](https://www.postgresql.org/docs/18/sql-lock.html)
 
 所有事件与收据读取共享该事务的一个 MVCC 快照，所有保留期判断使用同一个 as_of：retain_until > as_of 才有效。详情先按完整身份、allowedServices 和 allowedKinds 查收据；无可见收据返回 absent，收据已到期返回 expired，否则按收据分区时间取事件并核对类别。前述顺序保证错误专用查询不对普通事件返回 expired，跨过到期时刻的正常清理也不会被误判为完整性错误。
 
@@ -221,6 +243,6 @@ as_of 在取得父表锁和读取快照后生成，固定后不随第二条 SQL 
 
 TelemetryStore.traces 提供 appendSpans/findSpans，和 event writer/reader 共用连接与关闭生命周期，trace 的 QueryAccess 独立于事件类别。`span_receipts` 保证项目/环境/trace/span 的身份唯一；`trace_spans` 存安全投影和同事务派生的查询列，纳秒使用 numeric(20,0)，flags 用受 uint32 约束的 bigint。`trace_query_audit` 为独立的受 RLS 保护的审计表，不改变 event query_audit 的 allowed_kinds。
 
-受限 confirm_span_receipts 按身份全序更新 nonce，包括当前服务集合不可见的冲突收据；touched_count 必须匹配候选数。新写、重放、存储冲突/到期判定及查询审计均遵守既有同步确认与 unknown 保护。列的纳秒范围、duration=end-start、父自身、收据关联和派生字节上限由数据库约束补充校验。
+全新 span 通过单入口 `append_spans_tx` 一次写入 `span_receipts` 与 `trace_spans`（零收据 UPDATE、零死元组放大；中小批次 `<= 128` spans 同 scope 高并发写入支持有界同步 group commit，单事务上限 32 个等待者 / 256 spans）。仅当存在已记录收据（重复、冲突或跨服务隐藏冲突）时，才走慢路调用受限 `confirm_span_receipts`，按 4 列主键与 `COLLATE "C"` 全序逐条加锁更新 nonce，确保冷统计下仍走主键索引且 `touched_count` 匹配候选数。新写、重放、存储冲突/到期判定及查询审计（`find_spans_tx` 按实际 `octet_length(meta) + 4` 精确计算响应字节）均遵守既有同步确认与 unknown 保护。列的纳秒范围、duration=end-start、父自身、收据关联和派生字节上限由数据库约束补充校验。
 
 Trace 专用 canonicalization_version=1 按全部已知原始语义生成摘要，支持全部有限 binary64、类型化非有限 double 和解码后的规范 bytes；不套用 event 禁止不安全整数的属性约束。未知字段不入摘要，隐私投影不改变同身份异载荷判定。完整机制见 [链路架构](design/TRACES-ARCHITECTURE.md)。

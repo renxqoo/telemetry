@@ -280,11 +280,14 @@ func InjectTraceContext(ctx SpanContext, headers http.Header, rules TraceStateRu
 	if err != nil {
 		return false
 	}
+	for k := range headers {
+		if strings.EqualFold(k, "traceparent") || strings.EqualFold(k, "tracestate") {
+			delete(headers, k)
+		}
+	}
 	headers.Set("traceparent", fmt.Sprintf("00-%s-%s-%02x", safe.TraceID, safe.SpanID, safe.TraceFlags&1))
 	if safe.TraceState != "" {
 		headers.Set("tracestate", safe.TraceState)
-	} else {
-		headers.Del("tracestate")
 	}
 	return true
 }

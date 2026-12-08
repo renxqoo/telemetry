@@ -12,6 +12,7 @@ interface Entry {
   firstSent?: number;
   readyAt: number;
   inFlight: boolean;
+  supplemented: boolean;
   regrouped: boolean;
   split: boolean;
   batchLimit: number;
@@ -91,14 +92,16 @@ export function createClient(config: Configuration): InternalClient {
     return { ...config.envelope, events: entries.map((entry) => entry.event) };
   }
 
-  function select(): Entry[] {
+  function select(forBeacon = false): Entry[] {
     const now = performance.now();
     for (const entry of queue.slice()) {
       if (entry.firstSent !== undefined && now - entry.firstSent >= config.limits.retryBudgetMs)
         remove(entry, 'retry_budget');
     }
     if (now < cooldownUntil) return [];
-    const due = queue.filter((entry) => entry.readyAt <= now);
+    const due = queue.filter(
+      (entry) => entry.readyAt <= now && (!forBeacon || !entry.inFlight || !entry.supplemented),
+    );
     if (due.length === 0) return [];
     const coalesceOrdinary = due.some(
       (entry) => entry.attempts === 0 && entry.event.kind === 'event',
@@ -106,11 +109,12 @@ export function createClient(config: Configuration): InternalClient {
     const eligible = queue
       .filter(
         (entry) =>
-          entry.readyAt <= now ||
-          (coalesceOrdinary &&
-            !entry.inFlight &&
-            entry.attempts === 0 &&
-            entry.event.kind === 'event'),
+          (!forBeacon || !entry.inFlight || !entry.supplemented) &&
+          (entry.readyAt <= now ||
+            (coalesceOrdinary &&
+              !entry.inFlight &&
+              entry.attempts === 0 &&
+              entry.event.kind === 'event')),
       )
       .sort(
         (left, right) => Number(right.event.kind === 'error') - Number(left.event.kind === 'error'),
@@ -174,7 +178,10 @@ export function createClient(config: Configuration): InternalClient {
       if (requestTimer !== undefined) clearTimeout(requestTimer);
       if (onAbort) currentController.signal.removeEventListener('abort', onAbort);
       if (controller === currentController) controller = undefined;
-      for (const entry of entries) entry.inFlight = false;
+      for (const entry of entries) {
+        entry.inFlight = false;
+        entry.supplemented = false;
+      }
     }
   }
 
@@ -366,6 +373,7 @@ export function createClient(config: Configuration): InternalClient {
       attempts: 0,
       readyAt: enqueuedAt + (snapshot.kind === 'error' ? 0 : config.limits.flushIntervalMs),
       inFlight: false,
+      supplemented: false,
       regrouped: false,
       split: false,
       batchLimit: config.limits.batchSize,
@@ -602,14 +610,17 @@ export function createClient(config: Configuration): InternalClient {
       try {
         const now = performance.now();
         for (const entry of queue) if (entry.attempts === 0) entry.readyAt = now;
-        const entries = select();
+        const entries = select(true);
         if (
           entries.length === 0 ||
           !send(config.endpoints[endpoint], canonicalize(envelope(entries)))
         )
           return;
         for (const entry of entries) {
-          if (entry.inFlight) continue;
+          if (entry.inFlight) {
+            entry.supplemented = true;
+            continue;
+          }
           entry.firstSent ??= now;
           entry.attempts += 1;
           retry(entry);

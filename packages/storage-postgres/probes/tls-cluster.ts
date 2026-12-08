@@ -760,7 +760,7 @@ export async function runTlsClusterProbe(
           operation(),
         );
         assert.deepEqual(
-          result.items.map((span) => span.span_id),
+          (JSON.parse(result.itemsJson) as { span_id: string }[]).map((span) => span.span_id),
           [originalSpan.spans[0].payload.span_id],
         );
         assert.deepEqual(

@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import type { TelemetryStore } from '../../../storage-contract/src/index.js';
@@ -5,6 +8,7 @@ import { StoreError } from '../../../storage-contract/src/index.js';
 import { createConfigManager } from '../config.js';
 import { cursorCodec } from '../cursor.js';
 import { createCollector, createQueryApi } from '../index.js';
+import { startService } from '../runtime.js';
 import { createTokenBucket } from '../security.js';
 import { createTestConfiguration } from '../../../../tests/support/config.js';
 import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
@@ -17,13 +21,11 @@ function mockStore() {
     expiredSpans: 0,
   }));
   const findSpans = vi.fn<TelemetryStore['traces']['findSpans']>(async (query) => ({
-    items: [],
-    next_cursor: null,
-    query_id: 'q',
+    itemsJson: '[]',
+    nextCursor: null,
+    queryId: 'q',
     consistency: 'primary_committed',
     range: { from: query.from, to: query.to },
-    pagination: 'live-pagination',
-    scope: 'authorized_services',
   }));
   const getEvent = vi.fn<TelemetryStore['reader']['getEvent']>(async () => ({ status: 'absent' }));
   const store: TelemetryStore = {
@@ -48,20 +50,18 @@ function mockStore() {
     },
     reader: {
       findEvents: vi.fn<TelemetryStore['reader']['findEvents']>(async (query) => ({
-        items: [],
-        next_cursor: null,
-        query_id: 'q',
+        itemsJson: '[]',
+        nextCursor: null,
+        queryId: 'q',
         consistency: 'primary_committed',
         range: { from: query.from, to: query.to },
-        pagination: 'live-pagination',
       })),
       findErrors: vi.fn<TelemetryStore['reader']['findErrors']>(async (query) => ({
-        items: [],
-        next_cursor: null,
-        query_id: 'q',
+        itemsJson: '[]',
+        nextCursor: null,
+        queryId: 'q',
         consistency: 'primary_committed',
         range: { from: query.from, to: query.to },
-        pagination: 'live-pagination',
       })),
       getEvent,
     },
@@ -422,7 +422,7 @@ describe('application property invariants and bug regressions', () => {
           const from = new Date(now - 3600000).toISOString();
           const to = new Date(now).toISOString();
           findSpans.mockResolvedValueOnce({
-            items: [
+            itemsJson: JSON.stringify([
               {
                 trace_id: traceIdHex,
                 span_id: spanIdHex,
@@ -457,17 +457,15 @@ describe('application property invariants and bug regressions', () => {
                 retain_until: to,
                 policy_version: '1',
               },
-            ],
-            next_cursor: JSON.stringify({
+            ]),
+            nextCursor: {
               received_at: from,
               trace_id: traceIdHex,
               span_id: spanIdHex,
-            }),
-            query_id: 'q1',
+            },
+            queryId: 'q1',
             consistency: 'primary_committed',
             range: { from, to },
-            pagination: 'live-pagination',
-            scope: 'authorized_services',
           });
           const page1 = await queryApi.inject({
             url: `/v1/traces/${traceIdHex}?environment=test&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
@@ -488,5 +486,262 @@ describe('application property invariants and bug regressions', () => {
       },
       { seed: 504, runs: 10 },
     );
+  });
+
+  it('property: ha profile forbids plaintext http browser origins, doctor enforces query_quota, and body_timeout===request_timeout responds cleanly', async () => {
+    await forAllAsync(
+      arb.record({
+        host: arb.string('abcdefghijklmnopqrstuvwxyz', 3, 8),
+        burst: arb.int(1, 4),
+      }),
+      async ({ host, burst }) => {
+        const haCfg = createTestConfiguration(`https://${host}.example`);
+        haCfg.configuration.profile = 'ha';
+        haCfg.configuration.endpoints = [`https://${host}.example`];
+        haCfg.configuration.projects[0]!.browser_keys[0]!.origins = ['http://127.0.0.1:4317'];
+        expect(() => createConfigManager(haCfg.configuration)).toThrow();
+        haCfg.configuration.projects[0]!.browser_keys[0]!.origins = [`http://${host}.example`];
+        expect(() => createConfigManager(haCfg.configuration)).toThrow();
+        haCfg.configuration.projects[0]!.browser_keys[0]!.origins = [`https://${host}.example`];
+        expect(() => createConfigManager(haCfg.configuration)).not.toThrow();
+
+        const dev = createTestConfiguration();
+        dev.configuration.projects[0]!.query_quota = { requests_per_second: 0.001, burst };
+        const { store } = mockStore();
+        const config = createConfigManager(dev.configuration);
+        const queryApi = createQueryApi({
+          store,
+          config,
+          cursorKeys: [{ id: 'k1', secret: dev.cursorSecret }],
+        });
+        try {
+          for (let i = 0; i < burst; i += 1) {
+            const ok = await queryApi.inject({
+              url: '/v1/doctor',
+              headers: { authorization: `Bearer ${dev.readToken}` },
+            });
+            expect(ok.statusCode).toBe(200);
+          }
+          const limited = await queryApi.inject({
+            url: '/v1/doctor',
+            headers: { authorization: `Bearer ${dev.readToken}` },
+          });
+          expect(limited.statusCode).toBe(429);
+        } finally {
+          await queryApi.close();
+        }
+      },
+      { seed: 510, runs: 10 },
+    );
+
+    const equalTimeout = createTestConfiguration();
+    equalTimeout.configuration.limits.body_timeout_ms = 40;
+    equalTimeout.configuration.limits.request_timeout_ms = 40;
+    const { store } = mockStore();
+    store.writer.appendBatch = vi.fn<TelemetryStore['writer']['appendBatch']>(
+      () => new Promise(() => undefined),
+    );
+    const config = createConfigManager(equalTimeout.configuration);
+    const collector = createCollector({ store, config });
+    try {
+      const res = await collector.inject({
+        method: 'POST',
+        url: '/v1/ingest/server',
+        headers: {
+          authorization: `Bearer ${equalTimeout.writeToken}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          schema_version: '1',
+          environment: 'test',
+          service: 'web',
+          release: '1',
+          build_id: '1',
+          events: [
+            {
+              id: '00000000-0000-4000-8000-000000000001',
+              occurred_at: new Date().toISOString(),
+              kind: 'event',
+              name: 'smoke_event',
+              properties: { action: 'ok' },
+            },
+          ],
+        },
+      });
+      expect(res.statusCode).toBe(503);
+      expect(res.json().error.code).toBe('confirmation_unknown');
+    } finally {
+      await collector.close();
+    }
+  });
+
+  it('property: runtime rejects instanceId exceeding 16 bytes or invalid chars and hot-reload updates headersTimeout', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'app-runtime-prop-'));
+    try {
+      const fixture = createTestConfiguration();
+      const cfgPath = join(dir, 'config.json');
+      await writeFile(cfgPath, JSON.stringify(fixture.configuration));
+      await forAllAsync(
+        arb.oneOf(
+          arb.string('abcdefghijklmnopqrstuvwxyz0123456789', 17, 36),
+          arb.constantFrom('../bad', 'id with space', 'bad:colon', ''),
+        ),
+        async (badId) => {
+          const { store } = mockStore();
+          await expect(
+            startService('collector', () => store, {
+              TELEMETRY_CONFIG: cfgPath,
+              DATABASE_URL: 'postgres://localhost/db',
+              TELEMETRY_STORE_OPTIONS_JSON: JSON.stringify({
+                instanceId: 'valid-id',
+                nodeId: 'n1',
+              }),
+              TELEMETRY_INSTANCE_ID: badId,
+            }),
+          ).rejects.toThrow();
+        },
+        { seed: 511, runs: 15 },
+      );
+
+      const { store } = mockStore();
+      const config = createConfigManager(fixture.configuration);
+      const collector = createCollector({ store, config });
+      try {
+        expect(collector.server.headersTimeout).toBe(fixture.configuration.limits.body_timeout_ms);
+        const next = structuredClone(fixture.configuration);
+        next.revision = 2;
+        next.limits.body_timeout_ms = 1234;
+        config.update(next);
+        await collector.inject({ url: '/ready' });
+        expect(collector.server.headersTimeout).toBe(1234);
+      } finally {
+        await collector.close();
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('property: keep-alive concurrency releases slot cleanly at C === max_concurrent without false 503', async () => {
+    const fixture = createTestConfiguration();
+    fixture.configuration.limits.max_concurrent = 4;
+    fixture.configuration.limits.traces.max_concurrent = 4;
+    const { store } = mockStore();
+    store.writer.appendBatch = vi.fn<TelemetryStore['writer']['appendBatch']>(async (batch) => ({
+      acknowledged: batch.events.map((e) => ({
+        id: e.payload.id,
+        status: 'stored' as const,
+        received_at: new Date().toISOString(),
+        retain_until: new Date(Date.now() + 86400000).toISOString(),
+      })),
+    }));
+    const config = createConfigManager(fixture.configuration);
+    const collector = createCollector({ store, config });
+    const url = await collector.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      const statuses = await Promise.all(
+        Array.from({ length: 4 }, async (_, worker) => {
+          const codes: number[] = [];
+          for (let i = 0; i < 10; i += 1) {
+            const res = await fetch(`${url}/v1/ingest/server`, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${fixture.writeToken}`,
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                schema_version: '1',
+                environment: 'test',
+                service: 'web',
+                release: '1',
+                build_id: '1',
+                events: [
+                  {
+                    id: `0000000${worker}-0000-4000-8000-${String(i).padStart(12, '0')}`,
+                    occurred_at: new Date().toISOString(),
+                    kind: 'event',
+                    name: 'smoke_event',
+                    properties: { action: 'ok' },
+                  },
+                ],
+              }),
+            });
+            codes.push(res.status);
+            await res.arrayBuffer();
+          }
+          return codes;
+        }),
+      );
+      expect(statuses.flat().every((code) => code === 200)).toBe(true);
+    } finally {
+      await collector.close();
+    }
+  });
+
+  it('property: omitted query upper bound includes current truncated millisecond for read-your-writes', async () => {
+    const fixture = createTestConfiguration();
+    fixture.configuration.projects[0]!.service_accounts[1]!.permissions.push('read:traces');
+    const baseNow = Date.now();
+    let currentNow = baseNow;
+    const seenEventTo: string[] = [];
+    const seenSpanTo: string[] = [];
+    const { store } = mockStore();
+    store.reader.findEvents = vi.fn<TelemetryStore['reader']['findEvents']>(async (query) => {
+      seenEventTo.push(query.to);
+      return {
+        itemsJson: '[]',
+        nextCursor: null,
+        queryId: 'q1',
+        consistency: 'primary_committed',
+        range: { from: query.from, to: query.to },
+      };
+    });
+    store.traces.findSpans = vi.fn<TelemetryStore['traces']['findSpans']>(async (query) => {
+      seenSpanTo.push(query.to);
+      return {
+        itemsJson: '[]',
+        nextCursor: null,
+        queryId: 'q2',
+        consistency: 'primary_committed',
+        range: { from: query.from, to: query.to },
+      };
+    });
+    const config = createConfigManager(fixture.configuration, { now: () => currentNow });
+    const api = createQueryApi({
+      store,
+      config,
+      cursorKeys: [{ id: 'k1', secret: fixture.cursorSecret }],
+      now: () => currentNow,
+    });
+    try {
+      await forAllAsync(
+        arb.int(baseNow, baseNow + 30_000),
+        async (nowMs) => {
+          currentNow = nowMs;
+          const evRes = await api.inject({
+            method: 'GET',
+            url: '/v1/events?environment=test',
+            headers: { authorization: `Bearer ${fixture.readToken}` },
+          });
+          const spRes = await api.inject({
+            method: 'GET',
+            url: '/v1/spans?environment=test',
+            headers: { authorization: `Bearer ${fixture.readToken}` },
+          });
+          expect(evRes.statusCode).toBe(200);
+          expect(spRes.statusCode).toBe(200);
+          const evTo = seenEventTo.pop()!;
+          const spTo = seenSpanTo.pop()!;
+          const expected = new Date(nowMs + 1).toISOString();
+          expect(evTo).toBe(expected);
+          expect(spTo).toBe(expected);
+          expect(Date.parse(new Date(nowMs).toISOString())).toBeLessThan(Date.parse(evTo));
+          expect(Date.parse(new Date(nowMs).toISOString())).toBeLessThan(Date.parse(spTo));
+        },
+        { seed: 513, runs: 25 },
+      );
+    } finally {
+      await api.close();
+    }
   });
 });

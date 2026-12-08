@@ -69,8 +69,15 @@ const property = z
   });
 const propertyMap = z.record(identifier, property);
 const origin = z.url().refine((value) => {
-  const url = new URL(value);
-  return url.origin === value && ['https:', 'http:'].includes(url.protocol);
+  try {
+    const normalized = validateEndpointUrl(value, {
+      allowLoopbackHttp: true,
+      requireRootPath: true,
+    });
+    return new URL(normalized).origin === value;
+  } catch {
+    return false;
+  }
 });
 const account = z.strictObject({
   key_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
@@ -174,6 +181,15 @@ const schema = z
     if (value.limits.body_timeout_ms > value.limits.request_timeout_ms) issue();
     if (value.profile === 'ha' && value.endpoints.some((url) => new URL(url).protocol !== 'https:'))
       issue();
+    if (
+      value.profile === 'ha' &&
+      value.projects.some((item) =>
+        item.browser_keys.some((key) =>
+          key.origins.some((entry) => new URL(entry).protocol !== 'https:'),
+        ),
+      )
+    )
+      issue();
     if (value.limits.traces.max_concurrent > value.limits.max_concurrent) issue();
     if (value.projects.some((project) => project.trace_quota.burst < value.limits.traces.max_spans))
       issue();
@@ -218,6 +234,72 @@ export interface ConfigManager {
   update(input: unknown): ActiveConfig;
   status(): { active_revision: number; digest: string; expires_at: string; valid: boolean };
 }
+export interface CompiledAccount {
+  project: ProjectConfiguration;
+  account: ProjectConfiguration['service_accounts'][number];
+  secretDigest: Buffer;
+  environments: Set<string>;
+  services: Set<string>;
+  sortedServices: string[];
+  permissions: Set<string>;
+}
+export interface CompiledBrowserKey {
+  project: ProjectConfiguration;
+  key: ProjectConfiguration['browser_keys'][number];
+  origins: Set<string>;
+}
+export interface CompiledProject {
+  environments: Set<string>;
+  services: Set<string>;
+}
+export interface CompiledConfig {
+  serviceAccountsByKeyId: Map<string, CompiledAccount>;
+  browserKeysByKey: Map<string, CompiledBrowserKey>;
+  allowedBrowserOrigins: Set<string>;
+  projectsById: Map<string, CompiledProject>;
+}
+const compiledCache = new WeakMap<Configuration, CompiledConfig>();
+export function compileConfig(configuration: Configuration): CompiledConfig {
+  const frozen = Object.isFrozen(configuration);
+  if (frozen) {
+    const cached = compiledCache.get(configuration);
+    if (cached) return cached;
+  }
+  const serviceAccountsByKeyId = new Map<string, CompiledAccount>();
+  const browserKeysByKey = new Map<string, CompiledBrowserKey>();
+  const allowedBrowserOrigins = new Set<string>();
+  const projectsById = new Map<string, CompiledProject>();
+  for (const item of configuration.projects) {
+    projectsById.set(item.id, {
+      environments: new Set(item.environments),
+      services: new Set(item.services),
+    });
+    for (const key of item.browser_keys) {
+      const origins = new Set(key.origins);
+      browserKeysByKey.set(key.key, { project: item, key, origins });
+      for (const entry of key.origins) allowedBrowserOrigins.add(entry);
+    }
+    for (const acc of item.service_accounts) {
+      serviceAccountsByKeyId.set(acc.key_id, {
+        project: item,
+        account: acc,
+        secretDigest: Buffer.from(acc.secret_sha256, 'hex'),
+        environments: new Set(acc.environments),
+        services: new Set(acc.services),
+        sortedServices: [...acc.services].sort(),
+        permissions: new Set(acc.permissions),
+      });
+    }
+  }
+  const compiled: CompiledConfig = {
+    serviceAccountsByKeyId,
+    browserKeysByKey,
+    allowedBrowserOrigins,
+    projectsById,
+  };
+  if (frozen) compiledCache.set(configuration, compiled);
+  return compiled;
+}
 function freeze(value: unknown): void {
   if (value && typeof value === 'object') {
     Object.freeze(value);
@@ -229,46 +311,55 @@ export function createConfigManager(
   options: { now?: () => number } = {},
 ): ConfigManager {
   const now = options.now ?? Date.now;
-  function parse(value: unknown): ActiveConfig {
+  interface ActiveEntry {
+    config: ActiveConfig;
+    createdAtMs: number;
+    notBeforeMs: number;
+    expiresAtMs: number;
+  }
+  function parse(value: unknown): ActiveEntry {
     const result = schema.parse(value);
-    if (Date.parse(result.not_before) > now() || Date.parse(result.expires_at) <= now())
+    const createdAtMs = Date.parse(result.created_at);
+    const notBeforeMs = Date.parse(result.not_before);
+    const expiresAtMs = Date.parse(result.expires_at);
+    const currentNow = now();
+    if (notBeforeMs > currentNow || expiresAtMs <= currentNow)
       throw new Error('Configuration outside validity window');
     freeze(result);
-    return Object.freeze({
+    compileConfig(result);
+    const config = Object.freeze({
       value: result,
       digest: createHash('sha256')
         .update(canonicalTrace(JSON.parse(JSON.stringify(result))))
         .digest('hex'),
     });
+    return { config, createdAtMs, notBeforeMs, expiresAtMs };
   }
   let active = parse(input);
   return {
     current() {
-      if (
-        Date.parse(active.value.expires_at) <= now() ||
-        Date.parse(active.value.not_before) > now()
-      )
+      const currentNow = now();
+      if (active.expiresAtMs <= currentNow || active.notBeforeMs > currentNow)
         throw new Error('Configuration expired');
-      return active;
+      return active.config;
     },
     update(value) {
       const next = parse(value);
       if (
-        next.value.revision <= active.value.revision ||
-        Date.parse(next.value.created_at) < Date.parse(active.value.created_at)
+        next.config.value.revision <= active.config.value.revision ||
+        next.createdAtMs < active.createdAtMs
       )
         throw new Error('Configuration rollback refused');
       active = next;
-      return next;
+      return next.config;
     },
     status() {
+      const currentNow = now();
       return {
-        active_revision: active.value.revision,
-        digest: active.digest,
-        expires_at: active.value.expires_at,
-        valid:
-          Date.parse(active.value.expires_at) > now() &&
-          Date.parse(active.value.not_before) <= now(),
+        active_revision: active.config.value.revision,
+        digest: active.config.digest,
+        expires_at: active.config.value.expires_at,
+        valid: active.expiresAtMs > currentNow && active.notBeforeMs <= currentNow,
       };
     },
   };

@@ -85,27 +85,20 @@ function listen(
     },
     visibility: () => {
       internal.supplementWithBeacon((endpoint, body) => {
-        const crossOrigin =
-          typeof location !== 'undefined' &&
-          location.origin !== 'null' &&
-          new URL(endpoint).origin !== location.origin;
-        if (crossOrigin) {
-          void Promise.resolve(
-            transport(endpoint, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body,
-              keepalive: true,
-              credentials: 'omit',
-              redirect: 'error',
-              cache: 'no-store',
-            }),
-          ).catch(() => undefined);
-          return true;
-        }
-        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function')
-          return navigator.sendBeacon(endpoint, new Blob([body], { type: 'application/json' }));
-        return false;
+        void Promise.resolve(
+          transport(endpoint, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body,
+            keepalive: true,
+            credentials: 'omit',
+            redirect: 'error',
+            cache: 'no-store',
+          }),
+        )
+          .then((response) => response?.body?.cancel?.())
+          .catch(() => undefined);
+        return true;
       });
     },
   };

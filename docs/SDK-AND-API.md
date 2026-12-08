@@ -97,7 +97,7 @@ await telemetry.close({ timeoutMs: 2000 });
 
 配置错误在创建客户端时明确抛出。生产 endpoints 可提供多可用区受控地址，节点故障时在总重试预算内轮换；429 不通过换端点规避。`track`、`captureError` 返回事件 ID 或 null，不能表示持久化成功；运行时采集失败进入有限诊断计数，不向业务路径抛错。`operation` 映射为已注册安全属性，不允许任意自由文本上下文。
 
-绝对 SDK 端点只允许 HTTPS 或 loopback HTTP（127.0.0.1、localhost、[::1]）；浏览器允许同源相对路径，并在创建时按实际 location.origin 固定为绝对地址，fetch 与 Beacon 共用该地址。相对端点沿用页面协议，不依赖 document.baseURI 或后续 base 标签；缺失或 opaque origin 时拒绝相对配置。反斜杠、控制字符、凭证、查询和片段不允许进入端点。事件调度、重试预算、Error 对象去重窗口和 flush/close 截止采用单调时钟；墙钟只用于发生时间及 HTTP 日期换算。
+绝对 SDK 端点只允许 HTTPS 或 loopback HTTP（127.0.0.1、localhost、[::1]）；浏览器允许同源相对路径，并在创建时按实际 location.origin 固定为绝对地址，常规请求与离页 `keepalive` 补发共用该地址。相对端点沿用页面协议，不依赖 document.baseURI 或后续 base 标签；缺失或 opaque origin 时拒绝相对配置。反斜杠、控制字符、凭证、查询和片段不允许进入端点。事件调度、重试预算、Error 对象去重窗口和 flush/close 截止采用单调时钟；墙钟只用于发生时间及 HTTP 日期换算。
 
 | SDK 入口 | 设计签名与语义 |
 | --- | --- |
@@ -123,11 +123,11 @@ await telemetry.close({ timeoutMs: 2000 });
 
 默认队列上限 200 事件且总计 256 KiB，包含重试保留与在途事件。错误预留 50 个位置，且仍受整体字节上限限制；满载优先淘汰普通事件。任何丢弃都增加按原因统计的诊断计数。正常事件与错误默认均不采样，`sampleRate.event`/`sampleRate.error` 可分别配置 [0, 1]；0 在本地关闭该类别并计 `sampled`，保留事件的协议比例仍为 (0, 1]。
 
-可选 `eventFilter: (event: CaptureEvent) => boolean` 在规范化、白名单检查及采样后、入队前同步执行。参数为深度冻结的安全事件，无原始 Error 和凭证。true 接受，false 拒绝并计 `filtered`；抛错或非布尔返回计 `filter_failure` 并拒绝，Promise 不被等待且拒绝被处理。过滤器中的递归采集被拒绝，期间关闭客户端后不再入队。重试和 Beacon 复用已接受快照，不重新调用过滤器；已入队 Error 的对象去重仍复用原 ID。过滤器不能修改事件或绕过 Collector 校验。
+可选 `eventFilter: (event: CaptureEvent) => boolean` 在规范化、白名单检查及采样后、入队前同步执行。参数为深度冻结的安全事件，无原始 Error 和凭证。true 接受，false 拒绝并计 `filtered`；抛错或非布尔返回计 `filter_failure` 并拒绝，Promise 不被等待且拒绝被处理。过滤器中的递归采集被拒绝，期间关闭客户端后不再入队。重试和离页补发复用已接受快照，不重新调用过滤器；已入队 Error 的对象去重仍复用原 ID。过滤器不能修改事件或绕过 Collector 校验。
 
 每事件从首次发送开始最多 5 次 HTTP 尝试、总重试预算 60 秒，指数退避加抖动，单次等待上限 16 秒。超过队列或重试预算的未确认事件允许丢失；这是 SDK 明确能力边界，不计为服务端已确认事件丢失。
 
-`flush` 返回 `acknowledgedIds`、`pendingIds`、`droppedCount` 和 `timedOut`。只有完整校验过成功响应的 ID 才进入 acknowledged；Beacon 入队只进入未知送达状态，不算已确认。close 截止后释放剩余内存，记录未确认丢弃数量。
+`flush` 返回 `acknowledgedIds`、`pendingIds`、`droppedCount` 和 `timedOut`。只有完整校验过成功响应的 ID 才进入 acknowledged；离页 `keepalive` 补发只进入未知送达状态，不算已确认。close 截止后释放剩余内存，记录未确认丢弃数量。
 
 ## 4. 接收 API、成功与重试
 
@@ -248,13 +248,13 @@ schema_version 与 HTTP 路径版本分别管理数据和 API 兼容性。v1 新
 
 浏览器通过 error/unhandledrejection 建立轻量可清理监听；同一 Error 对象被边界和全局监听观察时，在有限窗口内复用一次逻辑事件，不把多次独立异常按相同文本合并。跨实例和热更新避免重复挂载监听。
 
-captureGlobalErrors 仅控制自动错误采集；关闭后仍保留 pagehide/visibilitychange 的 Beacon 补发。同项目、环境与服务范围的全局异常交给最近启用自动捕获且未关闭的实例；页面生命周期交给最近创建且未关闭的实例，关闭后恢复此前接收者。
+captureGlobalErrors 仅控制自动错误采集；关闭后仍保留 pagehide/visibilitychange 的离页 `keepalive` 补发（每个在途批次最多补发一次）。同项目、环境与服务范围的全局异常交给最近启用自动捕获且未关闭的实例；页面生命周期交给最近创建且未关闭的实例，关闭后恢复此前接收者。
 
 React 错误边界捕获渲染失败；Next 客户端在 instrumentation-client 同步安装必要监听；异步导入不保证在 hydration 前完成。服务端 onRequestError 有界等待确认或排空，保留原启动校验；已转为业务失败结果的异常主动记录。框架的预期控制流、主动取消与普通表单错误按明确分类处理，不全部当成系统故障。
 
 Next.js 接入依据是 OneAster Client 当前安装包的本地文档；实际集成前必须按届时安装版本复核。业务 SDK/curl 直接访问 Core 的事实需要 Core 服务端采集，网站 SDK 无法替代。
 
-Beacon 仅补发，不提供可读取的成功确认，也不能上传服务端私密 Bearer 凭证。[Beacon 规范](https://w3c.github.io/beacon/)
+离页补发统一使用 `fetch(..., { keepalive: true, credentials: 'omit' })`（避免同源与跨源请求携带 Cookie），仅作尽力补发，不提供可读取的成功确认，也不能上传服务端私密 Bearer 凭证。
 
 ## 服务端链路与事件关联
 

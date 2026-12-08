@@ -1,19 +1,29 @@
 import {
-  envelopeSchema,
-  eventSchema,
   isValidInstant,
   projectIdSchema,
+  readBoundedBytes,
   utf8Bytes,
   uuidSchema,
   validateEndpointUrl,
   type EndpointValidationOptions,
 } from './schema.js';
-import type { Envelope, ErrorItem, Source, TelemetryEvent } from './types.js';
+import type {
+  Envelope,
+  ErrorItem,
+  ErrorData,
+  EventContext,
+  Properties,
+  PropertyValue,
+  Source,
+  ErrorFrame,
+  TelemetryEvent,
+} from './types.js';
 
 export * from './types.js';
 export {
   isValidInstant,
   projectIdSchema,
+  readBoundedBytes,
   utf8Bytes,
   uuidSchema,
   validateEndpointUrl,
@@ -32,49 +42,99 @@ export class ProtocolError extends Error {
   }
 }
 
+const uuidV4Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const eventNamePattern = /^[a-z][a-z0-9_.-]*$/;
+const errorTypePattern = /^[A-Za-z][A-Za-z0-9_.-]*$/;
+const hex32Pattern = /^[a-fA-F0-9]{32}$/;
+const hex16Pattern = /^[a-fA-F0-9]{16}$/;
+const allZeroPattern = /^0+$/;
+const validMechanisms = new Set([
+  'manual',
+  'window_error',
+  'unhandled_rejection',
+  'react_boundary',
+  'next_request',
+  'handled_result',
+]);
+
+function isSafeFiniteNumber(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    (!Number.isInteger(value) || Number.isSafeInteger(value))
+  );
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return (
+    (proto === Object.prototype || proto === null) &&
+    Object.getOwnPropertySymbols(value).length === 0
+  );
+}
+
+function readDataProp(obj: Record<string, unknown>, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(obj, key);
+  if (!descriptor || !('value' in descriptor)) throw new ProtocolError('invalid_request');
+  return descriptor.value;
+}
+
+function validateText(value: unknown, max: number, min: number, code: string): string {
+  if (typeof value !== 'string' || value.includes('\0')) throw new ProtocolError(code);
+  const bytes = utf8Bytes(value);
+  if (bytes < min || bytes > max) throw new ProtocolError(code);
+  return value;
+}
+
 export function canonicalize(value: unknown): string {
   const ancestors = new Set<object>();
   let nodes = 0;
   function encode(input: unknown, depth: number): string {
     nodes += 1;
     if (depth > 16 || nodes > 20000) throw new ProtocolError('invalid_request');
-    if (input === null || typeof input === 'boolean' || typeof input === 'string')
-      return JSON.stringify(input);
-    if (
-      typeof input === 'number' &&
-      Number.isFinite(input) &&
-      (!Number.isInteger(input) || Number.isSafeInteger(input))
-    )
-      return JSON.stringify(input);
-    if (typeof input !== 'object' || input === null || ancestors.has(input))
+    if (input === null) return 'null';
+    const kind = typeof input;
+    if (kind === 'boolean') return input ? 'true' : 'false';
+    if (kind === 'string') return JSON.stringify(input);
+    if (typeof input === 'number') {
+      if (Number.isFinite(input) && (!Number.isInteger(input) || Number.isSafeInteger(input)))
+        return input === 0 ? '0' : String(input);
       throw new ProtocolError('invalid_request');
-    ancestors.add(input);
+    }
+    if (kind !== 'object' || ancestors.has(input as object))
+      throw new ProtocolError('invalid_request');
+    ancestors.add(input as object);
     try {
       if (Array.isArray(input)) {
-        if (input.length > 20000) throw new ProtocolError('invalid_request');
+        const len = input.length;
+        if (len > 20000) throw new ProtocolError('invalid_request');
         const entries: string[] = [];
-        for (let index = 0; index < input.length; index += 1) {
+        for (let index = 0; index < len; index += 1) {
           const descriptor = Object.getOwnPropertyDescriptor(input, String(index));
           if (!descriptor || !('value' in descriptor)) throw new ProtocolError('invalid_request');
           entries.push(encode(descriptor.value, depth + 1));
         }
-        if (Object.keys(input).length !== input.length) throw new ProtocolError('invalid_request');
+        if (Object.keys(input).length !== len) throw new ProtocolError('invalid_request');
         return `[${entries.join(',')}]`;
       }
-      const prototype: unknown = Object.getPrototypeOf(input);
+      const obj = input as Record<string, unknown>;
+      const prototype: unknown = Object.getPrototypeOf(obj);
       if (prototype !== Object.prototype && prototype !== null)
         throw new ProtocolError('invalid_request');
-      if (Object.getOwnPropertySymbols(input).length !== 0)
+      if (Object.getOwnPropertySymbols(obj).length !== 0)
         throw new ProtocolError('invalid_request');
+      const keys = Object.keys(obj).sort();
       const entries: string[] = [];
-      for (const key of Object.keys(input).sort()) {
-        const descriptor = Object.getOwnPropertyDescriptor(input, key);
+      for (let index = 0; index < keys.length; index += 1) {
+        const key = keys[index]!;
+        const descriptor = Object.getOwnPropertyDescriptor(obj, key);
         if (!descriptor || !('value' in descriptor)) throw new ProtocolError('invalid_request');
         entries.push(`${JSON.stringify(key)}:${encode(descriptor.value, depth + 1)}`);
       }
       return `{${entries.join(',')}}`;
     } finally {
-      ancestors.delete(input);
+      ancestors.delete(input as object);
     }
   }
   try {
@@ -85,56 +145,473 @@ export function canonicalize(value: unknown): string {
   }
 }
 
-export function validateEvent(input: unknown): TelemetryEvent {
-  const serialized = canonicalize(input);
-  if (utf8Bytes(serialized) > 8192) throw new ProtocolError('payload_too_large');
-  const result = eventSchema.safeParse(JSON.parse(serialized));
-  if (!result.success) throw new ProtocolError('invalid_event');
-  if (result.data.context?.span_id) {
-    result.data.context.span_id = result.data.context.span_id.toLowerCase();
-    result.data.context.trace_id = result.data.context.trace_id!.toLowerCase();
+function canonicalizeTrusted(value: unknown): string {
+  if (value === null) return 'null';
+  const kind = typeof value;
+  if (kind === 'boolean') return value ? 'true' : 'false';
+  if (kind === 'string') return JSON.stringify(value);
+  if (typeof value === 'number') return value === 0 ? '0' : String(value);
+  if (Array.isArray(value)) {
+    let out = '[';
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) out += ',';
+      out += canonicalizeTrusted(value[i]);
+    }
+    return `${out}]`;
   }
-  return result.data;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length > 1) keys.sort();
+  let out = '{';
+  let written = 0;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const v = obj[key];
+    if (v === undefined) continue;
+    if (written++ > 0) out += ',';
+    out += `${JSON.stringify(key)}:${canonicalizeTrusted(v)}`;
+  }
+  return `${out}}`;
+}
+
+function parseProperties(
+  raw: unknown,
+  code: string,
+): { properties: Properties; canonical: string } {
+  if (!isPlainObject(raw) || Object.hasOwn(raw, '__proto__')) throw new ProtocolError(code);
+  const keys = Object.keys(raw);
+  if (keys.length > 32) throw new ProtocolError(code);
+  keys.sort();
+  const properties: Properties = {};
+  let canonical = '{';
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    if (key.includes('\0')) throw new ProtocolError(code);
+    const val = readDataProp(raw, key);
+    let normalized: PropertyValue;
+    let encoded: string;
+    if (val === null) {
+      normalized = null;
+      encoded = 'null';
+    } else if (typeof val === 'boolean') {
+      normalized = val;
+      encoded = val ? 'true' : 'false';
+    } else if (typeof val === 'string') {
+      if (val.includes('\0') || utf8Bytes(val) > 256) throw new ProtocolError(code);
+      normalized = val;
+      encoded = JSON.stringify(val);
+    } else if (isSafeFiniteNumber(val)) {
+      normalized = val === 0 ? 0 : val;
+      encoded = String(normalized);
+    } else {
+      throw new ProtocolError(code);
+    }
+    properties[key] = normalized;
+    if (i > 0) canonical += ',';
+    canonical += `${JSON.stringify(key)}:${encoded}`;
+  }
+  canonical += '}';
+  if (utf8Bytes(canonical) > 2048) throw new ProtocolError(code);
+  return { properties, canonical };
+}
+
+function parseContext(raw: unknown, code: string): { context: EventContext; canonical: string } {
+  if (!isPlainObject(raw)) throw new ProtocolError(code);
+  const keys = Object.keys(raw);
+  const context: EventContext = {};
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const val = readDataProp(raw, key);
+    if (key === 'request_id') {
+      context.request_id = validateText(val, 128, 0, code);
+    } else if (key === 'trace_id') {
+      context.trace_id = validateText(val, 128, 0, code);
+    } else if (key === 'span_id') {
+      context.span_id = validateText(val, 16, 16, code);
+    } else if (key === 'user_id') {
+      context.user_id = validateText(val, 128, 0, code);
+    } else if (key === 'session_id') {
+      context.session_id = validateText(val, 128, 0, code);
+    } else if (key === 'route') {
+      context.route = validateText(val, 256, 0, code);
+    } else {
+      throw new ProtocolError(code);
+    }
+  }
+  if (context.span_id !== undefined) {
+    if (
+      typeof context.trace_id !== 'string' ||
+      !hex32Pattern.test(context.trace_id) ||
+      allZeroPattern.test(context.trace_id) ||
+      !hex16Pattern.test(context.span_id) ||
+      allZeroPattern.test(context.span_id)
+    )
+      throw new ProtocolError(code);
+    context.span_id = context.span_id.toLowerCase();
+    context.trace_id = context.trace_id.toLowerCase();
+  }
+  return { context, canonical: canonicalizeTrusted(context) };
+}
+
+function parseFrame(raw: unknown, code: string): ErrorFrame {
+  if (!isPlainObject(raw)) throw new ProtocolError(code);
+  const keys = Object.keys(raw);
+  let file: string | undefined;
+  let fn: string | undefined;
+  let line: number | undefined;
+  let column: number | undefined;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const val = readDataProp(raw, key);
+    if (key === 'file') {
+      file = validateText(val, 512, 1, code);
+    } else if (key === 'function') {
+      fn = validateText(val, 128, 0, code);
+    } else if (key === 'line') {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 1)
+        throw new ProtocolError(code);
+      line = val;
+    } else if (key === 'column') {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0)
+        throw new ProtocolError(code);
+      column = val === 0 ? 0 : val;
+    } else {
+      throw new ProtocolError(code);
+    }
+  }
+  if (file === undefined) throw new ProtocolError(code);
+  const frame: ErrorFrame = { file };
+  if (fn !== undefined) frame.function = fn;
+  if (line !== undefined) frame.line = line;
+  if (column !== undefined) frame.column = column;
+  return frame;
+}
+
+function parseErrorData(raw: unknown, code: string): ErrorData {
+  if (!isPlainObject(raw)) throw new ProtocolError(code);
+  const keys = Object.keys(raw);
+  let type: string | undefined;
+  let mechanism: ErrorData['mechanism'] | undefined;
+  let handled: boolean | undefined;
+  let errCode: string | undefined;
+  let safeMessage: string | undefined;
+  let frames: ErrorFrame[] | undefined;
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const val = readDataProp(raw, key);
+    if (key === 'type') {
+      const text = validateText(val, 64, 1, code);
+      if (!errorTypePattern.test(text)) throw new ProtocolError(code);
+      type = text;
+    } else if (key === 'mechanism') {
+      if (typeof val !== 'string' || !validMechanisms.has(val)) throw new ProtocolError(code);
+      mechanism = val as ErrorData['mechanism'];
+    } else if (key === 'handled') {
+      if (typeof val !== 'boolean') throw new ProtocolError(code);
+      handled = val;
+    } else if (key === 'code') {
+      errCode = validateText(val, 64, 1, code);
+    } else if (key === 'safe_message') {
+      safeMessage = validateText(val, 256, 0, code);
+    } else if (key === 'frames') {
+      if (!Array.isArray(val) || val.length > 30 || Object.keys(val).length !== val.length)
+        throw new ProtocolError(code);
+      frames = [];
+      for (let j = 0; j < val.length; j++) {
+        const desc = Object.getOwnPropertyDescriptor(val, String(j));
+        if (!desc || !('value' in desc)) throw new ProtocolError(code);
+        frames.push(parseFrame(desc.value, code));
+      }
+    } else {
+      throw new ProtocolError(code);
+    }
+  }
+  if (
+    type === undefined ||
+    mechanism === undefined ||
+    handled === undefined ||
+    frames === undefined
+  )
+    throw new ProtocolError(code);
+  const result: ErrorData = { type, mechanism, handled, frames };
+  if (errCode !== undefined) result.code = errCode;
+  if (safeMessage !== undefined) result.safe_message = safeMessage;
+  return result;
+}
+
+function parseEventDirect(
+  raw: unknown,
+  code: string,
+): { event: TelemetryEvent; canonical: string; canonicalBytes: number } {
+  if (!isPlainObject(raw)) throw new ProtocolError(code);
+  const keys = Object.keys(raw);
+  let id: string | undefined;
+  let occurredAt: string | undefined;
+  let kind: 'event' | 'error' | undefined;
+  let name: string | undefined;
+  let propsResult: { properties: Properties; canonical: string } | undefined;
+  let ctxResult: { context: EventContext; canonical: string } | undefined;
+  let truncated: boolean | undefined;
+  let sampleRate: number | undefined;
+  let errorPayload: ErrorData | undefined;
+
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const val = readDataProp(raw, key);
+    if (key === 'id') {
+      if (typeof val !== 'string' || !uuidV4Pattern.test(val)) throw new ProtocolError(code);
+      id = val;
+    } else if (key === 'occurred_at') {
+      if (typeof val !== 'string' || !isValidInstant(val)) throw new ProtocolError(code);
+      occurredAt = val;
+    } else if (key === 'kind') {
+      if (val !== 'event' && val !== 'error') throw new ProtocolError(code);
+      kind = val;
+    } else if (key === 'name') {
+      const text = validateText(val, 64, 1, code);
+      if (!eventNamePattern.test(text)) throw new ProtocolError(code);
+      name = text;
+    } else if (key === 'properties') {
+      propsResult = parseProperties(val, code);
+    } else if (key === 'context') {
+      ctxResult = parseContext(val, code);
+    } else if (key === 'truncated') {
+      if (typeof val !== 'boolean') throw new ProtocolError(code);
+      truncated = val;
+    } else if (key === 'sample_rate') {
+      if (!isSafeFiniteNumber(val) || val <= 0 || val > 1) throw new ProtocolError(code);
+      sampleRate = val;
+    } else if (key === 'error') {
+      errorPayload = parseErrorData(val, code);
+    } else {
+      throw new ProtocolError(code);
+    }
+  }
+  if (
+    id === undefined ||
+    occurredAt === undefined ||
+    kind === undefined ||
+    name === undefined ||
+    propsResult === undefined
+  )
+    throw new ProtocolError(code);
+  if (kind === 'error' ? errorPayload === undefined : errorPayload !== undefined)
+    throw new ProtocolError(code);
+
+  const event: TelemetryEvent = {
+    id,
+    occurred_at: occurredAt,
+    kind,
+    name,
+    properties: propsResult.properties,
+  };
+  if (ctxResult !== undefined) event.context = ctxResult.context;
+  if (truncated !== undefined) event.truncated = truncated;
+  if (sampleRate !== undefined) event.sample_rate = sampleRate;
+  if (errorPayload !== undefined) event.error = errorPayload;
+
+  let canonical = '{';
+  let first = true;
+  if (ctxResult !== undefined) {
+    canonical += `"context":${ctxResult.canonical}`;
+    first = false;
+  }
+  if (errorPayload !== undefined) {
+    if (!first) canonical += ',';
+    canonical += `"error":${canonicalizeTrusted(errorPayload)}`;
+    first = false;
+  }
+  if (!first) canonical += ',';
+  canonical += `"id":${JSON.stringify(id)},"kind":"${kind}","name":${JSON.stringify(name)},"occurred_at":"${occurredAt}","properties":${propsResult.canonical}`;
+  if (sampleRate !== undefined) canonical += `,"sample_rate":${String(sampleRate)}`;
+  if (truncated !== undefined) canonical += `,"truncated":${truncated ? 'true' : 'false'}`;
+  canonical += '}';
+
+  const canonicalBytes = utf8Bytes(canonical);
+  return { event, canonical, canonicalBytes };
+}
+
+export function validateEvent(input: unknown): TelemetryEvent {
+  let canonicalBytes = 0;
+  try {
+    const parsed = parseEventDirect(input, 'invalid_event');
+    canonicalBytes = parsed.canonicalBytes;
+    if (canonicalBytes > 8192) throw new ProtocolError('payload_too_large');
+    return parsed.event;
+  } catch (error) {
+    if (error instanceof ProtocolError && error.code === 'payload_too_large') throw error;
+    const serialized = canonicalize(input);
+    if (utf8Bytes(serialized) > 8192) throw new ProtocolError('payload_too_large');
+    throw new ProtocolError('invalid_event');
+  }
+}
+
+export interface ParsedEnvelopeWithCanonicals {
+  envelope: Envelope;
+  eventCanonicals: string[];
+}
+
+export function parseEnvelopeWithCanonicals(
+  input: unknown,
+  source: Source,
+): ParsedEnvelopeWithCanonicals {
+  if (!isPlainObject(input)) {
+    const serialized = canonicalize(input);
+    if (utf8Bytes(serialized) > 32768) throw new ProtocolError('payload_too_large');
+    throw new ProtocolError('invalid_request');
+  }
+  const keys = Object.keys(input);
+  let schemaVersion: unknown;
+  let hasSchemaVersion = false;
+  let rawProjectKey: unknown;
+  let hasProjectKey = false;
+  let rawEnvironment: unknown;
+  let hasEnvironment = false;
+  let rawService: unknown;
+  let hasService = false;
+  let rawRelease: unknown;
+  let hasRelease = false;
+  let rawBuildId: unknown;
+  let hasBuildId = false;
+  let rawEvents: unknown;
+  let fastFailed = false;
+
+  try {
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i]!;
+      const val = readDataProp(input, key);
+      if (key === 'schema_version') {
+        hasSchemaVersion = true;
+        schemaVersion = val;
+      } else if (key === 'project_key') {
+        hasProjectKey = true;
+        rawProjectKey = val;
+      } else if (key === 'environment') {
+        hasEnvironment = true;
+        rawEnvironment = val;
+      } else if (key === 'service') {
+        hasService = true;
+        rawService = val;
+      } else if (key === 'release') {
+        hasRelease = true;
+        rawRelease = val;
+      } else if (key === 'build_id') {
+        hasBuildId = true;
+        rawBuildId = val;
+      } else if (key === 'events') {
+        rawEvents = val;
+      } else {
+        fastFailed = true;
+      }
+    }
+    if (hasSchemaVersion && schemaVersion !== '1') {
+      const serialized = canonicalize(input);
+      if (utf8Bytes(serialized) > 32768) throw new ProtocolError('payload_too_large');
+      throw new ProtocolError('unsupported_schema');
+    }
+    if (source !== 'browser' && source !== 'server') {
+      const serialized = canonicalize(input);
+      if (utf8Bytes(serialized) > 32768) throw new ProtocolError('payload_too_large');
+      throw new ProtocolError('invalid_request');
+    }
+    if (Array.isArray(rawEvents) && rawEvents.length > 20) {
+      canonicalize(input);
+      throw new ProtocolError('payload_too_large');
+    }
+    const projectKey = hasProjectKey
+      ? validateText(rawProjectKey, 128, 1, 'invalid_request')
+      : undefined;
+    const environment = hasEnvironment
+      ? validateText(rawEnvironment, 32, 1, 'invalid_request')
+      : undefined;
+    const service = hasService ? validateText(rawService, 64, 1, 'invalid_request') : undefined;
+    const release = hasRelease ? validateText(rawRelease, 128, 1, 'invalid_request') : undefined;
+    const buildId = hasBuildId ? validateText(rawBuildId, 128, 1, 'invalid_request') : undefined;
+    if (
+      fastFailed ||
+      !hasSchemaVersion ||
+      environment === undefined ||
+      service === undefined ||
+      release === undefined ||
+      buildId === undefined ||
+      !Array.isArray(rawEvents) ||
+      rawEvents.length < 1 ||
+      Object.keys(rawEvents).length !== rawEvents.length ||
+      (source === 'browser') !== (projectKey !== undefined)
+    ) {
+      const serialized = canonicalize(input);
+      if (utf8Bytes(serialized) > 32768) throw new ProtocolError('payload_too_large');
+      throw new ProtocolError('invalid_request');
+    }
+
+    const events: TelemetryEvent[] = [];
+    const eventCanonicals: string[] = [];
+    const eventCanonicalBytes: number[] = [];
+    let totalEventsBytes = 2;
+    for (let index = 0; index < rawEvents.length; index++) {
+      const desc = Object.getOwnPropertyDescriptor(rawEvents, String(index));
+      if (!desc || !('value' in desc)) throw new ProtocolError('invalid_request');
+      const parsed = parseEventDirect(desc.value, 'invalid_request');
+      events.push(parsed.event);
+      eventCanonicals.push(parsed.canonical);
+      eventCanonicalBytes.push(parsed.canonicalBytes);
+      if (index > 0) totalEventsBytes += 1;
+      totalEventsBytes += parsed.canonicalBytes;
+    }
+
+    let envelopeOverhead =
+      2 +
+      11 +
+      utf8Bytes(JSON.stringify(buildId)) +
+      15 +
+      utf8Bytes(JSON.stringify(environment)) +
+      10 +
+      11 +
+      utf8Bytes(JSON.stringify(release)) +
+      21 +
+      11 +
+      utf8Bytes(JSON.stringify(service));
+    if (projectKey !== undefined) {
+      envelopeOverhead += 15 + utf8Bytes(JSON.stringify(projectKey));
+    }
+    if (envelopeOverhead + totalEventsBytes > 32768) throw new ProtocolError('payload_too_large');
+
+    const seen = new Set<string>();
+    for (let index = 0; index < events.length; index++) {
+      const event = events[index]!;
+      if (seen.has(event.id))
+        throw new ProtocolError('invalid_event', [{ index, id: event.id, reason: 'duplicate_id' }]);
+      seen.add(event.id);
+      if (eventCanonicalBytes[index]! > 8192)
+        throw new ProtocolError('payload_too_large', [
+          { index, id: event.id, reason: 'event_too_large' },
+        ]);
+    }
+
+    const envelope: Envelope = {
+      schema_version: '1',
+      ...(projectKey !== undefined ? { project_key: projectKey } : {}),
+      environment,
+      service,
+      release,
+      build_id: buildId,
+      events,
+    };
+    return { envelope, eventCanonicals };
+  } catch (error) {
+    if (
+      error instanceof ProtocolError &&
+      (error.code === 'payload_too_large' ||
+        error.code === 'unsupported_schema' ||
+        error.code === 'invalid_event')
+    )
+      throw error;
+    const serialized = canonicalize(input);
+    if (utf8Bytes(serialized) > 32768) throw new ProtocolError('payload_too_large');
+    throw new ProtocolError('invalid_request');
+  }
 }
 
 export function parseEnvelope(input: unknown, source: Source): Envelope {
-  const serialized = canonicalize(input);
-  if (utf8Bytes(serialized) > 32768) throw new ProtocolError('payload_too_large');
-  const snapshot: unknown = JSON.parse(serialized);
-  if (
-    typeof snapshot === 'object' &&
-    snapshot !== null &&
-    'schema_version' in snapshot &&
-    snapshot.schema_version !== '1'
-  )
-    throw new ProtocolError('unsupported_schema');
-  if (source !== 'browser' && source !== 'server') throw new ProtocolError('invalid_request');
-  if (
-    typeof snapshot === 'object' &&
-    snapshot !== null &&
-    'events' in snapshot &&
-    Array.isArray(snapshot.events) &&
-    snapshot.events.length > 20
-  )
-    throw new ProtocolError('payload_too_large');
-  const result = envelopeSchema.safeParse(snapshot);
-  if (!result.success) throw new ProtocolError('invalid_request');
-  const envelope = result.data;
-  if ((source === 'browser') !== (envelope.project_key !== undefined))
-    throw new ProtocolError('invalid_request');
-  const seen = new Set<string>();
-  for (const [index, event] of envelope.events.entries()) {
-    if (seen.has(event.id))
-      throw new ProtocolError('invalid_event', [{ index, id: event.id, reason: 'duplicate_id' }]);
-    seen.add(event.id);
-    if (event.context?.span_id) {
-      event.context.span_id = event.context.span_id.toLowerCase();
-      event.context.trace_id = event.context.trace_id!.toLowerCase();
-    }
-    if (utf8Bytes(canonicalize(event)) > 8192)
-      throw new ProtocolError('payload_too_large', [
-        { index, id: event.id, reason: 'event_too_large' },
-      ]);
-  }
-  return envelope;
+  return parseEnvelopeWithCanonicals(input, source).envelope;
 }

@@ -53,25 +53,35 @@ CREATE TABLE IF NOT EXISTS telemetry.telemetry_events (
  release text NOT NULL, build_id text NOT NULL, name text NOT NULL, properties jsonb NOT NULL,
  context jsonb, error jsonb, fingerprint text, truncated boolean, sample_rate double precision,
  policy_version text NOT NULL, retain_until timestamptz NOT NULL,
- PRIMARY KEY (project_id,environment,service,source,received_at,event_id),
+ PRIMARY KEY (project_id,environment,received_at,service,source,event_id),
  FOREIGN KEY (project_id,environment,service,source,event_id,kind)
  REFERENCES telemetry.ingest_receipts (project_id,environment,service,source,event_id,kind),
  CHECK (retain_until > received_at)
 ) PARTITION BY RANGE (received_at);
-CREATE INDEX IF NOT EXISTS telemetry_page_idx ON telemetry.telemetry_events
- (project_id,environment,received_at DESC,service DESC,source DESC,event_id DESC);
-CREATE INDEX IF NOT EXISTS telemetry_detail_idx ON telemetry.telemetry_events
- (project_id,environment,service,source,event_id);
+DO $$ DECLARE v_pk_3rd text; BEGIN
+ SELECT a.attname INTO v_pk_3rd
+ FROM pg_index i
+ JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[2]
+ WHERE i.indrelid='telemetry.telemetry_events'::regclass AND i.indisprimary;
+ IF v_pk_3rd = 'received_at' THEN
+  DROP INDEX IF EXISTS telemetry.telemetry_page_idx;
+ END IF;
+END $$;
+DROP INDEX IF EXISTS telemetry.telemetry_detail_idx;
 CREATE INDEX IF NOT EXISTS telemetry_request_idx ON telemetry.telemetry_events
  (project_id,environment,(context->>'request_id'),received_at DESC) WHERE context->>'request_id' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS telemetry_trace_idx ON telemetry.telemetry_events
+ (project_id,environment,(context->>'trace_id'),received_at DESC) WHERE context->>'trace_id' IS NOT NULL;
+CREATE INDEX IF NOT EXISTS telemetry_user_idx ON telemetry.telemetry_events
+ (project_id,environment,(context->>'user_id'),received_at DESC) WHERE context->>'user_id' IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_release_idx ON telemetry.telemetry_events
  (project_id,environment,service,release,received_at DESC);
 CREATE INDEX IF NOT EXISTS telemetry_fingerprint_idx ON telemetry.telemetry_events
  (project_id,environment,fingerprint,received_at DESC) WHERE kind='error';
 CREATE INDEX IF NOT EXISTS telemetry_errors_page_idx ON telemetry.telemetry_events
  (project_id,environment,received_at DESC,service DESC,source DESC,event_id DESC) WHERE kind='error';
-CREATE INDEX IF NOT EXISTS telemetry_retain_idx ON telemetry.telemetry_events (retain_until);
-CREATE INDEX IF NOT EXISTS receipts_expiry_idx ON telemetry.ingest_receipts (tombstone_until);
+CREATE INDEX IF NOT EXISTS telemetry_retain_idx ON telemetry.telemetry_events USING brin (retain_until);
+CREATE INDEX IF NOT EXISTS receipts_expiry_idx ON telemetry.ingest_receipts USING brin (tombstone_until);
 CREATE TABLE IF NOT EXISTS telemetry.query_audit (
  audit_id uuid PRIMARY KEY, project_id text NOT NULL, environment text NOT NULL,
  actor_key_id text NOT NULL, request_id text NOT NULL, query_kind text NOT NULL CHECK (query_kind IN ('events','errors','event','error')),
@@ -79,7 +89,7 @@ CREATE TABLE IF NOT EXISTS telemetry.query_audit (
  as_of timestamptz NOT NULL, row_count integer NOT NULL CHECK (row_count >= 0),
  created_at timestamptz NOT NULL, retain_until timestamptz NOT NULL CHECK (retain_until > created_at)
 );
-CREATE INDEX IF NOT EXISTS audit_expiry_idx ON telemetry.query_audit (retain_until);
+CREATE INDEX IF NOT EXISTS audit_expiry_idx ON telemetry.query_audit USING brin (retain_until);
 DO $$ DECLARE relation text; BEGIN
  FOREACH relation IN ARRAY ARRAY['ingest_receipts','telemetry_events','query_audit'] LOOP
   IF NOT EXISTS (
@@ -92,45 +102,533 @@ DO $$ DECLARE relation text; BEGIN
  END LOOP;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.ingest_receipts'::regclass AND polname='receipt_collector') THEN
   CREATE POLICY receipt_collector ON telemetry.ingest_receipts TO telemetry_collector
-   USING (project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true)
-   AND service=ANY(COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[])))
-   WITH CHECK (project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true)
-   AND service=ANY(COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[])));
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]))
+   WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]));
+ ELSE
+  ALTER POLICY receipt_collector ON telemetry.ingest_receipts
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]))
+   WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]));
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.telemetry_events'::regclass AND polname='event_collector') THEN
   CREATE POLICY event_collector ON telemetry.telemetry_events TO telemetry_collector
-   USING (project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true)
-   AND service=ANY(COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[])))
-   WITH CHECK (project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true)
-   AND service=ANY(COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[])));
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]))
+   WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]));
+ ELSE
+  ALTER POLICY event_collector ON telemetry.telemetry_events
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]))
+   WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]));
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.ingest_receipts'::regclass AND polname='receipt_query') THEN
   CREATE POLICY receipt_query ON telemetry.ingest_receipts FOR SELECT TO telemetry_query
-   USING (project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true)
-   AND service=ANY(COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))
-   AND kind=ANY(COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[])));
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[]));
+ ELSE
+  ALTER POLICY receipt_query ON telemetry.ingest_receipts
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[]));
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.telemetry_events'::regclass AND polname='event_query') THEN
   CREATE POLICY event_query ON telemetry.telemetry_events FOR SELECT TO telemetry_query
-   USING (project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true)
-   AND service=ANY(COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))
-   AND kind=ANY(COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[])));
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[]));
+ ELSE
+  ALTER POLICY event_query ON telemetry.telemetry_events
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[]));
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.query_audit'::regclass AND polname='audit_query') THEN
   CREATE POLICY audit_query ON telemetry.query_audit FOR INSERT TO telemetry_query
-   WITH CHECK (project_id=current_setting('telemetry.project_id',true) AND environment=current_setting('telemetry.environment',true)
-   AND cardinality(allowed_kinds)>0 AND allowed_kinds<@COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]));
+   WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND cardinality(allowed_kinds)>0 AND allowed_kinds<@(SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[])));
+ ELSE
+  ALTER POLICY audit_query ON telemetry.query_audit
+   WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND cardinality(allowed_kinds)>0 AND allowed_kinds<@(SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[])));
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.ingest_receipts'::regclass AND polname='receipt_maintenance') THEN
   CREATE POLICY receipt_maintenance ON telemetry.ingest_receipts TO telemetry_owner USING (true) WITH CHECK (true);
+ ELSE
+  ALTER POLICY receipt_maintenance ON telemetry.ingest_receipts USING (true) WITH CHECK (true);
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.telemetry_events'::regclass AND polname='event_maintenance') THEN
   CREATE POLICY event_maintenance ON telemetry.telemetry_events TO telemetry_owner USING (true) WITH CHECK (true);
+ ELSE
+  ALTER POLICY event_maintenance ON telemetry.telemetry_events USING (true) WITH CHECK (true);
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.query_audit'::regclass AND polname='audit_maintenance') THEN
   CREATE POLICY audit_maintenance ON telemetry.query_audit TO telemetry_owner USING (true) WITH CHECK (true);
+ ELSE
+  ALTER POLICY audit_maintenance ON telemetry.query_audit USING (true) WITH CHECK (true);
  END IF;
 END $$;
+CREATE OR REPLACE FUNCTION telemetry.append_events_tx(
+ p_project_id text,
+ p_environment text,
+ p_service text,
+ p_source text,
+ p_release text,
+ p_build_id text,
+ p_policy_version text,
+ p_retention_days integer,
+ p_receipt_days integer,
+ p_operation_id uuid,
+ p_nonce uuid,
+ p_ids text[],
+ p_kinds text[],
+ p_digests text[],
+ p_occurred_ats timestamptz[],
+ p_names text[],
+ p_properties jsonb[],
+ p_contexts jsonb[],
+ p_errors jsonb[],
+ p_fingerprints text[],
+ p_truncateds boolean[],
+ p_sample_rates double precision[],
+ p_require_ha boolean
+) RETURNS TABLE(fast boolean, received_at timestamptz, retain_until timestamptz)
+ LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+ v_now timestamptz;
+ v_retain timestamptz;
+ v_tombstone timestamptz;
+ v_total integer;
+ v_ins integer;
+ v_ev integer;
+ v_sync text;
+ v_msg text;
+ v_fsync text;
+ v_fpw text;
+ v_standbys text;
+ v_recovery boolean;
+ v_sync_avail boolean;
+BEGIN
+ PERFORM set_config('telemetry.project_id',p_project_id,true),
+         set_config('telemetry.environment',p_environment,true),
+         set_config('telemetry.services',ARRAY[p_service]::text,true),
+         set_config('telemetry.kinds','{"event","error"}',true);
+ v_total := COALESCE(array_length(p_ids,1),0);
+ v_now := date_trunc('milliseconds',clock_timestamp());
+ v_retain := v_now + (p_retention_days * interval '24 hours');
+ v_tombstone := v_now + ((p_retention_days + p_receipt_days) * interval '24 hours');
+ WITH ins AS (
+  INSERT INTO telemetry.ingest_receipts
+   (project_id,environment,service,source,event_id,kind,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version)
+  SELECT p_project_id,p_environment,p_service,p_source,u.id,u.kind,u.digest,v_now,v_retain,v_tombstone,p_operation_id,p_nonce,p_policy_version
+  FROM unnest(p_ids,p_kinds,p_digests) AS u(id,kind,digest)
+  ON CONFLICT DO NOTHING
+  RETURNING 1
+ ) SELECT count(*) INTO v_ins FROM ins;
+ IF v_ins = v_total THEN
+  INSERT INTO telemetry.telemetry_events
+   (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until)
+  SELECT p_project_id,p_environment,p_service,p_source,v_now,u.id,u.kind,u.occurred_at,
+         p_release,p_build_id,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,
+         p_policy_version,v_retain
+  FROM unnest(p_ids,p_kinds,p_occurred_ats,p_names,p_properties,p_contexts,p_errors,p_fingerprints,p_truncateds,p_sample_rates)
+    AS u(id,kind,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate);
+  GET DIAGNOSTICS v_ev = ROW_COUNT;
+  IF v_ev <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
+  SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
+  INTO v_sync,v_msg,v_recovery;
+  IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
+  IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
+  IF p_require_ha THEN
+   SELECT current_setting('fsync'),current_setting('full_page_writes'),
+          current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
+   INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
+   IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
+    RAISE EXCEPTION 'storage_unavailable';
+   END IF;
+  END IF;
+  RETURN QUERY SELECT true,v_now,v_retain;
+  RETURN;
+ END IF;
+ RETURN QUERY SELECT false,v_now,v_retain;
+END $$;
+REVOKE ALL ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean) TO telemetry_collector;
+CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
+ p_project_id text,
+ p_environment text,
+ p_allowed_services text[],
+ p_allowed_kinds text[],
+ p_from timestamptz,
+ p_to timestamptz,
+ p_limit integer,
+ p_service text,
+ p_source text,
+ p_name text,
+ p_release text,
+ p_request_id_filter text,
+ p_trace_id text,
+ p_span_id text,
+ p_user_id text,
+ p_code text,
+ p_fingerprint text,
+ p_after_received_at timestamptz,
+ p_after_service text,
+ p_after_source text,
+ p_after_id text,
+ p_actor_key_id text,
+ p_audit_request_id text,
+ p_query_kind text,
+ p_query_digest text,
+ p_services_digest text,
+ p_audit_days integer,
+ p_require_ha boolean
+) RETURNS TABLE(
+ items_json text,
+ row_count integer,
+ has_more boolean,
+ last_received_at timestamptz,
+ last_service text,
+ last_source text,
+ last_id text
+) LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+ v_as_of timestamptz;
+ v_where text;
+ v_sql text;
+ v_items_json text;
+ v_count integer := 0;
+ v_has_more boolean := false;
+ v_lr timestamptz;
+ v_ls text;
+ v_lsrc text;
+ v_lid text;
+ v_now timestamptz;
+ v_sync text;
+ v_msg text;
+ v_fsync text;
+ v_fpw text;
+ v_standbys text;
+ v_recovery boolean;
+ v_sync_avail boolean;
+BEGIN
+ PERFORM set_config('telemetry.project_id',p_project_id,true),
+         set_config('telemetry.environment',p_environment,true),
+         set_config('telemetry.services',p_allowed_services::text,true),
+         set_config('telemetry.kinds',p_allowed_kinds::text,true);
+ v_as_of := clock_timestamp();
+ IF p_service IS NULL AND p_source IS NULL AND p_name IS NULL AND p_release IS NULL
+  AND p_request_id_filter IS NULL AND p_trace_id IS NULL AND p_span_id IS NULL
+  AND p_user_id IS NULL AND p_code IS NULL AND p_fingerprint IS NULL THEN
+  IF p_query_kind = 'errors' AND p_after_received_at IS NULL THEN
+   WITH raw AS (
+    SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version
+    FROM telemetry.telemetry_events
+    WHERE project_id=p_project_id AND environment=p_environment AND service=ANY(p_allowed_services) AND kind='error'
+      AND received_at>=p_from AND received_at<p_to AND retain_until>v_as_of
+    ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT p_limit + 1
+   ), numbered AS (SELECT *,row_number() OVER () AS rn FROM raw)
+   SELECT '[' || COALESCE(string_agg(
+    left(json_build_object(
+     'project_id',project_id,'environment',environment,'service',service,'source',source,'id',event_id,
+     'occurred_at',to_char(occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'kind',kind,'name',name,'properties',properties,'release',release,'build_id',build_id,
+     'received_at',to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'retain_until',to_char(retain_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'policy_version',policy_version,
+     'clock_skew_ms',round(EXTRACT(EPOCH FROM (received_at - occurred_at)) * 1000)::bigint
+    )::text,-1)
+    || CASE WHEN context IS NOT NULL THEN ',"context":' || context::text ELSE '' END
+    || CASE WHEN error IS NOT NULL THEN ',"error":' || error::text ELSE '' END
+    || CASE WHEN fingerprint IS NOT NULL THEN ',"fingerprint":' || to_json(fingerprint)::text ELSE '' END
+    || CASE WHEN truncated IS NOT NULL THEN ',"truncated":' || CASE WHEN truncated THEN 'true' ELSE 'false' END ELSE '' END
+    || CASE WHEN sample_rate IS NOT NULL THEN ',"sample_rate":' || to_json(sample_rate)::text ELSE '' END
+    || '}',',' ORDER BY rn) FILTER (WHERE rn <= p_limit),'') || ']',
+    (count(*) FILTER (WHERE rn <= p_limit))::integer,
+    (count(*) > p_limit),
+    max(received_at) FILTER (WHERE rn = p_limit),
+    max(service) FILTER (WHERE rn = p_limit),
+    max(source) FILTER (WHERE rn = p_limit),
+    max(event_id) FILTER (WHERE rn = p_limit)
+   INTO v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid FROM numbered;
+  ELSIF p_query_kind <> 'errors' AND p_after_received_at IS NULL THEN
+   WITH raw AS (
+    SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version
+    FROM telemetry.telemetry_events
+    WHERE project_id=p_project_id AND environment=p_environment AND service=ANY(p_allowed_services) AND kind=ANY(p_allowed_kinds)
+      AND received_at>=p_from AND received_at<p_to AND retain_until>v_as_of
+    ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT p_limit + 1
+   ), numbered AS (SELECT *,row_number() OVER () AS rn FROM raw)
+   SELECT '[' || COALESCE(string_agg(
+    left(json_build_object(
+     'project_id',project_id,'environment',environment,'service',service,'source',source,'id',event_id,
+     'occurred_at',to_char(occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'kind',kind,'name',name,'properties',properties,'release',release,'build_id',build_id,
+     'received_at',to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'retain_until',to_char(retain_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'policy_version',policy_version,
+     'clock_skew_ms',round(EXTRACT(EPOCH FROM (received_at - occurred_at)) * 1000)::bigint
+    )::text,-1)
+    || CASE WHEN context IS NOT NULL THEN ',"context":' || context::text ELSE '' END
+    || CASE WHEN error IS NOT NULL THEN ',"error":' || error::text ELSE '' END
+    || CASE WHEN fingerprint IS NOT NULL THEN ',"fingerprint":' || to_json(fingerprint)::text ELSE '' END
+    || CASE WHEN truncated IS NOT NULL THEN ',"truncated":' || CASE WHEN truncated THEN 'true' ELSE 'false' END ELSE '' END
+    || CASE WHEN sample_rate IS NOT NULL THEN ',"sample_rate":' || to_json(sample_rate)::text ELSE '' END
+    || '}',',' ORDER BY rn) FILTER (WHERE rn <= p_limit),'') || ']',
+    (count(*) FILTER (WHERE rn <= p_limit))::integer,
+    (count(*) > p_limit),
+    max(received_at) FILTER (WHERE rn = p_limit),
+    max(service) FILTER (WHERE rn = p_limit),
+    max(source) FILTER (WHERE rn = p_limit),
+    max(event_id) FILTER (WHERE rn = p_limit)
+   INTO v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid FROM numbered;
+  ELSIF p_query_kind <> 'errors' AND p_after_received_at IS NOT NULL THEN
+   WITH raw AS (
+    SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version
+    FROM telemetry.telemetry_events
+    WHERE project_id=p_project_id AND environment=p_environment AND service=ANY(p_allowed_services) AND kind=ANY(p_allowed_kinds)
+      AND received_at>=p_from AND received_at<p_to AND retain_until>v_as_of
+      AND (received_at,service,source,event_id)<(p_after_received_at,p_after_service,p_after_source,p_after_id)
+    ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT p_limit + 1
+   ), numbered AS (SELECT *,row_number() OVER () AS rn FROM raw)
+   SELECT '[' || COALESCE(string_agg(
+    left(json_build_object(
+     'project_id',project_id,'environment',environment,'service',service,'source',source,'id',event_id,
+     'occurred_at',to_char(occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'kind',kind,'name',name,'properties',properties,'release',release,'build_id',build_id,
+     'received_at',to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'retain_until',to_char(retain_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'policy_version',policy_version,
+     'clock_skew_ms',round(EXTRACT(EPOCH FROM (received_at - occurred_at)) * 1000)::bigint
+    )::text,-1)
+    || CASE WHEN context IS NOT NULL THEN ',"context":' || context::text ELSE '' END
+    || CASE WHEN error IS NOT NULL THEN ',"error":' || error::text ELSE '' END
+    || CASE WHEN fingerprint IS NOT NULL THEN ',"fingerprint":' || to_json(fingerprint)::text ELSE '' END
+    || CASE WHEN truncated IS NOT NULL THEN ',"truncated":' || CASE WHEN truncated THEN 'true' ELSE 'false' END ELSE '' END
+    || CASE WHEN sample_rate IS NOT NULL THEN ',"sample_rate":' || to_json(sample_rate)::text ELSE '' END
+    || '}',',' ORDER BY rn) FILTER (WHERE rn <= p_limit),'') || ']',
+    (count(*) FILTER (WHERE rn <= p_limit))::integer,
+    (count(*) > p_limit),
+    max(received_at) FILTER (WHERE rn = p_limit),
+    max(service) FILTER (WHERE rn = p_limit),
+    max(source) FILTER (WHERE rn = p_limit),
+    max(event_id) FILTER (WHERE rn = p_limit)
+   INTO v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid FROM numbered;
+  ELSE
+   WITH raw AS (
+    SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version
+    FROM telemetry.telemetry_events
+    WHERE project_id=p_project_id AND environment=p_environment AND service=ANY(p_allowed_services) AND kind='error'
+      AND received_at>=p_from AND received_at<p_to AND retain_until>v_as_of
+      AND (received_at,service,source,event_id)<(p_after_received_at,p_after_service,p_after_source,p_after_id)
+    ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT p_limit + 1
+   ), numbered AS (SELECT *,row_number() OVER () AS rn FROM raw)
+   SELECT '[' || COALESCE(string_agg(
+    left(json_build_object(
+     'project_id',project_id,'environment',environment,'service',service,'source',source,'id',event_id,
+     'occurred_at',to_char(occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'kind',kind,'name',name,'properties',properties,'release',release,'build_id',build_id,
+     'received_at',to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'retain_until',to_char(retain_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'policy_version',policy_version,
+     'clock_skew_ms',round(EXTRACT(EPOCH FROM (received_at - occurred_at)) * 1000)::bigint
+    )::text,-1)
+    || CASE WHEN context IS NOT NULL THEN ',"context":' || context::text ELSE '' END
+    || CASE WHEN error IS NOT NULL THEN ',"error":' || error::text ELSE '' END
+    || CASE WHEN fingerprint IS NOT NULL THEN ',"fingerprint":' || to_json(fingerprint)::text ELSE '' END
+    || CASE WHEN truncated IS NOT NULL THEN ',"truncated":' || CASE WHEN truncated THEN 'true' ELSE 'false' END ELSE '' END
+    || CASE WHEN sample_rate IS NOT NULL THEN ',"sample_rate":' || to_json(sample_rate)::text ELSE '' END
+    || '}',',' ORDER BY rn) FILTER (WHERE rn <= p_limit),'') || ']',
+    (count(*) FILTER (WHERE rn <= p_limit))::integer,
+    (count(*) > p_limit),
+    max(received_at) FILTER (WHERE rn = p_limit),
+    max(service) FILTER (WHERE rn = p_limit),
+    max(source) FILTER (WHERE rn = p_limit),
+    max(event_id) FILTER (WHERE rn = p_limit)
+   INTO v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid FROM numbered;
+  END IF;
+ ELSE
+  v_where := 'project_id=$1 AND environment=$2 AND service=ANY($3::text[]) AND kind=ANY($4::text[]) AND received_at>=$5::timestamptz AND received_at<$6::timestamptz AND retain_until>$7::timestamptz';
+  IF p_query_kind = 'errors' THEN v_where := v_where || ' AND kind=''error'''; END IF;
+  IF p_service IS NOT NULL THEN v_where := v_where || ' AND service=$8'; END IF;
+  IF p_source IS NOT NULL THEN v_where := v_where || ' AND source=$9'; END IF;
+  IF p_name IS NOT NULL THEN v_where := v_where || ' AND name=$10'; END IF;
+  IF p_release IS NOT NULL THEN v_where := v_where || ' AND release=$11'; END IF;
+  IF p_request_id_filter IS NOT NULL THEN v_where := v_where || ' AND context->>''request_id''=$12'; END IF;
+  IF p_trace_id IS NOT NULL THEN v_where := v_where || ' AND context->>''trace_id''=$13'; END IF;
+  IF p_span_id IS NOT NULL THEN v_where := v_where || ' AND context->>''span_id''=$14'; END IF;
+  IF p_user_id IS NOT NULL THEN v_where := v_where || ' AND context->>''user_id''=$15'; END IF;
+  IF p_code IS NOT NULL THEN v_where := v_where || ' AND error->>''code''=$16'; END IF;
+  IF p_fingerprint IS NOT NULL THEN v_where := v_where || ' AND fingerprint=$17'; END IF;
+  IF p_after_received_at IS NOT NULL THEN
+   v_where := v_where || ' AND (received_at,service,source,event_id)<($18::timestamptz,$19,$20,$21)';
+  END IF;
+  v_sql := 'WITH raw AS ('
+   || ' SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version'
+   || ' FROM telemetry.telemetry_events WHERE ' || v_where
+   || ' ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT $23'
+   || '), numbered AS (SELECT *,row_number() OVER () AS rn FROM raw)'
+   || ' SELECT ''['' || COALESCE(string_agg('
+   || '  left(json_build_object('
+   || '   ''project_id'',project_id,''environment'',environment,''service'',service,''source'',source,''id'',event_id,'
+   || '   ''occurred_at'',to_char(occurred_at AT TIME ZONE ''UTC'',''YYYY-MM-DD"T"HH24:MI:SS.MS"Z"''),'
+   || '   ''kind'',kind,''name'',name,''properties'',properties,''release'',release,''build_id'',build_id,'
+   || '   ''received_at'',to_char(received_at AT TIME ZONE ''UTC'',''YYYY-MM-DD"T"HH24:MI:SS.MS"Z"''),'
+   || '   ''retain_until'',to_char(retain_until AT TIME ZONE ''UTC'',''YYYY-MM-DD"T"HH24:MI:SS.MS"Z"''),'
+   || '   ''policy_version'',policy_version,'
+   || '   ''clock_skew_ms'',round(EXTRACT(EPOCH FROM (received_at - occurred_at)) * 1000)::bigint'
+   || '  )::text,-1)'
+   || '  || CASE WHEN context IS NOT NULL THEN '',"context":'' || context::text ELSE '''' END'
+   || '  || CASE WHEN error IS NOT NULL THEN '',"error":'' || error::text ELSE '''' END'
+   || '  || CASE WHEN fingerprint IS NOT NULL THEN '',"fingerprint":'' || to_json(fingerprint)::text ELSE '''' END'
+   || '  || CASE WHEN truncated IS NOT NULL THEN '',"truncated":'' || CASE WHEN truncated THEN ''true'' ELSE ''false'' END ELSE '''' END'
+   || '  || CASE WHEN sample_rate IS NOT NULL THEN '',"sample_rate":'' || to_json(sample_rate)::text ELSE '''' END'
+   || '  || ''}'','','' ORDER BY rn) FILTER (WHERE rn <= $22),'''') || '']'','
+   || ' (count(*) FILTER (WHERE rn <= $22))::integer,'
+   || ' (count(*) > $22),'
+   || ' max(received_at) FILTER (WHERE rn = $22),'
+   || ' max(service) FILTER (WHERE rn = $22),'
+   || ' max(source) FILTER (WHERE rn = $22),'
+   || ' max(event_id) FILTER (WHERE rn = $22)'
+   || ' FROM numbered';
+  EXECUTE v_sql
+   INTO v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid
+   USING p_project_id,p_environment,p_allowed_services,p_allowed_kinds,p_from,p_to,v_as_of,
+         p_service,p_source,p_name,p_release,p_request_id_filter,p_trace_id,p_span_id,p_user_id,p_code,p_fingerprint,
+         p_after_received_at,p_after_service,p_after_source,p_after_id,p_limit,p_limit + 1;
+ END IF;
+ BEGIN
+  v_now := clock_timestamp();
+  INSERT INTO telemetry.query_audit
+   (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
+  VALUES (gen_random_uuid(),p_project_id,p_environment,p_actor_key_id,p_audit_request_id,p_query_kind,p_query_digest,p_services_digest,p_allowed_kinds,v_as_of,v_count,v_now,v_now + (p_audit_days * interval '24 hours'));
+ EXCEPTION WHEN OTHERS THEN
+  IF SQLSTATE IN ('40P01','40001','25006','57P01','57P02','57P03') OR left(SQLSTATE,2)='08' THEN RAISE; END IF;
+  RAISE EXCEPTION 'audit_unavailable';
+ END;
+ SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
+ INTO v_sync,v_msg,v_recovery;
+ IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
+ IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
+ IF p_require_ha THEN
+  SELECT current_setting('fsync'),current_setting('full_page_writes'),
+         current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
+  INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
+  IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
+   RAISE EXCEPTION 'storage_unavailable';
+  END IF;
+ END IF;
+ RETURN QUERY SELECT v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid;
+END $$;
+REVOKE ALL ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean) TO telemetry_query;
+CREATE OR REPLACE FUNCTION telemetry.get_event_tx(
+ p_project_id text,
+ p_environment text,
+ p_allowed_services text[],
+ p_allowed_kinds text[],
+ p_key_environment text,
+ p_key_service text,
+ p_key_source text,
+ p_key_id text,
+ p_actor_key_id text,
+ p_audit_request_id text,
+ p_query_kind text,
+ p_query_digest text,
+ p_services_digest text,
+ p_audit_days integer,
+ p_require_ha boolean
+) RETURNS TABLE(status text, event_json text)
+ LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+ v_as_of timestamptz;
+ v_status text := 'absent';
+ v_event text := NULL;
+ v_count integer := 0;
+ v_rcpt record;
+ v_ev record;
+ v_now timestamptz;
+ v_sync text;
+ v_msg text;
+ v_fsync text;
+ v_fpw text;
+ v_standbys text;
+ v_recovery boolean;
+ v_sync_avail boolean;
+BEGIN
+ PERFORM set_config('telemetry.project_id',p_project_id,true),
+         set_config('telemetry.environment',p_environment,true),
+         set_config('telemetry.services',p_allowed_services::text,true),
+         set_config('telemetry.kinds',p_allowed_kinds::text,true);
+ v_as_of := clock_timestamp();
+ IF p_key_environment = p_environment AND p_key_service = ANY(p_allowed_services) THEN
+  SELECT first_received_at,retain_until,kind INTO v_rcpt
+  FROM telemetry.ingest_receipts
+  WHERE project_id=p_project_id AND environment=p_environment AND service=p_key_service
+    AND source=p_key_source AND event_id=p_key_id AND kind=ANY(p_allowed_kinds);
+  IF FOUND THEN
+   IF v_rcpt.retain_until <= v_as_of THEN
+    v_status := 'expired';
+   ELSE
+    SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version
+    INTO v_ev
+    FROM telemetry.telemetry_events
+    WHERE project_id=p_project_id AND environment=p_environment AND service=p_key_service
+      AND source=p_key_source AND event_id=p_key_id AND kind=ANY(p_allowed_kinds)
+      AND received_at=v_rcpt.first_received_at AND retain_until>v_as_of;
+    IF NOT FOUND OR v_ev.kind <> v_rcpt.kind THEN
+     RAISE EXCEPTION 'storage_integrity_error';
+    END IF;
+    v_status := 'found';
+    v_count := 1;
+    v_event := left(json_build_object(
+     'project_id',v_ev.project_id,'environment',v_ev.environment,'service',v_ev.service,'source',v_ev.source,'id',v_ev.event_id,
+     'occurred_at',to_char(v_ev.occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'kind',v_ev.kind,'name',v_ev.name,'properties',v_ev.properties,'release',v_ev.release,'build_id',v_ev.build_id,
+     'received_at',to_char(v_ev.received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'retain_until',to_char(v_ev.retain_until AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+     'policy_version',v_ev.policy_version,
+     'clock_skew_ms',round(EXTRACT(EPOCH FROM (v_ev.received_at - v_ev.occurred_at)) * 1000)::bigint
+    )::text,-1);
+    IF v_ev.context IS NOT NULL THEN v_event := v_event || ',"context":' || v_ev.context::text; END IF;
+    IF v_ev.error IS NOT NULL THEN v_event := v_event || ',"error":' || v_ev.error::text; END IF;
+    IF v_ev.fingerprint IS NOT NULL THEN v_event := v_event || ',"fingerprint":' || to_json(v_ev.fingerprint)::text; END IF;
+    IF v_ev.truncated IS NOT NULL THEN v_event := v_event || ',"truncated":' || CASE WHEN v_ev.truncated THEN 'true' ELSE 'false' END; END IF;
+    IF v_ev.sample_rate IS NOT NULL THEN v_event := v_event || ',"sample_rate":' || to_json(v_ev.sample_rate)::text; END IF;
+    v_event := v_event || '}';
+   END IF;
+  END IF;
+ END IF;
+ BEGIN
+  v_now := clock_timestamp();
+  INSERT INTO telemetry.query_audit
+   (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
+  VALUES (gen_random_uuid(),p_project_id,p_environment,p_actor_key_id,p_audit_request_id,p_query_kind,p_query_digest,p_services_digest,p_allowed_kinds,v_as_of,v_count,v_now,v_now + (p_audit_days * interval '24 hours'));
+ EXCEPTION WHEN OTHERS THEN
+  IF SQLSTATE IN ('40P01','40001','25006','57P01','57P02','57P03') OR left(SQLSTATE,2)='08' THEN RAISE; END IF;
+  RAISE EXCEPTION 'audit_unavailable';
+ END;
+ SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
+ INTO v_sync,v_msg,v_recovery;
+ IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
+ IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
+ IF p_require_ha THEN
+  SELECT current_setting('fsync'),current_setting('full_page_writes'),
+         current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
+  INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
+  IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
+   RAISE EXCEPTION 'storage_unavailable';
+  END IF;
+ END IF;
+ RETURN QUERY SELECT v_status,v_event;
+END $$;
+REVOKE ALL ON FUNCTION telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean) TO telemetry_query;
 REVOKE ALL ON telemetry.schema_version, telemetry.ingest_receipts, telemetry.telemetry_events, telemetry.query_audit FROM PUBLIC;
 GRANT SELECT ON telemetry.schema_version TO telemetry_collector, telemetry_query;
 GRANT SELECT,INSERT ON telemetry.ingest_receipts TO telemetry_collector;
@@ -237,6 +735,9 @@ export async function maintain(
   let begun = false;
   let commitStarted = false;
   let ended = false;
+  function hasTime(reserveMs = 0): boolean {
+    return !value.options.signal.aborted && value.expires - performance.now() > reserveMs;
+  }
   try {
     connection = await connections.acquire(value);
     const client = {
@@ -296,7 +797,7 @@ export async function maintain(
       const acquired = await runPhase(async (_now, day) => {
         let created = 0;
         for (let offset = -1; offset <= prebuildDays; offset++) {
-          if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
+          if (!hasTime()) throw new Error('Maintenance deadline exceeded');
           const start = new Date(day.getTime() + offset * 86400000);
           const end = new Date(start.getTime() + 86400000);
           const name = `${prefix}_${start.toISOString().slice(0, 10).replaceAll('-', '')}`;
@@ -333,7 +834,7 @@ export async function maintain(
         for (const part of parts.rows) {
           if (!/^(?:events|spans)_[0-9]{8}$/.test(part.relname))
             throw new Error('Unexpected partition name');
-          if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
+          if (!hasTime()) throw new Error('Maintenance deadline exceeded');
           const stamp = String(part.relname).split('_')[1];
           const partitionDate = `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}`;
           if (new Date(`${partitionDate}T00:00:00Z`).getTime() < day.getTime() - 86400000) {
@@ -350,7 +851,7 @@ export async function maintain(
     if (!scanned) return result;
     let dropLockError: unknown;
     for (const partName of candidatesToDrop) {
-      if (Date.now() >= deadline) throw new Error('Maintenance deadline exceeded');
+      if (!hasTime()) throw new Error('Maintenance deadline exceeded');
       let dropped = false;
       try {
         const acquired = await runPhase(async (now) => {
@@ -383,7 +884,7 @@ export async function maintain(
     }
     let deletedInPass = 1;
     while (deletedInPass > 0) {
-      if (Date.now() >= deadline) break;
+      if (!hasTime()) break;
       deletedInPass = 0;
       const acquired = await runPhase(async (now) => {
         const removedSpans = await client.query(
@@ -432,7 +933,7 @@ export async function maintain(
         return deletedInPass > 0;
       });
       if (!acquired) break;
-      if (Date.now() + 1500 >= deadline) break;
+      if (!hasTime(1500)) break;
     }
     if (dropLockError) throw dropLockError;
     return result;

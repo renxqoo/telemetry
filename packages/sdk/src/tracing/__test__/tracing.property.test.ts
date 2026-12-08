@@ -534,4 +534,76 @@ describe('tracing SDK property invariants and bug regressions', () => {
       { seed: 406, runs: 10 },
     );
   });
+
+  it('property: TS tracer flushes immediately on full batch, halts recording after 401/403, and accepts OWS content-type', async () => {
+    await forAllAsync(
+      arb.record({
+        batchSize: arb.int(2, 6),
+        authStatus: arb.constantFrom(401, 403),
+      }),
+      async ({ batchSize, authStatus }) => {
+        let batches = 0;
+        let receivedSpans = 0;
+        let resolveDelivered!: () => void;
+        const delivered = new Promise<void>((resolve) => {
+          resolveDelivered = resolve;
+        });
+        const fast = createTracer({
+          endpoints: ['http://127.0.0.1:4320'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          service: 'web',
+          environment: 'production',
+          sampleRate: 1,
+          limits: { batchSize, flushIntervalMs: 30000 },
+          transport: async (_url, init) => {
+            batches += 1;
+            const parsed = JSON.parse(init?.body as string) as {
+              resourceSpans: { scopeSpans: { spans: unknown[] }[] }[];
+            };
+            receivedSpans += parsed.resourceSpans[0]!.scopeSpans[0]!.spans.length;
+            resolveDelivered();
+            return new Response('{}', {
+              status: 200,
+              headers: { 'content-type': 'application/json ; charset=utf-8' },
+            });
+          },
+        });
+        try {
+          for (let i = 0; i < batchSize; i += 1) {
+            const s = fast.startSpan({ name: `op_${i}` });
+            s.end();
+          }
+          await delivered;
+          expect(batches).toBe(1);
+          expect(receivedSpans).toBe(batchSize);
+        } finally {
+          await fast.close({ timeoutMs: 200 });
+        }
+
+        const locked = createTracer({
+          endpoints: ['http://127.0.0.1:4320'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          service: 'web',
+          environment: 'production',
+          sampleRate: 1,
+          limits: { flushIntervalMs: 5 },
+          transport: async () => new Response('denied', { status: authStatus }),
+        });
+        try {
+          const first = locked.startSpan({ name: 'first' });
+          first.end();
+          await locked.flush({ timeoutMs: 500 });
+          const after = locked.startSpan({ name: 'after_auth_fail' });
+          expect(locked.getDiagnostics().activeSpans).toBe(0);
+          expect(locked.getDiagnostics().recordingBytes).toBe(0);
+          after.setAttribute('k', { type: 'string', value: 'v' });
+          after.end();
+          expect(locked.getDiagnostics().counts.authorization).toBeGreaterThanOrEqual(1);
+        } finally {
+          await locked.close({ timeoutMs: 200 });
+        }
+      },
+      { seed: 407, runs: 8 },
+    );
+  });
 });

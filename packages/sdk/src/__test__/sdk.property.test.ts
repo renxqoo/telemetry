@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readBoundedBytes } from '../../../protocol/src/index.js';
 import type { IngestResponse } from '../../../protocol/src/types.js';
 import { createBrowserClient } from '../browser.js';
 import { maximumTimerDelayMs } from '../config.js';
 import { createServerClient } from '../server.js';
-import { parseRetryAfterMs, readBoundedBytes } from '../transport.js';
+import { parseRetryAfterMs } from '../transport.js';
 import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
 
 function ackResponse(body: string) {
@@ -271,7 +272,7 @@ describe('event SDK property invariants and bug regressions', () => {
             },
           }),
         );
-        await expect(readBoundedBytes(streaming, abortCtrl.signal, 65536)).rejects.toThrow(
+        await expect(readBoundedBytes(streaming, 65536, abortCtrl.signal)).rejects.toThrow(
           'Aborted',
         );
         const seenUrls: string[] = [];
@@ -428,12 +429,6 @@ describe('event SDK property invariants and bug regressions', () => {
             listeners.get(type)?.delete(fn);
           },
         });
-        vi.stubGlobal('navigator', {
-          sendBeacon(url: string) {
-            beacons.push(url);
-            return true;
-          },
-        });
         const clients = flags.map((captureGlobalErrors, index) =>
           createBrowserClient({
             endpoints: [`https://c${index}.example/v1/ingest/browser`],
@@ -445,7 +440,16 @@ describe('event SDK property invariants and bug regressions', () => {
             events: { e: {} },
             captureGlobalErrors,
             limits: { flushIntervalMs: 60000 },
-            transport: () => new Promise<Response>(() => undefined),
+            transport: (url, init) => {
+              if (init?.keepalive) {
+                expect(init.credentials).toBe('omit');
+                beacons.push(
+                  typeof url === 'string' ? url : url instanceof URL ? url.href : url.url,
+                );
+                return Promise.resolve(new Response(null, { status: 200 }));
+              }
+              return new Promise<Response>(() => undefined);
+            },
           }),
         );
         try {
@@ -463,6 +467,154 @@ describe('event SDK property invariants and bug regressions', () => {
         }
       },
       { seed: 306, runs: 25 },
+    );
+  });
+
+  it('property: non-JSON proxy 400 drops immediately without retrying across endpoints, and writeToken/definitions reject controls and NUL', async () => {
+    await forAllAsync(
+      arb.record({
+        body: arb.constantFrom(
+          '<html>400 Bad Request</html>',
+          'bad gateway syntax',
+          '{"unknown":1}',
+        ),
+        endpointCount: arb.int(1, 3),
+      }),
+      async ({ body, endpointCount }) => {
+        let calls = 0;
+        const client = createServerClient({
+          endpoints: Array.from(
+            { length: endpointCount },
+            (_, i) => `https://c${i}.example/v1/ingest/server`,
+          ),
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: {} },
+          limits: { maxAttempts: 4, retryBaseMs: 1, retryMaxMs: 2, retryBudgetMs: 500 },
+          transport: async () => {
+            calls += 1;
+            return new Response(body, { status: 400 });
+          },
+        });
+        try {
+          client.track('e', {});
+          const flushed = await client.flush({ timeoutMs: 300 });
+          expect(calls).toBe(1);
+          expect(flushed.droppedCount).toBe(1);
+          expect(client.getDiagnostics().dropped.invalid_request).toBe(1);
+        } finally {
+          await client.close({ timeoutMs: 1 });
+        }
+      },
+      { seed: 307, runs: 15 },
+    );
+    expect(() =>
+      createServerClient({
+        endpoints: ['https://c.example/v1/ingest/server'],
+        writeToken: `writer.${'s'.repeat(32)}`,
+        environment: 'production',
+        service: 'web',
+        release: '1',
+        buildId: 'b1',
+        events: { e: { 'bad\0key': { type: 'string' } } },
+      }),
+    ).toThrow();
+    expect(() =>
+      createServerClient({
+        endpoints: ['https://c.example/v1/ingest/server'],
+        writeToken: `writer.${'s'.repeat(32)}`,
+        environment: 'production',
+        service: 'web',
+        release: '1',
+        buildId: 'b1',
+        events: { e: { k: { type: 'string', maxBytes: 4, enum: ['toolong'] } } },
+      }),
+    ).toThrow();
+  });
+
+  it('property: browser unload uses keepalive+omit on same-origin and supplements an in-flight batch at most once per attempt', async () => {
+    await forAllAsync(
+      arb.int(2, 5),
+      async (repeatCount) => {
+        const listeners = new Map<string, Set<() => void>>();
+        vi.stubGlobal('window', {
+          addEventListener(type: string, fn: () => void) {
+            const set = listeners.get(type) ?? new Set();
+            set.add(fn);
+            listeners.set(type, set);
+          },
+          removeEventListener(type: string, fn: () => void) {
+            listeners.get(type)?.delete(fn);
+          },
+        });
+        vi.stubGlobal('document', {
+          visibilityState: 'hidden',
+          addEventListener(type: string, fn: () => void) {
+            const set = listeners.get(type) ?? new Set();
+            set.add(fn);
+            listeners.set(type, set);
+          },
+          removeEventListener(type: string, fn: () => void) {
+            listeners.get(type)?.delete(fn);
+          },
+        });
+        vi.stubGlobal('location', { origin: 'https://same.example' });
+        let keepaliveCount = 0;
+        let resolveFirst!: (res: Response) => void;
+        let resolveFirstStarted!: () => void;
+        const firstStarted = new Promise<void>((resolve) => {
+          resolveFirstStarted = resolve;
+        });
+        const client = createBrowserClient({
+          endpoints: ['/v1/ingest/browser'],
+          projectKey: 'pub_same',
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: {} },
+          limits: { flushIntervalMs: 60000 },
+          transport: (_url, init) => {
+            if (init?.keepalive) {
+              expect(init.credentials).toBe('omit');
+              keepaliveCount += 1;
+              return Promise.resolve(new Response(null, { status: 200 }));
+            }
+            resolveFirstStarted();
+            return new Promise<Response>((resolve) => {
+              resolveFirst = resolve;
+            });
+          },
+        });
+        try {
+          let reads = 0;
+          const ctx = {
+            get spanId() {
+              reads += 1;
+              return '1234567890abcdef';
+            },
+            traceId: '1234567890abcdef1234567890abcdef',
+          };
+          expect(() => client.setUser('bad\0user')).toThrow();
+          client.track('e', {}, ctx);
+          expect(reads).toBe(1);
+          const pendingFlush = client.flush({ timeoutMs: 200 });
+          await firstStarted;
+          for (let i = 0; i < repeatCount; i += 1) {
+            for (const fn of listeners.get('visibilitychange') ?? []) fn();
+          }
+          expect(keepaliveCount).toBe(1);
+          resolveFirst(new Response('err', { status: 503 }));
+          await pendingFlush;
+        } finally {
+          await client.close({ timeoutMs: 1 });
+          vi.unstubAllGlobals();
+        }
+      },
+      { seed: 308, runs: 10 },
     );
   });
 });

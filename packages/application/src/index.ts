@@ -6,8 +6,9 @@ import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import {
   isValidInstant,
-  parseEnvelope,
+  parseEnvelopeWithCanonicals,
   ProtocolError,
+  utf8Bytes,
   uuidSchema,
 } from '../../protocol/src/index.js';
 import type { Source, TelemetryEvent } from '../../protocol/src/types.js';
@@ -16,14 +17,25 @@ import {
   StoreError,
   type EventQuery,
   type OperationOptions,
-  type PageKey,
   type QueryAccess,
   type TelemetryStore,
 } from '../../storage-contract/src/index.js';
-import { type ConfigManager, type Configuration } from './config.js';
+import {
+  compileConfig,
+  type CompiledAccount,
+  type ConfigManager,
+  type Configuration,
+} from './config.js';
 import { cursorCodec, type CursorKey } from './cursor.js';
 import { errorDefinition, HttpError } from './errors.js';
-import { authenticate, createTokenBucket, fingerprint, hash, projectEvents } from './security.js';
+import {
+  authenticateAccount,
+  createTokenBucket,
+  fingerprint,
+  hash,
+  projectEvents,
+  sha256Hex,
+} from './security.js';
 export { createConfigManager } from './config.js';
 export type {
   ConfigManager,
@@ -82,16 +94,30 @@ interface Runtime {
   ): Promise<T>;
   now(): number;
 }
+const jsonContentTypePattern = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
+const knownHttpMethods = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
+const digitsPattern = /^\d+$/;
+const sharedFilters = [
+  'environment',
+  'from',
+  'to',
+  'limit',
+  'cursor',
+  'source',
+  'service',
+  'release',
+  'request_id',
+];
+const eventsFilterSet = new Set([...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id']);
+const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint']);
+const detailFilterSet = new Set(['environment', 'service']);
+const metaFilterKeys = new Set(['environment', 'cursor', 'from', 'to', 'limit']);
+
 function hasAllowedBrowserOrigin(
   configuration: Configuration,
   origin: string | undefined,
 ): boolean {
-  return Boolean(
-    origin &&
-    configuration.projects.some((project) =>
-      project.browser_keys.some((key) => key.origins.includes(origin)),
-    ),
-  );
+  return Boolean(origin && compileConfig(configuration).allowedBrowserOrigins.has(origin));
 }
 function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runtime {
   const now = options.now ?? Date.now;
@@ -110,6 +136,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   });
   app.server.headersTimeout = initial.limits.body_timeout_ms;
   app.server.keepAliveTimeout = keepAliveMs;
+  let appliedRevision = initial.revision;
   const sockets = new Set<Socket>();
   const socketStates = new WeakMap<Socket, SocketLifecycle>();
   let draining = false;
@@ -151,8 +178,11 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   let metricRevision = initial.revision;
   const requests = new Map<string, number>();
   const durations = new Map<string, { count: number; sum: number; buckets: number[] }>();
+  const routeMethodLabels = new Map<string, string>();
+  const requestLabelsCache = new Map<string, string>();
   const contexts = new WeakMap<FastifyRequest, Context>();
   const active = new Set<Context>();
+  let activeTraces = 0;
   const counts = new Map<string, number>();
   const traceMetrics = new Map<TraceMetric, number>();
   const storageIncidents = new Map<string, number>();
@@ -180,8 +210,11 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     if (context.responded && context.pending === 0 && !context.released) {
       context.released = true;
       clearTimeout(context.timer);
-      if (context.bodyTimer) clearTimeout(context.bodyTimer);
-      active.delete(context);
+      if (context.bodyTimer) {
+        clearTimeout(context.bodyTimer);
+        context.bodyTimer = undefined;
+      }
+      if (active.delete(context) && context.trace) activeTraces -= 1;
     }
   }
   function sendError(request: FastifyRequest, reply: FastifyReply, error: HttpError) {
@@ -191,11 +224,9 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
         ? 'storage_unavailable'
         : error.code;
     counts.set(code, (counts.get(code) ?? 0) + 1);
-    if (
-      role === 'collector' &&
-      request.method === 'POST' &&
-      request.url.split('?')[0] === '/v1/traces'
-    ) {
+    const q = request.url.indexOf('?');
+    const pathname = q === -1 ? request.url : request.url.slice(0, q);
+    if (role === 'collector' && request.method === 'POST' && pathname === '/v1/traces') {
       if (error.outcome === 'unknown')
         traceMetrics.set('unknown', (traceMetrics.get('unknown') ?? 0) + 1);
       return sendTraceFailure(
@@ -263,7 +294,8 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       .header('Cache-Control', 'no-store')
       .header('X-Content-Type-Options', 'nosniff')
       .header('Referrer-Policy', 'no-referrer');
-    const pathname = request.url.split('?')[0];
+    const q = request.url.indexOf('?');
+    const pathname = q === -1 ? request.url : request.url.slice(0, q);
     if (
       (request.method === 'GET' || request.method === 'HEAD') &&
       (pathname === '/live' || pathname === '/metrics')
@@ -275,6 +307,10 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       requireCapabilities(options.store.capabilities, configuration.profile);
     } catch {
       throw new HttpError('storage_unavailable');
+    }
+    if (configuration.revision !== appliedRevision) {
+      appliedRevision = configuration.revision;
+      app.server.headersTimeout = configuration.limits.body_timeout_ms;
     }
     if (role === 'collector' && pathname === '/v1/ingest/browser' && request.method === 'POST') {
       const origin = request.headers.origin;
@@ -291,10 +327,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     }
     if (active.size >= configuration.limits.max_concurrent) throw new HttpError('overloaded');
     const trace = role === 'collector' && request.method === 'POST' && pathname === '/v1/traces';
-    if (
-      trace &&
-      [...active].filter((item) => item.trace).length >= configuration.limits.traces.max_concurrent
-    )
+    if (trace && activeTraces >= configuration.limits.traces.max_concurrent)
       throw new HttpError('overloaded');
     const controller = new AbortController();
     const context: Context = {
@@ -312,9 +345,14 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       trace,
     };
     context.timer = setTimeout(() => {
+      const hadBodyTimer = Boolean(context.bodyTimer);
+      if (context.bodyTimer) {
+        clearTimeout(context.bodyTimer);
+        context.bodyTimer = undefined;
+      }
       controller.abort();
       if (!context.responded && !reply.sent) {
-        if (context.bodyTimer) reply.header('Connection', 'close');
+        if (hadBodyTimer) reply.header('Connection', 'close');
         sendError(
           request,
           reply,
@@ -337,6 +375,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     }
     contexts.set(request, context);
     active.add(context);
+    if (trace) activeTraces += 1;
     const disconnected = () => {
       controller.abort();
       context.responded = true;
@@ -354,8 +393,20 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       context.bodyTimer = undefined;
     }
   });
-  app.addHook('onSend', async (_request, reply, payload) => {
+  app.addHook('onSend', async (request, reply, payload) => {
     if (draining) reply.header('Connection', 'close');
+    const context = contexts.get(request);
+    if (context && context.pending === 0 && (request.raw.socket?.writableLength ?? 0) === 0) {
+      const small =
+        payload == null ||
+        (typeof payload === 'string'
+          ? payload.length <= 65536
+          : Buffer.isBuffer(payload) && payload.byteLength <= 65536);
+      if (small) {
+        context.responded = true;
+        release(context);
+      }
+    }
     return payload;
   });
   app.addHook('onResponse', async (request, reply) => {
@@ -366,11 +417,19 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     }
     if (request.routeOptions.url === '/metrics') return;
     const route = request.routeOptions.url ?? '/unmatched';
-    const method = ['GET', 'POST', 'OPTIONS', 'HEAD'].includes(request.method)
-      ? request.method
-      : 'OTHER';
-    const labels = `route=${JSON.stringify(route)},method=${JSON.stringify(method)}`;
-    const requestLabels = `${labels},status="${reply.statusCode}"`;
+    const method = knownHttpMethods.has(request.method) ? request.method : 'OTHER';
+    const rmKey = `${route}\0${method}`;
+    let labels = routeMethodLabels.get(rmKey);
+    if (labels === undefined) {
+      labels = `route=${JSON.stringify(route)},method=${JSON.stringify(method)}`;
+      routeMethodLabels.set(rmKey, labels);
+    }
+    const reqKey = `${rmKey}\0${reply.statusCode}`;
+    let requestLabels = requestLabelsCache.get(reqKey);
+    if (requestLabels === undefined) {
+      requestLabels = `${labels},status="${reply.statusCode}"`;
+      requestLabelsCache.set(reqKey, requestLabels);
+    }
     requests.set(requestLabels, (requests.get(requestLabels) ?? 0) + 1);
     const completedConfig = context?.configuration;
     if (completedConfig && completedConfig.revision > metricRevision) {
@@ -386,16 +445,19 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     }
     const duration =
       Math.max(0, performance.now() - (starts.get(request) ?? performance.now())) / 1000;
-    const histogram = durations.get(labels) ?? {
-      count: 0,
-      sum: 0,
-      buckets: metricBuckets.map(() => 0),
-    };
+    let histogram = durations.get(labels);
+    if (!histogram) {
+      histogram = {
+        count: 0,
+        sum: 0,
+        buckets: metricBuckets.map(() => 0),
+      };
+      durations.set(labels, histogram);
+    }
     histogram.count += 1;
     histogram.sum += duration;
     for (let index = 0; index < metricBuckets.length; index += 1)
       if (duration <= metricBuckets[index]! / 1000) histogram.buckets[index]! += 1;
-    durations.set(labels, histogram);
   });
   app.addHook('onClose', async () => {
     for (const context of active) {
@@ -454,10 +516,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     for (const [nodeId, pending] of pendingCleanup)
       lines.push(`telemetry_storage_pending_cleanup{node=${JSON.stringify(nodeId)}} ${pending}`);
     for (const [key, value] of traceMetrics) lines.push(`telemetry_traces_${key}_total ${value}`);
-    if (role === 'collector')
-      lines.push(
-        `telemetry_active_trace_requests ${[...active].filter((item) => item.trace).length}`,
-      );
+    if (role === 'collector') lines.push(`telemetry_active_trace_requests ${activeTraces}`);
     return reply.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`);
   });
   async function operation<T>(
@@ -494,29 +553,24 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
   const { app } = instance;
   registerTraceCollector(instance, options.store);
   const consumeQuota = createTokenBucket();
-  const serverIdentities = new WeakMap<FastifyRequest, ReturnType<typeof authenticate>>();
+  const serverIdentities = new WeakMap<FastifyRequest, CompiledAccount>();
   app.addHook('onRequest', async (request) => {
     const context = instance.context(request);
     if (!context) return;
-    if (request.method === 'POST' && request.url.split('?')[0] === '/v1/ingest/server') {
-      const identity = authenticate(context.configuration, request.headers.authorization);
-      if (!identity.account.permissions.includes('write:server')) throw new HttpError('forbidden');
+    const q = request.url.indexOf('?');
+    const pathname = q === -1 ? request.url : request.url.slice(0, q);
+    if (request.method === 'POST' && pathname === '/v1/ingest/server') {
+      const identity = authenticateAccount(context.configuration, request.headers.authorization);
+      if (!identity.permissions.has('write:server')) throw new HttpError('forbidden');
       serverIdentities.set(request, identity);
     }
   });
   app.options('/v1/ingest/browser', async (request, reply) => {
     const origin = request.headers.origin;
-    if (
-      !origin ||
-      !instance
-        .context(request)
-        .configuration.projects.some((project) =>
-          project.browser_keys.some((key) => key.origins.includes(origin)),
-        )
-    )
+    if (!hasAllowedBrowserOrigin(instance.context(request).configuration, origin))
       throw new HttpError('forbidden');
     return reply
-      .header('Access-Control-Allow-Origin', origin)
+      .header('Access-Control-Allow-Origin', origin!)
       .header('Vary', 'Origin')
       .header('Access-Control-Allow-Methods', 'POST')
       .header('Access-Control-Allow-Headers', 'Content-Type')
@@ -531,50 +585,47 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
       const configuration = context.configuration;
       if (
         request.headers['content-encoding'] !== undefined ||
-        !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(request.headers['content-type'] ?? '')
+        !jsonContentTypePattern.test(request.headers['content-type'] ?? '')
       )
         throw new HttpError('invalid_request');
+      const compiled = compileConfig(configuration);
       const identity =
         source === 'server'
           ? (serverIdentities.get(request) ??
-            authenticate(configuration, request.headers.authorization))
+            authenticateAccount(configuration, request.headers.authorization))
           : undefined;
-      if (identity && !identity.account.permissions.includes('write:server'))
-        throw new HttpError('forbidden');
-      const envelope = parseEnvelope(request.body, source);
+      if (identity && !identity.permissions.has('write:server')) throw new HttpError('forbidden');
+      const { envelope, eventCanonicals } = parseEnvelopeWithCanonicals(request.body, source);
       let project = identity?.project;
       if (source === 'browser') {
-        if (request.headers.authorization || request.headers.cookie)
-          throw new HttpError('forbidden');
-        project = configuration.projects.find((item) =>
-          item.browser_keys.some((key) => key.key === envelope.project_key),
-        );
-        if (!project) throw new HttpError('unauthenticated');
-        const key = project.browser_keys.find((item) => item.key === envelope.project_key)!;
+        const entry = envelope.project_key
+          ? compiled.browserKeysByKey.get(envelope.project_key)
+          : undefined;
+        if (!entry) throw new HttpError('unauthenticated');
+        project = entry.project;
+        const origin = request.headers.origin;
         if (
-          !request.headers.origin ||
-          !key.origins.includes(request.headers.origin) ||
-          key.environment !== envelope.environment ||
-          key.service !== envelope.service
+          !origin ||
+          !entry.origins.has(origin) ||
+          entry.key.environment !== envelope.environment ||
+          entry.key.service !== envelope.service
         ) {
-          if (!request.headers.origin || !key.origins.includes(request.headers.origin)) {
+          if (!origin || !entry.origins.has(origin)) {
             reply.removeHeader('Access-Control-Allow-Origin');
             reply.removeHeader('Access-Control-Expose-Headers');
           }
           throw new HttpError('forbidden');
         }
-        reply
-          .header('Access-Control-Allow-Origin', request.headers.origin)
-          .header('Vary', 'Origin')
-          .header('Access-Control-Expose-Headers', 'Retry-After');
       }
+      const compiledProject = project ? compiled.projectsById.get(project.id) : undefined;
       if (
         !project ||
-        !project.environments.includes(envelope.environment) ||
-        !project.services.includes(envelope.service) ||
+        !compiledProject ||
+        !compiledProject.environments.has(envelope.environment) ||
+        !compiledProject.services.has(envelope.service) ||
         (identity &&
-          (!identity.account.environments.includes(envelope.environment) ||
-            !identity.account.services.includes(envelope.service)))
+          (!identity.environments.has(envelope.environment) ||
+            !identity.services.has(envelope.service)))
       )
         throw new HttpError('forbidden');
       const projected = projectEvents(envelope, project);
@@ -585,17 +636,21 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
         project.quota.events_per_second,
         project.quota.burst,
       );
-      const events = envelope.events.map((event, index) => ({
-        payload: projected[index]!,
-        digest: hash({
-          event,
-          environment: envelope.environment,
-          service: envelope.service,
-          release: envelope.release,
-          build_id: envelope.build_id,
-        }),
-        fingerprint: fingerprint(project.id, envelope, source, projected[index]!),
-      }));
+      const digestPrefix = `{"build_id":${JSON.stringify(envelope.build_id)},"environment":${JSON.stringify(envelope.environment)},"event":`;
+      const digestSuffix = `,"release":${JSON.stringify(envelope.release)},"service":${JSON.stringify(envelope.service)}}`;
+      const events: {
+        payload: TelemetryEvent;
+        digest: string;
+        fingerprint?: string;
+      }[] = [];
+      for (let index = 0; index < envelope.events.length; index += 1) {
+        const projectedEvent = projected[index]!;
+        events.push({
+          payload: projectedEvent,
+          digest: sha256Hex(`${digestPrefix}${eventCanonicals[index]!}${digestSuffix}`),
+          fingerprint: fingerprint(project.id, envelope, source, projectedEvent),
+        });
+      }
       const receipt = await instance.operation(
         request,
         (operationOptions) =>
@@ -618,39 +673,34 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
           ),
         true,
       );
-      return {
-        request_id: request.id,
-        project_id: project.id,
-        environment: envelope.environment,
-        source,
-        service: envelope.service,
-        acknowledged: receipt.acknowledged,
-      };
+      let ackJson = '[';
+      for (let i = 0; i < receipt.acknowledged.length; i += 1) {
+        const item = receipt.acknowledged[i]!;
+        if (i > 0) ackJson += ',';
+        ackJson += `{"id":${JSON.stringify(item.id)},"status":"${item.status}","received_at":"${item.received_at}","retain_until":"${item.retain_until}"}`;
+      }
+      ackJson += ']';
+      return reply
+        .type('application/json; charset=utf-8')
+        .send(
+          `{"request_id":${JSON.stringify(request.id)},"project_id":${JSON.stringify(project.id)},"environment":${JSON.stringify(envelope.environment)},"source":"${source}","service":${JSON.stringify(envelope.service)},"acknowledged":${ackJson}}`,
+        );
     });
   return app;
 }
-const sharedFilters = [
-  'environment',
-  'from',
-  'to',
-  'limit',
-  'cursor',
-  'source',
-  'service',
-  'release',
-  'request_id',
-];
-function queryStrings(value: unknown, allowed: string[]): Record<string, string> {
+function queryStrings(value: unknown, allowed: Set<string>): Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new HttpError('invalid_request');
   const result: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
+  for (const key in value as Record<string, unknown>) {
+    if (!Object.hasOwn(value, key)) continue;
+    const item = (value as Record<string, unknown>)[key];
     if (
-      !allowed.includes(key) ||
+      !allowed.has(key) ||
       typeof item !== 'string' ||
       !item ||
       item.includes('\0') ||
-      Buffer.byteLength(item) > (key === 'cursor' ? 8192 : 256)
+      utf8Bytes(item) > (key === 'cursor' ? 8192 : 256)
     )
       throw new HttpError('invalid_request');
     result[key] = item;
@@ -665,7 +715,14 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
   const codec = cursorCodec(options.cursorKeys, () => instance.now());
   app.get('/v1/doctor', async (request) => {
     const { configuration } = instance.context(request);
-    const { project, account } = authenticate(configuration, request.headers.authorization);
+    const { project, account } = authenticateAccount(configuration, request.headers.authorization);
+    consumeQueryQuota(
+      configuration,
+      project.id,
+      1,
+      project.query_quota.requests_per_second,
+      project.query_quota.burst,
+    );
     return {
       api_version: '1',
       project_id: project.id,
@@ -680,41 +737,40 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
     kind: 'events' | 'errors' | 'event' | 'error',
   ) {
     const { configuration } = instance.context(request);
-    const { project, account } = authenticate(configuration, request.headers.authorization);
-    if (!account.permissions.includes(kind.startsWith('error') ? 'read:errors' : 'read:events'))
+    const identity = authenticateAccount(configuration, request.headers.authorization);
+    if (!identity.permissions.has(kind.startsWith('error') ? 'read:errors' : 'read:events'))
       throw new HttpError('forbidden');
     consumeQueryQuota(
       configuration,
-      project.id,
+      identity.project.id,
       1,
-      project.query_quota.requests_per_second,
-      project.query_quota.burst,
+      identity.project.query_quota.requests_per_second,
+      identity.project.query_quota.burst,
     );
-    return { configuration, project, account };
+    return { configuration, identity };
   }
   function buildAccess(
     request: FastifyRequest,
     configuration: Configuration,
-    project: Configuration['projects'][number],
-    account: Configuration['projects'][number]['service_accounts'][number],
+    identity: CompiledAccount,
     parameters: Record<string, string>,
     kind: 'events' | 'errors' | 'event' | 'error',
   ): QueryAccess {
-    if (!parameters.environment || !account.environments.includes(parameters.environment))
+    if (!parameters.environment || !identity.environments.has(parameters.environment))
       throw new HttpError('forbidden');
     if (
       kind !== 'event' &&
       kind !== 'error' &&
       parameters.service &&
-      !account.services.includes(parameters.service)
+      !identity.services.has(parameters.service)
     )
       throw new HttpError('forbidden');
     return {
-      projectId: project.id,
+      projectId: identity.project.id,
       environment: parameters.environment,
-      allowedServices: [...account.services].sort(),
+      allowedServices: identity.sortedServices,
       allowedKinds: kind.startsWith('error') ? ['error'] : ['error', 'event'],
-      actorKeyId: account.key_id,
+      actorKeyId: identity.account.key_id,
       requestId: request.id,
       queryKind: kind,
       queryDigest: '',
@@ -722,14 +778,10 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
     };
   }
   for (const kind of ['events', 'errors'] as const) {
-    app.get(`/v1/${kind}`, async (request) => {
-      const { configuration, project, account } = authorizeQueryIdentity(request, kind);
-      const parameters = queryStrings(request.query, [
-        ...sharedFilters,
-        ...(kind === 'events'
-          ? ['name', 'trace_id', 'span_id', 'user_id']
-          : ['code', 'fingerprint']),
-      ]);
+    const allowedSet = kind === 'events' ? eventsFilterSet : errorsFilterSet;
+    app.get(`/v1/${kind}`, async (request, reply) => {
+      const { configuration, identity } = authorizeQueryIdentity(request, kind);
+      const parameters = queryStrings(request.query, allowedSet);
       if (parameters.span_id) {
         try {
           parameters.span_id = traceId(parameters.span_id, 16);
@@ -738,31 +790,33 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
           throw new HttpError('invalid_request');
         }
       }
-      const access = buildAccess(request, configuration, project, account, parameters, kind);
+      const access = buildAccess(request, configuration, identity, parameters, kind);
       const cursor = parameters.cursor ? codec.decode(parameters.cursor) : undefined;
+      const nowMs = instance.now();
       const from =
-        parameters.from ??
-        cursor?.from ??
-        new Date(instance.now() - 24 * 60 * 60 * 1000).toISOString();
-      const to = parameters.to ?? cursor?.to ?? new Date(instance.now()).toISOString();
-      if (parameters.limit !== undefined && !/^\d+$/.test(parameters.limit))
+        parameters.from ?? cursor?.from ?? new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+      const to = parameters.to ?? cursor?.to ?? new Date(nowMs + 1).toISOString();
+      if (parameters.limit !== undefined && !digitsPattern.test(parameters.limit))
         throw new HttpError('invalid_request');
       const limit = parameters.limit === undefined ? 100 : Number(parameters.limit);
+      const fromMs = Date.parse(from);
+      const toMs = Date.parse(to);
       if (
         !isValidInstant(from) ||
         !isValidInstant(to) ||
-        Date.parse(from) >= Date.parse(to) ||
-        Date.parse(to) - Date.parse(from) > 7 * 24 * 60 * 60 * 1000 ||
+        fromMs >= toMs ||
+        toMs - fromMs > 7 * 24 * 60 * 60 * 1000 ||
         !Number.isInteger(limit) ||
         limit < 1 ||
         limit > 500 ||
-        (parameters.source !== undefined && !['browser', 'server'].includes(parameters.source))
+        (parameters.source !== undefined &&
+          parameters.source !== 'browser' &&
+          parameters.source !== 'server')
       )
         throw new HttpError('invalid_request');
       const query: EventQuery = { from, to, limit };
-      for (const [key, value] of Object.entries(parameters))
-        if (!['environment', 'cursor', 'from', 'to', 'limit'].includes(key))
-          Object.assign(query, { [key]: value });
+      for (const key in parameters)
+        if (!metaFilterKeys.has(key)) Object.assign(query, { [key]: parameters[key] });
       const binding = hash({
         project: access.projectId,
         environment: access.environment,
@@ -784,46 +838,42 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
           ? options.store.reader.findEvents(query, access, operationOptions)
           : options.store.reader.findErrors(query, access, operationOptions),
       );
-      const after = page.next_cursor ? (JSON.parse(page.next_cursor) as PageKey) : undefined;
-      return {
-        ...page,
-        next_cursor: after ? codec.encode({ binding, after, from, to }) : null,
-        pagination: 'live-pagination',
-      };
+      const nextToken = page.nextCursor
+        ? codec.encode({ binding, after: page.nextCursor, from, to })
+        : null;
+      const serialized = `{"items":${page.itemsJson},"next_cursor":${nextToken ? JSON.stringify(nextToken) : 'null'},"query_id":${JSON.stringify(page.queryId)},"consistency":${JSON.stringify(page.consistency)},"range":{"from":${JSON.stringify(page.range.from)},"to":${JSON.stringify(page.range.to)}},"pagination":"live-pagination"}`;
+      return reply.type('application/json; charset=utf-8').send(serialized);
     });
-    app.get(`/v1/${kind}/:source/:id`, async (request) => {
+    app.get(`/v1/${kind}/:source/:id`, async (request, reply) => {
       const detailKind = kind === 'events' ? 'event' : 'error';
-      const { configuration, project, account } = authorizeQueryIdentity(request, detailKind);
-      const parameters = queryStrings(request.query, ['environment', 'service']);
+      const { configuration, identity } = authorizeQueryIdentity(request, detailKind);
+      const parameters = queryStrings(request.query, detailFilterSet);
       const route = request.params as { source: string; id: string };
       if (
         !parameters.environment ||
         !parameters.service ||
-        !['browser', 'server'].includes(route.source) ||
+        (route.source !== 'browser' && route.source !== 'server') ||
         !uuidSchema.safeParse(route.id).success
       )
         throw new HttpError('invalid_request');
-      const access = buildAccess(request, configuration, project, account, parameters, detailKind);
+      const access = buildAccess(request, configuration, identity, parameters, detailKind);
       access.queryDigest = hash({
         ...route,
         environment: access.environment,
         service: parameters.service,
       });
+      const eventKey = {
+        environment: access.environment,
+        service: parameters.service,
+        source: route.source as Source,
+        id: route.id,
+      };
       const result = await instance.operation(request, (operationOptions) =>
-        options.store.reader.getEvent(
-          {
-            environment: access.environment,
-            service: parameters.service!,
-            source: route.source as Source,
-            id: route.id,
-          },
-          access,
-          operationOptions,
-        ),
+        options.store.reader.getEvent(eventKey, access, operationOptions),
       );
       if (result.status === 'absent') throw new HttpError('not_found');
       if (result.status === 'expired') throw new HttpError('event_expired');
-      return result.event satisfies TelemetryEvent;
+      return reply.type('application/json; charset=utf-8').send(result.eventJson);
     });
   }
   return app;

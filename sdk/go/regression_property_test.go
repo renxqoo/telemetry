@@ -251,3 +251,269 @@ func TestPropertyFlushingHTTPResponsePreservesItsCommittedStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestPropertyGoProxyNonJSON400DropsImmediately(t *testing.T) {
+	for _, body := range []string{"<html>400 Bad Request</html>", "plain bad request", `{"unexpected":true}`} {
+		t.Run(body, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+			client, err := NewClient(ClientOptions{
+				Endpoints:   []string{srv.URL, srv.URL},
+				WriteToken:  "writer.01234567890123456789012345678901",
+				Environment: "production",
+				Service:     "api",
+				Release:     "1.0.0",
+				BuildID:     "b1",
+				Events:      map[string]PropertyDefinitions{"evt": {}},
+				Limits:      Limits{MaxAttempts: 4, RetryBase: time.Millisecond, RetryMax: 2 * time.Millisecond},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(context.Background())
+			client.Track(context.Background(), "evt", nil, nil)
+			res := client.Flush(context.Background())
+			if calls.Load() != 1 || res.DroppedCount != 1 {
+				t.Fatalf("expected single terminal 400 drop, got calls=%d dropped=%d", calls.Load(), res.DroppedCount)
+			}
+		})
+	}
+}
+
+func TestPropertyGoRunFilterDeepRecursionAndCrossClientIsolation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env wireEnvelope
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		acks := make([]wireAckItem, len(env.Events))
+		for i, ev := range env.Events {
+			acks[i] = wireAckItem{
+				ID:          ev.ID,
+				Status:      "stored",
+				ReceivedAt:  "2026-11-01T00:00:00.000Z",
+				RetainUntil: "2026-12-01T00:00:00.000Z",
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wireIngestResponse{
+			RequestID:    "00000000-0000-4000-8000-000000000001",
+			ProjectID:    "11111111-1111-4111-8111-111111111111",
+			Environment:  env.Environment,
+			Source:       "server",
+			Service:      env.Service,
+			Acknowledged: acks,
+		})
+	}))
+	defer srv.Close()
+
+	var selfClient *Client
+	var deepRecurse func(depth int) string
+	deepRecurse = func(depth int) string {
+		if depth == 0 {
+			return selfClient.Track(context.Background(), "evt", nil, nil)
+		}
+		return deepRecurse(depth - 1)
+	}
+	var err error
+	selfClient, err = NewClient(ClientOptions{
+		Endpoints:   []string{srv.URL},
+		WriteToken:  "writer.01234567890123456789012345678901",
+		Environment: "production",
+		Service:     "api",
+		Release:     "1.0.0",
+		BuildID:     "b1",
+		Events:      map[string]PropertyDefinitions{"evt": {}},
+		EventFilter: func(CaptureEvent) bool {
+			return deepRecurse(45) == ""
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer selfClient.Close(context.Background())
+	if id := selfClient.Track(context.Background(), "evt", nil, nil); id == "" {
+		t.Fatal("expected outer event to succeed while deep recursion dropped")
+	}
+	if got := selfClient.Diagnostics().Dropped["filter_failure"]; got != 1 {
+		t.Fatalf("expected 1 filter_failure from 45-frame deep recursion, got %d", got)
+	}
+
+	enteredB := make(chan struct{})
+	releaseB := make(chan struct{})
+	var clientB *Client
+	clientB, err = NewClient(ClientOptions{
+		Endpoints:   []string{srv.URL},
+		WriteToken:  "writer.01234567890123456789012345678901",
+		Environment: "production",
+		Service:     "api",
+		Release:     "1.0.0",
+		BuildID:     "b1",
+		Events:      map[string]PropertyDefinitions{"evt": {}, "hold": {}},
+		EventFilter: func(e CaptureEvent) bool {
+			if e.Name == "hold" {
+				close(enteredB)
+				<-releaseB
+			}
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientB.Close(context.Background())
+
+	var crossID string
+	clientA, err := NewClient(ClientOptions{
+		Endpoints:   []string{srv.URL},
+		WriteToken:  "writer.01234567890123456789012345678901",
+		Environment: "production",
+		Service:     "api",
+		Release:     "1.0.0",
+		BuildID:     "b1",
+		Events:      map[string]PropertyDefinitions{"evt": {}},
+		EventFilter: func(CaptureEvent) bool {
+			crossID = clientB.Track(context.Background(), "evt", nil, nil)
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientA.Close(context.Background())
+
+	doneHold := make(chan struct{})
+	go func() {
+		defer close(doneHold)
+		clientB.Track(context.Background(), "hold", nil, nil)
+	}()
+	<-enteredB
+	clientA.Track(context.Background(), "evt", nil, nil)
+	close(releaseB)
+	<-doneHold
+	if crossID == "" {
+		t.Fatal("cross-client Track from another client's EventFilter falsely triggered re-entrancy guard")
+	}
+}
+
+type unwrapOnlyHijackWriter struct {
+	inner http.ResponseWriter
+}
+
+func (u *unwrapOnlyHijackWriter) Header() http.Header         { return u.inner.Header() }
+func (u *unwrapOnlyHijackWriter) Write(b []byte) (int, error) { return u.inner.Write(b) }
+func (u *unwrapOnlyHijackWriter) WriteHeader(code int)        { u.inner.WriteHeader(code) }
+func (u *unwrapOnlyHijackWriter) Unwrap() http.ResponseWriter { return u.inner }
+
+func TestPropertyGoMiddlewareUnwrapHijackNullMethodInjectAndParity(t *testing.T) {
+	headers := http.Header{
+		"traceparent": []string{"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"},
+		"TRACEPARENT": []string{"00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01"},
+		"tracestate":  []string{"vendor=old"},
+	}
+	ctx := SpanContext{
+		TraceID:    "11111111111111111111111111111111",
+		SpanID:     "2222222222222222",
+		TraceFlags: 1,
+		TraceState: "",
+	}
+	if !InjectTraceContext(ctx, headers, nil) {
+		t.Fatal("InjectTraceContext failed")
+	}
+	extracted, ok := ExtractTraceContext(headers, nil)
+	if !ok || extracted.TraceID != ctx.TraceID || extracted.SpanID != ctx.SpanID || extracted.TraceState != "" {
+		t.Fatalf("non-canonical keys collided after InjectTraceContext: ok=%v got=%+v", ok, extracted)
+	}
+
+	fw := &fakeHijackWriter{ResponseWriter: httptest.NewRecorder()}
+	wrappedOuter := &unwrapOnlyHijackWriter{inner: fw}
+	var panicked any
+	func() {
+		defer func() { panicked = recover() }()
+		HTTPMiddleware(MiddlewareOptions{})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if _, _, err := http.NewResponseController(w).Hijack(); err != nil {
+				t.Fatalf("ResponseController.Hijack failed: %v", err)
+			}
+			panic("post hijack")
+		})).ServeHTTP(wrappedOuter, httptest.NewRequest(http.MethodGet, "/ws", nil))
+	}()
+	if !fw.hijacked || panicked != http.ErrAbortHandler {
+		t.Fatalf("expected hijacked ResponseController panic to abort, hijacked=%v panicked=%v", fw.hijacked, panicked)
+	}
+
+	bodies := make(chan string, 1)
+	tracer := startPropertyTracer(t, func(body []byte) { bodies <- string(body) })
+	req := httptest.NewRequest(http.MethodGet, "/orders", nil)
+	req.Method = "GET\x00BAD"
+	HTTPMiddleware(MiddlewareOptions{
+		Tracer:        tracer,
+		RouteResolver: func(*http.Request) string { return "/orders/:id" },
+	})(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(httptest.NewRecorder(), req)
+	if res := tracer.Flush(context.Background()); res.ConfirmedSpans != 1 {
+		t.Fatalf("expected 1 confirmed span: %+v", res)
+	}
+	if body := <-bodies; !strings.Contains(body, `"key":"http.route","value":{"stringValue":"/orders/:id"}`) {
+		t.Fatalf("NUL in Method dropped http.route attribute: %s", body)
+	}
+
+	if _, err := validateEndpointURL("https://example.com:/", true); err == nil {
+		t.Fatal("expected empty colon port to be rejected")
+	}
+	if isValidProjectID("dfcaa731-ac19-0fc1-9df2-12a0ffeb76f9") || isValidProjectID("dfcaa731-ac19-4fc1-0df2-12a0ffeb76f9") {
+		t.Fatal("expected invalid RFC 9562 version/variant project UUIDs to be rejected")
+	}
+	if !isValidProjectID("00000000-0000-0000-0000-000000000000") || !isValidProjectID("dfcaa731-ac19-7fc1-9df2-12a0ffeb76f9") {
+		t.Fatal("expected valid nil and v7 project UUIDs to pass")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	authTracer, err := NewTracer(TracerOptions{
+		Endpoints:   []string{srv.URL},
+		WriteToken:  "writer.01234567890123456789012345678901",
+		Environment: "production",
+		Service:     "api",
+		SampleRate:  1,
+		Limits:      TracerLimits{FlushInterval: 5 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authTracer.Close(context.Background())
+	_, s1 := authTracer.StartSpan(context.Background(), StartSpanOptions{Name: "s1"})
+	s1.End()
+	authTracer.Flush(context.Background())
+	_, s2 := authTracer.StartSpan(context.Background(), StartSpanOptions{Name: "s2"})
+	diag := authTracer.Diagnostics()
+	if diag.ActiveSpans != 0 || diag.RecordingBytes != 0 {
+		t.Fatalf("expected zero recording after 401 auth latch, got %+v", diag)
+	}
+	s2.End()
+
+	client, err := NewClient(ClientOptions{
+		Endpoints:   []string{srv.URL},
+		WriteToken:  "writer.01234567890123456789012345678901",
+		Environment: "production",
+		Service:     "api",
+		Release:     "1.0.0",
+		BuildID:     "b1",
+		Events:      map[string]PropertyDefinitions{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+	if id := client.CaptureErrorWithMechanism(context.Background(), errors.New("boom"), nil, nil, MechanismManual, true); id == "" {
+		t.Fatal("expected CaptureErrorWithMechanism to accept error")
+	}
+}

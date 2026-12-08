@@ -9,6 +9,7 @@ import {
   decimal as parseDecimal,
   decodeTraceJsonResponse,
   spanToOtlp,
+  validateTraceResponseObject,
 } from './otlp-json.js';
 import {
   traceDefaults,
@@ -22,6 +23,8 @@ export class TraceDecodeError extends Error {
     super('Invalid trace request.');
   }
 }
+const fatalUtf8 = new TextDecoder('utf-8', { fatal: true });
+const hexByteTable = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 const root = protobuf.Root.fromJSON(descriptor);
 const requestType = root.lookupType(
   'opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest',
@@ -30,6 +33,36 @@ const responseType = root.lookupType(
   'opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse',
 );
 const statusType = root.lookupType('google.rpc.Status');
+requestType.resolveAll();
+responseType.resolveAll();
+statusType.resolveAll();
+
+const wireExpectedCache = new WeakMap<
+  protobuf.Type,
+  Map<number, { wire: number; field: protobuf.Field }>
+>();
+function fieldTable(type: protobuf.Type) {
+  let map = wireExpectedCache.get(type);
+  if (!map) {
+    map = new Map();
+    for (const [idStr, field] of Object.entries(type.fieldsById)) {
+      const wire =
+        field.resolvedType instanceof protobuf.Type ||
+        field.type === 'string' ||
+        field.type === 'bytes'
+          ? 2
+          : field.type === 'fixed64' || field.type === 'sfixed64' || field.type === 'double'
+            ? 1
+            : field.type === 'fixed32' || field.type === 'sfixed32' || field.type === 'float'
+              ? 5
+              : 0;
+      map.set(Number(idStr), { wire, field });
+    }
+    wireExpectedCache.set(type, map);
+  }
+  return map;
+}
+
 type ObjectValue = Record<string, unknown>;
 class SpanRejectError extends Error {
   constructor(readonly reason: 'invalid_span' | 'span_too_large' = 'invalid_span') {
@@ -43,7 +76,8 @@ function object(value: unknown): ObjectValue {
 }
 function array(value: unknown): unknown[] {
   if (value === undefined || value === null) return [];
-  if (!Array.isArray(value) || value.some((item) => item === null)) throw new TraceDecodeError();
+  if (!Array.isArray(value)) throw new TraceDecodeError();
+  for (let i = 0; i < value.length; i++) if (value[i] === null) throw new TraceDecodeError();
   return value;
 }
 export { attributesToOtlp, decodeTraceJsonResponse, spanToOtlp };
@@ -87,8 +121,8 @@ function normalizeAttributes(
   const keys = new Set<string>();
   const normalized: Attributes = [];
   let rejected = values.length > limits.max_attributes;
-  for (const value of values) {
-    const item = object(value);
+  for (let i = 0; i < values.length; i++) {
+    const item = object(values[i]);
     let key = '';
     try {
       key = text(item.key, limits.max_attribute_key_bytes);
@@ -115,7 +149,9 @@ function normalizeAttributes(
     normalized.push({ key, value: normalizedValue });
   }
   if (rejected) throw new SpanRejectError('invalid_span');
-  return normalized.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  if (normalized.length > 1)
+    normalized.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return normalized;
 }
 function normalizeValue(
   input: unknown,
@@ -123,68 +159,126 @@ function normalizeValue(
   depth: number,
   counter: { nodes: number; ignored: number },
 ): AttributeValue {
-  if (depth > limits.max_value_depth || ++counter.nodes > limits.max_value_nodes)
-    throw new Error('invalid_span');
+  if (depth > limits.max_value_depth + 16) throw new SpanRejectError('invalid_span');
+  const overBudget = depth > limits.max_value_depth || ++counter.nodes > limits.max_value_nodes;
   const item = object(input);
-  const variants = [
-    'stringValue',
-    'boolValue',
-    'intValue',
-    'doubleValue',
-    'bytesValue',
-    'arrayValue',
-    'kvlistValue',
-    'stringValueStrindex',
-  ].filter((key) => item[key] !== undefined && item[key] !== null);
-  if (variants.length > 1) throw new TraceDecodeError();
-  switch (variants[0]) {
-    case 'stringValue':
-      return { type: 'string', value: text(item.stringValue, limits.max_value_bytes) };
+  let variant = '';
+  let variantCount = 0;
+  if (item.stringValue !== undefined && item.stringValue !== null) {
+    variant = 'stringValue';
+    variantCount++;
+  }
+  if (item.boolValue !== undefined && item.boolValue !== null) {
+    variant = 'boolValue';
+    variantCount++;
+  }
+  if (item.intValue !== undefined && item.intValue !== null) {
+    variant = 'intValue';
+    variantCount++;
+  }
+  if (item.doubleValue !== undefined && item.doubleValue !== null) {
+    variant = 'doubleValue';
+    variantCount++;
+  }
+  if (item.bytesValue !== undefined && item.bytesValue !== null) {
+    variant = 'bytesValue';
+    variantCount++;
+  }
+  if (item.arrayValue !== undefined && item.arrayValue !== null) {
+    variant = 'arrayValue';
+    variantCount++;
+  }
+  if (item.kvlistValue !== undefined && item.kvlistValue !== null) {
+    variant = 'kvlistValue';
+    variantCount++;
+  }
+  if (item.stringValueStrindex !== undefined && item.stringValueStrindex !== null) {
+    variant = 'stringValueStrindex';
+    variantCount++;
+  }
+  if (variantCount > 1) throw new TraceDecodeError();
+  let result: AttributeValue;
+  switch (variant) {
+    case 'stringValue': {
+      const str = text(item.stringValue, limits.max_value_bytes);
+      result = { type: 'string', value: str };
+      break;
+    }
     case 'boolValue':
       if (typeof item.boolValue !== 'boolean') throw new TraceDecodeError();
-      return { type: 'bool', value: item.boolValue };
+      result = { type: 'bool', value: item.boolValue };
+      break;
     case 'intValue':
-      return { type: 'int', value: decimal(item.intValue, true) };
+      result = { type: 'int', value: decimal(item.intValue, true) };
+      break;
     case 'doubleValue': {
       const value = item.doubleValue;
       if (
         !(typeof value === 'number' && Number.isFinite(value)) &&
-        !['NaN', 'Infinity', '-Infinity'].includes(value as string)
+        value !== 'NaN' &&
+        value !== 'Infinity' &&
+        value !== '-Infinity'
       )
         throw new TraceDecodeError();
-      return { type: 'double', value: value as number | 'NaN' | 'Infinity' | '-Infinity' };
+      result = { type: 'double', value: value as number | 'NaN' | 'Infinity' | '-Infinity' };
+      break;
     }
     case 'bytesValue': {
-      let value = text(item.bytesValue).replaceAll('-', '+').replaceAll('_', '/');
+      const rawBytes = item.bytesValue;
+      if (rawBytes instanceof Uint8Array) {
+        if (rawBytes.byteLength > limits.max_value_bytes) throw new SpanRejectError('invalid_span');
+        result = {
+          type: 'bytes',
+          value: protobuf.util.base64.encode(rawBytes, 0, rawBytes.byteLength),
+        };
+        break;
+      }
+      if (typeof rawBytes !== 'string') throw new TraceDecodeError();
+      let value = rawBytes.replaceAll('-', '+').replaceAll('_', '/');
       if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value) || value.replace(/=+$/, '').length % 4 === 1)
         throw new TraceDecodeError();
       value = value.replace(/=+$/, '');
       value += '='.repeat((4 - (value.length % 4)) % 4);
       const size = protobuf.util.base64.length(value);
-      if (size > limits.max_value_bytes) throw new Error('invalid_span');
+      if (size > limits.max_value_bytes) throw new SpanRejectError('invalid_span');
       const bytes = protobuf.util.newBuffer(size);
       protobuf.util.base64.decode(value, bytes, 0);
-      return { type: 'bytes', value: protobuf.util.base64.encode(bytes, 0, size) };
+      result = { type: 'bytes', value: protobuf.util.base64.encode(bytes, 0, size) };
+      break;
     }
-    case 'arrayValue':
-      return {
-        type: 'array',
-        value: array(object(item.arrayValue).values).map((v) =>
-          normalizeValue(v, limits, depth + 1, counter),
-        ),
-      };
+    case 'arrayValue': {
+      const items = array(object(item.arrayValue).values);
+      const normalized: AttributeValue[] = [];
+      let softFailed = false;
+      for (let i = 0; i < items.length; i++) {
+        try {
+          normalized.push(normalizeValue(items[i], limits, depth + 1, counter));
+        } catch (error) {
+          if (error instanceof TraceDecodeError) throw error;
+          softFailed = true;
+        }
+      }
+      if (softFailed) throw new SpanRejectError('invalid_span');
+      result = { type: 'array', value: normalized };
+      break;
+    }
     case 'kvlistValue':
-      return {
+      result = {
         type: 'kvlist',
         value: normalizeAttributes(object(item.kvlistValue).values, limits, depth + 1, counter),
       };
+      break;
     case 'stringValueStrindex':
       integer(item.stringValueStrindex, false);
       counter.ignored++;
-      return { type: 'empty' };
+      result = { type: 'empty' };
+      break;
     default:
-      return { type: 'empty' };
+      result = { type: 'empty' };
+      break;
   }
+  if (overBudget) throw new SpanRejectError('invalid_span');
+  return result;
 }
 function rawId(value: unknown, bytes: number, binary: boolean): string {
   if (!binary) {
@@ -192,24 +286,78 @@ function rawId(value: unknown, bytes: number, binary: boolean): string {
       throw new TraceDecodeError();
     return traceId(value, bytes * 2);
   }
-  const encoded = text(value);
-  const buffer = protobuf.util.newBuffer(protobuf.util.base64.length(encoded));
-  protobuf.util.base64.decode(encoded, buffer, 0);
-  return traceId(
-    Array.from(buffer)
-      .map((n) => n.toString(16).padStart(2, '0'))
-      .join(''),
-    bytes * 2,
-  );
+  if (value instanceof Uint8Array) {
+    if (value.byteLength !== bytes) throw new Error('invalid_id');
+    let out = '';
+    let nonZero = false;
+    for (let i = 0; i < bytes; i++) {
+      const b = value[i]!;
+      if (b !== 0) nonZero = true;
+      out += hexByteTable[b]!;
+    }
+    if (!nonZero) throw new Error('invalid_id');
+    return out;
+  }
+  throw new Error('invalid_id');
+}
+function varintU32(reader: protobuf.Reader): number {
+  const buf = reader.buf;
+  const len = reader.len;
+  let pos = reader.pos;
+  if (pos >= len) throw new TraceDecodeError();
+  let b = buf[pos++]!;
+  if (b < 128) {
+    reader.pos = pos;
+    return b;
+  }
+  let val = b & 127;
+  if (pos >= len) throw new TraceDecodeError();
+  b = buf[pos++]!;
+  val |= (b & 127) << 7;
+  if (b < 128) {
+    reader.pos = pos;
+    return val >>> 0;
+  }
+  if (pos >= len) throw new TraceDecodeError();
+  b = buf[pos++]!;
+  val |= (b & 127) << 14;
+  if (b < 128) {
+    reader.pos = pos;
+    return val >>> 0;
+  }
+  if (pos >= len) throw new TraceDecodeError();
+  b = buf[pos++]!;
+  val |= (b & 127) << 21;
+  if (b < 128) {
+    reader.pos = pos;
+    return val >>> 0;
+  }
+  if (pos >= len) throw new TraceDecodeError();
+  b = buf[pos++]!;
+  if (b > 15) throw new TraceDecodeError();
+  reader.pos = pos;
+  return (val | (b << 28)) >>> 0;
 }
 function varint(reader: protobuf.Reader): bigint {
+  const buf = reader.buf;
+  const len = reader.len;
+  let pos = reader.pos;
+  if (pos >= len) throw new TraceDecodeError();
+  const b0 = buf[pos]!;
+  if (b0 < 128) {
+    reader.pos = pos + 1;
+    return BigInt(b0);
+  }
   let value = 0n;
   for (let i = 0; i < 10; i++) {
-    if (reader.pos >= reader.len) throw new TraceDecodeError();
-    const byte = reader.buf[reader.pos++];
+    if (pos >= len) throw new TraceDecodeError();
+    const byte = buf[pos++]!;
     if (i === 9 && byte > 1) throw new TraceDecodeError();
     value |= BigInt(byte & 127) << BigInt(i * 7);
-    if (!(byte & 128)) return value;
+    if (!(byte & 128)) {
+      reader.pos = pos;
+      return value;
+    }
   }
   throw new TraceDecodeError();
 }
@@ -222,10 +370,8 @@ function skipUnknownGroup(
   if (depth > 64) throw new TraceDecodeError();
   while (reader.pos < reader.len) {
     if (++counter.nodes > 200000) throw new TraceDecodeError();
-    const raw = varint(reader);
-    if (raw > 4294967295n) throw new TraceDecodeError();
-    const tag = Number(raw),
-      wire = tag & 7,
+    const tag = varintU32(reader);
+    const wire = tag & 7,
       id = tag >>> 3;
     if (!id) throw new TraceDecodeError();
     if (wire === 4) {
@@ -235,9 +381,9 @@ function skipUnknownGroup(
     if (wire === 3) skipUnknownGroup(reader, id, depth + 1, counter);
     else if (wire === 0) varint(reader);
     else if (wire === 2) {
-      const length = varint(reader);
-      if (length > BigInt(reader.len - reader.pos)) throw new TraceDecodeError();
-      reader.pos += Number(length);
+      const length = varintU32(reader);
+      if (length > reader.len - reader.pos) throw new TraceDecodeError();
+      reader.pos += length;
     } else if (wire === 1 || wire === 5) {
       const size = wire === 1 ? 8 : 4;
       if (size > reader.len - reader.pos) throw new TraceDecodeError();
@@ -253,38 +399,36 @@ function validateWire(
   counter = { nodes: 0, ignored: 0 },
 ): void {
   if (depth > 64 || ++counter.nodes > 200000) throw new TraceDecodeError();
-  type.resolveAll();
+  const fields = fieldTable(type);
   const reader = protobuf.Reader.create(bytes);
   while (reader.pos < reader.len) {
-    const raw = varint(reader);
-    if (raw > 4294967295n) throw new TraceDecodeError();
-    const tag = Number(raw),
-      wire = tag & 7,
-      field = type.fieldsById[tag >>> 3];
-    if (!(tag >>> 3)) throw new TraceDecodeError();
-    if (field) {
-      const expected =
-        field.resolvedType instanceof protobuf.Type || ['string', 'bytes'].includes(field.type)
-          ? 2
-          : ['fixed64', 'sfixed64', 'double'].includes(field.type)
-            ? 1
-            : ['fixed32', 'sfixed32', 'float'].includes(field.type)
-              ? 5
-              : 0;
-      if (wire !== expected) throw new TraceDecodeError();
-    }
+    const tag = varintU32(reader);
+    const wire = tag & 7,
+      id = tag >>> 3;
+    if (!id) throw new TraceDecodeError();
+    const entry = fields.get(id);
+    const field = entry?.field;
+    if (entry && wire !== entry.wire) throw new TraceDecodeError();
     if (wire === 2) {
-      const length = varint(reader);
-      if (length > BigInt(reader.len - reader.pos)) throw new TraceDecodeError();
-      const end = reader.pos + Number(length);
+      const length = varintU32(reader);
+      if (length > reader.len - reader.pos) throw new TraceDecodeError();
+      const end = reader.pos + length;
       const value = reader.buf.subarray(reader.pos, end);
       reader.pos = end;
-      if (field?.type === 'string') new TextDecoder('utf-8', { fatal: true }).decode(value);
-      else if (field?.resolvedType instanceof protobuf.Type)
+      if (field?.type === 'string') {
+        let ascii = true;
+        for (let i = 0; i < value.length; i++) {
+          if (value[i]! >= 128) {
+            ascii = false;
+            break;
+          }
+        }
+        if (!ascii) fatalUtf8.decode(value);
+      } else if (field?.resolvedType instanceof protobuf.Type)
         validateWire(value, field.resolvedType, depth + 1, counter);
     } else if (wire === 0) {
       const value = varint(reader);
-      if (field && ['uint32', 'sint32'].includes(field.type) && value > 4294967295n)
+      if (field && (field.type === 'uint32' || field.type === 'sint32') && value > 4294967295n)
         throw new TraceDecodeError();
       if (
         field &&
@@ -294,20 +438,14 @@ function validateWire(
       )
         throw new TraceDecodeError();
     } else if (wire === 3 && !field) {
-      skipUnknownGroup(reader, tag >>> 3, depth + 1, counter);
+      skipUnknownGroup(reader, id, depth + 1, counter);
     } else {
-      if (![1, 5].includes(wire)) throw new TraceDecodeError();
+      if (wire !== 1 && wire !== 5) throw new TraceDecodeError();
       const size = wire === 1 ? 8 : 4;
       if (reader.len - reader.pos < size) throw new TraceDecodeError();
       reader.pos += size;
     }
   }
-}
-export interface TraceRejectSummary {
-  invalid_span?: number;
-  span_too_large?: number;
-  identity_conflict?: number;
-  span_expired?: number;
 }
 export interface DecodedTraces {
   candidates: { service: string; span: SpanData }[];
@@ -329,11 +467,10 @@ export function decodeTraces(
     const raw = binary
       ? requestType.toObject(requestType.decode(body), {
           longs: String,
-          bytes: String,
           enums: Number,
           json: true,
         })
-      : parseTraceJson(new TextDecoder('utf-8', { fatal: true }).decode(body));
+      : parseTraceJson(fatalUtf8.decode(body));
     if (raw === null) throw new TraceDecodeError();
     const resources = array(object(raw).resourceSpans);
     if (resources.length > limits.max_resource_spans) throw new TraceDecodeError(413);
@@ -408,6 +545,16 @@ export function decodeTraces(
       } catch (error) {
         if (error instanceof TraceDecodeError) throw error;
       }
+      let normalizedResourceObj: SpanData['resource'] | undefined;
+      let resourceJsonBytes = 0;
+      if (normalizedResource) {
+        normalizedResourceObj = {
+          attributes: normalizedResource.attributes,
+          dropped_attributes_count: normalizedResource.dropped_attributes_count,
+          schema_url: normalizedResource.schema_url,
+        };
+        resourceJsonBytes = utf8Bytes(JSON.stringify(normalizedResourceObj));
+      }
       const scopes = array(resourceGroup.scopeSpans);
       if (scopes.length > limits.max_scope_spans) throw new TraceDecodeError(413);
       for (const group of scopes) {
@@ -427,6 +574,7 @@ export function decodeTraces(
               schema_url: string;
             }
           | undefined;
+        let scopeJsonBytes = 0;
         try {
           const scopeAttributes = normalizeAttributes(scope.attributes, limits, 0, scopeCounter);
           normalizedScope = {
@@ -436,6 +584,7 @@ export function decodeTraces(
             dropped_attributes_count: scopeDropped,
             schema_url: text(scopeGroup.schemaUrl, limits.max_value_bytes),
           };
+          scopeJsonBytes = utf8Bytes(JSON.stringify(normalizedScope));
         } catch (error) {
           if (error instanceof TraceDecodeError) throw error;
         }
@@ -463,24 +612,26 @@ export function decodeTraces(
             const status = object(item.status);
             const statusCode = integer(status.code, false);
             const statusMessage = soft(() => text(status.message, limits.max_value_bytes), '');
-            if (
-              item.parentSpanId !== undefined &&
-              item.parentSpanId !== null &&
-              typeof item.parentSpanId !== 'string'
-            )
-              throw new TraceDecodeError();
-            if (
-              item.traceId !== undefined &&
-              item.traceId !== null &&
-              typeof item.traceId !== 'string'
-            )
-              throw new TraceDecodeError();
-            if (
-              item.spanId !== undefined &&
-              item.spanId !== null &&
-              typeof item.spanId !== 'string'
-            )
-              throw new TraceDecodeError();
+            if (!binary) {
+              if (
+                item.parentSpanId !== undefined &&
+                item.parentSpanId !== null &&
+                typeof item.parentSpanId !== 'string'
+              )
+                throw new TraceDecodeError();
+              if (
+                item.traceId !== undefined &&
+                item.traceId !== null &&
+                typeof item.traceId !== 'string'
+              )
+                throw new TraceDecodeError();
+              if (
+                item.spanId !== undefined &&
+                item.spanId !== null &&
+                typeof item.spanId !== 'string'
+              )
+                throw new TraceDecodeError();
+            }
             const traceStateValue = soft(() => spanTraceState(item.traceState), '');
             const name = soft(() => text(item.name, 256), '');
             const events = array(item.events),
@@ -493,48 +644,53 @@ export function decodeTraces(
               () => normalizeAttributes(item.attributes, limits, 0, counter),
               [],
             );
-            const normalizedEvents = events.map((value) => {
-              const event = object(value);
-              const time = decimal(event.timeUnixNano);
-              const dropped = integer(event.droppedAttributesCount);
-              const eventName = soft(() => text(event.name, 256), '');
-              const eventAttributes = soft(
-                () => normalizeAttributes(event.attributes, limits, 0, counter),
-                [],
-              );
-              if (!eventName) spanInvalid = true;
-              return {
-                time_unix_nano: time,
-                name: eventName,
-                attributes: eventAttributes,
-                dropped_attributes_count: dropped,
-              };
-            });
-            const normalizedLinks = links.map((value) => {
-              const link = object(value);
-              const linkFlags = integer(link.flags);
-              const linkDropped = integer(link.droppedAttributesCount);
-              const linkTraceState = soft(() => spanTraceState(link.traceState), '');
-              const linkAttributes = soft(
-                () => normalizeAttributes(link.attributes, limits, 0, counter),
-                [],
-              );
-              const linkTraceId = soft(() => rawId(link.traceId, 16, binary), '');
-              const linkSpanId = soft(() => rawId(link.spanId, 8, binary), '');
-              return {
-                trace_id: linkTraceId,
-                span_id: linkSpanId,
-                trace_state: linkTraceState,
-                flags: linkFlags,
-                attributes: linkAttributes,
-                dropped_attributes_count: linkDropped,
-              };
-            });
+            const normalizedEvents = events.length
+              ? events.map((value) => {
+                  const event = object(value);
+                  const time = decimal(event.timeUnixNano);
+                  const dropped = integer(event.droppedAttributesCount);
+                  const eventName = soft(() => text(event.name, 256), '');
+                  const eventAttributes = soft(
+                    () => normalizeAttributes(event.attributes, limits, 0, counter),
+                    [],
+                  );
+                  if (!eventName) spanInvalid = true;
+                  return {
+                    time_unix_nano: time,
+                    name: eventName,
+                    attributes: eventAttributes,
+                    dropped_attributes_count: dropped,
+                  };
+                })
+              : [];
+            const normalizedLinks = links.length
+              ? links.map((value) => {
+                  const link = object(value);
+                  const linkFlags = integer(link.flags);
+                  const linkDropped = integer(link.droppedAttributesCount);
+                  const linkTraceState = soft(() => spanTraceState(link.traceState), '');
+                  const linkAttributes = soft(
+                    () => normalizeAttributes(link.attributes, limits, 0, counter),
+                    [],
+                  );
+                  const linkTraceId = soft(() => rawId(link.traceId, 16, binary), '');
+                  const linkSpanId = soft(() => rawId(link.spanId, 8, binary), '');
+                  return {
+                    trace_id: linkTraceId,
+                    span_id: linkSpanId,
+                    trace_state: linkTraceState,
+                    flags: linkFlags,
+                    attributes: linkAttributes,
+                    dropped_attributes_count: linkDropped,
+                  };
+                })
+              : [];
             const spanId = soft(() => rawId(item.spanId, 8, binary), '');
             const parent =
               item.parentSpanId === undefined ||
               item.parentSpanId === null ||
-              item.parentSpanId === ''
+              item.parentSpanId === '' ||
+              (item.parentSpanId instanceof Uint8Array && item.parentSpanId.byteLength === 0)
                 ? null
                 : soft(() => rawId(item.parentSpanId, 8, binary), null);
             const spanTraceId = soft(() => rawId(item.traceId, 16, binary), '');
@@ -552,7 +708,7 @@ export function decodeTraces(
               parent === spanId
             )
               throw new SpanRejectError('invalid_span');
-            const span: SpanData = {
+            const spanBody = {
               trace_id: spanTraceId,
               span_id: spanId,
               parent_span_id: parent,
@@ -573,15 +729,15 @@ export function decodeTraces(
               dropped_attributes_count: droppedAttributesCount,
               dropped_events_count: droppedEventsCount,
               dropped_links_count: droppedLinksCount,
-              resource: {
-                attributes: normalizedResource.attributes,
-                dropped_attributes_count: normalizedResource.dropped_attributes_count,
-                schema_url: normalizedResource.schema_url,
-              },
+            };
+            const spanSize =
+              utf8Bytes(JSON.stringify(spanBody)) + 21 + resourceJsonBytes + scopeJsonBytes;
+            if (spanSize > limits.max_span_bytes) throw new SpanRejectError('span_too_large');
+            const span: SpanData = {
+              ...spanBody,
+              resource: normalizedResourceObj!,
               scope: normalizedScope,
             };
-            if (utf8Bytes(JSON.stringify(span)) > limits.max_span_bytes)
-              throw new SpanRejectError('span_too_large');
             result.ignoredExtensions += counter.ignored;
             result.candidates.push({ service: normalizedResource.service, span });
           } catch (error) {
@@ -598,6 +754,12 @@ export function decodeTraces(
   } catch (error) {
     throw error instanceof TraceDecodeError ? error : new TraceDecodeError();
   }
+}
+interface TraceRejectSummary {
+  invalid_span?: number;
+  span_too_large?: number;
+  identity_conflict?: number;
+  span_expired?: number;
 }
 export function encodeTraceResponse(
   binary: boolean,
@@ -635,19 +797,5 @@ export function decodeTraceResponse(body: Uint8Array, binary: boolean, count: nu
   if (!binary) return decodeTraceJsonResponse(body, count);
   validateWire(body, responseType);
   const raw = responseType.toObject(responseType.decode(body), { longs: String });
-  if (raw === null) throw new Error('invalid_response');
-  const value = object(raw);
-  if (Object.keys(value).some((key) => key !== 'partialSuccess'))
-    throw new Error('invalid_response');
-  if (value.partialSuccess === undefined || value.partialSuccess === null) return 0;
-  const partial = object(value.partialSuccess);
-  const rejected = BigInt(decimal(partial.rejectedSpans));
-  if (
-    rejected > BigInt(count) ||
-    (partial.errorMessage !== undefined &&
-      partial.errorMessage !== null &&
-      typeof partial.errorMessage !== 'string')
-  )
-    throw new Error('invalid_response');
-  return Number(rejected);
+  return validateTraceResponseObject(raw, count);
 }

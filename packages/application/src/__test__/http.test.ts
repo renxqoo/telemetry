@@ -119,20 +119,18 @@ function storeFixture(): CallableProperties<TelemetryStore> {
     },
     reader: {
       findEvents: vi.fn(async (query: EventQuery) => ({
-        items: [],
-        next_cursor: null,
-        query_id: 'query',
+        itemsJson: '[]',
+        nextCursor: null,
+        queryId: 'query',
         consistency: 'primary_committed' as const,
         range: { from: query.from, to: query.to },
-        pagination: 'live-pagination' as const,
       })),
       findErrors: vi.fn(async (query: EventQuery) => ({
-        items: [],
-        next_cursor: null,
-        query_id: 'query',
+        itemsJson: '[]',
+        nextCursor: null,
+        queryId: 'query',
         consistency: 'primary_committed' as const,
         range: { from: query.from, to: query.to },
-        pagination: 'live-pagination' as const,
       })),
       getEvent: vi.fn(async () => ({ status: 'absent' as const })),
     },
@@ -761,17 +759,16 @@ describe('audited queries and signed cursors', () => {
     let time = now;
     const { app, store, config } = setup(true, configuration(), () => time);
     vi.mocked(store.reader.findEvents).mockImplementation(async (query) => ({
-      items: [],
-      next_cursor: JSON.stringify({
+      itemsJson: '[]',
+      nextCursor: {
         received_at: '2026-11-01T01:00:00.000Z',
         service: 'web',
         source: 'server',
         id,
-      }),
-      query_id: 'page',
+      },
+      queryId: 'page',
       consistency: 'primary_committed',
       range: { from: query.from, to: query.to },
-      pagination: 'live-pagination',
     }));
     const first = await app.inject({ url: '/v1/events?environment=production', headers });
     const cursor = first.json().next_cursor as string;
@@ -915,7 +912,7 @@ it('returns only an audited found detail and carries the observed clock differen
   const { app, store } = setup(true);
   vi.mocked(store.reader.getEvent).mockResolvedValue({
     status: 'found',
-    event: {
+    eventJson: JSON.stringify({
       ...envelope().events[0]!,
       kind: 'event',
       project_id: configuration().projects[0]!.id,
@@ -928,7 +925,7 @@ it('returns only an audited found detail and carries the observed clock differen
       retain_until: '2026-12-01T12:00:01.000Z',
       policy_version: '1',
       clock_skew_ms: 1000,
-    },
+    }),
   });
   const response = await app.inject({
     url: `/v1/events/server/${id}?environment=production&service=web`,

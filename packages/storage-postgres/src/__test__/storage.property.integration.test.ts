@@ -95,7 +95,6 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
     for (const drop of [
       'DROP POLICY span_query ON telemetry.trace_spans',
       'DROP POLICY span_query ON telemetry.span_receipts',
-      'DROP INDEX telemetry.span_page_idx',
       'DROP INDEX telemetry.span_trace_idx',
       'DROP INDEX telemetry.span_service_idx',
     ]) {
@@ -356,7 +355,7 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
           auditRetentionDays: 30,
         };
         const page = await reader.reader.findEvents({ from, to, limit }, access, operation());
-        expect(page.items).toEqual([]);
+        expect(JSON.parse(page.itemsJson)).toEqual([]);
         await locker.query('ROLLBACK');
         await locker.query('BEGIN');
         await locker.query('LOCK TABLE ONLY telemetry.telemetry_events IN ACCESS EXCLUSIVE MODE');
@@ -374,7 +373,7 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
           },
           operation(),
         );
-        expect(spanPage.items).toEqual([]);
+        expect(JSON.parse(spanPage.itemsJson)).toEqual([]);
         await locker.query('ROLLBACK');
       } finally {
         await locker.end();
@@ -746,4 +745,500 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
       }
     },
   );
+
+  it('property: single in-flight client abort never triggers pool-wide eviction storm on healthy primary', async () => {
+    const queryStore = makeStore('query', 'abort_iso', {
+      maxConnections: 4,
+      maxPendingCleanup: 2,
+      statementTimeoutMs: 5000,
+    });
+    const projectId = randomUUID();
+    const baseAccess = (requestId: string): QueryAccess => ({
+      projectId,
+      environment: 'production',
+      allowedServices: ['web'],
+      allowedKinds: ['event', 'error'],
+      actorKeyId: 'reader',
+      requestId,
+      queryKind: 'events',
+      queryDigest: 'a'.repeat(64),
+      auditRetentionDays: 1,
+    });
+    const from = new Date(Date.now() - 60000).toISOString();
+    const to = new Date(Date.now() + 60000).toISOString();
+    await Promise.all(
+      Array.from({ length: 3 }, () =>
+        queryStore.reader.findEvents(
+          { from, to, limit: 10 },
+          baseAccess(randomUUID()),
+          operation(),
+        ),
+      ),
+    );
+    const beforePids = new Set(
+      (
+        await admin.query(
+          "SELECT pid FROM pg_stat_activity WHERE application_name LIKE 'telemetry:prp_abort_iso:%' AND datname=current_database()",
+        )
+      ).rows.map((r) => Number(r.pid)),
+    );
+    expect(beforePids.size).toBeGreaterThanOrEqual(2);
+
+    const abortRequestId = randomUUID();
+    const blocker = new Client({ connectionString });
+    await blocker.connect();
+    await blocker.query('SELECT pg_advisory_lock(771122)');
+    await admin.query(
+      `CREATE FUNCTION telemetry.test_hold_abort_iso() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         IF NEW.request_id=${admin.escapeLiteral(abortRequestId)} THEN PERFORM pg_advisory_xact_lock(771122); END IF;
+         RETURN NEW;
+       END $$`,
+    );
+    await admin.query(
+      'CREATE TRIGGER test_hold_abort_iso BEFORE INSERT ON telemetry.query_audit FOR EACH ROW EXECUTE FUNCTION telemetry.test_hold_abort_iso()',
+    );
+    try {
+      const blockerPid = Number(
+        (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0]?.pid,
+      );
+      const controller = new AbortController();
+      const pending = queryStore.reader.findEvents(
+        { from, to, limit: 10 },
+        baseAccess(abortRequestId),
+        {
+          signal: controller.signal,
+          deadlineAtMs: Date.now() + 5000,
+        },
+      );
+      void pending.catch(() => undefined);
+      let blockedPid = 0;
+      await vi.waitFor(async () => {
+        const res = await admin.query(
+          'SELECT pid FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',
+          [blockerPid],
+        );
+        expect(res.rowCount).toBe(1);
+        blockedPid = Number(res.rows[0]?.pid);
+      });
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ code: 'storage_unavailable' });
+      await blocker.query('SELECT pg_advisory_unlock(771122)');
+
+      const afterPids = new Set(
+        (
+          await admin.query(
+            "SELECT pid FROM pg_stat_activity WHERE application_name LIKE 'telemetry:prp_abort_iso:%' AND datname=current_database()",
+          )
+        ).rows.map((r) => Number(r.pid)),
+      );
+      let surviving = 0;
+      for (const pid of beforePids) {
+        if (pid !== blockedPid && afterPids.has(pid)) surviving += 1;
+      }
+      expect(surviving).toBeGreaterThanOrEqual(beforePids.size - 1);
+
+      const followups = await Promise.all(
+        Array.from({ length: 3 }, () =>
+          queryStore.reader.findEvents(
+            { from, to, limit: 10 },
+            baseAccess(randomUUID()),
+            operation(),
+          ),
+        ),
+      );
+      expect(followups).toHaveLength(3);
+    } finally {
+      await blocker.end().catch(() => undefined);
+      await admin
+        .query('DROP TRIGGER IF EXISTS test_hold_abort_iso ON telemetry.query_audit')
+        .catch(() => undefined);
+      await admin
+        .query('DROP FUNCTION IF EXISTS telemetry.test_hold_abort_iso()')
+        .catch(() => undefined);
+    }
+  });
+
+  it('property: fresh spans create zero span_receipts dead tuples, confirm_span_receipts uses PK lookup, 1e-308 doubles round-trip, and findSpans serves limit=500 with nested-null event JSON parity', async () => {
+    const writer = makeStore('collector', 'span_perf');
+    const reader = makeStore('query', 'span_perf_r');
+    const projectId = randomUUID();
+    const traceId = createHash('sha256').update(projectId).digest('hex').slice(0, 32);
+    const spans: CanonicalSpans['spans'] = [];
+    for (let i = 0; i < 500; i += 1) {
+      const spanId = (i + 1).toString(16).padStart(16, '0');
+      const payload = {
+        trace_id: traceId,
+        span_id: spanId,
+        parent_span_id: null,
+        trace_state: '',
+        name: `op_${i}`,
+        kind: 1,
+        flags: 1,
+        status: { code: 0, message: '' },
+        start_time_unix_nano: '1000',
+        end_time_unix_nano: '2000',
+        duration_ns: '1000',
+        attributes:
+          i === 0
+            ? [
+                { key: 'tiny', value: { type: 'double' as const, value: 1e-308 } },
+                { key: 'huge', value: { type: 'double' as const, value: 1e308 } },
+              ]
+            : [{ key: 'i', value: { type: 'int' as const, value: String(i) } }],
+        events: [],
+        links: [],
+        dropped_attributes_count: 0,
+        dropped_events_count: 0,
+        dropped_links_count: 0,
+        resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
+        scope: {
+          name: 's',
+          version: '1',
+          attributes: [],
+          dropped_attributes_count: 0,
+          schema_url: '',
+        },
+        collector_dropped: {},
+      };
+      const serialized = JSON.stringify(payload);
+      spans.push({
+        service: 'web',
+        payload,
+        digest: createHash('sha256').update(`${traceId}:${spanId}`).digest('hex'),
+        serializedPayload: serialized,
+        serializedBytes: Buffer.byteLength(serialized),
+      });
+    }
+    await admin.query('SELECT pg_stat_force_next_flush()').catch(() => undefined);
+    const beforeStats = await admin.query(
+      "SELECT n_tup_upd FROM pg_stat_user_tables WHERE schemaname='telemetry' AND relname='span_receipts'",
+    );
+    const updBefore = Number(beforeStats.rows[0]?.n_tup_upd ?? 0);
+    const writeRes = await writer.traces.appendSpans(
+      {
+        projectId,
+        environment: 'production',
+        allowedServices: ['web'],
+        policyVersion: '1',
+        retentionDays: 1,
+        receiptDays: 7,
+        spans,
+      },
+      operation(10000),
+    );
+    expect(writeRes.rejectedSpans).toBe(0);
+    await admin.query('SELECT pg_stat_force_next_flush()').catch(() => undefined);
+    const afterStats = await admin.query(
+      "SELECT n_tup_upd FROM pg_stat_user_tables WHERE schemaname='telemetry' AND relname='span_receipts'",
+    );
+    expect(Number(afterStats.rows[0]?.n_tup_upd ?? 0)).toBe(updBefore);
+
+    const replayRes = await writer.traces.appendSpans(
+      {
+        projectId,
+        environment: 'production',
+        allowedServices: ['web'],
+        policyVersion: '1',
+        retentionDays: 1,
+        receiptDays: 7,
+        spans: spans.slice(0, 20),
+      },
+      operation(10000),
+    );
+    expect(replayRes.rejectedSpans).toBe(0);
+    expect(replayRes.duplicateSpans).toBe(20);
+
+    const from = new Date(Date.now() - 60000).toISOString();
+    const to = new Date(Date.now() + 60000).toISOString();
+    const traceAccess = {
+      projectId,
+      environment: 'production',
+      allowedServices: ['web'],
+      actorKeyId: 'reader',
+      requestId: randomUUID(),
+      queryKind: 'spans' as const,
+      queryDigest: 'b'.repeat(64),
+      auditRetentionDays: 1,
+    };
+    const page500 = await reader.traces.findSpans(
+      { from, to, limit: 500, pageBytes: 4194304, trace_id: traceId },
+      traceAccess,
+      operation(10000),
+    );
+    const parsedSpans = JSON.parse(page500.itemsJson) as {
+      span_id: string;
+      attributes: { key: string; value: { type: string; value: number } }[];
+    }[];
+    expect(parsedSpans).toHaveLength(500);
+    const scientificSpan = parsedSpans.find((s) => s.span_id === '0000000000000001');
+    expect(scientificSpan?.attributes.find((a) => a.key === 'tiny')?.value.value).toBe(1e-308);
+    expect(scientificSpan?.attributes.find((a) => a.key === 'huge')?.value.value).toBe(1e308);
+
+    const eventId = randomUUID();
+    const nullBatch: CanonicalBatch = {
+      scope: {
+        projectId,
+        environment: 'production',
+        service: 'web',
+        source: 'server',
+        release: '1',
+        buildId: '1',
+        policyVersion: '1',
+        retentionDays: 1,
+        receiptDays: 7,
+      },
+      events: [
+        {
+          payload: {
+            id: eventId,
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'null_prop_evt',
+            properties: { present: 'ok', nullable_key: null },
+          },
+          digest: createHash('sha256').update(eventId).digest('hex'),
+        },
+      ],
+    };
+    await writer.writer.appendBatch(nullBatch, operation());
+    const evtAccess: QueryAccess = {
+      projectId,
+      environment: 'production',
+      allowedServices: ['web'],
+      allowedKinds: ['event', 'error'],
+      actorKeyId: 'reader',
+      requestId: randomUUID(),
+      queryKind: 'events',
+      queryDigest: 'c'.repeat(64),
+      auditRetentionDays: 1,
+    };
+    const evtPage = await reader.reader.findEvents({ from, to, limit: 10 }, evtAccess, operation());
+    const evtItems = JSON.parse(evtPage.itemsJson) as Record<string, unknown>[];
+    expect(evtItems[0]?.id).toBe(eventId);
+    const props = evtItems[0]!.properties as Record<string, unknown>;
+    expect(Object.hasOwn(props, 'nullable_key')).toBe(true);
+    expect(props.nullable_key).toBeNull();
+    expect(Object.hasOwn(evtItems[0]!, 'context')).toBe(false);
+    expect(Object.hasOwn(evtItems[0]!, 'error')).toBe(false);
+    expect(Object.hasOwn(evtItems[0]!, 'fingerprint')).toBe(false);
+    const detailRes = await reader.reader.getEvent(
+      { environment: 'production', service: 'web', source: 'server', id: eventId },
+      { ...evtAccess, queryKind: 'event', requestId: randomUUID() },
+      operation(),
+    );
+    expect(detailRes.status).toBe('found');
+    if (detailRes.status === 'found') {
+      const detailObj = JSON.parse(detailRes.eventJson) as Record<string, unknown>;
+      expect(Object.hasOwn(detailObj.properties as Record<string, unknown>, 'nullable_key')).toBe(
+        true,
+      );
+      expect((detailObj.properties as Record<string, unknown>).nullable_key).toBeNull();
+      expect(Object.hasOwn(detailObj, 'context')).toBe(false);
+    }
+  });
+
+  it('property: migrate repairs drifted RLS policy expressions and readiness rejects DELETE privilege on receipts', async () => {
+    await admin.query('ALTER POLICY receipt_query ON telemetry.ingest_receipts USING (false)');
+    await migrate(connectionString);
+    const repaired = await admin.query(
+      "SELECT pg_get_expr(polqual, polrelid) AS expr FROM pg_policy WHERE polrelid='telemetry.ingest_receipts'::regclass AND polname='receipt_query'",
+    );
+    expect(String(repaired.rows[0]?.expr ?? '')).toContain('telemetry.project_id');
+
+    await admin.query('GRANT DELETE ON telemetry.ingest_receipts TO telemetry_collector');
+    try {
+      const store = makeStore('collector', 'del_priv');
+      const ready = await store.readiness(operation());
+      expect(ready.ready).toBe(false);
+    } finally {
+      await admin
+        .query('REVOKE DELETE ON telemetry.ingest_receipts FROM telemetry_collector')
+        .catch(() => undefined);
+      while (stores.length) await stores.pop()!.close(operation(2000));
+    }
+
+    await expect(
+      maintain(`${connectionString}?options=-c%20statement_timeout=0`, { requireTls: true }),
+    ).rejects.toThrow();
+  });
+
+  it('property: group-commit coalescer isolates conflicting, duplicate, and aborted callers without failing siblings', async () => {
+    const writer = makeStore('collector', 'coalesce_iso', { maxConnections: 2 });
+    const projectId = randomUUID();
+    const scope = {
+      projectId,
+      environment: 'production',
+      service: 'web',
+      source: 'server' as const,
+      release: '1',
+      buildId: '1',
+      policyVersion: '1',
+      retentionDays: 1,
+      receiptDays: 7,
+    };
+    const makeEventBatch = (id: string, name: string): CanonicalBatch => ({
+      scope,
+      events: [
+        {
+          payload: {
+            id,
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name,
+            properties: { v: name },
+          },
+          digest: createHash('sha256').update(`${id}:${name}`).digest('hex'),
+        },
+      ],
+    });
+
+    const conflictId = randomUUID();
+    await writer.writer.appendBatch(makeEventBatch(conflictId, 'orig'), operation());
+
+    const seedId = randomUUID();
+    const freshIds = Array.from({ length: 6 }, () => randomUUID());
+    const abortedId = randomUUID();
+    const abortCtrl = new AbortController();
+
+    const pSeed = writer.writer.appendBatch(makeEventBatch(seedId, 'seed'), operation(10000));
+    const pFresh = freshIds.map((id, i) =>
+      writer.writer.appendBatch(makeEventBatch(id, `fresh_${i}`), operation(10000)),
+    );
+    const pConflict = writer.writer.appendBatch(
+      makeEventBatch(conflictId, 'conflict_mutated'),
+      operation(10000),
+    );
+    const pAborted = writer.writer.appendBatch(makeEventBatch(abortedId, 'aborted'), {
+      signal: abortCtrl.signal,
+      deadlineAtMs: Date.now() + 10000,
+    });
+    abortCtrl.abort();
+
+    const [seedRes, freshResults, conflictSettled, abortedSettled] = await Promise.all([
+      pSeed,
+      Promise.all(pFresh),
+      pConflict.then(
+        (v) => ({ ok: true as const, v }),
+        (e: unknown) => ({ ok: false as const, e }),
+      ),
+      pAborted.then(
+        (v) => ({ ok: true as const, v }),
+        (e: unknown) => ({ ok: false as const, e }),
+      ),
+    ]);
+
+    expect(seedRes.acknowledged).toMatchObject([{ id: seedId, status: 'stored' }]);
+    for (let i = 0; i < freshIds.length; i += 1) {
+      expect(freshResults[i]?.acknowledged).toMatchObject([{ id: freshIds[i], status: 'stored' }]);
+    }
+    expect(conflictSettled.ok).toBe(false);
+    if (!conflictSettled.ok) {
+      expect(conflictSettled.e).toMatchObject({ code: 'event_conflict' });
+    }
+    expect(abortedSettled.ok).toBe(false);
+    if (!abortedSettled.ok) {
+      expect(abortedSettled.e).toMatchObject({ code: 'storage_unavailable' });
+    }
+
+    const storedEvents = await admin.query(
+      'SELECT event_id FROM telemetry.telemetry_events WHERE project_id=$1',
+      [projectId],
+    );
+    const storedSet = new Set(storedEvents.rows.map((r) => String(r.event_id)));
+    expect(storedSet.has(conflictId)).toBe(true);
+    expect(storedSet.has(seedId)).toBe(true);
+    for (const id of freshIds) expect(storedSet.has(id)).toBe(true);
+    expect(storedSet.has(abortedId)).toBe(false);
+
+    const traceId = createHash('sha256').update(projectId).digest('hex').slice(0, 32);
+    const makeSpanBatch = (spanId: string, name: string): CanonicalSpans => {
+      const payload = {
+        trace_id: traceId,
+        span_id: spanId,
+        parent_span_id: null,
+        trace_state: '',
+        name,
+        kind: 1,
+        flags: 1,
+        status: { code: 0, message: '' },
+        start_time_unix_nano: '1000',
+        end_time_unix_nano: '2000',
+        duration_ns: '1000',
+        attributes: [],
+        events: [],
+        links: [],
+        dropped_attributes_count: 0,
+        dropped_events_count: 0,
+        dropped_links_count: 0,
+        resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
+        scope: {
+          name: 's',
+          version: '1',
+          attributes: [],
+          dropped_attributes_count: 0,
+          schema_url: '',
+        },
+        collector_dropped: {},
+      };
+      const serialized = JSON.stringify(payload);
+      return {
+        projectId,
+        environment: 'production',
+        allowedServices: ['web'],
+        policyVersion: '1',
+        retentionDays: 1,
+        receiptDays: 7,
+        spans: [
+          {
+            service: 'web',
+            payload,
+            digest: createHash('sha256').update(`${traceId}:${spanId}:${name}`).digest('hex'),
+            serializedPayload: serialized,
+            serializedBytes: Buffer.byteLength(serialized),
+          },
+        ],
+      };
+    };
+
+    const dupSpanId = '00000000000000a1';
+    const conflictSpanId = '00000000000000a2';
+    await writer.traces.appendSpans(makeSpanBatch(dupSpanId, 'dup_orig'), operation());
+    await writer.traces.appendSpans(makeSpanBatch(conflictSpanId, 'conf_orig'), operation());
+
+    const [sSeed, sFresh1, sFresh2, sFresh3, sFresh4, sDup, sConf] = await Promise.all([
+      writer.traces.appendSpans(makeSpanBatch('00000000000000b1', 's_seed'), operation(10000)),
+      writer.traces.appendSpans(makeSpanBatch('00000000000000b2', 's_f1'), operation(10000)),
+      writer.traces.appendSpans(makeSpanBatch('00000000000000b3', 's_f2'), operation(10000)),
+      writer.traces.appendSpans(makeSpanBatch('00000000000000b4', 's_f3'), operation(10000)),
+      writer.traces.appendSpans(makeSpanBatch('00000000000000b5', 's_f4'), operation(10000)),
+      writer.traces.appendSpans(makeSpanBatch(dupSpanId, 'dup_orig'), operation(10000)),
+      writer.traces.appendSpans(makeSpanBatch(conflictSpanId, 'conf_mutated'), operation(10000)),
+    ]);
+
+    expect(sSeed).toMatchObject({ rejectedSpans: 0, duplicateSpans: 0 });
+    expect(sFresh1).toMatchObject({ rejectedSpans: 0, duplicateSpans: 0 });
+    expect(sFresh2).toMatchObject({ rejectedSpans: 0, duplicateSpans: 0 });
+    expect(sFresh3).toMatchObject({ rejectedSpans: 0, duplicateSpans: 0 });
+    expect(sFresh4).toMatchObject({ rejectedSpans: 0, duplicateSpans: 0 });
+    expect(sDup).toMatchObject({ rejectedSpans: 0, duplicateSpans: 1 });
+    expect(sConf.rejectedSpans).toBe(1);
+
+    const storedSpans = await admin.query(
+      'SELECT span_id FROM telemetry.trace_spans WHERE project_id=$1 AND trace_id=$2',
+      [projectId, traceId],
+    );
+    const spanSet = new Set(storedSpans.rows.map((r) => String(r.span_id)));
+    for (const sid of [
+      dupSpanId,
+      conflictSpanId,
+      '00000000000000b1',
+      '00000000000000b2',
+      '00000000000000b3',
+      '00000000000000b4',
+      '00000000000000b5',
+    ]) {
+      expect(spanSet.has(sid)).toBe(true);
+    }
+  });
 });

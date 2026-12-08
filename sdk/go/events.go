@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -296,7 +295,8 @@ type Client struct {
 	closeResult    FlushResult
 	wake           chan struct{}
 	done           chan struct{}
-	activeFilters  atomic.Int32
+	filterMu       sync.Mutex
+	filterGIDs     map[uint64]struct{}
 }
 
 func defaultLimits(input Limits) (Limits, error) {
@@ -1081,24 +1081,43 @@ func cloneEventSnapshot(event CaptureEvent) CaptureEvent {
 	return snap
 }
 
-func (c *Client) runFilter(event CaptureEvent) (allowed bool, panicked bool) {
-	if c.activeFilters.Load() > 0 {
-		var pcs [32]uintptr
-		n := runtime.Callers(2, pcs[:])
-		frames := runtime.CallersFrames(pcs[:n])
-		target := clientPkgPrefix + "(*Client).runFilter"
-		for {
-			frame, more := frames.Next()
-			if frame.Function == target {
-				return false, true
-			}
-			if !more {
-				break
-			}
-		}
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	line := buf[:n]
+	const prefix = "goroutine "
+	if len(line) <= len(prefix) || string(line[:len(prefix)]) != prefix {
+		return 0
 	}
-	c.activeFilters.Add(1)
-	defer c.activeFilters.Add(-1)
+	var id uint64
+	for _, b := range line[len(prefix):] {
+		if b < '0' || b > '9' {
+			break
+		}
+		id = id*10 + uint64(b-'0')
+	}
+	return id
+}
+
+func (c *Client) runFilter(event CaptureEvent) (allowed bool, panicked bool) {
+	gid := currentGoroutineID()
+	if gid != 0 {
+		c.filterMu.Lock()
+		if c.filterGIDs == nil {
+			c.filterGIDs = make(map[uint64]struct{})
+		}
+		if _, reentrant := c.filterGIDs[gid]; reentrant {
+			c.filterMu.Unlock()
+			return false, true
+		}
+		c.filterGIDs[gid] = struct{}{}
+		c.filterMu.Unlock()
+		defer func() {
+			c.filterMu.Lock()
+			delete(c.filterGIDs, gid)
+			c.filterMu.Unlock()
+		}()
+	}
 	defer func() {
 		if recover() != nil {
 			allowed = false
@@ -1187,7 +1206,8 @@ func (c *Client) enqueue(event CaptureEvent, dedupeKey any) string {
 	if dedupeKey != nil {
 		c.recordDedupeLocked(dedupeKey, event.ID, now)
 	}
-	if c.readyBatchBytesLocked() >= c.limits.BatchBytes || len(c.queue) >= c.limits.BatchSize {
+	freshCount, freshBytes := c.readyFreshBatchLocked()
+	if freshBytes >= c.limits.BatchBytes || freshCount >= c.limits.BatchSize {
 		for _, item := range c.queue {
 			if item.attempts == 0 && item.readyAt.After(now) {
 				item.readyAt = now
@@ -1198,11 +1218,11 @@ func (c *Client) enqueue(event CaptureEvent, dedupeKey any) string {
 	return event.ID
 }
 
-func (c *Client) readyBatchBytesLocked() int {
+func (c *Client) readyFreshBatchLocked() (int, int) {
 	total := c.envelopeBaseLen
 	count := 0
 	for _, item := range c.queue {
-		if item.attempts == 0 {
+		if item.attempts == 0 && !item.inFlight {
 			if count > 0 {
 				total++
 			}
@@ -1210,7 +1230,7 @@ func (c *Client) readyBatchBytesLocked() int {
 			count++
 		}
 	}
-	return total
+	return count, total
 }
 
 func (c *Client) canAcceptOrCountLocked() bool {
@@ -1697,7 +1717,8 @@ func (c *Client) sendBatch(ctx context.Context, endpoint string, batch []*eventE
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return attemptResult{status: http.StatusTooManyRequests, retryAfter: retryAfter}
 		}
-		if resp.StatusCode == http.StatusUnauthorized ||
+		if resp.StatusCode == http.StatusBadRequest ||
+			resp.StatusCode == http.StatusUnauthorized ||
 			resp.StatusCode == http.StatusForbidden ||
 			resp.StatusCode == http.StatusNotFound ||
 			resp.StatusCode == http.StatusRequestEntityTooLarge ||
@@ -1718,7 +1739,8 @@ func (c *Client) sendBatch(ctx context.Context, endpoint string, batch []*eventE
 		if resp.StatusCode == http.StatusTooManyRequests {
 			return attemptResult{status: http.StatusTooManyRequests, retryAfter: retryAfter}
 		}
-		if resp.StatusCode == http.StatusUnauthorized ||
+		if resp.StatusCode == http.StatusBadRequest ||
+			resp.StatusCode == http.StatusUnauthorized ||
 			resp.StatusCode == http.StatusForbidden ||
 			resp.StatusCode == http.StatusNotFound ||
 			resp.StatusCode == http.StatusRequestEntityTooLarge ||

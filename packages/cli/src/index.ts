@@ -7,6 +7,7 @@ import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
 import {
   isValidInstant,
   projectIdSchema,
+  readBoundedBytes,
   uuidSchema,
   validateEndpointUrl,
   validateEvent,
@@ -135,7 +136,8 @@ async function credentials(
     }
   }
   const token = io.env.TELEMETRY_TOKEN ?? file.token;
-  const endpoints = io.env.TELEMETRY_ENDPOINTS?.split(',') ?? file.endpoints;
+  const endpoints =
+    io.env.TELEMETRY_ENDPOINTS?.split(',').map((item) => item.trim()) ?? file.endpoints;
   if (
     typeof token !== 'string' ||
     !/^[A-Za-z0-9_-]{1,64}\.[^\s]{32,}$/.test(token) ||
@@ -184,11 +186,12 @@ async function request(
   const start = auth.activeIndex % auth.endpoints.length;
   for (let attempt = 0; attempt < auth.endpoints.length; attempt += 1) {
     const index = (start + attempt) % auth.endpoints.length;
+    const signal = AbortSignal.timeout(5000);
     let response: Response;
     try {
       response = await io.fetch(new URL(path, auth.endpoints[index]!), {
         headers: { Authorization: `Bearer ${auth.token}` },
-        signal: AbortSignal.timeout(5000),
+        signal,
         redirect: 'error',
       });
     } catch {
@@ -201,29 +204,17 @@ async function request(
       throw new CliError(`Request failed with HTTP ${response.status}.`);
     }
     if (!response.body) throw new CliError('Endpoint returned invalid JSON.');
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let bytes = 0;
+    let rawBytes: Uint8Array;
     try {
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        bytes += chunk.value.byteLength;
-        if (bytes > 8 * 1024 * 1024) throw new CliError('Response exceeded maximum size.');
-        chunks.push(chunk.value);
-      }
+      rawBytes = await readBoundedBytes(response, 8 * 1024 * 1024, signal);
     } catch (error) {
-      if (error instanceof CliError) throw error;
+      if (error instanceof Error && error.message === 'Oversized response')
+        throw new CliError('Response exceeded maximum size.');
       if (attempt + 1 < auth.endpoints.length) continue;
       throw new CliError('Endpoint connection failed while reading the response.');
-    } finally {
-      await reader.cancel().catch(() => undefined);
-      reader.releaseLock();
     }
     try {
-      const parsed = JSON.parse(
-        new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)),
-      );
+      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes));
       auth.activeIndex = index;
       return parsed;
     } catch {
@@ -373,7 +364,9 @@ function tracePage(value: unknown): SpanPage {
       (item) =>
         item &&
         /^[a-f0-9]{32}$/.test(item.trace_id) &&
+        !/^0+$/.test(item.trace_id) &&
         /^[a-f0-9]{16}$/.test(item.span_id) &&
+        !/^0+$/.test(item.span_id) &&
         typeof item.service === 'string' &&
         typeof item.received_at === 'string' &&
         isValidInstant(item.received_at) &&

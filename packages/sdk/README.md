@@ -38,11 +38,11 @@ SDK 不从文本生成栈帧；Collector 的结构化 ErrorFrame 协议和 CLI �
 
 每次请求最多 20 事件、32 KiB，每事件最多 8 KiB。默认内存队列最多 200 事件/256 KiB，普通事件最多占 150 个位置，错误可淘汰未在途的普通事件。普通事件达到完整批次（`batchSize` 或 `batchBytes`）立即发出，余量按默认 1 秒间隔合并发送，错误立即调度；每实例同一时刻最多一个请求。`limits` 只允许在协议上界内调整队列、批次和重试预算。
 
-默认不采样；`sampleRate.event` 和 `sampleRate.error` 可显式设置 0 到 1（含端点）。0 关闭对应类别的采集并计入 `sampled`，另一类别独立生效；只有保留事件才携带大于 0 的采样比例。每事件最多尝试 5 次，自首次发送起最多 60 秒，429 在实例范围遵守 Retry-After 与退避且保持当前端点；冷却同时约束已排队事件、新事件、flush 和 Beacon，仍受每事件重试总预算约束。来自反代或网关的非 JSON 401/403 仍锁定鉴权失败并丢弃队列，404/415 立即丢弃，413 触发分批/丢弃；其他未知结果轮换配置内端点，保留原 ID 与快照。
+默认不采样；`sampleRate.event` 和 `sampleRate.error` 可显式设置 0 到 1（含端点）。0 关闭对应类别的采集并计入 `sampled`，另一类别独立生效；只有保留事件才携带大于 0 的采样比例。每事件最多尝试 5 次，自首次发送起最多 60 秒，429 在实例范围遵守 Retry-After 与退避且保持当前端点；冷却同时约束已排队事件、新事件、flush 和离页补发，仍受每事件重试总预算约束。来自反代或网关的非 JSON 401/403 仍锁定鉴权失败并丢弃队列，400/404/415 立即丢弃，413 触发分批/丢弃；其他未知结果轮换配置内端点，保留原 ID 与快照。
 
 429 响应体为空、不是 JSON、不满足错误结构或在请求截止前未结束时，仍按已收到的响应头 Retry-After 等待并保留当前端点；未经完整校验的错误索引不用于丢弃事件。合法错误结构中的 retry_after_ms 与响应头取更长等待时间。超长冷却采用有界的分段定时器等待，不提前发送。
 
-可选 `eventFilter` 在规范化、白名单检查和采样后、入队前同步执行。参数 `CaptureEvent` 从 browser/server/next 入口导出，包含深度冻结的安全事件，不包含原始 Error 或凭证。函数独立调用，不绑定 SDK 私有配置。返回 true 接受，false 丢弃并计 `filtered`；抛错或返回非布尔值（包括 Promise）拒绝事件并计 `filter_failure`，不向调用方抛错。Promise 不被等待，其拒绝会被处理。过滤器中的递归采集被拒绝；在过滤器内关闭客户端后不会继续入队。重试、Beacon 和已入队 Error 的重复采集不再执行过滤。
+可选 `eventFilter` 在规范化、白名单检查和采样后、入队前同步执行。参数 `CaptureEvent` 从 browser/server/next 入口导出，包含深度冻结的安全事件，不包含原始 Error 或凭证。函数独立调用，不绑定 SDK 私有配置。返回 true 接受，false 丢弃并计 `filtered`；抛错或返回非布尔值（包括 Promise）拒绝事件并计 `filter_failure`，不向调用方抛错。Promise 不被等待，其拒绝会被处理。过滤器中的递归采集被拒绝；在过滤器内关闭客户端后不会继续入队。重试、离页补发和已入队 Error 的重复采集不再执行过滤。
 
 ```ts
 const telemetry = createBrowserClient({
@@ -54,7 +54,7 @@ const telemetry = createBrowserClient({
 
 `browserOptions` 表示前例的项目、构建和白名单配置。过滤器仅决定接受或拒绝；在调用采集方法前准备允许发送的属性。浏览器同意状态由业务管理，可在获得同意后创建客户端，用 close 结束采集。
 
-`projectId` 可配置预期 ACK 项目 UUID，采用与服务配置一致的 UUID 校验，支持 v4、v7 等版本；省略时首次完整有效 ACK 固定项目身份。ACK 还必须匹配环境、服务、来源、全部事件 ID、状态与毫秒 UTC 时间。`flush` 的 acknowledgedIds 只包含等待期间完整验证的确认，pendingIds 是未确认事件，droppedCount 是等待期间的丢弃数，timedOut 表示等待截止。页面隐藏时离页补发仅发出一个有界批次（同源使用 `navigator.sendBeacon`，跨源使用 `fetch(..., { keepalive: true, credentials: 'omit' })` 避免携带 Cookie）；其接受结果不会产生 ACK。`getDiagnostics()` 提供按原因丢弃计数、队列事件数/字节和状态。
+`projectId` 可配置预期 ACK 项目 UUID，采用与服务配置一致的 UUID 校验，支持 v4、v7 等版本；省略时首次完整有效 ACK 固定项目身份。ACK 还必须匹配环境、服务、来源、全部事件 ID、状态与毫秒 UTC 时间。`flush` 的 acknowledgedIds 只包含等待期间完整验证的确认，pendingIds 是未确认事件，droppedCount 是等待期间的丢弃数，timedOut 表示等待截止。页面隐藏时离页补发仅发出一个有界批次（统一使用 `fetch(..., { keepalive: true, credentials: 'omit' })`，避免同源与跨源请求携带 Cookie）；其接受结果不会产生 ACK。`getDiagnostics()` 提供按原因丢弃计数、队列事件数/字节和状态。
 
 `close` 先拒绝新采集并解除监听，然后在预算内排空，截止后取消请求、释放队列和定时器。返回的 pendingIds 记录关闭时仍未确认且已释放的事件。重复 close 返回同一关闭结果。
 

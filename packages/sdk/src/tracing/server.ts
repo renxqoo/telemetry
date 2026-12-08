@@ -318,7 +318,12 @@ export function createTracer(input: TracerOptions): Tracer {
       span = next;
       return true;
     }
-    if (!closed && flags & 1 && active < limits.maxActiveSpans) {
+    if (
+      !closed &&
+      !exporter.isAuthorizationFailed() &&
+      flags & 1 &&
+      active < limits.maxActiveSpans
+    ) {
       try {
         const name = safeText(start.name, limits.maxNameBytes);
         if (!name) throw new Error('Invalid name');
@@ -407,13 +412,23 @@ export function createTracer(input: TracerOptions): Tracer {
       } catch {
         count('invalid_span');
       }
-    } else count(closed ? 'closing' : !(flags & 1) ? 'sampled_out' : 'active_limit');
+    } else
+      count(
+        closed
+          ? 'closing'
+          : exporter.isAuthorizationFailed()
+            ? 'authorization'
+            : !(flags & 1)
+              ? 'sampled_out'
+              : 'active_limit',
+      );
     function update(
       work: (value: SpanData) => void,
       drop?: 'dropped_attributes_count' | 'dropped_events_count',
     ) {
       if (ended || !span) return;
-      if (closed) {
+      if (closed || exporter.isAuthorizationFailed()) {
+        if (!closed) count('authorization');
         release();
         return;
       }
@@ -502,7 +517,8 @@ export function createTracer(input: TracerOptions): Tracer {
         if (!span) {
           return;
         }
-        if (closed) {
+        if (closed || exporter.isAuthorizationFailed()) {
+          if (!closed) count('authorization');
           release();
           return;
         }

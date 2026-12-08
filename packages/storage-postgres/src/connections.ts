@@ -20,6 +20,7 @@ export interface Connection {
   client: Client;
   backend: Backend;
   broken: boolean;
+  transportFailed: boolean;
   busy: boolean;
 }
 
@@ -150,7 +151,11 @@ export function createConnections(
     node.connectionString,
     node.cleanupConnectionString,
   ])) {
-    validateConnectionString(connectionString, input.requireTls, input.profile === 'ha');
+    validateConnectionString(
+      connectionString,
+      input.requireTls,
+      input.profile === 'ha' || Boolean(input.requireTls),
+    );
   }
   type PhysicalNode = (typeof nodes)[number];
   const applicationPrefix =
@@ -375,7 +380,8 @@ export function createConnections(
   async function scanNode(
     node: PhysicalNode,
     timeout = settings.cleanupTimeoutMs,
-  ): Promise<Backend> {
+    deferCleanup = false,
+  ): Promise<{ here: Backend; residues: Backend[] }> {
     const client = await cleanupClient(node, timeout);
     let here: Backend;
     const discoveredResidues: Backend[] = [];
@@ -383,11 +389,16 @@ export function createConnections(
       here = await identity(client, node.id);
       for (const [id, other] of discovered) {
         if (id !== node.id && other.address === here.address && other.port === here.port) {
-          for (const [backendKey, backend] of pending)
-            if (backend.nodeId === id || backend.nodeId === node.id) pending.delete(backendKey);
-          discovered.delete(id);
+          if (!reconciled) {
+            for (const [backendKey, backend] of pending)
+              if (backend.nodeId === id || backend.nodeId === node.id) pending.delete(backendKey);
+            discovered.delete(id);
+            unreconciled.add(id);
+          } else {
+            for (const [backendKey, backend] of pending)
+              if (backend.nodeId === node.id) pending.delete(backendKey);
+          }
           discovered.delete(node.id);
-          unreconciled.add(id);
           unreconciled.add(node.id);
           throw new StoreError('storage_unavailable');
         }
@@ -421,26 +432,29 @@ export function createConnections(
     } finally {
       await finishCleanup(client);
     }
-    if (reconciled && !closing) for (const backend of discoveredResidues) scheduleCleanup(backend);
-    return here;
+    if (reconciled && !closing && !deferCleanup)
+      for (const backend of discoveredResidues) scheduleCleanup(backend);
+    return { here, residues: discoveredResidues };
   }
 
   async function reconcile() {
     if (reconciled) return;
     if (!initialization)
       initialization = (async () => {
+        let reconciledInAttempt = 0;
         for (const node of nodes) {
           if (closing) throw new StoreError('overloaded');
           try {
             await scanNode(node);
+            reconciledInAttempt += 1;
           } catch (error) {
+            unreconciled.add(node.id);
             if (closing || input.profile !== 'ha') throw error;
             if (error instanceof StoreError) throw error;
             incident('physical_node_unavailable', node.id);
           }
         }
-        const reconciledCount = nodes.length - unreconciled.size;
-        if (input.profile === 'ha' && reconciledCount < Math.floor(nodes.length / 2) + 1)
+        if (input.profile === 'ha' && reconciledInAttempt < Math.floor(nodes.length / 2) + 1)
           throw new StoreError('storage_unavailable');
         for (const backend of pending.values()) {
           if (closing) throw new StoreError('overloaded');
@@ -518,9 +532,11 @@ export function createConnections(
     await Promise.allSettled(
       nodes.map(async (node) => {
         let client: Client | undefined;
+        let deferredResidues: Backend[] = [];
         try {
           if (unreconciled.has(node.id)) {
-            await guardedWait(scanNode(node, timeout), value);
+            const scanned = await guardedWait(scanNode(node, timeout, true), value);
+            deferredResidues = scanned.residues;
           }
           let abandoned = false;
           let openedClient: Client | undefined;
@@ -577,6 +593,8 @@ export function createConnections(
           incident('physical_node_unavailable', node.id);
         } finally {
           if (client) await finishCleanup(client);
+          if (!closing && deferredResidues.length)
+            for (const backend of deferredResidues) scheduleCleanup(backend);
         }
       }),
     );
@@ -638,8 +656,9 @@ export function createConnections(
         const nodeConnections = [...all].filter(
           (connection) => connection.backend.nodeId === node.id,
         ).length;
-        if (nodePending >= settings.maxPendingCleanup) throw new StoreError('overloaded');
-        if (nodeConnections + opening + nodePending < settings.maxConnections) {
+        if (nodePending >= settings.maxPendingCleanup) {
+          if (all.size === 0) throw new StoreError('overloaded');
+        } else if (nodeConnections + opening + nodePending < settings.maxConnections) {
           const nonce =
             purpose === 'maintenance'
               ? randomUUID().replaceAll('-', '').slice(0, 11)
@@ -716,10 +735,22 @@ export function createConnections(
                 throw new StoreError('storage_unavailable');
               remaining(admission);
               if (closing) throw new StoreError('overloaded');
-              const connection: Connection = { client, backend, broken: false, busy: true };
+              const connection: Connection = {
+                client,
+                backend,
+                broken: false,
+                transportFailed: false,
+                busy: true,
+              };
               created = connection;
-              client.on('error', () => discard(connection));
-              client.on('end', () => discard(connection));
+              client.on('error', () => {
+                connection.transportFailed = true;
+                discard(connection);
+              });
+              client.on('end', () => {
+                if (!closing) connection.transportFailed = true;
+                discard(connection);
+              });
               all.add(connection);
               return connection;
             } catch (error) {
@@ -801,13 +832,20 @@ export function createConnections(
     text: string,
     values: unknown[] | undefined,
     value: Budget,
+    name?: string,
   ): Promise<QueryResult<Row>> {
     remaining(value);
-    const pendingQuery = connection.client.query<Row>({ text, values }).catch((error: unknown) => {
-      const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
-      if (!/^[0-9A-Z]{5}$/.test(code)) discard(connection);
-      throw error;
-    });
+    const pendingQuery = connection.client
+      .query<Row>(name ? { name, text, values } : { text, values })
+      .catch((error: unknown) => {
+        const code =
+          error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+        if (!/^[0-9A-Z]{5}$/.test(code)) {
+          connection.transportFailed = true;
+          discard(connection);
+        }
+        throw error;
+      });
     return guardedWait(pendingQuery, value, () => discard(connection));
   }
 

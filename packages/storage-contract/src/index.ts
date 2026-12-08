@@ -2,9 +2,7 @@ import type {
   Acknowledgement,
   ErrorItem,
   EventKind,
-  EventPage,
   Source,
-  StoredEvent,
   TelemetryEvent,
 } from '../../protocol/src/types.js';
 export interface OperationOptions {
@@ -75,10 +73,24 @@ export interface EventKey {
   source: Source;
   id: string;
 }
-export type EventLookup =
-  | { status: 'found'; event: StoredEvent }
+export interface SerializedEventPage {
+  itemsJson: string;
+  nextCursor: PageKey | null;
+  queryId: string;
+  consistency: 'primary_committed';
+  range: { from: string; to: string };
+}
+export type SerializedEventLookup =
+  | { status: 'found'; eventJson: string }
   | { status: 'expired' }
   | { status: 'absent' };
+export interface SerializedSpanPage {
+  itemsJson: string;
+  nextCursor: SpanPageKey | null;
+  queryId: string;
+  consistency: 'primary_committed';
+  range: { from: string; to: string };
+}
 export interface StoreReadiness {
   ready: boolean;
   reason?: string;
@@ -92,13 +104,17 @@ export interface TelemetryStore {
       query: EventQuery,
       access: QueryAccess,
       options: OperationOptions,
-    ): Promise<EventPage>;
+    ): Promise<SerializedEventPage>;
     findErrors(
       query: EventQuery,
       access: QueryAccess,
       options: OperationOptions,
-    ): Promise<EventPage>;
-    getEvent(key: EventKey, access: QueryAccess, options: OperationOptions): Promise<EventLookup>;
+    ): Promise<SerializedEventPage>;
+    getEvent(
+      key: EventKey,
+      access: QueryAccess,
+      options: OperationOptions,
+    ): Promise<SerializedEventLookup>;
   };
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
@@ -160,6 +176,8 @@ export interface CanonicalSpans {
     service: string;
     payload: import('../../protocol/src/traces/types.js').SafeSpan;
     digest: string;
+    serializedPayload?: string;
+    serializedBytes?: number;
   }[];
 }
 export interface TraceStore {
@@ -176,5 +194,5 @@ export interface TraceStore {
     query: SpanQuery,
     access: TraceQueryAccess,
     options: OperationOptions,
-  ): Promise<import('../../protocol/src/traces/types.js').SpanPage>;
+  ): Promise<SerializedSpanPage>;
 }

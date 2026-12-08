@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { z } from 'zod';
-import { validateEndpointUrl } from '../packages/protocol/src/index.js';
+import { readBoundedBytes, validateEndpointUrl } from '../packages/protocol/src/index.js';
+import { decodeTraceJsonResponse } from '../packages/protocol/src/traces/otlp-json.js';
 import { createServerClient } from '../packages/sdk/src/server.js';
 const endpoint = z.string().refine((value) => {
   try {
@@ -36,31 +37,9 @@ const schema = z.strictObject({
     .default({ total_ms: 5000, write_ms: 3000 }),
 });
 async function readBoundedText(response: Response, signal: AbortSignal, limit: number) {
-  const reader = response.body?.getReader();
-  if (!reader) return undefined;
-  const abort = () => {
-    void reader.cancel().catch(() => undefined);
-  };
-  signal.addEventListener('abort', abort, { once: true });
-  if (signal.aborted) abort();
-  let body = '';
-  let bytes = 0;
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  try {
-    for (;;) {
-      const part = await reader.read();
-      if (part.done) break;
-      bytes += part.value.byteLength;
-      if (bytes > limit) throw new Error('Invalid probe response');
-      body += decoder.decode(part.value, { stream: true });
-    }
-    body += decoder.decode();
-    return body;
-  } finally {
-    signal.removeEventListener('abort', abort);
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-  }
+  if (!response.body) return undefined;
+  const bytes = await readBoundedBytes(response, limit, signal);
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 function nonZeroHex(bytes: number): string {
   for (;;) {
@@ -230,13 +209,9 @@ export async function runProbe(
         await response.body?.cancel();
         continue;
       }
-      const body = await readBoundedText(response, signal, 32768);
-      if (body === undefined) continue;
-      const parsed = JSON.parse(body) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const partial = (parsed as { partialSuccess?: { rejectedSpans?: string | number } })
-        .partialSuccess;
-      const rejected = Number(partial?.rejectedSpans ?? 0);
+      if (!response.body) continue;
+      const bodyBytes = await readBoundedBytes(response, 32768, signal);
+      const rejected = decodeTraceJsonResponse(bodyBytes, 1);
       if (!signal.aborted && rejected === 0) {
         traceConfirmed = true;
         break;

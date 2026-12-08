@@ -53,6 +53,7 @@ function definitions(input: PropertyDefinitions): void {
     if (
       !key ||
       key === '__proto__' ||
+      key.includes('\0') ||
       utf8Bytes(key) > 128 ||
       !['string', 'number', 'boolean'].includes(rule.type)
     )
@@ -72,6 +73,11 @@ function definitions(input: PropertyDefinitions): void {
       throw new Error('Invalid property maximum');
     for (const value of rule.enum ?? []) {
       if (value !== null && typeof value !== rule.type) throw new Error('Invalid property enum');
+      if (
+        typeof value === 'string' &&
+        (value.includes('\0') || utf8Bytes(value) > (rule.maxBytes ?? 256))
+      )
+        throw new Error('Invalid property enum');
     }
   }
 }

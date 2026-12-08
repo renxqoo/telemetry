@@ -10,6 +10,7 @@ import {
 } from './index.js';
 import { requireCapabilities, type TelemetryStore } from '../../storage-contract/src/index.js';
 const positive = z.number().int().positive();
+const instanceIdPattern = /^[a-zA-Z0-9_-]{1,16}$/;
 const maxSecretsBytes = 1048576;
 export function emitLog(
   level: 'info' | 'warn' | 'error',
@@ -25,7 +26,7 @@ const secretSchema = z.strictObject({
   cursor_keys: z.array(z.strictObject({ id: z.string(), secret: z.string() })).optional(),
   cleanup_database_url: z.string().optional(),
   store_options: z.strictObject({
-    instanceId: z.string().min(1),
+    instanceId: z.string().regex(instanceIdPattern),
     nodeId: z.string().min(1),
     maxConnections: positive.optional(),
     maxCleanupConnections: positive.optional(),
@@ -101,9 +102,11 @@ export async function startService(
     throw new Error('Query cursor keys required');
   let metricsSink: ApplicationMetricsSink | undefined;
   const bufferedIncidents: StorageIncidentRecord[] = [];
+  const instanceId = env.TELEMETRY_INSTANCE_ID ?? settings.store_options.instanceId;
+  if (!instanceIdPattern.test(instanceId)) throw new Error('Invalid instanceId');
   const store = createStore({
     ...settings.store_options,
-    instanceId: env.TELEMETRY_INSTANCE_ID ?? settings.store_options.instanceId,
+    instanceId,
     connectionString: settings.database_url,
     cleanupConnectionString: settings.cleanup_database_url,
     profile: configuration.profile,
@@ -253,5 +256,31 @@ export async function startService(
   } catch (error) {
     await shutdown();
     throw error;
+  }
+}
+export async function runServiceEntrypoint(
+  role: 'collector' | 'query',
+  createStore: (options: ServiceStoreOptions) => TelemetryStore,
+): Promise<void> {
+  let service: Awaited<ReturnType<typeof startService>> | undefined;
+  function failFatal(kind: string) {
+    emitLog('error', 'fatal_error', { service: role, kind });
+    process.exitCode = 1;
+    const timer = setTimeout(() => process.exit(1), 5000);
+    timer.unref();
+    void Promise.resolve(service?.close())
+      .catch(() => undefined)
+      .finally(() => process.exit(1));
+  }
+  process.once('unhandledRejection', () => failFatal('unhandled_rejection'));
+  process.once('uncaughtException', () => failFatal('uncaught_exception'));
+  try {
+    service = await startService(role, createStore);
+  } catch (error) {
+    emitLog('error', 'service_startup_failed', {
+      service: role,
+      reason: error instanceof Error ? error.name : 'unknown',
+    });
+    process.exitCode = 1;
   }
 }
