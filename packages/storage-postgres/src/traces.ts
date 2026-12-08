@@ -206,32 +206,71 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
             ],
             value,
           );
-        const missing = accepted.length
-          ? await query(
+        if (accepted.length) {
+          const receivedTimes = [
+            ...new Set(
+              accepted.map((item) =>
+                new Date(
+                  receipts.get(`${item.payload.trace_id}:${item.payload.span_id}`)!
+                    .first_received_at,
+                ).toISOString(),
+              ),
+            ),
+          ].sort();
+          const present = await query(
+            connection,
+            `SELECT s.trace_id, s.span_id, s.service, s.received_at FROM telemetry.trace_spans s
+ WHERE s.project_id=$1 AND s.environment=$2
+ AND s.received_at>=$3::timestamptz AND s.received_at<=$4::timestamptz
+ AND s.received_at=ANY($5::timestamptz[]) AND s.trace_id=ANY($6::text[]) AND s.span_id=ANY($7::text[])`,
+            [
+              batch.projectId,
+              batch.environment,
+              receivedTimes[0],
+              receivedTimes.at(-1)!,
+              receivedTimes,
+              [...new Set(accepted.map((item) => item.payload.trace_id))],
+              [...new Set(accepted.map((item) => item.payload.span_id))],
+            ],
+            value,
+          );
+          const presentKeys = new Set(
+            present.rows.map(
+              (row) =>
+                `${row.trace_id}:${row.span_id}:${row.service}:${new Date(row.received_at).getTime()}`,
+            ),
+          );
+          const missing = accepted.filter((item) => {
+            const key = `${item.payload.trace_id}:${item.payload.span_id}`;
+            const receipt = receipts.get(key)!;
+            return !presentKeys.has(
+              `${item.payload.trace_id}:${item.payload.span_id}:${receipt.service}:${new Date(receipt.first_received_at).getTime()}`,
+            );
+          });
+          if (missing.length) {
+            const checked = await query(
               connection,
-              `SELECT r.trace_id,r.span_id,r.retain_until<=clock_timestamp() AS expired FROM jsonb_to_recordset($1::jsonb) AS x(trace_id text,span_id text) JOIN telemetry.span_receipts r ON r.trace_id=x.trace_id AND r.span_id=x.span_id WHERE r.project_id=$2 AND r.environment=$3 AND NOT EXISTS(SELECT 1 FROM telemetry.trace_spans s WHERE s.project_id=r.project_id AND s.environment=r.environment AND s.trace_id=r.trace_id AND s.span_id=r.span_id AND s.service=r.service AND s.received_at=r.first_received_at)`,
-              [
-                JSON.stringify(
-                  accepted.map((item) => ({
-                    trace_id: item.payload.trace_id,
-                    span_id: item.payload.span_id,
-                  })),
-                ),
-                batch.projectId,
-                batch.environment,
-              ],
+              'SELECT clock_timestamp() AS now',
+              undefined,
               value,
+            );
+            const checkedAt = new Date(checked.rows[0].now).getTime();
+            if (
+              missing.some(
+                (item) =>
+                  new Date(
+                    receipts.get(`${item.payload.trace_id}:${item.payload.span_id}`)!.retain_until,
+                  ).getTime() > checkedAt,
+              )
             )
-          : { rows: [], rowCount: 0 };
-        if (missing.rowCount) {
-          if (missing.rows.some((row) => !row.expired))
-            throw new StoreError('storage_integrity_error');
-          for (const row of missing.rows) {
-            const key = `${row.trace_id}:${row.span_id}`;
-            const items = groups.get(key)!;
-            txRejected += items.length;
-            txExpired += items.length;
-            txDuplicates = Math.max(0, txDuplicates - items.length);
+              throw new StoreError('storage_integrity_error');
+            for (const item of missing) {
+              const key = `${item.payload.trace_id}:${item.payload.span_id}`;
+              const items = groups.get(key)!;
+              txRejected += items.length;
+              txExpired += items.length;
+              txDuplicates = Math.max(0, txDuplicates - items.length);
+            }
           }
         }
         return {

@@ -380,11 +380,7 @@ void shortened.stack; shortened.message = 'safe'; client.captureError(shortened)
 const result = await client.flush(); await client.close();
 console.log(JSON.stringify({ acknowledged: result.acknowledgedIds.length, leaked: JSON.stringify(bodies).includes('PRIVATE'), frames: bodies.flatMap((body) => body.events.map((event) => event.error.frames)) }));
 `;
-    const result = await promisify(execFile)(
-      process.execPath,
-      ['--import', 'tsx', '--input-type=module', '-e', source],
-      { timeout: 3000 },
-    );
+    const result = await promisify(execFile)(process.execPath, ['-e', source], { timeout: 3000 });
     expect(JSON.parse(result.stdout)).toEqual({
       acknowledged: 3,
       leaked: false,
@@ -897,11 +893,7 @@ await setImmediate();
 await client.close({ timeoutMs: 0 });
 console.log(JSON.stringify({ requests, overflowWarnings }));
 `;
-    const result = await promisify(execFile)(
-      process.execPath,
-      ['--import', 'tsx', '--input-type=module', '-e', source],
-      { timeout: 3000 },
-    );
+    const result = await promisify(execFile)(process.execPath, ['-e', source], { timeout: 3000 });
     expect(JSON.parse(result.stdout)).toEqual({ requests: 1, overflowWarnings: 0 });
   });
   it('does not bypass instance Retry-After with a new error, flush, or Beacon', async () => {

@@ -1,6 +1,6 @@
 # 服务端链路追踪 SDK
 
-从 `@oneaster/telemetry/tracing/server` 导入 `createTracer`、`extractTraceContext` 和 `injectTraceContext`。该入口使用 Node.js AsyncLocalStorage 和密码学随机 ID，不自动改写 fetch、HTTP 或数据库，不依赖 OpenTelemetry SDK/API/exporter。
+从 `@oneaster/telemetry/tracing/server` 导入 `createTracer`、`extractTraceContext` 和 `injectTraceContext`。该入口使用 `node:async_hooks` 的 `AsyncLocalStorage` 和密码学随机 ID（兼容 Bun 与 Node.js 服务端运行时），不自动改写 fetch、HTTP 或数据库，不依赖 OpenTelemetry SDK/API/exporter。
 
 ```ts
 import {

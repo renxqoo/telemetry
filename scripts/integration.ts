@@ -10,7 +10,7 @@ try {
     '--coverage',
     ...process.argv.slice(2),
   ];
-  const child = spawn('node', args, {
+  const child = spawn(process.execPath, args, {
     stdio: 'inherit',
     env: { ...process.env, TELEMETRY_TEST_DATABASE_URL: postgres.url },
   });

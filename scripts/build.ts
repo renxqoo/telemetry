@@ -18,7 +18,7 @@ await build({
   outbase: '.',
   bundle: true,
   platform: 'node',
-  target: 'node26',
+  target: 'es2024',
   format: 'esm',
   packages: 'external',
   sourcemap: false,
@@ -67,7 +67,7 @@ await build({
   banner: { js: "'use client';" },
 });
 const declaration = spawnSync(
-  'node',
+  process.execPath,
   ['node_modules/typescript/bin/tsc', '--project', 'tsconfig.build.json'],
   { stdio: 'inherit' },
 );
@@ -109,7 +109,7 @@ await writeFile(
   'dist/build.json',
   JSON.stringify(
     {
-      node: process.version,
+      bun: process.versions.bun ?? process.version,
       browserBytes: Object.values(browser.metafile?.outputs ?? {}).reduce(
         (sum, item) => sum + item.bytes,
         0,

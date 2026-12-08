@@ -141,18 +141,20 @@ describe('ops probe and render property invariants', () => {
         };
         const invPath = join(dir, 'inventory.json');
         await writeFile(invPath, JSON.stringify(inv));
-        execFileSync(
-          process.execPath,
-          ['--import', 'tsx', resolve('ops/render.ts'), invPath, dir],
-          {
-            timeout: 5000,
-            stdio: 'pipe',
-          },
-        );
+        execFileSync(process.execPath, [resolve('ops/render.ts'), invPath, dir], {
+          timeout: 5000,
+          stdio: 'pipe',
+        });
         const apps = JSON.parse(await readFile(join(dir, 'applications.json'), 'utf8')) as {
           items: {
             kind: string;
             metadata: { name: string; annotations?: Record<string, string> };
+            spec?: {
+              template?: { spec?: { containers?: { command?: string[] }[] } };
+              jobTemplate?: {
+                spec?: { template?: { spec?: { containers?: { command?: string[] }[] } } };
+              };
+            };
           }[];
         };
         const ingresses = apps.items.filter((item) => item.kind === 'Ingress');
@@ -162,6 +164,14 @@ describe('ops probe and render property invariants', () => {
           expect(
             ingress.metadata.annotations?.['nginx.ingress.kubernetes.io/proxy-body-size'],
           ).toBe(expectedSize);
+        }
+        for (const workload of apps.items.filter((item) => item.kind === 'StatefulSet')) {
+          expect(workload.spec?.template?.spec?.containers?.[0]?.command?.[0]).toBe('bun');
+        }
+        for (const job of apps.items.filter((item) => item.kind === 'CronJob')) {
+          expect(job.spec?.jobTemplate?.spec?.template?.spec?.containers?.[0]?.command?.[0]).toBe(
+            'bun',
+          );
         }
         const patroni = JSON.parse(await readFile(join(dir, 'a.patroni.json'), 'utf8')) as {
           bootstrap: { dcs: { loop_wait: number; ttl: number; primary_start_timeout: number } };

@@ -96,16 +96,7 @@ globalThis.fetch=async(input,init)=>{
   await writeFile(input, JSON.stringify(configuration));
   const result = spawnSync(
     process.execPath,
-    [
-      '--import',
-      'tsx',
-      '--import',
-      loader,
-      resolve('scripts/ha.ts'),
-      input,
-      '--execute-faults',
-      report,
-    ],
+    ['--preload', loader, resolve('scripts/ha.ts'), input, '--execute-faults', report],
     {
       env: {
         ...process.env,

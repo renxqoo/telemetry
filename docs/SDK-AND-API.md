@@ -234,7 +234,7 @@ v1 分页与导出始终采用 live-pagination，不提供跨页严格快照。�
 
 ## 6. CLI 与版本演进
 
-CLI 提供 events list、errors list、events get、errors get、export、symbolicate 和 doctor；源码入口为 `bun packages/cli/src/main.ts`，构建入口为 `node dist/packages/cli/src/main.js`。list/get 调用 HTTP API，详情必须携带环境、服务、来源和 ID。export 逐页写 NDJSON 和附属清单，记录时间范围、筛选摘要、条数、是否完成及 live-pagination 语义。退出状态为 0 完成、1 运行失败、2 参数错误、3 部分导出；半份文件不得标为完整导出。
+CLI 提供 events list、errors list、events get、errors get、export、symbolicate 和 doctor；源码入口为 `bun packages/cli/src/main.ts`，构建入口为 `bun dist/packages/cli/src/main.js`。list/get 调用 HTTP API，详情必须携带环境、服务、来源和 ID。export 逐页写 NDJSON 和附属清单，记录时间范围、筛选摘要、条数、是否完成及 live-pagination 语义。退出状态为 0 完成、1 运行失败、2 参数错误、3 部分导出；半份文件不得标为完整导出。
 
 symbolicate 仅从显式指定的本地构建目录读取，与 service/release/build_id 匹配；拒绝目录逃逸和任意网络下载。结构化帧使用行号从 1、列号从 0 开始的协议，CLI 转换成源码映射库要求的坐标并用人工样本验收。doctor 输出版本、端点连通性和权限范围，不输出秘密或完整连接串。
 

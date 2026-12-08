@@ -2,15 +2,15 @@
 
 需求与验收以 [Space](https://chatgpt.com/space/page_6ae698b7631481918b634bf7420821cf)、本目录的实现记录和公共模块 README 为准。上级设计包保留初始方案输入，具体配置 DTO 与导出以当前代码核对。
 
-环境需要 Node 26、Bun 1.4.4 和 PostgreSQL 18。根依赖锁定具体补丁，安装使用 `bun install --frozen-lockfile`。本地 PostgreSQL 测试使用独立临时目录和动态端口，不连接现有业务数据库；Linux 默认从 `/usr/lib/postgresql/18/bin` 查找，macOS 从 `/opt/homebrew/opt/postgresql@18/bin` 查找，其他路径通过 `TELEMETRY_PG_BIN` 注入。以普通用户运行 initdb。
+环境需要 Bun 1.4.4+ 和 PostgreSQL 18。根依赖锁定具体补丁，安装使用 `bun install --frozen-lockfile`。本地 PostgreSQL 测试使用独立临时目录和动态端口，不连接现有业务数据库；Linux 默认从 `/usr/lib/postgresql/18/bin` 查找，macOS 从 `/opt/homebrew/opt/postgresql@18/bin` 查找，其他路径通过 `TELEMETRY_PG_BIN` 注入。以普通用户运行 initdb。
 
-无Docker的Linux测试同样支持独立目录安装Node和PostgreSQL；必须先满足所选二进制的系统动态库依赖。三节点TLS夹具显式把Unix socket放入自己的临时目录，不依赖发行版的/var/run/postgresql或后台系统数据库服务。单机多进程验证只证明对应复制与进程故障行为，不作为跨可用区或整机故障验收。
+无Docker的Linux测试同样支持独立目录安装Bun和PostgreSQL；必须先满足所选二进制的系统动态库依赖。三节点TLS夹具显式把Unix socket放入自己的临时目录，不依赖发行版的/var/run/postgresql或后台系统数据库服务。单机多进程验证只证明对应复制与进程故障行为，不作为跨可用区或整机故障验收。
 
 ## 工程检查
 
 - `bun run lint` 执行模块依赖边界、类型感知 oxlint 和 bun fmt 检查；原始未提交设计文件不进行格式化。
 - `bun run typecheck` 检查全部 TypeScript。
-- `bun run build` 构建 Node 采集/查询/CLI/维护工件、SDK 与类型声明，并构建隔离 Next 验收应用。
+- `bun run build` 构建采集/查询/CLI/维护工件、SDK 与类型声明，并构建隔离 Next 验收应用。
 - `bun run test` 启动临时 PostgreSQL，运行单元和真实库集成测试并统一收集覆盖率，随后运行开发和生产两模式 Playwright 冒烟。浏览器准备使用 `bun x playwright install chromium`。
 - `bun run test:unit` 只执行模块定向测试；含真实事务和复制的验收使用 `bun run test:integration`。完整覆盖数字与门禁以 integrated 报告为准。
 - `bun run test:e2e e2e/telemetry.spec.ts` 验证浏览器和 Next 实际适配；内部启动的服务和数据库在退出时清理。Next 应用只用于验收，不作为管理产品或生产入口。
@@ -19,11 +19,11 @@
 
 ## 本地或生产服务
 
-Collector 与 Query 分别使用 `bun run collector` 和 `bun run query`；Node 构建入口位于 `dist/apps/collector/src/main.js` 与 `dist/apps/query-api/src/main.js`。`HOST` 控制监听地址，`PORT` 控制端口。启动前必须提供有效项目配置 `TELEMETRY_CONFIG` 和秘密配置；具体结构见 [Application README](../../packages/application/README.md) 与 [驱动 README](../../packages/storage-postgres/README.md)。开发 profile 明确为单节点，不声明跨故障域持久性。
+Collector 与 Query 分别使用 `bun run collector` 和 `bun run query`；构建入口位于 `dist/apps/collector/src/main.js` 与 `dist/apps/query-api/src/main.js`（由 `bun` 执行）。`HOST` 控制监听地址，`PORT` 控制端口。启动前必须提供有效项目配置 `TELEMETRY_CONFIG` 和秘密配置；具体结构见 [Application README](../../packages/application/README.md) 与 [驱动 README](../../packages/storage-postgres/README.md)。开发 profile 明确为单节点，不声明跨故障域持久性。
 
 数据库迁移单独使用 `TELEMETRY_MIGRATION_DATABASE_URL` 与 `bun run db:migrate`；维护使用 `TELEMETRY_MAINTENANCE_DATABASE_URL` 与 `bun run db:maintain`。两者不能使用公网应用角色。运行时帐号只授予对应 collector/query/cleanup 角色。HA 每个实例使用独立、有连接上限的 LOGIN 和稳定实例名，所有物理节点提供直连数据与清理地址。服务启动先核对能力、权限、设置与遗留会话，不满足则停止准入。
 
-CLI 使用 `node dist/packages/cli/src/main.js`。认证通过 `TELEMETRY_TOKEN`、逗号分隔的 `TELEMETRY_ENDPOINTS`，或当前用户所有、权限为 0600 的 `TELEMETRY_CREDENTIALS_FILE`。秘密不接受命令行参数。`events/errors list/get`、`export`、`symbolicate`、`doctor` 的完整参数见 CLI README。导出为 live-pagination；每页重新读取，不承诺跨页快照。
+CLI 使用 `bun dist/packages/cli/src/main.js`。认证通过 `TELEMETRY_TOKEN`、逗号分隔的 `TELEMETRY_ENDPOINTS`，或当前用户所有、权限为 0600 的 `TELEMETRY_CREDENTIALS_FILE`。秘密不接受命令行参数。`events/errors list/get`、`export`、`symbolicate`、`doctor` 的完整参数见 CLI README。导出为 live-pagination；每页重新读取，不承诺跨页快照。
 
 ## 性能与故障装置
 
@@ -33,7 +33,7 @@ CLI 使用 `node dist/packages/cli/src/main.js`。认证通过 `TELEMETRY_TOKEN`
 
 故障前和恢复后要求3个域全部running、恰好一个primary且至少一个同步replica；故障生效要求目标域unreachable、其他域可用且仍满足唯一主和同步副本，原主位于故障域时必须换主。三次观察的成员身份及域绑定保持一致；没有独立观察时在执行故障前拒绝，no-op fault或未恢复冗余均失败。故障后和恢复后分别重新核对全部确认ID，报告两阶段缺失数量及缺失ID并集；未执行的阶段数量为null，不能解释为零缺失。拓扑恢复但数据回退同样失败。
 
-命令在受控进程组中执行，输出流关闭之前保持截止，超时和退出时收敛派生进程；命令输出和HTTP响应均有界，探针ACK通过真实SDK传输校验。构建后的入口是`node dist/scripts/ha.js`。此入口只验证一次有观测的目标域失效和恢复，不自动证明故障域物理隔离、硬件fencing、N-1持续容量、备份或30天SLO；报告明确这些未验证项。真实三区部署仍需可信基础设施清单与专门演练证据。
+命令在受控进程组中执行，输出流关闭之前保持截止，超时和退出时收敛派生进程；命令输出和HTTP响应均有界，探针ACK通过真实SDK传输校验。构建后的入口是`bun dist/scripts/ha.js`。此入口只验证一次有观测的目标域失效和恢复，不自动证明故障域物理隔离、硬件fencing、N-1持续容量、备份或30天SLO；报告明确这些未验证项。真实三区部署仍需可信基础设施清单与专门演练证据。
 
 `ops/render.ts INVENTORY_JSON OUTPUT_DIRECTORY` 生成三区各节点 Patroni/etcd 配置、Kubernetes Collector/Query StatefulSet、PDB、网络入口策略、双维护 CronJob 与 pgBackRest 配置。inventory schema 在该脚本中明确定义；需要真实主机、区名、TLS 路径、Secret 名、镜像摘要和备份路径。nodes 中每区分别提供 collector_secret 与 query_secret，六个实例各使用独立 LOGIN 与清理凭证；每区 collector_host、query_host、ingress_class 和 ingress_tls_secret 生成独立 HTTPS 入口，仅公开 /v1 路径，运维端点保留在私网；生成的稳定 slot 名覆盖 TELEMETRY_INSTANCE_ID，并通过节点区标签约束放置。只生成文件，不执行部署。节点与仲裁必须分别放在三个真实故障域，Linux watchdog required 模式不可省略。
 

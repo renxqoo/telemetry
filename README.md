@@ -18,7 +18,7 @@
 
 ## 开发与验证
 
-使用 Node.js 26、Bun 1.4.4 和 PostgreSQL 18。依赖版本见 package.json 与 bun.lock，容器镜像见 Dockerfile。
+使用 Bun 1.4.4+ 和 PostgreSQL 18。依赖版本见 package.json 与 bun.lock，容器镜像见 Dockerfile。
 
 ```sh
 bun install --frozen-lockfile
@@ -30,7 +30,7 @@ bun run test
 
 测试会创建并清理临时数据库；PostgreSQL 18 不在默认路径时设置 `TELEMETRY_PG_BIN`。浏览器测试需要已安装 Playwright Chromium。`bun run test:integration` 包含真实数据库及三节点 TLS 回归，`bun run test:e2e` 验证开发与生产模式的 Next 接入。
 
-服务通过 `bun run collector` 与 `bun run query` 启动，配置、秘密、数据库角色及迁移步骤见 [运行指南](docs/implementation/RUNNING.md)。构建后的 CLI 入口为 `node dist/packages/cli/src/main.js`；完整参数见 [CLI 文档](packages/cli/README.md)。
+服务通过 `bun run collector` 与 `bun run query` 启动，配置、秘密、数据库角色及迁移步骤见 [运行指南](docs/implementation/RUNNING.md)。构建后的 CLI 入口为 `bun dist/packages/cli/src/main.js`；完整参数见 [CLI 文档](packages/cli/README.md)。
 
 ## 文档
 

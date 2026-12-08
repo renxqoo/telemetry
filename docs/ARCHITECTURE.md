@@ -10,7 +10,7 @@
 
 生产可用性目标为 99.99%。单节点或单可用区故障下，服务已确认接收的数据不得丢失。该持久性承诺覆盖约定保留期内的数据；正常到期删除不属于数据丢失。
 
-用户要求比较 PostgreSQL、SQLite、ClickHouse，以及统一存储接口。本方案以 TypeScript/Node.js 服务、统一存储端口、PostgreSQL 作为首期实现基线。容量与保留采用运行方案的显式验证基线；真实部署资源和故障域仍需确认，不能把基线当作实测容量。
+用户要求比较 PostgreSQL、SQLite、ClickHouse，以及统一存储接口。本方案以 TypeScript/Bun 服务、统一存储端口、PostgreSQL 作为首期实现基线。容量与保留采用运行方案的显式验证基线；真实部署资源和故障域仍需确认，不能把基线当作实测容量。
 
 浏览器关闭、断网或进程退出前尚未获得服务端确认的事件，属于未确认数据。平台的服务可用性与浏览器端的实际送达率分别度量。平台不作为业务账本，充值、扣费和真实调用结果仍由 Core 持有权威状态。
 
@@ -67,11 +67,11 @@ Collector 与 Query API 复用协议和存储适配代码，生产时分开部�
 | 存储适配 | 实现写入与查询语义、迁移、保留期清理 | 数据库细节集中于各自驱动 |
 | CLI | 调用查询 API、输出 JSON/文本、按请求 ID 排查、离线源码映射 | 不直接连接生产数据库，令牌不通过命令行参数传递 |
 
-实现采用 TypeScript、ESM、Node.js 26 服务与 CLI、Bun 工作区和脚本、Fastify 5、Zod 4、`pg` 8 参数化 SQL 和 PostgreSQL 18。SDK 与接收端共用 protocol 的 `zod/mini` schema；公共类型定义位于 protocol/types.ts，运行时输入以 schema 校验。
+实现采用 TypeScript、ESM、Bun 1.4.4+ 统一运行时（工作区、脚本、服务与 CLI）、Fastify 5、Zod 4、`pg` 8 参数化 SQL 和 PostgreSQL 18。SDK 与接收端共用 protocol 的 `zod/mini` schema；公共类型定义位于 protocol/types.ts，运行时输入以 schema 校验。
 
-依赖补丁以仓库 package.json、bun.lock 为准，生产 Node 镜像与摘要见 Dockerfile。构建生成的 dist/build.json 记录实际 Node 版本与浏览器包大小；本机验证不替代目标镜像和生产容量验收。
+依赖补丁以仓库 package.json、bun.lock 为准，生产容器镜像见 Dockerfile。构建生成的 dist/build.json 记录实际 Bun 版本与浏览器包大小；本机验证不替代目标镜像和生产容量验收。
 
-Go 保留为未来语言重评选项，首期不同时维护两套服务端实现。Bun 业务侧 SDK 需要兼容性验证，Bun 不作为平台首期生产服务运行时。工程检查采用 TypeScript、类型感知 oxlint、bun fmt、Vitest、Playwright 和真实 Node/数据库集成验证；脚本以 package.json 为准。
+Go 保留为未来语言重评选项，首期不同时维护两套服务端实现。工程检查采用 TypeScript、类型感知 oxlint、bun fmt、Vitest、Playwright 和真实数据库集成验证，统一通过 Bun 执行；脚本以 package.json 为准。
 
 主要实现目录如下：
 

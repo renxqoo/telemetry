@@ -60,7 +60,7 @@ async function render(input: ReturnType<typeof inventory>) {
   directories.push(directory);
   const path = join(directory, 'inventory.json');
   await writeFile(path, JSON.stringify(input));
-  execFileSync(process.execPath, ['--import', 'tsx', resolve('ops/render.ts'), path, directory], {
+  execFileSync(process.execPath, [resolve('ops/render.ts'), path, directory], {
     timeout: 5000,
     stdio: 'pipe',
   });

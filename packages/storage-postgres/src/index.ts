@@ -332,19 +332,56 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           value,
         );
       }
-      const existing = await connections.query(
+      const receivedTimes = [
+        ...new Set(
+          events.map((event) =>
+            new Date(receiptById.get(event.payload.id)!.first_received_at).toISOString(),
+          ),
+        ),
+      ].sort();
+      const present = await connections.query(
         connection,
-        `SELECT r.event_id, r.retain_until <= clock_timestamp() AS expired FROM telemetry.ingest_receipts r
- WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=ANY($5::text[])
- AND NOT EXISTS (SELECT 1 FROM telemetry.telemetry_events e WHERE e.event_id=ANY($5::text[]) AND e.project_id=r.project_id AND e.environment=r.environment AND e.service=r.service AND e.source=r.source AND e.event_id=r.event_id AND e.received_at=r.first_received_at AND e.kind=r.kind)`,
-        [current.projectId, current.environment, current.service, current.source, [...ids]],
+        `SELECT e.event_id, e.received_at, e.kind FROM telemetry.telemetry_events e
+ WHERE e.project_id=$1 AND e.environment=$2 AND e.service=$3 AND e.source=$4
+ AND e.received_at>=$5::timestamptz AND e.received_at<=$6::timestamptz
+ AND e.received_at=ANY($7::timestamptz[]) AND e.event_id=ANY($8::text[])`,
+        [
+          current.projectId,
+          current.environment,
+          current.service,
+          current.source,
+          receivedTimes[0],
+          receivedTimes.at(-1)!,
+          receivedTimes,
+          [...ids],
+        ],
         value,
       );
-      if (existing.rowCount) {
-        const missingExpired = new Set(
-          existing.rows.filter((row) => row.expired).map((row) => row.event_id as string),
+      const presentKeys = new Set(
+        present.rows.map(
+          (row) => `${row.event_id}:${new Date(row.received_at).getTime()}:${row.kind}`,
+        ),
+      );
+      const missingIds = events
+        .map((event) => event.payload.id)
+        .filter((id) => {
+          const row = receiptById.get(id)!;
+          return !presentKeys.has(`${id}:${new Date(row.first_received_at).getTime()}:${row.kind}`);
+        });
+      if (missingIds.length) {
+        const checked = await connections.query(
+          connection,
+          'SELECT clock_timestamp() AS now',
+          undefined,
+          value,
         );
-        if (missingExpired.size === existing.rowCount) {
+        const checkedAt = new Date(checked.rows[0].now).getTime();
+        const missingExpired = new Set(
+          missingIds.filter(
+            (id) => new Date(receiptById.get(id)!.retain_until).getTime() <= checkedAt,
+          ),
+        );
+        if (missingExpired.size === missingIds.length) {
           const items = events.flatMap((event, index) =>
             missingExpired.has(event.payload.id)
               ? [{ index, id: event.payload.id, reason: 'retention_expired' }]

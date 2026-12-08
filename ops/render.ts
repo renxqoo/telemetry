@@ -287,7 +287,7 @@ for (const role of ['collector', 'query'] as const) {
                 name: role,
                 image: inventory.app_image,
                 command: [
-                  'node',
+                  'bun',
                   `dist/apps/${role === 'collector' ? 'collector' : 'query-api'}/src/main.js`,
                 ],
                 ports: [{ name: 'http', containerPort: port }],
@@ -403,7 +403,7 @@ for (const slot of ['a', 'b'])
                 {
                   name: 'maintenance',
                   image: inventory.app_image,
-                  command: ['node', 'dist/scripts/maintain.js'],
+                  command: ['bun', 'dist/scripts/maintain.js'],
                   envFrom: [{ secretRef: { name: inventory.maintenance_secret } }],
                   volumeMounts: [
                     { name: 'database-tls', mountPath: '/etc/postgres', readOnly: true },

@@ -11,9 +11,6 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 26.13.0
       - run: bun install --frozen-lockfile
       - run: |
           sudo install -d /usr/share/postgresql-common/pgdg

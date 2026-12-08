@@ -9,21 +9,21 @@
   "scripts": {
     "lint": "bun run scripts/check-architecture.ts && oxlint --type-aware --deny-warnings && bun fmt --check .",
     "format": "bun fmt .",
-    "typecheck": "tsc --noEmit",
-    "build": "bun run scripts/build.ts && next build apps/smoke",
-    "dev": "next dev apps/smoke --hostname 127.0.0.1 --port 4317",
-    "start": "next start apps/smoke --hostname 127.0.0.1 --port 4318",
-    "test:unit": "vitest run --coverage",
+    "typecheck": "bun --bun tsc --noEmit",
+    "build": "bun run scripts/build.ts && bun --bun next build apps/smoke",
+    "dev": "bun --bun next dev apps/smoke --hostname 127.0.0.1 --port 4317",
+    "start": "bun --bun next start apps/smoke --hostname 127.0.0.1 --port 4318",
+    "test:unit": "bun --bun vitest run --coverage",
     "test:integration": "bun run scripts/integration.ts",
-    "test:e2e": "playwright test",
+    "test:e2e": "bun --bun playwright test",
     "test": "bun run test:integration && bun run test:e2e",
-    "collector": "tsx apps/collector/src/main.ts",
-    "query": "tsx apps/query-api/src/main.ts",
-    "db:migrate": "tsx scripts/migrate.ts",
-    "db:maintain": "tsx scripts/maintain.ts",
-    "test:load": "tsx scripts/load.ts",
-    "test:ha": "tsx scripts/ha.ts",
-    "test:probe": "tsx ops/probe.ts"
+    "collector": "bun run apps/collector/src/main.ts",
+    "query": "bun run apps/query-api/src/main.ts",
+    "db:migrate": "bun run scripts/migrate.ts",
+    "db:maintain": "bun run scripts/maintain.ts",
+    "test:load": "bun run scripts/load.ts",
+    "test:ha": "bun run scripts/ha.ts",
+    "test:probe": "bun run ops/probe.ts"
   },
   "dependencies": {
     "@jridgewell/trace-mapping": "0.3.31",
@@ -47,12 +47,11 @@
     "oxfmt": "0.75.0",
     "oxlint": "1.90.0",
     "oxlint-tsgolint": "7.0.2005",
-    "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "5.0.5"
   },
   "engines": {
-    "node": ">=26"
+    "bun": ">=1.4.4"
   },
   "packageManager": "bun@1.4.4"
 }

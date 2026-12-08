@@ -238,7 +238,7 @@ try {
   const result = {
     profile: 'development',
     fault_domains: 1,
-    node: process.version,
+    bun: process.versions.bun ?? process.version,
     postgres: (await admin.query('SHOW server_version')).rows[0].server_version,
     cpu: cpus()[0]?.model,
     logical_cpus: cpus().length,

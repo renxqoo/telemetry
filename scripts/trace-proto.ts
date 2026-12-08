@@ -12,7 +12,7 @@ for (const [name, digest] of Object.entries(sources.sha256)) {
 }
 const root = new protobuf.Root();
 root.resolvePath = (_origin, target) => `${directory}/${target}`;
-await root.load([
+root.loadSync([
   'opentelemetry/proto/collector/trace/v1/trace_service.proto',
   'google/rpc/status.proto',
 ]);

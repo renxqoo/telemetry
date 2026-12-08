@@ -12,14 +12,14 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: 'node --import tsx scripts/smoke-server.ts development',
+      command: 'bun scripts/smoke-server.ts development',
       url: 'http://127.0.0.1:4317',
       reuseExistingServer: false,
       gracefulShutdown: { signal: 'SIGTERM', timeout: 5000 },
       timeout: 120000,
     },
     {
-      command: 'node --import tsx scripts/smoke-server.ts production',
+      command: 'bun scripts/smoke-server.ts production',
       url: 'http://127.0.0.1:4318',
       reuseExistingServer: false,
       gracefulShutdown: { signal: 'SIGTERM', timeout: 5000 },
