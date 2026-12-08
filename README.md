@@ -48,6 +48,7 @@ bun run test
 | [生产运行](docs/OPERATIONS.md) | 拓扑、SLO、容量、备份和发布要求 |
 | [交付与验收](docs/DELIVERY.md) | 功能矩阵、验证入口与未完成验收 |
 | [审查修复记录](docs/implementation/REPAIR.md) | 本轮范围、回归与检查证据 |
+| [不变量与回归索引](docs/implementation/AUDIT-INVARIANTS.md) | 配额、持久化和生命周期的论证、反例及历史回归 |
 | [同类产品对照](docs/PRODUCT-COMPARISON.md) | 官方参考、实现证据、能力与验证缺口 |
 
 软件采用免费开源基础设施并自行托管；跨故障域计算、存储、网络、备份和维护仍需要实际资源。

@@ -86,10 +86,13 @@ func Float64Attr(key string, value float64) Attribute {
 	return Attribute{Key: key, Value: AttributeValue{Kind: AttrDouble, Double: value}}
 }
 
+const maxTraceValueBytes = 4096
+
 func BytesAttr(key string, value []byte) Attribute {
-	copied := make([]byte, len(value))
-	copy(copied, value)
-	return Attribute{Key: key, Value: AttributeValue{Kind: AttrBytes, Bytes: copied}}
+	if len(value) <= maxTraceValueBytes {
+		value = slices.Clone(value)
+	}
+	return Attribute{Key: key, Value: AttributeValue{Kind: AttrBytes, Bytes: value}}
 }
 
 func ArrayAttr(key string, values ...AttributeValue) Attribute {
@@ -202,7 +205,7 @@ type otlpAnyValue struct {
 	StringValue *string        `json:"stringValue,omitempty"`
 	BoolValue   *bool          `json:"boolValue,omitempty"`
 	IntValue    *string        `json:"intValue,omitempty"`
-	DoubleValue *float64       `json:"doubleValue,omitempty"`
+	DoubleValue any            `json:"doubleValue,omitempty"`
 	BytesValue  *string        `json:"bytesValue,omitempty"`
 	ArrayValue  *otlpArrayVal  `json:"arrayValue,omitempty"`
 	KVListValue *otlpKVListVal `json:"kvlistValue,omitempty"`
@@ -371,7 +374,7 @@ func defaultTracerLimits(input TracerLimits) (TracerLimits, error) {
 		MaxValueDepth:  8,
 		MaxValueNodes:  4096,
 		MaxKeyBytes:    128,
-		MaxValueBytes:  4096,
+		MaxValueBytes:  maxTraceValueBytes,
 		MaxNameBytes:   256,
 	}
 	if input.QueueCapacity != 0 {
@@ -464,7 +467,7 @@ func defaultTracerLimits(input TracerLimits) (TracerLimits, error) {
 		out.MaxValueDepth < 1 || out.MaxValueDepth > 8 ||
 		out.MaxValueNodes < 1 || out.MaxValueNodes > 4096 ||
 		out.MaxKeyBytes < 1 || out.MaxKeyBytes > 128 ||
-		out.MaxValueBytes < 1 || out.MaxValueBytes > 4096 ||
+		out.MaxValueBytes < 1 || out.MaxValueBytes > maxTraceValueBytes ||
 		out.MaxNameBytes < 1 || out.MaxNameBytes > 256 {
 		return TracerLimits{}, errInvalidConfig
 	}
@@ -522,11 +525,16 @@ func convertAttrValue(v AttributeValue, depth int, limits TracerLimits, budget *
 		}
 		return otlpAnyValue{IntValue: &s}, nil
 	case AttrDouble:
-		if math.IsNaN(v.Double) || math.IsInf(v.Double, 0) {
-			return otlpAnyValue{}, errInvalidConfig
+		var encoded any = v.Double
+		switch {
+		case math.IsNaN(v.Double):
+			encoded = "NaN"
+		case math.IsInf(v.Double, 1):
+			encoded = "Infinity"
+		case math.IsInf(v.Double, -1):
+			encoded = "-Infinity"
 		}
-		d := v.Double
-		return otlpAnyValue{DoubleValue: &d}, nil
+		return otlpAnyValue{DoubleValue: encoded}, nil
 	case AttrBytes:
 		if len(v.Bytes) > limits.MaxValueBytes {
 			return otlpAnyValue{}, errInvalidConfig
@@ -538,6 +546,9 @@ func convertAttrValue(v AttributeValue, depth int, limits TracerLimits, budget *
 		}
 		return otlpAnyValue{BytesValue: &encoded}, nil
 	case AttrArray:
+		if len(v.Array) > budget.maxNodes-budget.nodes || len(v.Array) > (budget.maxBytes-budget.bytes)/32 {
+			return otlpAnyValue{}, errInvalidConfig
+		}
 		values := make([]otlpAnyValue, len(v.Array))
 		for i, item := range v.Array {
 			converted, err := convertAttrValue(item, depth+1, limits, budget)
@@ -895,11 +906,24 @@ func (t *Tracer) WithSpan(ctx context.Context, opts StartSpanOptions, fn func(co
 		}
 		span.End()
 	}()
-	return fn(spanCtx, span)
+	err := fn(spanCtx, span)
+	if err != nil {
+		span.SetStatus(StatusError, "")
+	}
+	return err
 }
 
 func (s *Span) Context() SpanContext {
 	return s.ctx
+}
+
+func (s *Span) recordingLocked() bool {
+	if s.ended || s.data == nil {
+		return false
+	}
+	s.tracer.mu.Lock()
+	defer s.tracer.mu.Unlock()
+	return !s.tracer.closing && !s.tracer.stopped
 }
 
 func (s *Span) bumpDroppedLocked(field *uint32) {
@@ -916,7 +940,7 @@ func (s *Span) bumpDroppedLocked(field *uint32) {
 func (s *Span) SetAttribute(attr Attribute) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ended || s.data == nil {
+	if !s.recordingLocked() {
 		return
 	}
 	if !validText(attr.Key, 1, s.tracer.limits.MaxKeyBytes) {
@@ -967,7 +991,7 @@ func (s *Span) SetAttribute(attr Attribute) {
 func (s *Span) AddEvent(name string, attrs ...Attribute) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ended || s.data == nil {
+	if !s.recordingLocked() {
 		return
 	}
 	if !validText(name, 1, s.tracer.limits.MaxNameBytes) {
@@ -1012,7 +1036,7 @@ func (s *Span) AddEvent(name string, attrs ...Attribute) {
 func (s *Span) SetStatus(code StatusCode, message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ended || s.data == nil {
+	if !s.recordingLocked() {
 		return
 	}
 	if code != StatusUnset && code != StatusOk && code != StatusError {
@@ -1100,6 +1124,9 @@ func (s *Span) commitUpdateLocked(nextNodes int) bool {
 	size := len(encoded)
 	s.tracer.mu.Lock()
 	defer s.tracer.mu.Unlock()
+	if s.tracer.closing || s.tracer.stopped {
+		return false
+	}
 	if size > s.tracer.limits.MaxSpanBytes || s.tracer.recordingBytes-s.charged+size > s.tracer.limits.RecordingBytes {
 		s.tracer.counts["recording_bytes"]++
 		return false

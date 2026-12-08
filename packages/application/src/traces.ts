@@ -113,7 +113,7 @@ function traceAuthorization(runtime: TraceRuntime, request: FastifyRequest) {
   return { configuration, project, account, environment, encoding };
 }
 export function registerTraceCollector(runtime: TraceRuntime, store: TelemetryStore) {
-  const buckets = createTokenBucket();
+  const consumeQuota = createTokenBucket();
   void runtime.app.register(async (app) => {
     const identities = new WeakMap<FastifyRequest, ReturnType<typeof traceAuthorization>>();
     app.addHook('onRequest', async (request) => {
@@ -189,11 +189,9 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
         throw new HttpError('forbidden');
       if (decoded.environments.some((value) => value !== environment))
         throw new HttpError('invalid_request');
-      buckets.prune(configuration.projects.map((p) => p.id));
-      buckets.consume(
+      consumeQuota(
+        configuration,
         project.id,
-        configuration.revision,
-        runtime.now(),
         decoded.total,
         project.trace_quota.spans_per_second,
         project.trace_quota.burst,

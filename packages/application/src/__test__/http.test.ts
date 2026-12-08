@@ -873,6 +873,43 @@ it('exports bounded route/status counters, latency buckets, expiry and digest wi
   expect(metrics).not.toContain('private-user-query');
   expect(metrics).not.toContain('private-database-failure');
 });
+it('property: older in-flight requests cannot reset current latency histograms', async () => {
+  for (const buckets of [[30], [50, 100], [300, 750, 2500]]) {
+    const { app, store, config } = setup(true);
+    let started!: () => void;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => (started = resolve));
+    const finish = new Promise<void>((resolve) => (release = resolve));
+    const find = vi.mocked(store.reader.findEvents);
+    const getPage = find.getMockImplementation()!;
+    find.mockImplementationOnce(async (...args) => {
+      started();
+      await finish;
+      return getPage(...args);
+    });
+    const input = { url: '/v1/events?environment=production', headers };
+    const older = Promise.resolve(app.inject(input));
+    try {
+      await pending;
+      const next = configuration();
+      next.revision++;
+      next.limits.latency_buckets_ms = buckets;
+      config.update(next);
+      expect((await app.inject(input)).statusCode).toBe(200);
+    } finally {
+      release();
+      expect((await older).statusCode).toBe(200);
+    }
+    const metric = 'telemetry_request_duration_seconds_bucket{route="/v1/events",method="GET",le=';
+    const metrics = (await app.inject({ url: '/metrics' })).body;
+    const rows = metrics.split('\n').filter((line) => line.startsWith(metric));
+    expect(rows.map((row) => row.slice(metric.length).split('}')[0])).toEqual([
+      ...buckets.map((boundary) => JSON.stringify(boundary / 1000 + '')),
+      '"+Inf"',
+    ]);
+    expect(rows.at(-1)).toBe(`${metric}"+Inf"} 2`);
+  }
+});
 it('returns only an audited found detail and carries the observed clock difference', async () => {
   const { app, store } = setup(true);
   vi.mocked(store.reader.getEvent).mockResolvedValue({

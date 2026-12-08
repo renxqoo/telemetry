@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 )
@@ -79,6 +80,15 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter {
 	return r.ResponseWriter
+}
+
+func (r *statusRecorder) FlushError() error {
+	err := http.NewResponseController(r.ResponseWriter).Flush()
+	if !r.wrote && !errors.Is(err, http.ErrNotSupported) {
+		r.status = http.StatusOK
+		r.wrote = true
+	}
+	return err
 }
 
 func HTTPMiddleware(opts MiddlewareOptions) func(http.Handler) http.Handler {
@@ -183,9 +193,10 @@ func HTTPMiddleware(opts MiddlewareOptions) func(http.Handler) http.Handler {
 					if opts.Repanic {
 						panic(recovered)
 					}
-					if !rec.wrote {
-						http.Error(rec, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+					if rec.wrote {
+						panic(http.ErrAbortHandler)
 					}
+					http.Error(rec, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 					return
 				}
 				if span != nil {

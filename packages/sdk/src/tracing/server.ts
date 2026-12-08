@@ -339,7 +339,7 @@ export function createTracer(input: TracerOptions): Tracer {
           resource: { attributes: resourceAttributes, dropped_attributes_count: 0, schema_url: '' },
           scope,
         };
-        const initialBudget = {
+        let initialBudget = {
           nodes: resourceBudget.nodes,
           bytes: 0,
           maxBytes: Math.max(
@@ -349,7 +349,9 @@ export function createTracer(input: TracerOptions): Tracer {
           ),
         };
         try {
-          next.attributes = copyAttributes(start.attributes ?? [], 0, initialBudget);
+          const attributeBudget = { ...initialBudget };
+          next.attributes = copyAttributes(start.attributes ?? [], 0, attributeBudget);
+          initialBudget = attributeBudget;
         } catch {
           next.dropped_attributes_count = Math.min(4294967295, start.attributes?.length ?? 1);
           count('invalid_attributes');
@@ -380,14 +382,16 @@ export function createTracer(input: TracerOptions): Tracer {
                 },
                 options.traceStateRules,
               );
+              const linkBudget = { ...initialBudget };
               next.links.push({
                 trace_id: linkContext.traceId,
                 span_id: linkContext.spanId,
                 trace_state: linkContext.traceState,
                 flags: link.flags,
-                attributes: copyAttributes(link.attributes ?? [], 0, initialBudget),
+                attributes: copyAttributes(link.attributes ?? [], 0, linkBudget),
                 dropped_attributes_count: link.dropped_attributes_count,
               });
+              initialBudget = linkBudget;
             } catch {
               next.dropped_links_count = Math.min(4294967295, next.dropped_links_count + 1);
               count('invalid_links');

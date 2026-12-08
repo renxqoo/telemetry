@@ -103,6 +103,7 @@ func TestHTTPMiddlewareContextPropagationAndPanicRecovery(t *testing.T) {
 	mux.HandleFunc("/panic-after-write", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("partial"))
+		_ = http.NewResponseController(w).Flush()
 		panic("STREAM_PANIC")
 	})
 	mux.HandleFunc(longRoute, func(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +138,11 @@ func TestHTTPMiddlewareContextPropagationAndPanicRecovery(t *testing.T) {
 	if err != nil || resp3.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 from /panic-after-write, got err=%v resp=%v", err, resp3)
 	}
+	partial, readErr := io.ReadAll(resp3.Body)
 	_ = resp3.Body.Close()
+	if string(partial) != "partial" || readErr == nil {
+		t.Fatalf("expected interrupted stream after panic, got %q, read error=%v", partial, readErr)
+	}
 
 	req4, _ := http.NewRequest(http.MethodGet, app.URL+longRoute, nil)
 	resp4, err := http.DefaultClient.Do(req4)

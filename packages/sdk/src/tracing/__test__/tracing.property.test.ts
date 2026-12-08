@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { decodeTraces } from '../../../../protocol/src/traces/codec.js';
 import type { SpanLink } from '../../../../protocol/src/traces/types.js';
 import { extractTraceContext, injectTraceContext, sampled } from '../propagation.js';
@@ -182,6 +182,171 @@ describe('tracing SDK property invariants and bug regressions', () => {
         }
       },
       { seed: 403, runs: 30 },
+    );
+  });
+
+  it('property: discarded attributes and links cannot spend capacity needed by a valid link', async () => {
+    await forAllAsync(
+      arb.record({
+        trace: arb.hex(32, true, false),
+        span: arb.hex(16, true, false),
+        values: arb.int(2, 8),
+        invalid: arb.constantFrom('attributes', 'link'),
+      }),
+      async ({ trace, span, values, invalid }) => {
+        const bodies: string[] = [];
+        const tracer = createTracer({
+          endpoints: ['http://127.0.0.1:4320'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          service: 'web',
+          environment: 'production',
+          sampleRate: 1,
+          limits: { maxValueNodes: values + 2 },
+          transport: async (_url, init) => {
+            bodies.push(init?.body as string);
+            return Response.json({});
+          },
+        });
+        try {
+          const attributes = Array.from({ length: values }, (_, index) => ({
+            key: `key_${index}`,
+            value: { type: 'bool' as const, value: true },
+          }));
+          const duplicateKey = [attributes[0]!, attributes[0]!];
+          const valid: SpanLink = {
+            trace_id: trace,
+            span_id: span,
+            trace_state: '',
+            flags: 1,
+            attributes,
+            dropped_attributes_count: 0,
+          };
+          tracer
+            .startSpan({
+              name: 'op',
+              ...(invalid === 'link'
+                ? { links: [{ ...valid, attributes: duplicateKey }, valid] }
+                : { attributes: duplicateKey, links: [valid] }),
+            })
+            .end();
+          expect(await tracer.flush({ timeoutMs: 2000 })).toMatchObject({ confirmedSpans: 1 });
+          const decoded = decodeTraces(new TextEncoder().encode(bodies[0]!), false);
+          expect(decoded.candidates[0]?.span.links).toEqual([valid]);
+          expect(decoded.candidates[0]?.span.dropped_links_count).toBe(invalid === 'link' ? 1 : 0);
+          expect(decoded.candidates[0]?.span.dropped_attributes_count).toBe(
+            invalid === 'attributes' ? 2 : 0,
+          );
+        } finally {
+          await tracer.close({ timeoutMs: 100 });
+        }
+      },
+      { seed: 407, runs: 30 },
+    );
+  });
+
+  it('property: a continuing stream of spans never postpones the first automatic export', async () => {
+    await forAllAsync(
+      arb.record({ interval: arb.int(30, 150), spacing: arb.int(2, 12) }),
+      async ({ interval, spacing }) => {
+        vi.useFakeTimers();
+        let sends = 0;
+        const tracer = createTracer({
+          endpoints: ['http://127.0.0.1:4320'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          service: 'web',
+          environment: 'production',
+          sampleRate: 1,
+          limits: { flushIntervalMs: interval },
+          transport: async () => {
+            sends++;
+            return Response.json({});
+          },
+        });
+        try {
+          tracer.startSpan({ name: 'first' }).end();
+          let elapsed = 0;
+          let spans = 1;
+          while (elapsed + spacing < interval) {
+            await vi.advanceTimersByTimeAsync(spacing);
+            elapsed += spacing;
+            tracer.startSpan({ name: 'later' }).end();
+            spans++;
+          }
+          await vi.advanceTimersByTimeAsync(interval - elapsed - 1);
+          expect(sends).toBe(0);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(sends).toBe(1);
+          expect(tracer.getDiagnostics()).toMatchObject({
+            queuedSpans: 0,
+            counts: { confirmed: spans },
+          });
+        } finally {
+          const closing = tracer.close({ timeoutMs: 100 });
+          await vi.advanceTimersByTimeAsync(100);
+          await closing;
+          vi.useRealTimers();
+        }
+      },
+      { seed: 408, runs: 24 },
+    );
+  });
+
+  it('property: a terminated throttled batch cannot give later batches an early send', async () => {
+    await forAllAsync(
+      arb.record({
+        seconds: arb.int(1, 4),
+        later: arb.int(1, 5),
+        exhausted: arb.boolean(),
+      }),
+      async ({ seconds, later, exhausted }) => {
+        vi.useFakeTimers();
+        const host = 'http://127.0.0.1:4320';
+        const calls: Array<{ endpoint: string; time: number }> = [];
+        const tracer = createTracer({
+          endpoints: [host, 'http://127.0.0.1:4321'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          service: 'web',
+          environment: 'production',
+          sampleRate: 1,
+          limits: { batchSize: 1, ...(exhausted ? { maxAttempts: 1 } : { retryBudgetMs: 100 }) },
+          transport: async (endpoint) => {
+            calls.push({
+              endpoint:
+                typeof endpoint === 'string'
+                  ? endpoint
+                  : endpoint instanceof URL
+                    ? endpoint.href
+                    : endpoint.url,
+              time: performance.now(),
+            });
+            return calls.length === 1
+              ? Response.json({}, { status: 429, headers: { 'Retry-After': String(seconds) } })
+              : Response.json({});
+          },
+        });
+        try {
+          tracer.startSpan({ name: 'throttled' }).end();
+          const initial = tracer.flush({ timeoutMs: 100 });
+          await vi.advanceTimersByTimeAsync(10);
+          expect(calls).toHaveLength(1);
+          expect(await initial).toMatchObject({ droppedSpans: 1, pendingSpans: 0 });
+          for (let count = 0; count < later; count++) tracer.startSpan({ name: 'pending' }).end();
+          const flushed = tracer.flush({ timeoutMs: 6000 });
+          const ready = calls[0]!.time + seconds * 1000;
+          await vi.advanceTimersByTimeAsync(ready - performance.now() - 1);
+          expect(calls).toHaveLength(1);
+          await vi.advanceTimersByTimeAsync(10);
+          expect(calls).toHaveLength(later + 1);
+          expect(calls.slice(1).every((call) => call.endpoint === `${host}/v1/traces`)).toBe(true);
+          expect(await flushed).toMatchObject({ pendingSpans: 0, confirmedSpans: later });
+        } finally {
+          const closing = tracer.close({ timeoutMs: 100 });
+          await vi.advanceTimersByTimeAsync(100);
+          await closing;
+          vi.useRealTimers();
+        }
+      },
+      { seed: 409, runs: 24 },
     );
   });
 

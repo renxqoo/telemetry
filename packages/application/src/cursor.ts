@@ -3,6 +3,9 @@ import { isValidInstant, uuidSchema } from '../../protocol/src/index.js';
 import { traceId } from '../../protocol/src/traces/context.js';
 import type { SpanPageKey, PageKey } from '../../storage-contract/src/index.js';
 import { HttpError } from './errors.js';
+
+const maxCursorLength = 8192;
+
 export interface CursorKey {
   id: string;
   secret: string;
@@ -21,7 +24,9 @@ export function cursorCodec<T extends PageKey | SpanPageKey = PageKey>(
 ) {
   if (
     !keys.length ||
-    keys.some((key) => !/^[A-Za-z0-9_-]+$/.test(key.id) || Buffer.byteLength(key.secret) < 32) ||
+    keys.some(
+      (key) => !/^[A-Za-z0-9_-]{1,128}$/.test(key.id) || Buffer.byteLength(key.secret) < 32,
+    ) ||
     new Set(keys.map((key) => key.id)).size !== keys.length
   )
     throw new Error('Invalid cursor signing keys');
@@ -34,11 +39,13 @@ export function cursorCodec<T extends PageKey | SpanPageKey = PageKey>(
       const signature = createHmac('sha256', key.secret)
         .update(`${key.id}.${body}`)
         .digest('base64url');
-      return `${key.id}.${body}.${signature}`;
+      const token = `${key.id}.${body}.${signature}`;
+      if (token.length > maxCursorLength) throw new HttpError('storage_unavailable');
+      return token;
     },
     decode(token: string): Payload<T> {
       try {
-        if (token.length > 8192) throw new Error();
+        if (token.length > maxCursorLength) throw new Error();
         const parts = token.split('.');
         if (parts.length !== 3) throw new Error();
         const key = keys.find((candidate) => candidate.id === parts[0]);

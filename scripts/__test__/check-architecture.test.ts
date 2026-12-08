@@ -110,6 +110,32 @@ it.each([
   expect(result.status).not.toBe(0);
 });
 
+it('property: every browser SDK entry rejects bare builtins and relative or exported server entries', async () => {
+  const references = [
+    'fs/promises',
+    'async_hooks',
+    'node:crypto',
+    'bun',
+    'bun:sqlite',
+    './server.js',
+    './next/server.js',
+    './tracing/server.js',
+    `${names.sdk}/server`,
+    `${names.sdk}/next/server`,
+    `${names.sdk}/tracing/server`,
+  ];
+  for (const file of ['browser.ts', 'react.tsx', 'next/client.ts']) {
+    const referencesFromFile = references.map((reference) =>
+      file.includes('/') && reference.startsWith('./') ? `../${reference.slice(2)}` : reference,
+    );
+    const source = referencesFromFile.map((reference) => `import ${JSON.stringify(reference)};`);
+    const result = await check('sdk', source.join('\n'), file);
+    expect(result.status).not.toBe(0);
+    for (const reference of referencesFromFile)
+      expect(result.stderr).toContain(`imports ${reference}`);
+  }
+});
+
 it.each([
   ['protocol', "import { createServerClient } from '@oneaster/telemetry';"],
   ['application', "import { createPostgresStore } from '@oneaster/storage-postgres';"],

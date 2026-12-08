@@ -86,13 +86,9 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
         groups.set(key, items);
       }
       const ordered = [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-      let rejected = 0,
-        duplicates = 0,
-        conflicts = 0,
-        expired = 0;
+      let conflicts = 0;
       const candidates = ordered.flatMap(([, items]) => {
         if (new Set(items.map((item) => item.digest)).size > 1) {
-          rejected += items.length;
           conflicts += items.length;
           return [];
         }
@@ -108,10 +104,10 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
       });
       if (!candidates.length)
         return {
-          rejectedSpans: rejected,
-          duplicateSpans: duplicates,
+          rejectedSpans: conflicts,
+          duplicateSpans: 0,
           conflictSpans: conflicts,
-          expiredSpans: expired,
+          expiredSpans: 0,
         };
       return transaction(operation, null, async (connection, value) => {
         await scope(connection, value, batch.projectId, batch.environment, batch.allowedServices, [
@@ -124,7 +120,7 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
           connection,
           `WITH t AS (SELECT date_trunc('milliseconds',clock_timestamp()) AS now)
  INSERT INTO telemetry.span_receipts(project_id,environment,trace_id,span_id,service,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version)
- SELECT $2,$3,x.trace_id,x.span_id,x.service,x.digest,t.now,t.now+($4::int*interval '1 day'),t.now+(($4::int+$5::int)*interval '1 day'),$6,$7,$8
+ SELECT $2,$3,x.trace_id,x.span_id,x.service,x.digest,t.now,t.now+($4::int*interval '24 hours'),t.now+(($4::int+$5::int)*interval '24 hours'),$6,$7,$8
  FROM jsonb_to_recordset($1::jsonb) AS x(trace_id text,span_id text,service text,digest text) CROSS JOIN t ORDER BY x.trace_id,x.span_id ON CONFLICT DO NOTHING`,
           [
             input,
@@ -155,10 +151,10 @@ export function createTraceStore(runtime: TraceRuntime): TraceStore {
         const receipts = new Map(rows.rows.map((row) => [`${row.trace_id}:${row.span_id}`, row]));
         const accepted: typeof batch.spans = [];
         const fresh: typeof batch.spans = [];
-        let txRejected = rejected,
-          txDuplicates = duplicates,
+        let txRejected = conflicts,
+          txDuplicates = 0,
           txConflicts = conflicts,
-          txExpired = expired;
+          txExpired = 0;
         for (const candidate of candidates) {
           const key = `${candidate.trace_id}:${candidate.span_id}`,
             items = groups.get(key)!;

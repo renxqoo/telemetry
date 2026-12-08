@@ -660,7 +660,7 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 		rate := c.sampleEvent
 		event.SampleRate = &rate
 	}
-	return c.enqueue(event)
+	return c.enqueue(event, nil)
 }
 
 func (c *Client) CaptureError(ctx context.Context, err error, capture *CaptureContext) string {
@@ -676,21 +676,19 @@ func (c *Client) CaptureErrorWithMechanism(ctx context.Context, err error, prope
 }
 
 func (c *Client) captureErrorInternal(ctx context.Context, err error, properties map[string]any, capture *CaptureContext, mechanism Mechanism, handled bool, skip int) string {
-	if err == nil {
+	if nilError(err) {
 		c.countDrop("invalid_event")
 		return ""
 	}
+	key := errorDedupeKey(err)
 	c.mu.Lock()
 	if !c.canAcceptOrCountLocked() {
 		c.mu.Unlock()
 		return ""
 	}
-	if key, ok := errorDedupeKey(err); ok {
-		now := time.Now()
-		if rec, exists := c.dedupe[key]; exists && now.Sub(rec.seen) < c.limits.DedupeWindow {
-			c.mu.Unlock()
-			return rec.id
-		}
+	if rec, exists := c.dedupe[key]; exists && time.Since(rec.seen) < c.limits.DedupeWindow {
+		c.mu.Unlock()
+		return rec.id
 	}
 	c.mu.Unlock()
 
@@ -729,48 +727,52 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 		rate := c.sampleError
 		event.SampleRate = &rate
 	}
-	id := c.enqueue(event)
-	if id != "" {
-		if key, ok := errorDedupeKey(err); ok {
-			c.mu.Lock()
-			if c.state == "active" {
-				c.recordDedupeLocked(key, id, time.Now())
-			}
-			c.mu.Unlock()
-		}
-	}
-	return id
+	return c.enqueue(event, key)
 }
 
 func (c *Client) normalizeErrorData(err error, mechanism Mechanism, handled bool, skip int) *ErrorData {
-	errType := "Error"
-	var typed TypedError
-	if errors.As(err, &typed) {
-		if candidate := typed.ErrorType(); isValidErrorType(candidate) {
-			errType = candidate
-		}
-	} else {
-		if candidate := reflectErrorType(err); isValidErrorType(candidate) {
-			errType = candidate
-		}
-	}
+	errType, code := errorMetadata(err)
 	out := &ErrorData{
 		Type:      errType,
 		Mechanism: mechanism,
 		Handled:   handled,
 		Frames:    captureStackFrames(skip),
 	}
-	var coded CodedError
-	if errors.As(err, &coded) {
-		code := coded.ErrorCode()
-		if _, ok := c.errorCodes[code]; ok {
-			out.Code = code
-			if msg, hasMsg := c.safeMessages[code]; hasMsg {
-				out.SafeMessage = msg
-			}
-		}
+	if _, ok := c.errorCodes[code]; ok {
+		out.Code = code
+		out.SafeMessage = c.safeMessages[code]
 	}
 	return out
+}
+
+func nilError(err error) bool {
+	value := reflect.ValueOf(err)
+	switch value.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	default:
+		return false
+	}
+}
+
+func errorMetadata(err error) (kind string, code string) {
+	kind = "Error"
+	defer func() { recover() }()
+	var typed TypedError
+	if errors.As(err, &typed) {
+		if candidate := typed.ErrorType(); isValidErrorType(candidate) {
+			kind = candidate
+		}
+	} else if candidate := reflectErrorType(err); isValidErrorType(candidate) {
+		kind = candidate
+	}
+	var coded CodedError
+	if errors.As(err, &coded) {
+		code = coded.ErrorCode()
+	}
+	return
 }
 
 func reflectErrorType(err error) string {
@@ -847,12 +849,12 @@ func sanitizeFrameText(s string) string {
 	}, s)
 }
 
-func errorDedupeKey(err error) (any, bool) {
+func errorDedupeKey(err error) any {
 	rv := reflect.ValueOf(err)
 	if !rv.IsValid() || rv.Kind() != reflect.Ptr || rv.IsNil() || rv.Type().Elem().Size() == 0 {
-		return nil, false
+		return nil
 	}
-	return err, true
+	return err
 }
 
 func (c *Client) recordDedupeLocked(key any, id string, now time.Time) {
@@ -1086,7 +1088,7 @@ func (c *Client) runFilter(event CaptureEvent) (allowed bool, panicked bool) {
 	return c.eventFilter(cloneEventSnapshot(event)), false
 }
 
-func (c *Client) enqueue(event CaptureEvent) string {
+func (c *Client) enqueue(event CaptureEvent, dedupeKey any) string {
 	serialized, err := marshalCompact(event)
 	if err != nil || len(serialized) > maxEventJSONBytes {
 		c.countDrop("payload_too_large")
@@ -1112,6 +1114,10 @@ func (c *Client) enqueue(event CaptureEvent) string {
 	defer c.mu.Unlock()
 	if !c.canAcceptOrCountLocked() {
 		return ""
+	}
+	now := time.Now()
+	if rec, exists := c.dedupe[dedupeKey]; exists && now.Sub(rec.seen) < c.limits.DedupeWindow {
+		return rec.id
 	}
 	ordinaryLimit := c.limits.QueueCapacity - c.limits.ErrorReserve
 	if event.Kind == "event" {
@@ -1147,7 +1153,6 @@ func (c *Client) enqueue(event CaptureEvent) string {
 			c.removeLocked(item, "evicted_for_error")
 		}
 	}
-	now := time.Now()
 	readyAt := now
 	if event.Kind == "event" {
 		readyAt = now.Add(c.limits.FlushInterval)
@@ -1159,6 +1164,9 @@ func (c *Client) enqueue(event CaptureEvent) string {
 		batchLimit: c.limits.BatchSize,
 	})
 	c.queuedBytes += entryBytes
+	if dedupeKey != nil {
+		c.recordDedupeLocked(dedupeKey, event.ID, now)
+	}
 	if c.readyBatchBytesLocked() >= c.limits.BatchBytes || len(c.queue) >= c.limits.BatchSize {
 		for _, item := range c.queue {
 			if item.attempts == 0 && item.readyAt.After(now) {

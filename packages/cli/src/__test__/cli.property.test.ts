@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -58,8 +58,9 @@ describe('CLI property invariants and bug regressions', () => {
         failStatus: arb.constantFrom(500, 502, 503, 504),
         terminalStatus: arb.constantFrom(400, 401, 403, 404, 429),
         healthyIndex: arb.int(0, 5),
+        allFail: arb.boolean(),
       }),
-      async ({ endpointCount, failStatus, terminalStatus, healthyIndex }) => {
+      async ({ endpointCount, failStatus, terminalStatus, healthyIndex, allFail }) => {
         const endpoints = Array.from({ length: endpointCount }, (_, i) => `https://q${i}.example`);
         const good = healthyIndex % endpointCount;
         let cancelled = 0;
@@ -87,16 +88,16 @@ describe('CLI property invariants and bug regressions', () => {
             const href = url instanceof URL ? url.href : (url as string);
             const idx = endpoints.findIndex((ep) => href.startsWith(ep));
             attempts++;
-            if (idx < good) return new Response(makeBody(), { status: failStatus });
+            if (allFail || idx < good) return new Response(makeBody(), { status: failStatus });
             return Response.json({
               api_version: '1',
               project_id: '11111111-1111-4111-8111-111111111111',
             });
           },
         });
-        expect(statusOk).toBe(0);
-        expect(attempts).toBe(good + 1);
-        expect(cancelled).toBe(good);
+        expect(statusOk).toBe(allFail ? 1 : 0);
+        expect(attempts).toBe(allFail ? endpointCount : good + 1);
+        expect(cancelled).toBe(allFail ? endpointCount : good);
         let stopAttempts = 0;
         let stopCancelled = 0;
         const statusStop = await runCli(['doctor'], {
@@ -127,6 +128,50 @@ describe('CLI property invariants and bug regressions', () => {
       },
       { seed: 602, runs: 40 },
     );
+  });
+
+  it('property: an occupied manifest never creates an output or triggers a request', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-manifest-'));
+    try {
+      await forAllAsync(
+        arb.string('abcdefghijklmnopqrstuvwxyz0123456789', 3, 12),
+        async (name) => {
+          const output = join(directory, name);
+          const manifest = `${output}.manifest.json`;
+          await writeFile(manifest, name);
+          const result = await runCli(
+            [
+              'export',
+              '--environment',
+              'production',
+              '--from',
+              '2026-11-01T00:00:00.000Z',
+              '--to',
+              '2026-11-01T12:00:00.000Z',
+              '--out',
+              output,
+            ],
+            {
+              env: {
+                TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+                TELEMETRY_ENDPOINTS: 'https://query.example',
+              },
+              stdout: () => undefined,
+              stderr: () => undefined,
+              fetch: async () => {
+                throw new Error('export requested data before reserving both files');
+              },
+            },
+          );
+          expect(result).toBe(1);
+          await expect(lstat(output)).rejects.toMatchObject({ code: 'ENOENT' });
+          expect(await readFile(manifest, 'utf8')).toBe(name);
+        },
+        { seed: 605, runs: 20 },
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('property: --cursor is forwarded on events/errors list and rejected on export', async () => {

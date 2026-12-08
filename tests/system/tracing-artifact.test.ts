@@ -18,7 +18,7 @@ it('the published tracing entry closes all tasks and lets a real Bun process exi
     recordingBytes: 0,
   });
 });
-it('regression: closed tracers must not retain AsyncLocalStorage instances after GC', async () => {
+it('property: closed tracers release AsyncLocalStorage after overlapping callbacks settle', async () => {
   const module = pathToFileURL(resolve('dist/telemetry-sdk/tracing/server.js')).href;
   const source = `
 import { createTracer } from ${JSON.stringify(module)};
@@ -34,9 +34,18 @@ AsyncLocalStorage.prototype.run = function (...args) {
   }
   return originalRun.apply(this, args);
 };
-async function cycle() {
+async function cycle(overlap) {
   const tracer = createTracer({ endpoints: ['http://127.0.0.1:4320'], environment: 'test', service: 'web', writeToken: 'writer.' + 's'.repeat(32), sampleRate: 0, transport: async () => Response.json({}) });
   tracer.withSpan({ name: 'active' }, () => undefined);
+  const callbacks = Array.from({ length: overlap }, (_, index) => {
+    let finish;
+    const gate = new Promise((resolve) => { finish = resolve; });
+    const result = tracer.withSpan({ name: 'overlap-' + index }, async (span) => {
+      await gate;
+      if (tracer.currentContext() !== span.context) throw new Error('In-flight callback lost context');
+    });
+    return { finish, result };
+  });
   await tracer.close();
   await tracer.withSpan({ name: 'after-close' }, async (span) => {
     await Promise.resolve();
@@ -52,8 +61,14 @@ async function cycle() {
     await Promise.resolve();
     throw failure;
   }).catch((error) => { if (error !== failure) throw error; });
+  for (const entry of callbacks.reverse()) {
+    entry.finish();
+    await entry.result;
+  }
 }
-for (let index = 0; index < 100; index++) await cycle();
+for (const overlap of [0, 1, 2, 5, 13]) {
+  for (let index = 0; index < 20; index++) await cycle(overlap);
+}
 AsyncLocalStorage.prototype.run = originalRun;
 await setImmediate();
 Bun.gc(true);

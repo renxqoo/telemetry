@@ -49,6 +49,145 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL storage property invariants and bug regressions', () => {
+  it('property: collector readiness requires both write and read access on every ingestion table', async () => {
+    const writer = makeStore('collector', 'privileges');
+    expect(await writer.readiness(operation())).toEqual({ ready: true });
+    for (const table of ['telemetry_events', 'ingest_receipts', 'trace_spans', 'span_receipts'])
+      for (const privilege of ['SELECT', 'INSERT']) {
+        await admin.query(`REVOKE ${privilege} ON telemetry.${table} FROM telemetry_collector`);
+        try {
+          expect(await writer.readiness(operation()), `${privilege} on ${table}`).toEqual({
+            ready: false,
+            reason: 'storage_unavailable',
+          });
+        } finally {
+          await admin.query(`GRANT ${privilege} ON telemetry.${table} TO telemetry_collector`);
+        }
+      }
+    expect(await writer.readiness(operation())).toEqual({ ready: true });
+  });
+
+  it('property: a same-named detached partition or missing trace dependency makes storage unready', async () => {
+    const writer = makeStore('collector', 'deps');
+    const reader = makeStore('query', 'deps');
+    for (const [parent, prefix] of [
+      ['telemetry_events', 'events_'],
+      ['trace_spans', 'spans_'],
+    ]) {
+      const part = await admin.query(
+        `SELECT c.relname AS name, pg_get_expr(c.relpartbound,c.oid) AS bound
+         FROM pg_class c WHERE c.oid=to_regclass('telemetry.'||$1||to_char(now() AT TIME ZONE 'UTC','YYYYMMDD'))`,
+        [prefix],
+      );
+      const { name, bound } = part.rows[0];
+      await admin.query(`ALTER TABLE telemetry.${parent} DETACH PARTITION telemetry.${name}`);
+      try {
+        expect(await writer.readiness(operation()), name).toEqual({
+          ready: false,
+          reason: 'storage_unavailable',
+        });
+      } finally {
+        await admin.query(
+          `ALTER TABLE telemetry.${parent} ATTACH PARTITION telemetry.${name} ${bound}`,
+        );
+      }
+    }
+    for (const drop of [
+      'DROP POLICY span_query ON telemetry.trace_spans',
+      'DROP POLICY span_query ON telemetry.span_receipts',
+      'DROP INDEX telemetry.span_page_idx',
+      'DROP INDEX telemetry.span_trace_idx',
+      'DROP INDEX telemetry.span_service_idx',
+    ]) {
+      await admin.query(drop);
+      try {
+        expect(await reader.readiness(operation()), drop).toEqual({
+          ready: false,
+          reason: 'storage_unavailable',
+        });
+      } finally {
+        await migrate(connectionString!);
+      }
+    }
+    expect(await reader.readiness(operation())).toEqual({ ready: true });
+  });
+
+  it('property: persisted event and audit lifetimes are 24-hour UTC days across clock changes', async () => {
+    for (const [index, zone] of ['America/New_York', 'Australia/Sydney'].entries()) {
+      const url = new URL(connectionString!);
+      url.searchParams.set('options', `-c timezone=${zone}`);
+      const writer = makeStore('collector', `zonew${index}`, { connectionString: url.href });
+      const reader = makeStore('query', `zoner${index}`, { connectionString: url.href });
+      const result = await admin.query(
+        `WITH current_time_at_zone AS (SELECT now() AT TIME ZONE $1 AS local_time)
+         SELECT min(day)::integer AS days
+         FROM current_time_at_zone, generate_series(2,366) day
+         WHERE extract(epoch FROM (local_time+day*interval '1 day') AT TIME ZONE $1)
+                 - extract(epoch FROM local_time AT TIME ZONE $1) <> day*86400`,
+        [zone],
+      );
+      const days = result.rows[0].days as number;
+      expect(days).toBeGreaterThan(1);
+      const projectId = randomUUID();
+      const receipt = await writer.writer.appendBatch(
+        {
+          scope: {
+            projectId,
+            environment: 'production',
+            service: 'web',
+            source: 'server',
+            release: '1',
+            buildId: '1',
+            policyVersion: '1',
+            retentionDays: days,
+            receiptDays: 7,
+          },
+          events: [
+            {
+              digest: 'a'.repeat(64),
+              payload: {
+                id: randomUUID(),
+                occurred_at: new Date().toISOString(),
+                kind: 'event',
+                name: 'test_evt',
+                properties: {},
+              },
+            },
+          ],
+        },
+        operation(),
+      );
+      const receivedAt = Date.parse(receipt.acknowledged[0]!.received_at);
+      expect(Date.parse(receipt.acknowledged[0]!.retain_until) - receivedAt, zone).toBe(
+        days * 86400000,
+      );
+      await reader.reader.findEvents(
+        {
+          from: new Date(receivedAt - 1000).toISOString(),
+          to: new Date(receivedAt + 1000).toISOString(),
+          limit: 5,
+        },
+        {
+          projectId,
+          environment: 'production',
+          allowedServices: ['web'],
+          allowedKinds: ['event'],
+          actorKeyId: 'reader',
+          requestId: randomUUID(),
+          queryKind: 'events',
+          queryDigest: 'b'.repeat(64),
+          auditRetentionDays: days,
+        },
+        operation(),
+      );
+      const audit = await admin.query(
+        'SELECT extract(epoch FROM retain_until-created_at)::double precision AS seconds FROM telemetry.query_audit WHERE project_id=$1',
+        [projectId],
+      );
+      expect(audit.rows[0]?.seconds).toBeCloseTo(days * 86400, 3);
+    }
+  });
+
   it('regression: non-superuser telemetry_maintainer can execute maintain() cleanly', async () => {
     const role = `prop_maint_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
     const password = randomUUID();

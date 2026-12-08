@@ -137,10 +137,11 @@ describe('application property invariants and bug regressions', () => {
         eventId: arb.uuidV4(false),
         binding: arb.hex(64, true, false),
         flipPos: arb.int(0, 20),
+        keyLength: arb.int(1, 128),
       }),
-      ({ secret, tid, sid, eventId, binding, flipPos }) => {
+      ({ secret, tid, sid, eventId, binding, flipPos, keyLength }) => {
         let now = Date.UTC(2026, 10, 1, 12, 0, 0);
-        const codec = cursorCodec([{ id: 'k1', secret }], () => now);
+        const codec = cursorCodec([{ id: 'k'.repeat(keyLength), secret }], () => now);
         const token = codec.encode({
           binding,
           from: '2026-11-01T00:00:00.000Z',
@@ -187,14 +188,26 @@ describe('application property invariants and bug regressions', () => {
     );
   });
 
-  it('property: shared token bucket enforces burst/rate bounds, handles clock rollback, and resets on revision change', () => {
+  it('property: signer refuses key IDs that can make a page cursor impossible to decode', () => {
+    forAll(
+      arb.int(129, 8400),
+      (length) => {
+        expect(() =>
+          cursorCodec([{ id: 'a'.repeat(length), secret: 's'.repeat(32) }], () => 0),
+        ).toThrow('Invalid cursor signing keys');
+      },
+      { seed: 508, runs: 20 },
+    );
+  });
+
+  it('property: a full bucket cannot issue more tokens than burst plus forward elapsed time', () => {
     forAll(
       arb.record({
         rate: arb.int(10, 500),
         burst: arb.int(20, 200),
         steps: arb.array(
           arb.record({
-            deltaMs: arb.int(-500, 1500),
+            seconds: arb.int(0, 2),
             cost: arb.int(1, 50),
           }),
           5,
@@ -202,26 +215,106 @@ describe('application property invariants and bug regressions', () => {
         ),
       }),
       ({ rate, burst, steps }) => {
-        const bucket = createTokenBucket();
-        let now = 100000;
-        let modelTokens = burst;
-        for (const step of steps) {
-          now += step.deltaMs;
-          modelTokens = Math.min(burst, modelTokens + (Math.max(0, step.deltaMs) * rate) / 1000);
-          if (modelTokens >= step.cost) {
-            bucket.consume('p1', 1, now, step.cost, rate, burst);
-            modelTokens -= step.cost;
-          } else {
-            expect(() => bucket.consume('p1', 1, now, step.cost, rate, burst)).toThrow(
-              'quota_exceeded',
-            );
+        let now = 0;
+        const consume = createTokenBucket(() => BigInt(now) * 1000000n);
+        const { configuration } = createTestConfiguration();
+        let accepted = 0;
+        const history = [{ at: 0, accepted: 0 }];
+        for (const { seconds, cost } of steps) {
+          now += seconds * 1000;
+          try {
+            consume(configuration, 'project', cost, rate, burst);
+            accepted += cost;
+          } catch (error) {
+            expect(error).toMatchObject({ code: 'quota_exceeded' });
           }
+          for (const previous of history)
+            expect(accepted - previous.accepted).toBeLessThanOrEqual(
+              burst + ((now - previous.at) / 1000) * rate,
+            );
+          history.push({ at: now, accepted });
         }
-        bucket.consume('p1', 2, now, Math.min(burst, 10), rate, burst);
-        bucket.prune([]);
-        bucket.consume('p1', 2, now, burst, rate, burst);
       },
       { seed: 503, runs: 80 },
+    );
+  });
+
+  it('property: clock rollback and recovery cannot refill a spent bucket twice', () => {
+    forAll(
+      arb.record({ burst: arb.int(20, 512), elapsed: arb.int(1, 3000) }),
+      ({ burst, elapsed }) => {
+        let now = elapsed;
+        const consume = createTokenBucket(() => BigInt(now) * 1000000n);
+        const { configuration } = createTestConfiguration();
+        consume(configuration, 'project', burst, 1000, burst);
+        now = 0;
+        expect(() => consume(configuration, 'project', 1, 1000, burst)).toThrow('quota_exceeded');
+        now = elapsed;
+        expect(() => consume(configuration, 'project', 1, 1000, burst)).toThrow('quota_exceeded');
+        now++;
+        consume(configuration, 'project', 1, 1000, burst);
+      },
+      { seed: 505, runs: 40 },
+    );
+  });
+
+  it('property: an in-flight older revision cannot refill a depleted newer revision', () => {
+    forAll(
+      arb.record({ burst: arb.int(20, 512), revision: arb.int(1, 1000) }),
+      ({ burst, revision }) => {
+        const consume = createTokenBucket(() => 0n);
+        const { configuration } = createTestConfiguration();
+        const previous = { ...configuration, revision };
+        const current = { ...configuration, revision: revision + 1 };
+        consume(previous, 'project', 1, 1, burst);
+        consume(current, 'project', burst, 1, burst);
+        consume(previous, 'project', burst - 1, 1, burst);
+        expect(() => consume(current, 'project', 1, 1, burst)).toThrow('quota_exceeded');
+        expect(() => consume(previous, 'project', 1, 1, burst)).toThrow('quota_exceeded');
+      },
+      { seed: 506, runs: 40 },
+    );
+  });
+
+  it('property: tiny positive quota rates return a finite protocol-safe retry delay', () => {
+    forAll(
+      arb.int(20, 323),
+      (exponent) => {
+        const consume = createTokenBucket(() => 0n);
+        const { configuration } = createTestConfiguration();
+        const rate = 10 ** -exponent;
+        consume(configuration, 'project', 20, rate, 20);
+        try {
+          consume(configuration, 'project', 1, rate, 20);
+          expect.unreachable('depleted bucket accepted a token');
+        } catch (error) {
+          expect(error).toMatchObject({ code: 'quota_exceeded' });
+          const delay = (error as { retryAfterMs: number }).retryAfterMs;
+          expect(Number.isSafeInteger(delay)).toBe(true);
+          expect(delay).toBeGreaterThan(0);
+        }
+      },
+      { seed: 507, runs: 40 },
+    );
+  });
+
+  it('property: fractional refills cannot round up an unspent token at large burst sizes', () => {
+    forAll(
+      arb.int(501, 999),
+      (micros) => {
+        let now = 0n;
+        const consume = createTokenBucket(() => now);
+        const { configuration } = createTestConfiguration();
+        const burst = Number.MAX_SAFE_INTEGER;
+        consume(configuration, 'project', 1, 1000, burst);
+        now = BigInt(micros) * 1000n;
+        expect(() => consume(configuration, 'project', burst, 1000, burst)).toThrow(
+          'quota_exceeded',
+        );
+        now = 1000000n;
+        consume(configuration, 'project', burst, 1000, burst);
+      },
+      { seed: 509, runs: 40 },
     );
   });
 

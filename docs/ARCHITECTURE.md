@@ -71,7 +71,7 @@ Collector 与 Query API 复用协议和存储适配代码，生产时分开部�
 
 依赖补丁以仓库 package.json、bun.lock 为准，生产容器镜像见 Dockerfile。构建生成的 dist/build.json 记录实际 Bun 版本与浏览器包大小；本机验证不替代目标镜像和生产容量验收。
 
-Go 保留为未来语言重评选项，首期不同时维护两套服务端实现。工程检查采用 TypeScript、类型感知 oxlint、bun fmt、Vitest、Playwright 和真实数据库集成验证，统一通过 Bun 执行；脚本以 package.json 为准。
+Go SDK 通过标准库将事件和 OTLP span 发送到同一个 Collector。它复用 HTTP 契约与真实 PostgreSQL 端到端用例，并用 Go 竞态检测验证客户端并发。服务、查询和存储适配器由 Bun 工作区提供。工程检查入口见 package.json。
 
 主要实现目录如下：
 
@@ -82,6 +82,7 @@ packages/application/
 packages/storage-contract/
 packages/storage-postgres/
 packages/cli/
+sdk/go/
 apps/collector/
 apps/query-api/
 tests/system/

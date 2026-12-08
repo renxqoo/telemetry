@@ -244,7 +244,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(id text,kind text,digest text))
  INSERT INTO telemetry.ingest_receipts AS r
  (project_id,environment,service,source,event_id,kind,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version)
- SELECT $2,$3,$4,$5,x.id,x.kind,x.digest,t.now,t.now+($6::integer*interval '1 day'),t.now+(($6::integer+$7::integer)*interval '1 day'),$8::uuid,$9::uuid,$10
+ SELECT $2,$3,$4,$5,x.id,x.kind,x.digest,t.now,t.now+($6::integer*interval '24 hours'),t.now+(($6::integer+$7::integer)*interval '24 hours'),$8::uuid,$9::uuid,$10
  FROM incoming x CROSS JOIN t ORDER BY x.id
  ON CONFLICT DO NOTHING`,
         [
@@ -439,7 +439,9 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           if (!('allowedKinds' in access)) {
             await connections.query(
               connection,
-              `INSERT INTO telemetry.trace_query_audit(audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,as_of,row_count,created_at,retain_until) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp(),clock_timestamp()+($11::integer*interval '1 day'))`,
+              `WITH t AS (SELECT clock_timestamp() AS now)
+ INSERT INTO telemetry.trace_query_audit(audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,as_of,row_count,created_at,retain_until)
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,t.now,t.now+($11::integer*interval '24 hours') FROM t`,
               [
                 randomUUID(),
                 access.projectId,
@@ -460,9 +462,10 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           } else {
             await connections.query(
               connection,
-              `INSERT INTO telemetry.query_audit
+              `WITH t AS (SELECT clock_timestamp() AS now)
+ INSERT INTO telemetry.query_audit
  (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
- VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,clock_timestamp(),clock_timestamp()+($12::integer*interval '1 day'))`,
+ SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9::text[],$10,$11,t.now,t.now+($12::integer*interval '24 hours') FROM t`,
               [
                 randomUUID(),
                 access.projectId,
@@ -675,16 +678,31 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           );
           const schema = await connections.query(
             connection,
-            `SELECT version,
+            `WITH today AS (SELECT to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYYMMDD') AS suffix)
+ SELECT version,
  (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.span_receipts'::regclass,'telemetry.trace_spans'::regclass,'telemetry.trace_query_audit'::regclass]))
  AND (SELECT p.prosecdef AND p.proowner='telemetry_owner'::regrole AND p.proconfig @> ARRAY['search_path=pg_catalog']::text[] AND NOT EXISTS(SELECT 1 FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner))) a WHERE a.grantee=0 AND a.privilege_type='EXECUTE') FROM pg_proc p WHERE p.oid='telemetry.confirm_span_receipts(jsonb,uuid)'::regprocedure)
- AND CASE WHEN $1='collector' THEN has_table_privilege(current_user,'telemetry.trace_spans','SELECT,INSERT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT,INSERT') AND has_function_privilege(current_user,'telemetry.confirm_span_receipts(jsonb,uuid)','EXECUTE') AND NOT has_column_privilege(current_user,'telemetry.span_receipts','payload_digest','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.span_receipts','DELETE')
+ AND (SELECT count(*)=3 FROM pg_index WHERE indisvalid AND indisready AND indrelid='telemetry.trace_spans'::regclass
+      AND indexrelid IN (to_regclass('telemetry.span_page_idx'),to_regclass('telemetry.span_trace_idx'),to_regclass('telemetry.span_service_idx')))
+ AND (SELECT count(*)=3 FROM pg_policy WHERE
+      (polrelid IN ('telemetry.trace_spans'::regclass,'telemetry.span_receipts'::regclass)
+       AND polname=CASE WHEN $1='collector' THEN 'span_collector' ELSE 'span_query' END)
+      OR (polrelid='telemetry.trace_query_audit'::regclass AND polname='trace_audit_query'))
+ AND CASE WHEN $1='collector' THEN
+   has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.trace_spans','INSERT')
+   AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','INSERT')
+   AND has_function_privilege(current_user,'telemetry.confirm_span_receipts(jsonb,uuid)','EXECUTE') AND NOT has_column_privilege(current_user,'telemetry.span_receipts','payload_digest','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.span_receipts','DELETE')
  ELSE has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.trace_query_audit','INSERT') END AS trace_ready,
- to_regclass('telemetry.events_'||to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYYMMDD')) IS NOT NULL AND to_regclass('telemetry.spans_'||to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYYMMDD')) IS NOT NULL AS partition_ready,
+ (SELECT count(*)=2 FROM pg_inherits WHERE NOT inhdetachpending AND
+   ((inhparent='telemetry.telemetry_events'::regclass AND inhrelid=to_regclass('telemetry.events_'||today.suffix))
+   OR (inhparent='telemetry.trace_spans'::regclass AND inhrelid=to_regclass('telemetry.spans_'||today.suffix)))) AS partition_ready,
  (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass])) AS policies_ready,
- CASE WHEN $1='collector' THEN has_table_privilege(current_user,'telemetry.telemetry_events','SELECT,INSERT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT,INSERT') AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
+ CASE WHEN $1='collector' THEN
+   has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.telemetry_events','INSERT')
+   AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','INSERT')
+   AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT') END AS privileges_ready
- FROM telemetry.schema_version WHERE version=2`,
+ FROM telemetry.schema_version CROSS JOIN today WHERE version=2`,
             [options.role],
             value,
           );

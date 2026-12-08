@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { open } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
 import {
@@ -280,6 +280,12 @@ async function exportEvents(
   if (!['events', 'errors'].includes(kind)) throw new CliError('Invalid export kind.', 2);
   const path = resolve(options.out!);
   const manifestPath = `${path}.manifest.json`;
+  try {
+    await lstat(manifestPath);
+    throw new CliError('Export manifest already exists.');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   const output = await open(path, 'wx', 0o600);
   let manifestHandle;
   try {
@@ -314,9 +320,12 @@ async function exportEvents(
   } catch {
     failure = 'Export stopped before all pages were received.';
   } finally {
-    await output.sync();
-    await output.close();
     try {
+      try {
+        await output.sync();
+      } finally {
+        await output.close();
+      }
       await manifestHandle.writeFile(
         `${JSON.stringify({ schema_version: '1', kind, range, filter_digest: digest, count, complete, pagination: 'live-pagination', limitations: 'Pages use separate snapshots; late commits and retention expiry may change the observed set.', ...(failure ? { failure } : {}) }, null, 2)}\n`,
       );

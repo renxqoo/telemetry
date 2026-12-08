@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { IngestResponse } from '../../../protocol/src/types.js';
 import { createBrowserClient } from '../browser.js';
 import { maximumTimerDelayMs } from '../config.js';
 import { createServerClient } from '../server.js';
@@ -33,6 +34,58 @@ afterEach(() => {
 });
 
 describe('event SDK property invariants and bug regressions', () => {
+  it('property: acknowledgements preserve exact batch identity, scope and the first confirmed project', async () => {
+    await forAllAsync(
+      arb.record({
+        project: arb.uuidAnyVersion(true),
+        count: arb.int(2, 12),
+        invalid: arb.constantFrom('duplicate', 'missing', 'environment', 'service', 'project'),
+      }),
+      async ({ project, count, invalid }) => {
+        let requests = 0;
+        const client = createServerClient({
+          endpoints: ['https://collector.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { action: {} },
+          limits: { maxAttempts: 1, flushIntervalMs: 10000 },
+          transport: async (_url, init) => {
+            const response = (await ackResponse(init?.body as string).json()) as IngestResponse;
+            response.project_id = project;
+            response.acknowledged.reverse();
+            response.acknowledged[0]!.status = 'already_present';
+            if (++requests === 2) {
+              if (invalid === 'duplicate') response.acknowledged[1] = response.acknowledged[0]!;
+              if (invalid === 'missing') response.acknowledged.pop();
+              if (invalid === 'environment') response.environment = 'other';
+              if (invalid === 'service') response.service = 'other';
+              if (invalid === 'project')
+                response.project_id = '00000000-0000-4000-8000-000000000001';
+            }
+            return Response.json(response);
+          },
+        });
+        try {
+          for (const accepts of [true, false, true]) {
+            const ids = Array.from({ length: count }, () => client.track('action'));
+            expect(ids.every((id) => typeof id === 'string')).toBe(true);
+            const flushed = await client.flush();
+            expect(flushed.acknowledgedIds).toHaveLength(accepts ? count : 0);
+            if (accepts) expect(flushed.acknowledgedIds).toEqual(expect.arrayContaining(ids));
+            expect(flushed.pendingIds).toEqual([]);
+          }
+          expect(requests).toBe(3);
+        } finally {
+          await client.close();
+        }
+      },
+      { seed: 309, runs: 40 },
+    );
+  });
+
   it('property: strict Error privacy never touches message/stack getters and never leaks private strings even after mutation', async () => {
     await forAllAsync(
       arb.record({

@@ -1,25 +1,27 @@
 import { readdir, readFile } from 'node:fs/promises';
+import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import * as ts from 'typescript/unstable/ast';
 import { API } from 'typescript/unstable/async';
 import { createVirtualFileSystem } from 'typescript/unstable/fs';
-async function files(directory: string, includeTests = false): Promise<string[]> {
+async function files(directory: string): Promise<string[]> {
   const entries = await readdir(directory, { withFileTypes: true });
   return (
     await Promise.all(
       entries
-        .filter(
-          (entry) =>
-            !['node_modules', 'dist'].includes(entry.name) &&
-            (includeTests || entry.name !== '__test__'),
-        )
+        .filter((entry) => !['node_modules', 'dist'].includes(entry.name))
         .map(async (entry) =>
           entry.isDirectory()
-            ? files(path.join(directory, entry.name), includeTests)
+            ? files(path.join(directory, entry.name))
             : [path.join(directory, entry.name)],
         ),
     )
   ).flat();
+}
+function sdkServerPath(relative: string): boolean {
+  return /^(?:src\/)?(?:(?:next\/)?server(?:\.[cm]?[jt]sx?)?$|tracing\/)/.test(
+    relative.split(path.sep).join('/'),
+  );
 }
 function testDirectory(file: string): string | undefined {
   const marker = `${path.sep}__test__${path.sep}`;
@@ -68,7 +70,7 @@ const workspaces = new Map(
       };
       if (typeof manifest.name !== 'string' || !manifest.name)
         throw new Error('Missing workspace name');
-      const allSources = (await files(root, true)).filter((file) => /\.[cm]?[jt]sx?$/.test(file));
+      const allSources = (await files(root)).filter((file) => /\.[cm]?[jt]sx?$/.test(file));
       const sources = allSources.filter((file) => !testDirectory(file));
       const tests = allSources.filter((file) => Boolean(testDirectory(file)));
       return [module, { root, name: manifest.name, sources, tests }] as const;
@@ -106,7 +108,7 @@ try {
       for (const file of workspaceInfo.sources) {
         const source = await project.program.getSourceFile(file);
         if (!source) throw new Error(`Cannot parse ${file}`);
-        const serverOnly = /\/(?:server|next\/server|tracing\/[^/]+)\.[cm]?[jt]sx?$/.test(file);
+        const serverOnly = sdkServerPath(path.relative(workspaceInfo.root, file));
         for (const imported of dependencies(source)) {
           const resolved =
             imported.startsWith('.') || path.isAbsolute(imported)
@@ -122,18 +124,20 @@ try {
             )
               failures.push(`${file}: forbidden dependency ${imported}`);
           }
-          if (module === 'protocol' && /^(node:|pg$|fastify$|react)/.test(imported))
+          const serverRuntime =
+            isBuiltin(imported) || /^(?:node:|bun:|(?:bun|pg|fastify)(?:\/|$))/.test(imported);
+          if (module === 'protocol' && (serverRuntime || imported.startsWith('react')))
             failures.push(`${file}: protocol must be runtime independent`);
-          if (module === 'sdk' && !serverOnly && /^(node:|pg$|fastify$)/.test(imported))
-            failures.push(`${file}: SDK browser graph imports ${imported}`);
-          if (
-            module === 'sdk' &&
-            !serverOnly &&
-            (imported.includes('/tracing/') ||
-              imported.startsWith('./tracing/') ||
-              resolved?.includes(`${path.sep}tracing${path.sep}`))
-          )
-            failures.push(`${file}: SDK browser graph imports server tracing ${imported}`);
+          if (module === 'sdk' && !serverOnly) {
+            const ownPrefix = `${workspaceInfo.name}/`;
+            const target = imported.startsWith(ownPrefix)
+              ? imported.slice(ownPrefix.length)
+              : resolved
+                ? path.relative(workspaceInfo.root, resolved)
+                : '';
+            if (serverRuntime || sdkServerPath(target))
+              failures.push(`${file}: SDK browser graph imports ${imported}`);
+          }
           if (imported.includes('/__test__/')) failures.push(`${file}: private test dependency`);
         }
       }

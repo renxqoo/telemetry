@@ -23,6 +23,7 @@ import {
 import { createServerClient } from '../../packages/sdk/src/server.js';
 import { runCli } from '../../packages/cli/src/index.js';
 import { createTestConfiguration } from '../support/config.js';
+import { arb, forAllAsync } from '../support/property.js';
 import type { SpanPage, StoredSpan } from '../../packages/protocol/src/traces/types.js';
 const database = process.env.TELEMETRY_TEST_DATABASE_URL;
 if (!database) throw new Error('Use bun run test:integration');
@@ -283,6 +284,57 @@ describe('trace HTTP SDK PostgreSQL API CLI closed loop', () => {
     expect(text).toContain('telemetry_traces_rejected_total');
     expect(text).not.toContain(span.traceId);
     expect(text).not.toContain('private-');
+  });
+  it('property: trace request accounting conserves accepted, duplicate, rejected and newly stored spans', async () => {
+    async function counters() {
+      const response = await fetch(`${ingest}/metrics`);
+      const values = new Map(
+        [...(await response.text()).matchAll(/^telemetry_traces_(\w+)_total (\d+)$/gm)].map(
+          ([, name, value]) => [name, Number(value)],
+        ),
+      );
+      return (name: string) => values.get(name) ?? 0;
+    }
+    await forAllAsync(
+      arb.record({
+        copies: arb.int(1, 7),
+        conflicts: arb.int(2, 6),
+        invalid: arb.int(1, 5),
+      }),
+      async ({ copies, conflicts, invalid }) => {
+        const body = requestBody();
+        const scope = body.resourceSpans[0].scopeSpans[0];
+        const span = scope.spans[0];
+        scope.spans = [
+          ...Array.from({ length: copies }, () => span),
+          ...Array.from({ length: conflicts }, (_, index) => ({
+            ...span,
+            spanId: 'a'.repeat(16),
+            name: `conflicting-${index}`,
+          })),
+          ...Array.from({ length: invalid }, () => ({ ...span, name: '' })),
+        ];
+        const before = await counters();
+        const first = await send(body);
+        expect(first.status).toBe(200);
+        expect((await first.json()).partialSuccess.rejectedSpans).toBe(String(conflicts + invalid));
+        const replay = await send(body);
+        expect(replay.status).toBe(200);
+        expect((await replay.json()).partialSuccess.rejectedSpans).toBe(
+          String(conflicts + invalid),
+        );
+        const after = await counters();
+        expect(after('received') - before('received')).toBe(2 * (copies + conflicts + invalid));
+        expect(after('accepted') - before('accepted')).toBe(2 * copies);
+        expect(after('duplicate') - before('duplicate')).toBe(2 * copies - 1);
+        expect(after('rejected') - before('rejected')).toBe(2 * (conflicts + invalid));
+        const result = await page(
+          `/v1/traces/${span.traceId}?environment=test&to=${new Date(Date.now() + 1000).toISOString()}`,
+        );
+        expect(result.body.items.map((item) => item.span_id)).toEqual([span.spanId]);
+      },
+      { seed: 901, runs: 8 },
+    );
   });
   it('stores good spans in a partial batch without treating invalid or expired spans as temporary failures', async () => {
     const body = requestBody(),

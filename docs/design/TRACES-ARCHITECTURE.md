@@ -186,7 +186,7 @@ readiness在启用traces的新版本上检查：schema version、今天span分�
 | `projects[].trace_policy`                   | 分层属性schema、名称/version/schemaURL白名单、safe_messages、tracestate_rules（vendor→safe_values/max_value_bytes）；空规则删除全部tracestate，不保存自由文本 |
 | `projects[].trace_quota`                    | spans_per_second/burst；每实例、独立于事件配额，burst≥limits.traces.max_spans                                                                                 |
 
-配置总 schema 升为2，以区分现有严格 schema 1；新代码只读2，部署通过离线转换给所有旧项目填安全默认 trace_policy/配额/限制，原事件配置逐项保留。没有 trace 权限的旧帐号仍不能 trace。服务端按配置 revision 快照处理在途请求，下一请求才用新策略；不创建在线 v1/v2 双读回退或旧环境字段别名。
+运行配置采用 schema 2。trace 权限需要显式授予。服务端按配置 revision 快照处理请求，事件与 span 配额各用自己的项目令牌桶。新请求使用更新后的快照，在途请求使用接收时的配置。
 
 协议 schema 的 `/v1/traces`、配置 schema 2、存储 contractVersion 2、数据库 schema version 2 是不同版本轴，不互相替代；event 的 HTTP schema_version='1' 保持当前行为。
 
@@ -220,17 +220,7 @@ tracestate提取、parent/link接入、inject及Collector持久化均使用vendo
 
 30天×100万spans/天×2KiB约57.2GiB，仅为原始安全载荷算例，不含收据/索引/行开销、WAL、审计、复制与备份；部署资源必须以真实压测和保留样本确定，不能把该估算当容量结果。默认max_spans512和4MiB是保护上限，不等于该上限下仍满足p99目标。
 
-发布是附加能力上线，不迁移历史 event 为 span：
-
-1. 离线验证 schema1→schema2 配置转换，保存原配置；停止配置热更新，准备一次受控发布窗口（目标≤30分钟，实施演练后设定实际值），新SDK/权限尚不启用。采用新旧实例两组入口切换，不能把不兼容的配置原地滚动覆盖。
-2. 数据库增量迁移1→2：在既有 advisory lock/事务下显式替换 schema_version 的 CHECK(version=1) 为窗口内 CHECK(version IN (1,2))，保留1记录、插入2记录；新增 trace 表、函数、RLS和索引，不重建或清空 event 表。旧 readiness 精确查1，新 readiness 精确查2，均须只返回一行；不能只 INSERT2 而忽略现有 CHECK，也不让新版本回退接受1。
-3. 为避免长期双轨，新旧应用不能共享不同配置格式的同一路径：使用独立部署路径分别挂载旧1和新2配置，先启动新 Collector/Query 并通过 probes，再切入口流量；旧实例仅在发布窗口排空，不接收trace。
-4. 入口稳定后停止旧实例与旧配置分发，删除临时部署路径，恢复仅schema2热更新。观测健康实例config revision/digest一致、event成功率、span真实写读探针、旧实例活动请求=0；达标即在同一发布收口删除schema_version=1记录并将CHECK收紧为version=2，删除兼容部署，不保留运行时代码的schema1解析或旧span字段。未完成此步骤不算切换完成。
-5. 最后分发 write:traces/read:traces、发布新SDK入口和CLI；首次生产trace写入前完成故障回放/安全探针。
-
-回退：发布窗口内可停止新实例、恢复原配置/旧应用，增量trace表可以保留；收口前保留的schema_version=1支持旧readiness。收口后若需事件应用回退，先由受控管理迁移临时放宽版本CHECK并重新插入1记录，再恢复旧事件入口；不运行旧migrate脚本、不删除2或任何业务表。该恢复也是有限回退窗口，前向修复后立即删除1记录并收紧CHECK。已有trace写入后不得回退删除表或恢复旧备份；暂停trace入口返回503、继续用新维护程序保存全部已确认span的保留管理，trace查询可由新Query实例继续提供；事件入口可独立回退，新SDK仍有有限重试预算。旧二进制不具备trace保留维护与查询能力，不能作为完整trace回滚目标。
-
-兼容窗口仅为一次发布排空，退出条件是上述观测达标与旧实例清零；到窗口截止未达标则回退入口并取消开通trace，不能无限延长双配置。授权/配置原子性按实例保证，不宣称整个集群同时更新。
+部署使用 schema 2 配置和数据库。启动前运行幂等迁移，并核对 Collector 和 Query API 的 readiness、配置 revision/digest、事件确认率及 trace 写入和受审计读取探针。变更回退采用支持 schema 2 的应用与配置，保留已确认数据及原收据的到期时间。需要暂停采集时，运行时继续提供现有查询与维护能力。发布和真实多故障域验收见 [运行指南](../implementation/RUNNING.md) 和 [生产高可用交付](../implementation/PRODUCTION-HA.md)。
 
 ## 9. 实施切片与验证
 
@@ -263,9 +253,9 @@ OTLP JSON golden采用固定提交的上游OTLP JSON示例，或按Spec3.2逐字
 | 部分成功/隐藏冲突/未知确认 | A、A、坏B、同身份异载荷C/C′拒绝3次、只存1条A；临时故障503；全为RLS隐藏冲突也需新同步屏障；反向key序并发不重复/不泄漏                             | 真实PG writer+HTTP；暂停复制/触发SyncRep WARNING并检查清理连接归零，不用内存fake证明锁或HA             |
 | 安全策略与保留             | 敏感标记不出现在各层安全数据、日志、响应或指标；在途revision固定；重复不改首次投影/保留；旧start time不提前过期、墓碑不复活                      | 真实投影+HTTP/PG；只替身日志出口和故障点，控制数据库时间状态并验证读/维护并发                          |
 | SDK记录/上下文             | 两请求/两tracer不串链，原异常对象重抛；采样阈值两侧和等号、父sampled继承、W3C向量；recording预算阻止无限追加                                     | SDK公开入口和真实ALS；仅控制时钟/随机/网络，后续span可记录以证明配额释放，不锁定私有字段               |
-| SDK快照/关闭               | Spec6.1数值算例、两个重叠flush、禁止跨快照合批；partial不重试；close后无fetch/timer，旧结果冻结                                                  | 受控fetch/流/fake timers，恢复全部替身；真实Node子进程验证自然退出，不用增加sleep换绿                  |
+| SDK快照/关闭               | Spec6.1数值算例、两个重叠flush、禁止跨快照合批；partial不重试；close后无fetch/timer，旧结果冻结                                                  | 受控fetch/流/fake timers，恢复全部替身；真实 Bun 子进程验证自然退出，不用增加sleep换绿                 |
 | 查询/CLI大页               | 相同received_at按ID分页无漏重；改权限/过滤/page_bytes游标失效；审计失败不输出已读内容；64个大span跨页全部导出，短页仍继续，取消/后页失败非零退出 | 真实PG→HTTP→CLI，独立核对输出身份/数量；临时目录、文件、app/store均清理，mock page仅覆盖客户端错误分类 |
-| 配置/产物/回退             | schema1转换保留事件规则且不扩大帐号权限，1/2窗口最后仅2；已有trace回退不删数据；发布包tracing/server可导入，browser图不含Node/OTel运行包         | 配置公开接口、真实PG和构建产物；不以源码exports或放宽架构正则代替验证，保留双模式E2E                   |
+| 配置/产物/回退             | 配置原子更新及 schema 2 幂等迁移；发布包 tracing/server 可导入；browser 图不含 Bun 或 Node 服务端依赖                                            | 配置公开接口、真实PG和构建产物；不以源码exports或放宽架构正则代替验证，保留双模式E2E                   |
 
 不照搬现有event的逐项ACK、冲突整批回滚、flush包含后加入事件或详情410行为作为trace预期。先完成三项新增契约及独立向量，再按协议→真实PG身份/确认→HTTP→SDK/查询/CLI→发布产物的顺序取得证据；测试失败需定位行为，不弱化断言或门禁。
 

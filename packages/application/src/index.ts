@@ -77,6 +77,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   });
   const starts = new WeakMap<FastifyRequest, number>();
   let metricBuckets = initial.limits.latency_buckets_ms;
+  let metricRevision = initial.revision;
   const requests = new Map<string, number>();
   const durations = new Map<string, { count: number; sum: number; buckets: number[] }>();
   const contexts = new WeakMap<FastifyRequest, Context>();
@@ -224,10 +225,17 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     const labels = `route=${JSON.stringify(route)},method=${JSON.stringify(method)}`;
     const requestLabels = `${labels},status="${reply.statusCode}"`;
     requests.set(requestLabels, (requests.get(requestLabels) ?? 0) + 1);
-    const desiredBuckets = context?.configuration.limits.latency_buckets_ms ?? metricBuckets;
-    if (JSON.stringify(desiredBuckets) !== JSON.stringify(metricBuckets)) {
-      durations.clear();
-      metricBuckets = desiredBuckets;
+    const completedConfig = context?.configuration;
+    if (completedConfig && completedConfig.revision > metricRevision) {
+      metricRevision = completedConfig.revision;
+      const desiredBuckets = completedConfig.limits.latency_buckets_ms;
+      if (
+        desiredBuckets.length !== metricBuckets.length ||
+        desiredBuckets.some((value, index) => value !== metricBuckets[index])
+      ) {
+        durations.clear();
+        metricBuckets = desiredBuckets;
+      }
     }
     const duration =
       Math.max(0, performance.now() - (starts.get(request) ?? performance.now())) / 1000;
@@ -323,12 +331,11 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
   const instance = runtime(options, 'collector');
   const { app } = instance;
   registerTraceCollector(instance, options.store);
-  const buckets = createTokenBucket();
+  const consumeQuota = createTokenBucket();
   const serverIdentities = new WeakMap<FastifyRequest, ReturnType<typeof authenticate>>();
   app.addHook('onRequest', async (request) => {
     const context = instance.context(request);
     if (!context) return;
-    buckets.prune(context.configuration.projects.map((project) => project.id));
     if (request.method === 'POST' && request.url.split('?')[0] === '/v1/ingest/server') {
       const identity = authenticate(context.configuration, request.headers.authorization);
       if (!identity.account.permissions.includes('write:server')) throw new HttpError('forbidden');
@@ -401,10 +408,9 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
       )
         throw new HttpError('forbidden');
       const projected = projectEvents(envelope, project);
-      buckets.consume(
+      consumeQuota(
+        configuration,
         project.id,
-        configuration.revision,
-        instance.now(),
         envelope.events.length,
         project.quota.events_per_second,
         project.quota.burst,

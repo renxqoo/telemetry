@@ -4,35 +4,54 @@ import type { Envelope, Source, TelemetryEvent } from '../../protocol/src/types.
 import type { Configuration, ProjectConfiguration, PropertyRule } from './config.js';
 import { HttpError } from './errors.js';
 
-export function createTokenBucket() {
-  const buckets = new Map<string, { tokens: number; at: number; revision: number }>();
-  return {
-    prune(projectIds: readonly string[]) {
-      const active = new Set(projectIds);
-      for (const key of buckets.keys()) if (!active.has(key)) buckets.delete(key);
-    },
-    consume(
-      projectId: string,
-      revision: number,
-      now: number,
-      cost: number,
-      rate: number,
-      burst: number,
-    ) {
-      const prior = buckets.get(projectId);
-      const bucket = prior?.revision === revision ? prior : { tokens: burst, at: now, revision };
-      bucket.tokens = Math.min(burst, bucket.tokens + (Math.max(0, now - bucket.at) * rate) / 1000);
-      bucket.at = now;
+function quotaState(rate: number, burst: number, at: bigint) {
+  const [significand = '', exponent = '0'] = rate.toString().split('e');
+  const [integer = '', fraction = ''] = significand.split('.');
+  const shift = Number(exponent) - fraction.length;
+  const refillPerNanosecond = BigInt(integer + fraction) * 10n ** BigInt(Math.max(0, shift));
+  const unitsPerToken = 10n ** BigInt(9 + Math.max(0, -shift));
+  const capacity = BigInt(burst) * unitsPerToken;
+  return { at, capacity, refillPerNanosecond, tokens: capacity, unitsPerToken };
+}
+
+export function createTokenBucket(now = () => process.hrtime.bigint()) {
+  const revisions = new WeakMap<Configuration, Map<string, ReturnType<typeof quotaState>>>();
+  return function consume(
+    configuration: Configuration,
+    projectId: string,
+    cost: number,
+    rate: number,
+    burst: number,
+  ) {
+    let buckets = revisions.get(configuration);
+    if (!buckets) {
+      buckets = new Map();
+      revisions.set(configuration, buckets);
+    }
+    const time = now();
+    let bucket = buckets.get(projectId);
+    if (!bucket) {
+      bucket = quotaState(rate, burst, time);
       buckets.set(projectId, bucket);
-      if (bucket.tokens < cost)
-        throw new HttpError(
-          'quota_exceeded',
-          'not_committed',
-          undefined,
-          Math.ceil(((cost - bucket.tokens) * 1000) / rate),
-        );
-      bucket.tokens -= cost;
-    },
+    }
+    if (time > bucket.at) {
+      const available = bucket.tokens + (time - bucket.at) * bucket.refillPerNanosecond;
+      bucket.tokens = available > bucket.capacity ? bucket.capacity : available;
+      bucket.at = time;
+    }
+    const charge = BigInt(cost) * bucket.unitsPerToken;
+    if (bucket.tokens < charge) {
+      const deficit = charge - bucket.tokens;
+      const refillPerMillisecond = bucket.refillPerNanosecond * 1000000n;
+      const delay = (deficit + refillPerMillisecond - 1n) / refillPerMillisecond;
+      throw new HttpError(
+        'quota_exceeded',
+        'not_committed',
+        undefined,
+        Math.min(Number.MAX_SAFE_INTEGER, Number(delay)),
+      );
+    }
+    bucket.tokens -= charge;
   };
 }
 

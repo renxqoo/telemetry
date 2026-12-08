@@ -6,15 +6,17 @@
 
 - **埋点与错误客户端（`Client`）**：
   - `NewClient`、`Track`、`CaptureError`、`CaptureErrorWithProperties`、`CaptureErrorWithMechanism`、`Flush`、`Close`、`Diagnostics`。
-  - 本地白名单校验事件名、属性类型/范围/枚举/字节数，默认绝不上传原始 `err.Error()`（仅提取结构化 `type`、已注册的 `code`/`safe_message` 与最多 30 帧 Go 堆栈，建议构建使用 `-trimpath`）。
+  - 本地白名单校验事件名、属性类型/范围/枚举/字节数。错误上报提取结构化 `type`、已注册的 `code`/`safe_message` 与最多 30 帧 Go 堆栈，建议构建使用 `-trimpath`。采集跳过空错误值，元数据访问失败时保留可用的安全信息。
   - 有界异步队列与错误预留配额（满时原子保护错误上报）、指针错误短窗口去重、幂等 UUIDv4 重试、多端点切换、`Retry-After` 退避、409/410/422/413 单项剔除与分批拆分、严格 ACK 校验与并发安全生命周期。
 - **服务端链路追踪（`Tracer`）**：
   - `NewTracer`、`StartSpan`、`WithSpan`、`CurrentContext`、`ContextWithSpan`、`ExtractTraceContext`、`InjectTraceContext`、`Flush`、`Close`、`Diagnostics`。
   - 通过标准 `context.Context` 传播 `SpanContext`，支持 W3C `traceparent`/`tracestate`（含白名单策略过滤）与确定性 IEEE-754 `SampleRate` 采样。
   - 直连 Collector `POST /v1/traces`（`Authorization: Bearer ...`、`X-OneAster-Environment`、`application/json` + `gzip`），遵循 `partialSuccess`、有界属性/节点/字节预算与多端点重试。
+  - `WithSpan` 原样返回业务错误并将 span 标记为失败。关闭后存量 span 停止记录，调用 `End` 释放其记录预算。
+  - 数组和字节属性在交给 Tracer 或 Span 时经过校验并生成快照。调用返回后可修改原始切片。
 - **`net/http` 中间件（`HTTPMiddleware`）**：
   - 自动解析入站 W3C `traceparent`/`tracestate` 与 `X-Request-Id`，通过 `RouteResolver` 注入安全路由模板，创建服务端 span，并自动将 `request_id`/`route`/`trace_id`/`span_id` 关联到下游 `Track` 和 `CaptureError`。
-  - 自动 `recover()` panic 并以结构化 `PanicError` 上报（不泄露原始 panic 文案），并通过 `Unwrap()` 兼容 `http.ResponseController`。
+  - 默认采集结构化 `PanicError`。panic 发生在响应提交之前时返回 500，已提交的响应流会被中止。设置 `Repanic` 会在采集后继续抛出原值。中间件支持 `http.ResponseController`。
 
 ## 快速接入
 
