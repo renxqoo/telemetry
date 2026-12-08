@@ -1,0 +1,111 @@
+# OneAster Telemetry Go SDK
+
+零第三方依赖的纯 Go 标准库服务端 SDK（模块路径 `github.com/renxqoo/telemetry/sdk/go`，Go 1.24+），覆盖业务埋点、隐私安全错误采集、OTLP/HTTP 服务端链路追踪（JSON + gzip）、W3C 上下文传播与 `net/http` 中间件。
+
+## 能力概览
+
+- **埋点与错误客户端（`Client`）**：
+  - `NewClient`、`Track`、`CaptureError`、`CaptureErrorWithProperties`、`CaptureErrorWithMechanism`、`Flush`、`Close`、`Diagnostics`。
+  - 本地白名单校验事件名、属性类型/范围/枚举/字节数，默认绝不上传原始 `err.Error()`（仅提取结构化 `type`、已注册的 `code`/`safe_message` 与最多 30 帧 Go 堆栈，建议构建使用 `-trimpath`）。
+  - 有界异步队列与错误预留配额（满时原子保护错误上报）、指针错误短窗口去重、幂等 UUIDv4 重试、多端点切换、`Retry-After` 退避、409/410/422/413 单项剔除与分批拆分、严格 ACK 校验与并发安全生命周期。
+- **服务端链路追踪（`Tracer`）**：
+  - `NewTracer`、`StartSpan`、`WithSpan`、`CurrentContext`、`ContextWithSpan`、`ExtractTraceContext`、`InjectTraceContext`、`Flush`、`Close`、`Diagnostics`。
+  - 通过标准 `context.Context` 传播 `SpanContext`，支持 W3C `traceparent`/`tracestate`（含白名单策略过滤）与确定性 IEEE-754 `SampleRate` 采样。
+  - 直连 Collector `POST /v1/traces`（`Authorization: Bearer ...`、`X-OneAster-Environment`、`application/json` + `gzip`），遵循 `partialSuccess`、有界属性/节点/字节预算与多端点重试。
+- **`net/http` 中间件（`HTTPMiddleware`）**：
+  - 自动解析入站 W3C `traceparent`/`tracestate` 与 `X-Request-Id`，通过 `RouteResolver` 注入安全路由模板，创建服务端 span，并自动将 `request_id`/`route`/`trace_id`/`span_id` 关联到下游 `Track` 和 `CaptureError`。
+  - 自动 `recover()` panic 并以结构化 `PanicError` 上报（不泄露原始 panic 文案），并通过 `Unwrap()` 兼容 `http.ResponseController`。
+
+## 快速接入
+
+```go
+package main
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"time"
+
+	telemetry "github.com/renxqoo/telemetry/sdk/go"
+)
+
+func main() {
+	token := os.Getenv("TELEMETRY_WRITE_TOKEN")
+	endpoint := os.Getenv("TELEMETRY_ENDPOINT")
+
+	client, err := telemetry.NewClient(telemetry.ClientOptions{
+		Endpoints:   []string{endpoint},
+		WriteToken:  token,
+		Environment: "production",
+		Service:     "core-api",
+		Release:     "v1.0.0",
+		BuildID:     "git-sha",
+		Events: map[string]telemetry.PropertyDefinitions{
+			"order.created": {
+				"tier": {Type: telemetry.PropertyString, Enum: []any{"free", "pro"}, MaxBytes: 16},
+			},
+		},
+		ErrorCodes:   []string{"db_timeout", "panic_recovered"},
+		SafeMessages: map[string]string{"db_timeout": "database timed out"},
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		client.Close(ctx)
+	}()
+
+	tracer, err := telemetry.NewTracer(telemetry.TracerOptions{
+		Endpoints:   []string{endpoint},
+		Environment: "production",
+		Service:     "core-api",
+		WriteToken:  token,
+		SampleRate:  1.0,
+	})
+	if err != nil {
+		panic(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		tracer.Close(ctx)
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/orders", func(w http.ResponseWriter, r *http.Request) {
+		_ = tracer.WithSpan(r.Context(), telemetry.StartSpanOptions{
+			Name: "orders.create",
+			Kind: telemetry.SpanKindInternal,
+		}, func(ctx context.Context, span *telemetry.Span) error {
+			client.Track(ctx, "order.created", map[string]any{"tier": "pro"}, nil)
+			return nil
+		})
+		w.WriteHeader(http.StatusCreated)
+	})
+
+	handler := telemetry.HTTPMiddleware(telemetry.MiddlewareOptions{
+		Client:         client,
+		Tracer:         tracer,
+		PanicErrorCode: "panic_recovered",
+		RouteResolver: func(r *http.Request) string {
+			_, pattern := mux.Handler(r)
+			return pattern
+		},
+	})(mux)
+
+	_ = http.ListenAndServe(":8080", handler)
+}
+```
+
+## 验证
+
+```sh
+cd sdk/go
+go test -race -cover ./...
+go vet ./...
+```
+
+跨语言闭环测试（真实 Collector + PostgreSQL + Query API）包含在仓库根目录 `bun run test` 的 `tests/system/go-sdk.test.ts` 中。

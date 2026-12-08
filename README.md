@@ -2,7 +2,7 @@
 
 独立、无头的数据埋点与错误采集平台，通过 SDK 接入业务代码，集中保存数据，通过 API 和 CLI 检索。
 
-仓库包含 Browser/Server/React/Next SDK、Collector、Query API、PostgreSQL 驱动、CLI、迁移维护工具及生产部署工件。生产可用性目标为 99.99%，单节点或单可用区故障下已确认数据不丢；真实三区部署、容量、fencing、备份还原与长期 SLO 尚未完成生产验收。实际证据见 [验收记录](docs/implementation/ACCEPTANCE.md)。
+仓库包含 Browser/Server/React/Next SDK、Go 服务端 SDK（`sdk/go`）、Collector、Query API、PostgreSQL 驱动、CLI、迁移维护工具及生产部署工件。生产可用性目标为 99.99%，单节点或单可用区故障下已确认数据不丢；真实三区部署、容量、fencing、备份还原与长期 SLO 尚未完成生产验收。实际证据见 [验收记录](docs/implementation/ACCEPTANCE.md)。
 
 ## 当前能力
 
@@ -39,6 +39,7 @@ bun run test
 | [链路追踪 SDK](packages/sdk/TRACING.md) | 服务端 span、传播、采样与生命周期 |
 | [链路验收](docs/implementation/TRACES.md) | 协议、闭环、迁移与验证证据 |
 | [SDK 接入](packages/sdk/README.md) | 导出入口、事件白名单、采集与生命周期 |
+| [Go SDK 接入](sdk/go/README.md) | 零依赖 Go 埋点、错误、OTLP 链路与 HTTP 中间件 |
 | [HTTP 服务配置](packages/application/README.md) | 配置、鉴权、查询、指标与独立服务入口 |
 | [PostgreSQL 驱动](packages/storage-postgres/README.md) | 持久化、连接预算、维护与 HA 前提 |
 | [系统架构](docs/ARCHITECTURE.md) | 模块职责、依赖边界、数据库选择 |

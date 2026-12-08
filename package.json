@@ -14,6 +14,7 @@
     "dev": "bun --bun next dev apps/smoke --hostname 127.0.0.1 --port 4317",
     "start": "bun --bun next start apps/smoke --hostname 127.0.0.1 --port 4318",
     "test:unit": "bun --bun vitest run --coverage",
+    "test:go": "go test -C sdk/go -race -cover ./...",
     "test:integration": "bun run scripts/integration.ts",
     "test:e2e": "bun --bun playwright test",
     "test": "bun run test:integration && bun run test:e2e",
