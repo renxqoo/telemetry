@@ -631,6 +631,66 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     );
   });
 
+  app.get('/v1/analytics/breakdown', async (request) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
+    const environment = queryParam(request, 'environment') ?? '';
+    const dimension = queryParam(request, 'dimension') ?? '';
+    if (!['platform', 'device_type', 'os', 'browser', 'route', 'release'].includes(dimension))
+      throw new HttpError('invalid_request');
+    const service = queryParam(request, 'service');
+    const sourceRaw = queryParam(request, 'source');
+    if (sourceRaw && sourceRaw !== 'browser' && sourceRaw !== 'server')
+      throw new HttpError('invalid_request');
+    const kindRaw = queryParam(request, 'kind');
+    if (kindRaw && kindRaw !== 'event' && kindRaw !== 'error')
+      throw new HttpError('invalid_request');
+    const hasReadEvents = identity.permissions.has('read:events');
+    if (!hasReadEvents && kindRaw === 'event') throw new HttpError('forbidden');
+    const effectiveKind = (kindRaw ?? (hasReadEvents ? undefined : 'error')) as
+      | 'event'
+      | 'error'
+      | undefined;
+    const event_name = queryParam(request, 'event_name');
+    const limitRaw = queryParam(request, 'limit');
+    const limit = limitRaw ? Number(limitRaw) : 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new HttpError('invalid_request');
+    const nowMs = runtime.now();
+    const from = queryParam(request, 'from') ?? new Date(nowMs - 86400000).toISOString();
+    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    if (
+      !isValidInstant(from) ||
+      !isValidInstant(to) ||
+      Date.parse(from) >= Date.parse(to) ||
+      Date.parse(to) - Date.parse(from) > 30 * 86400000
+    )
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(request, configuration, identity, environment, service);
+    return runtime.operation(request, (op) =>
+      store.analytics!.breakdown(
+        {
+          from,
+          to,
+          dimension: dimension as
+            | 'platform'
+            | 'device_type'
+            | 'os'
+            | 'browser'
+            | 'route'
+            | 'release',
+          service,
+          source: sourceRaw as 'browser' | 'server' | undefined,
+          kind: effectiveKind,
+          event_name,
+          limit,
+        },
+        access,
+        op,
+      ),
+    );
+  });
+
   app.get('/v1/alerts/rules', async (request) => {
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [

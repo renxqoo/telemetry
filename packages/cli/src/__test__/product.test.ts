@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -291,5 +291,155 @@ describe('CLI product commands', () => {
         (c) => c.method === 'POST' && c.path === `/v1/admin/projects/${projectId}/service-accounts`,
       ),
     ).toBe(true);
+  });
+
+  it('supports context filters on events/errors, analytics breakdown, and sourcemaps upload-dir with post-upload cleanup', async () => {
+    const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
+    const env = {
+      TELEMETRY_TOKEN: `operator.${'b'.repeat(40)}`,
+      TELEMETRY_ENDPOINTS: 'https://query.telemetry.example',
+    };
+    const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl);
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      calls.push({ method: init?.method ?? 'GET', path: url.pathname + url.search, body });
+      if (url.pathname === '/v1/events') {
+        return new Response(
+          JSON.stringify({
+            items: [],
+            next_cursor: null,
+            query_id: 'q1',
+            consistency: 'primary_committed',
+            range: { from: '2026-12-09T00:00:00.000Z', to: '2026-12-09T01:00:00.000Z' },
+            pagination: 'live-pagination',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    async function run(argv: string[]) {
+      let stdout = '';
+      let stderr = '';
+      const code = await runCli(argv, {
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
+        env,
+        fetch: fetchMock,
+      });
+      return { code, stdout, stderr };
+    }
+
+    expect(
+      (
+        await run([
+          'events',
+          'list',
+          '--environment',
+          'production',
+          '--platform',
+          'mobile_web',
+          '--device_type',
+          'mobile',
+          '--os',
+          'iOS',
+          '--browser',
+          'Safari',
+          '--device_id',
+          'dev-99',
+        ])
+      ).code,
+    ).toBe(0);
+
+    expect(
+      (
+        await run([
+          'analytics',
+          'breakdown',
+          '--environment',
+          'production',
+          '--dimension',
+          'browser',
+          '--kind',
+          'error',
+          '--limit',
+          '10',
+        ])
+      ).code,
+    ).toBe(0);
+
+    const dir = await mkdtemp(join(tmpdir(), 'telemetry-maps-dir-'));
+    try {
+      await mkdir(join(dir, 'chunks'), { recursive: true });
+      const mapA = join(dir, 'chunks', 'app.js.map');
+      const mapB = join(dir, 'main.js.map');
+      const mapPayload = JSON.stringify({
+        version: 3,
+        sources: ['a.ts'],
+        names: [],
+        mappings: 'AAAA',
+      });
+      await writeFile(mapA, mapPayload);
+      await writeFile(mapB, mapPayload);
+      await writeFile(join(dir, 'chunks', 'app.js'), 'console.log(1);');
+
+      const res = await run([
+        'sourcemaps',
+        'upload-dir',
+        '--service',
+        'web',
+        '--release',
+        '2.0.0',
+        '--build_id',
+        'b-2',
+        '--dir',
+        dir,
+        '--url_prefix',
+        '/_next/static',
+        '--delete_after_upload',
+        'true',
+      ]);
+      expect(res.code).toBe(0);
+      const summary = JSON.parse(res.stdout) as {
+        uploaded: number;
+        deleted: number;
+        files: { file_path: string }[];
+      };
+      expect(summary.uploaded).toBe(2);
+      expect(summary.deleted).toBe(2);
+      expect(summary.files.map((f) => f.file_path)).toEqual([
+        '/_next/static/chunks/app.js',
+        '/_next/static/main.js',
+      ]);
+      await expect(readFile(mapA, 'utf8')).rejects.toThrow();
+      await expect(readFile(mapB, 'utf8')).rejects.toThrow();
+      expect(await readFile(join(dir, 'chunks', 'app.js'), 'utf8')).toBe('console.log(1);');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    const eventsCall = calls.find((c) => c.path.startsWith('/v1/events?'))!;
+    expect(eventsCall.path).toContain('platform=mobile_web');
+    expect(eventsCall.path).toContain('device_type=mobile');
+    expect(eventsCall.path).toContain('os=iOS');
+    expect(eventsCall.path).toContain('browser=Safari');
+    expect(eventsCall.path).toContain('device_id=dev-99');
+
+    const breakdownCall = calls.find((c) => c.path.startsWith('/v1/analytics/breakdown?'))!;
+    expect(breakdownCall.path).toContain('dimension=browser');
+    expect(breakdownCall.path).toContain('kind=error');
   });
 });

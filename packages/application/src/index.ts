@@ -112,7 +112,13 @@ const sharedFilters = [
   'service',
   'release',
   'request_id',
+  'device_id',
+  'platform',
+  'device_type',
+  'os',
+  'browser',
 ];
+const validDeviceTypes = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
 const eventsFilterSet = new Set([...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id']);
 const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint']);
 const detailFilterSet = new Set(['environment', 'service', 'symbolicate']);
@@ -828,7 +834,8 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
         limit > 500 ||
         (parameters.source !== undefined &&
           parameters.source !== 'browser' &&
-          parameters.source !== 'server')
+          parameters.source !== 'server') ||
+        (parameters.device_type !== undefined && !validDeviceTypes.has(parameters.device_type))
       )
         throw new HttpError('invalid_request');
       const query: EventQuery = { from, to, limit };

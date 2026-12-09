@@ -140,3 +140,25 @@ func TestUnifiedTelemetryDSNStandardModeAndRedaction(t *testing.T) {
 		t.Fatalf("expected redacted safe message %q, got %q", expectedMsg, errEv.Error.SafeMessage)
 	}
 }
+
+func TestStructuredClientContextFields(t *testing.T) {
+	ctx, truncated, err := buildEventContext(context.Background(), &CaptureContext{
+		DeviceID:     "dev-go-1",
+		Platform:     "Web",
+		DeviceType:   "desktop",
+		OS:           "macOS 15",
+		Browser:      "Chrome 134",
+		ReferrerHost: "Example.COM",
+		Locale:       "zh-CN",
+		Viewport:     "1440x900",
+	})
+	if err != nil || ctx == nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !truncated || ctx.Platform != "web" || ctx.ReferrerHost != "example.com" || ctx.DeviceID != "dev-go-1" || ctx.OS != "macOS 15" || ctx.Browser != "Chrome 134" {
+		t.Fatalf("unexpected built context: %+v truncated=%v", ctx, truncated)
+	}
+	if _, _, badErr := buildEventContext(context.Background(), &CaptureContext{DeviceType: "fridge"}); badErr == nil {
+		t.Fatalf("expected invalid device type to fail")
+	}
+}

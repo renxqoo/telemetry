@@ -43,6 +43,11 @@ const filters = [
   'trace_id',
   'span_id',
   'user_id',
+  'device_id',
+  'platform',
+  'device_type',
+  'os',
+  'browser',
   'code',
   'fingerprint',
 ];

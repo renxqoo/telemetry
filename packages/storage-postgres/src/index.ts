@@ -39,7 +39,7 @@ const maxCoalescedEvents = 200;
 const appendEventsSql =
   'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)';
 const findEventsSql =
-  'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)';
+  'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33)';
 const getEventSql =
   'SELECT status,event_json FROM telemetry.get_event_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)';
 
@@ -907,6 +907,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             servicesDigest,
             access.auditRetentionDays,
             requireHa,
+            query.device_id ?? null,
+            query.platform ?? null,
+            query.device_type ?? null,
+            query.os ?? null,
+            query.browser ?? null,
           ],
           value,
           'telemetry_find_events_tx',
@@ -1085,7 +1090,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
    AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean)','EXECUTE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
-   AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE') END AS privileges_ready
  FROM telemetry.schema_version CROSS JOIN today WHERE version=2`,
             [options.role],

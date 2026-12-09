@@ -16,7 +16,7 @@ export default function SmokePage() {
   async function action(kind: string) {
     if (!client) return;
     if (kind === 'track') {
-      client.setUser('user-a');
+      client.identify('user-a');
       client.track('smoke_event', { action: 'before-reset' });
       client.reset();
       client.track('smoke_event', { action: 'after-reset' });

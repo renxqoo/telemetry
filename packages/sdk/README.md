@@ -34,7 +34,7 @@ await telemetry.close({ timeoutMs: 2000 });
 
 SDK 不从文本生成栈帧；Collector 的结构化 ErrorFrame 协议和 CLI 本地符号化能力独立保留。原始栈不属于 SDK 采集字段，省略它不设置 `truncated`；上下文发生裁剪时仍设置该标记。
 
-服务端创建函数为 `createServerClient`，使用 `writeToken`，不接受 `projectKey`，不安装进程错误监听，不提供 setUser/reset。每次调用显式传入用户或请求上下文。浏览器 `setUser` 只接受不透明标识，帐号切换或退出调用 `reset`；已排队事件保留原用户与内存 session。
+服务端创建函数为 `createServerClient`，使用 `writeToken`，不接受 `projectKey`，不安装进程错误监听，不提供 identify/reset。每次调用显式传入用户或请求上下文。浏览器 `identify` 只接受不透明标识，帐号切换或退出调用 `reset()`（默认清空 `user_id` 并轮换 `session_id`，保留持久化 `device_id`；传 `reset({ resetDevice: true })` 可一并轮换 `device_id`）；已排队事件保留原用户与会话快照。
 
 每次请求最多 20 事件、32 KiB，每事件最多 8 KiB。默认内存队列最多 200 事件/256 KiB，普通事件最多占 150 个位置，错误可淘汰未在途的普通事件。普通事件达到完整批次（`batchSize` 或 `batchBytes`）立即发出，余量按默认 1 秒间隔合并发送，错误立即调度；每实例同一时刻最多一个请求。`limits` 只允许在协议上界内调整队列、批次和重试预算。
 
@@ -58,9 +58,9 @@ const telemetry = createBrowserClient({
 
 `close` 先拒绝新采集并解除监听，然后在预算内排空，截止后取消请求、释放队列和定时器。返回的 pendingIds 记录关闭时仍未确认且已释放的事件。重复 close 返回同一关闭结果。
 
-React 使用 `TelemetryErrorBoundary`，传入 client、children、fallback、可选 context/resetKey。边界捕获渲染失败并显示 fallback，resetKey 改变后尝试重建子树。
+React 提供 `TelemetryProvider`、`useTelemetry` 与 `TelemetryErrorBoundary`（`client` 参数可选，缺省自动从 Provider 或全局单例获取）。边界捕获渲染失败并显示 fallback，`resetKey` 改变后尝试重建子树；Provider 兼容 React StrictMode，不会在开发期模拟卸载时提前关闭活跃客户端。
 
-Next `instrumentation-client.ts` 同步调用 `initializeNextClient` 安装监听。服务端 instrumentation 使用 `createOnRequestError(client, { timeoutMs })`；它仅采集 routePath 模板，不读取原始请求 URL/headers，默认最多等待 2 秒。已有 register 启动校验应原样保留。业务主动转为失败结果的异常通过对应 Next 入口的 `captureHandledResult` 记录。AbortError、Next redirect 与 401/403/404 控制流被明确排除。
+Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry({ dsn })`（幂等全局单例，默认开启 `autoPageView` 与自动结构化环境上下文），在任意组件、API 封装或 store 中直接 `import { telemetry } from '@oneaster/telemetry/next/client'` 调用 `telemetry.track` / `telemetry.captureError` / `telemetry.identify` / `telemetry.reset`；也可在 `layout.tsx` 使用内置 `<TelemetryProvider dsn={...} fallback={...}>` 与 `useTelemetry()`。低层严格白名单入口 `initializeNextClient` 继续保留。服务端 `instrumentation.ts` 使用 `createOnRequestError(client, { timeoutMs })`；它仅采集 `routePath` 模板，不读取原始请求 URL/headers，默认最多等待 2 秒。`captureError(err, { handled: true | false })` 支持直接标记处理态；AbortError、Next redirect 与 401/403/404 控制流在 `captureHandledResult` 与 `createOnRequestError` 中被明确排除。
 
 自动全局监听在同一页面仅注册一组；同项目、环境与服务范围由最近创建、未关闭且启用自动错误捕获的实例接收异常。离页补发交给最近创建且未关闭的实例，`captureGlobalErrors:false` 保留手工事件的页面生命周期补发；关闭后恢复此前实例。React 边界和全局监听观察同一个 Error 时，在默认 1 秒窗口内复用事件 ID；独立 Error 对象不会按文案合并。调度、重试预算、去重窗口及 flush/close 截止使用单调时钟，不受墙钟调整影响。
 
@@ -68,8 +68,8 @@ Next `instrumentation-client.ts` 同步调用 `initializeNextClient` 安装监�
 
 ## 统一安全开箱模式（推荐）
 
-除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、脱敏前端堆栈采集（`captureStackFrames: true`）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）：
+除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、忽略 `undefined` 可选属性、脱敏前端堆栈采集（`captureStackFrames: true`）、三层身份标识（`localStorage` 持久化 `device_id`、`sessionStorage` 30 分钟滚动 `session_id`、`identify(userId)` 业务用户态，可通过 `persistence: 'memory'` 关闭本地存储）、结构化低熵端环境自动采集（`platform`、`device_type`、`os`、`browser`、`route`、`referrer_host`、`locale`、`viewport`，可通过 `autoContext: false` 关闭）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）：
 
-- **浏览器**：`createBrowserTelemetry({ dsn })`（`@oneaster/telemetry/browser`）
-- **Next.js 前端**：`initNextTelemetry({ dsn })`（`@oneaster/telemetry/next/client`）
+- **浏览器**：`createBrowserTelemetry({ dsn })` 或全局单例 `telemetry.init({ dsn })`（`@oneaster/telemetry/browser`）
+- **Next.js 前端**：`initNextTelemetry({ dsn })`（默认 `autoPageView: true`，适合 `instrumentation-client.ts`）+ 全局单例 `telemetry` + 内置 `<TelemetryProvider>` / `useTelemetry()` / `<TelemetryErrorBoundary>`（`@oneaster/telemetry/next/client`）
 - **Node/Bun 服务端一体化（事件 + 错误 + 链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用 `track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。

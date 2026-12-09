@@ -1,19 +1,63 @@
 'use client';
 
-import { createBrowserClient, createBrowserTelemetry } from '../browser.js';
+import { createElement, type ReactNode } from 'react';
+import { createBrowserClient, createBrowserTelemetry, telemetry } from '../browser.js';
 import { captureAdapted } from '../adapters.js';
+import {
+  TelemetryErrorBoundary,
+  TelemetryProvider as BaseTelemetryProvider,
+  useTelemetry,
+} from '../react.js';
 import type { BrowserClient, BrowserOptions, CaptureContext } from '../types.js';
 
-export { TelemetryErrorBoundary } from '../react.js';
-export { createBrowserClient, createBrowserTelemetry } from '../browser.js';
-export type { BrowserClient, BrowserOptions, CaptureContext, CaptureEvent } from '../types.js';
+export { TelemetryErrorBoundary, useTelemetry };
+export { createBrowserClient, createBrowserTelemetry, telemetry };
+export type {
+  BrowserClient,
+  BrowserIdentity,
+  BrowserOptions,
+  BrowserPersistence,
+  CaptureContext,
+  CaptureEvent,
+  DefaultTelemetry,
+  ResetOptions,
+  TrackProperties,
+} from '../types.js';
 
 export function initializeNextClient(options: BrowserOptions): BrowserClient {
   return createBrowserClient({ ...options, captureGlobalErrors: true });
 }
 
 export function initNextTelemetry(options: BrowserOptions): BrowserClient {
-  return createBrowserTelemetry({ ...options, captureGlobalErrors: true });
+  return telemetry.init({
+    autoPageView: true,
+    captureGlobalErrors: true,
+    ...options,
+  });
+}
+
+export interface NextTelemetryProviderProps extends Partial<BrowserOptions> {
+  client?: BrowserClient;
+  children?: ReactNode;
+  fallback?: ReactNode;
+  errorContext?: CaptureContext;
+  resetKey?: string | number;
+}
+
+export function TelemetryProvider(props: NextTelemetryProviderProps): ReactNode {
+  const { client, children, fallback, errorContext, resetKey, ...options } = props;
+  const hasOptions = Boolean(options.dsn || options.endpoint || options.endpoints?.length);
+  return createElement(
+    BaseTelemetryProvider,
+    {
+      client,
+      initialize: hasOptions ? () => initNextTelemetry(options as BrowserOptions) : undefined,
+      fallback,
+      errorContext,
+      resetKey,
+    },
+    children,
+  );
 }
 
 export function captureHandledResult(
@@ -21,5 +65,6 @@ export function captureHandledResult(
   error: unknown,
   context?: CaptureContext,
 ): string | null {
-  return captureAdapted(client, error, context, 'handled_result', true);
+  const target = client === telemetry ? telemetry.getClient() : client;
+  return target ? captureAdapted(target, error, context, 'handled_result', true) : null;
 }

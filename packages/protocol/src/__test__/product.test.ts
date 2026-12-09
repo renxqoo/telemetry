@@ -9,6 +9,7 @@ import {
   resolveIngestEndpoint,
   resolveTracesEndpoint,
   sanitizeFrameFile,
+  validateEvent,
 } from '../index.js';
 import { projectSpan } from '../traces/policy.js';
 import { emptyTracePolicy, type SpanData } from '../traces/types.js';
@@ -200,5 +201,60 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
     ]);
     expect(standard.events[0]?.name).toBe('cache.miss');
     expect(standard.scope.name).toBe('custom-scope');
+  });
+
+  it('validates structured browser and device EventContext fields and rejects unsafe values', () => {
+    const valid = validateEvent({
+      id: '00000000-0000-4000-8000-000000000010',
+      occurred_at: '2026-12-09T01:00:00.000Z',
+      kind: 'event',
+      name: 'page_view',
+      properties: {},
+      context: {
+        device_id: 'dev-uuid-123',
+        session_id: 'sess-123',
+        user_id: 'user-42',
+        route: '/checkout',
+        platform: 'mobile_web',
+        device_type: 'mobile',
+        os: 'iOS 18',
+        browser: 'Safari 18',
+        referrer_host: 'Google.com',
+        locale: 'zh-CN',
+        viewport: '390x844',
+      },
+    });
+    expect(valid.context).toEqual({
+      device_id: 'dev-uuid-123',
+      session_id: 'sess-123',
+      user_id: 'user-42',
+      route: '/checkout',
+      platform: 'mobile_web',
+      device_type: 'mobile',
+      os: 'iOS 18',
+      browser: 'Safari 18',
+      referrer_host: 'google.com',
+      locale: 'zh-CN',
+      viewport: '390x844',
+    });
+
+    for (const badContext of [
+      { device_type: 'watch' },
+      { platform: 'BAD SPACE!' },
+      { referrer_host: 'https://evil.com/path?token=1' },
+      { viewport: '0x900' },
+      { locale: 'en_US_bad!' },
+    ]) {
+      expect(() =>
+        validateEvent({
+          id: '00000000-0000-4000-8000-000000000011',
+          occurred_at: '2026-12-09T01:00:00.000Z',
+          kind: 'event',
+          name: 'page_view',
+          properties: {},
+          context: badContext,
+        }),
+      ).toThrow();
+    }
   });
 });

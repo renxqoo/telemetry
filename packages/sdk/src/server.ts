@@ -1,5 +1,4 @@
 import { parseDsn } from '../../protocol/src/index.js';
-import type { Properties } from '../../protocol/src/types.js';
 import { createServerClient } from './server-client.js';
 import {
   createTracer,
@@ -21,6 +20,7 @@ import type {
   FlushResult,
   ServerOptions,
   TelemetryClient,
+  TrackProperties,
 } from './types.js';
 
 export { createServerClient };
@@ -59,7 +59,12 @@ export interface UnifiedTelemetryOptions extends ServerOptions {
 }
 
 export interface UnifiedTelemetry {
-  track(this: void, name: string, properties?: Properties, context?: CaptureContext): string | null;
+  track(
+    this: void,
+    name: string,
+    properties?: TrackProperties,
+    context?: CaptureContext,
+  ): string | null;
   captureError(this: void, error: unknown, context?: CaptureContext): string | null;
   startSpan(this: void, options: StartSpanOptions): SpanHandle;
   withSpan<T>(this: void, options: StartSpanOptions, callback: (span: SpanHandle) => T): T;

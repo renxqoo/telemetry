@@ -1,12 +1,27 @@
 'use client';
 
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import {
+  Component,
+  createContext,
+  useContext,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from 'react';
 import { captureAdapted } from './adapters.js';
-import type { CaptureContext, TelemetryClient } from './types.js';
+import { getDefaultBrowserClient } from './singleton.js';
+import type { BrowserClient, CaptureContext, TelemetryClient } from './types.js';
+
+export const TelemetryReactContext = createContext<BrowserClient | null>(null);
+
+export function useTelemetry(): BrowserClient | null {
+  const fromContext = useContext(TelemetryReactContext);
+  return fromContext ?? getDefaultBrowserClient();
+}
 
 export interface TelemetryErrorBoundaryProps {
-  client: TelemetryClient;
-  children: ReactNode;
+  client?: TelemetryClient;
+  children?: ReactNode;
   fallback: ReactNode;
   context?: CaptureContext;
   resetKey?: string | number;
@@ -16,6 +31,8 @@ export class TelemetryErrorBoundary extends Component<
   TelemetryErrorBoundaryProps,
   { failed: boolean }
 > {
+  static contextType = TelemetryReactContext;
+  declare context: BrowserClient | null;
   state = { failed: false };
 
   static getDerivedStateFromError(): { failed: boolean } {
@@ -23,7 +40,8 @@ export class TelemetryErrorBoundary extends Component<
   }
 
   componentDidCatch(error: unknown, _info: ErrorInfo): void {
-    captureAdapted(this.props.client, error, this.props.context, 'react_boundary', false);
+    const target = this.props.client ?? this.context ?? getDefaultBrowserClient();
+    if (target) captureAdapted(target, error, this.props.context, 'react_boundary', false);
   }
 
   componentDidUpdate(previous: TelemetryErrorBoundaryProps): void {
@@ -34,4 +52,45 @@ export class TelemetryErrorBoundary extends Component<
   render(): ReactNode {
     return this.state.failed ? this.props.fallback : this.props.children;
   }
+}
+
+export interface ReactTelemetryProviderProps {
+  client?: BrowserClient;
+  initialize?: () => BrowserClient | null;
+  children?: ReactNode;
+  fallback?: ReactNode;
+  errorContext?: CaptureContext;
+  resetKey?: string | number;
+}
+
+export function TelemetryProvider({
+  client: providedClient,
+  initialize,
+  children,
+  fallback,
+  errorContext,
+  resetKey,
+}: ReactTelemetryProviderProps): ReactNode {
+  const [initializedClient] = useState<BrowserClient | null>(() => {
+    if (providedClient) return providedClient;
+    if (typeof window === 'undefined') return null;
+    return initialize ? initialize() : getDefaultBrowserClient();
+  });
+  const activeClient = providedClient ?? initializedClient;
+  const content =
+    fallback !== undefined ? (
+      <TelemetryErrorBoundary
+        client={activeClient ?? undefined}
+        fallback={fallback}
+        context={errorContext}
+        resetKey={resetKey}
+      >
+        {children}
+      </TelemetryErrorBoundary>
+    ) : (
+      children
+    );
+  return (
+    <TelemetryReactContext.Provider value={activeClient}>{content}</TelemetryReactContext.Provider>
+  );
 }

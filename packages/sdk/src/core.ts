@@ -1,9 +1,15 @@
 import { canonicalize, utf8Bytes, validateEvent } from '../../protocol/src/index.js';
-import type { Envelope, Mechanism, Properties, TelemetryEvent } from '../../protocol/src/types.js';
+import type { Envelope, Mechanism, TelemetryEvent } from '../../protocol/src/types.js';
 import { maximumTimerDelayMs, type Configuration } from './config.js';
 import { normalizeContext, normalizeError, read, safeProperties } from './normalize.js';
 import { sendAttempt, type AttemptResult } from './transport.js';
-import type { CaptureContext, FlushOptions, FlushResult, InternalClient } from './types.js';
+import type {
+  CaptureContext,
+  FlushOptions,
+  FlushResult,
+  InternalClient,
+  TrackProperties,
+} from './types.js';
 
 interface Entry {
   event: TelemetryEvent;
@@ -39,6 +45,8 @@ export function createClient(config: Configuration): InternalClient {
   let expectedProject = config.projectId;
   let userId: string | undefined;
   let sessionId: string | undefined;
+  let deviceId: string | undefined;
+  let contextProvider: (() => Partial<CaptureContext>) | undefined;
   let authorizationFailed = false;
   let enabled = true;
   let deduplication = new WeakMap<object, { id: string; time: number }>();
@@ -443,10 +451,12 @@ export function createClient(config: Configuration): InternalClient {
         count('sampled');
         return null;
       }
+      const effectiveHandled =
+        typeof read(context, 'handled') === 'boolean' ? Boolean(read(context, 'handled')) : handled;
       const normalized = normalizeError(
         error,
         mechanism,
-        handled,
+        effectiveHandled,
         config.errorCodes,
         config.safeMessages,
         {
@@ -455,7 +465,8 @@ export function createClient(config: Configuration): InternalClient {
           captureSafeMessage: config.captureSafeMessage,
         },
       );
-      const normalizedContext = normalizeContext(context, userId, sessionId);
+      const defaults = contextProvider?.();
+      const normalizedContext = normalizeContext(context, userId, sessionId, deviceId, defaults);
       const operation = read(context, 'operation');
       const propertiesResult = safeProperties(
         operation === undefined ? {} : { operation },
@@ -535,7 +546,7 @@ export function createClient(config: Configuration): InternalClient {
   }
 
   return {
-    track(name: string, properties: Properties = {}, context?: CaptureContext): string | null {
+    track(name: string, properties: TrackProperties = {}, context?: CaptureContext): string | null {
       try {
         if (!allowed()) return null;
         const validName =
@@ -559,7 +570,8 @@ export function createClient(config: Configuration): InternalClient {
           count('invalid_properties');
           return null;
         }
-        const normalized = normalizeContext(context, userId, sessionId);
+        const defaults = contextProvider?.();
+        const normalized = normalizeContext(context, userId, sessionId, deviceId, defaults);
         const wasTruncated = normalized.truncated || sanitized.truncated;
         return enqueue({
           id: crypto.randomUUID(),
@@ -619,6 +631,8 @@ export function createClient(config: Configuration): InternalClient {
         deduplication = new WeakMap();
         userId = undefined;
         sessionId = undefined;
+        deviceId = undefined;
+        contextProvider = undefined;
         config.token = undefined;
         config.events = {};
         config.errorProperties = {};
@@ -634,11 +648,15 @@ export function createClient(config: Configuration): InternalClient {
     getDiagnostics() {
       return { dropped: { ...dropped }, queuedEvents: queue.length, queuedBytes, state };
     },
-    setBrowserContext(nextUserId, nextSessionId) {
+    setBrowserContext(nextUserId, nextSessionId, nextDeviceId) {
       if (state === 'active' || state === 'flushing') {
         userId = nextUserId;
         sessionId = nextSessionId;
+        deviceId = nextDeviceId;
       }
+    },
+    setContextProvider(provider) {
+      if (state === 'active' || state === 'flushing') contextProvider = provider;
     },
     onClose(cleanup) {
       cleanups.add(cleanup);

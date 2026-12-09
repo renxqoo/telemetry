@@ -678,5 +678,108 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
         })
       ).statusCode,
     ).toBe(200);
+
+    const mobileEventId = randomUUID();
+    const desktopErrId = randomUUID();
+    const ctxNowIso = new Date().toISOString();
+
+    const ctxIngestRes = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: {
+        origin: 'https://app.example.com',
+        'content-type': 'application/json',
+      },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.1.0',
+        build_id: 'b210',
+        events: [
+          {
+            id: mobileEventId,
+            occurred_at: ctxNowIso,
+            kind: 'event',
+            name: 'page_view',
+            properties: {},
+            context: {
+              device_id: 'dev-http-ios',
+              session_id: 'sess-http-1',
+              route: '/pricing',
+              platform: 'mobile_web',
+              device_type: 'mobile',
+              os: 'iOS 18',
+              browser: 'Safari 18',
+              locale: 'zh-CN',
+              viewport: '390x844',
+            },
+          },
+          {
+            id: desktopErrId,
+            occurred_at: ctxNowIso,
+            kind: 'error',
+            name: 'runtime.error',
+            properties: {},
+            context: {
+              device_id: 'dev-http-mac',
+              session_id: 'sess-http-2',
+              route: '/pricing',
+              platform: 'web',
+              device_type: 'desktop',
+              os: 'macOS 15',
+              browser: 'Chrome 134',
+            },
+            error: {
+              type: 'ReferenceError',
+              mechanism: 'window_error',
+              handled: false,
+              frames: [],
+            },
+          },
+        ],
+      },
+    });
+    expect(ctxIngestRes.statusCode).toBe(200);
+
+    const mobileQuery = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/events?environment=production&platform=mobile_web&device_type=mobile&os=iOS&browser=Safari&device_id=dev-http-ios',
+      headers: { authorization: operatorAuth },
+    });
+    expect(mobileQuery.statusCode).toBe(200);
+    expect(mobileQuery.json().items.map((i: { id: string }) => i.id)).toEqual([mobileEventId]);
+
+    const badDeviceType = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/events?environment=production&device_type=fridge',
+      headers: { authorization: operatorAuth },
+    });
+    expect(badDeviceType.statusCode).toBe(400);
+
+    const errQuery = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/errors?environment=production&browser=Chrome&device_id=dev-http-mac',
+      headers: { authorization: operatorAuth },
+    });
+    expect(errQuery.statusCode).toBe(200);
+    expect(errQuery.json().items.map((i: { id: string }) => i.id)).toEqual([desktopErrId]);
+
+    const breakdownRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/analytics/breakdown?environment=production&dimension=platform&service=web',
+      headers: { authorization: operatorAuth },
+    });
+    expect(breakdownRes.statusCode).toBe(200);
+    const breakdownBody = breakdownRes.json() as {
+      dimension: string;
+      items: { value: string; event_count: number; error_count: number; unique_users: number }[];
+    };
+    expect(breakdownBody.dimension).toBe('platform');
+    expect(breakdownBody.items.some((i) => i.value === 'mobile_web' && i.event_count >= 1)).toBe(
+      true,
+    );
+    expect(breakdownBody.items.some((i) => i.value === 'web' && i.error_count >= 1)).toBe(true);
   });
 });

@@ -205,14 +205,14 @@ describe('SDK capture and immutable context', () => {
   it('keeps capture-time user/session and properties after caller mutation and reset', async () => {
     const transport = accept();
     const client = browser({ transport });
-    client.setUser('first-user');
+    client.identify('first-user');
     const properties = { model_id: 'first-model' };
     const context = { requestId: 'first-request', route: '/models?token=private#fragment' };
     const first = client.track('model_viewed', properties, context);
     properties.model_id = 'mutated';
     context.requestId = 'mutated';
     client.reset();
-    client.setUser('second-user');
+    client.identify('second-user');
     const second = client.track('model_viewed', { model_id: 'second-model' });
     const result = client.flush();
     await settle();
@@ -523,7 +523,7 @@ console.log(JSON.stringify({ acknowledged: result.acknowledgedIds.length, leaked
     const { projectKey: _key, captureGlobalErrors: _capture, ...base } = options();
     const client = createServerClient({ ...base, writeToken: 'private-write-token', transport });
     clients.push(client);
-    expect('setUser' in client).toBe(false);
+    expect('identify' in client).toBe(false);
     expect('reset' in client).toBe(false);
     client.track('model_viewed', {}, { userId: 'request-user' });
     client.track('model_viewed');

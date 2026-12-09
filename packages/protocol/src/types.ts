@@ -6,6 +6,14 @@ export type AlertRuleKind = 'new_issue' | 'issue_regression' | 'error_threshold'
 export type AlertChannelType = 'webhook' | 'feishu' | 'dingtalk' | 'slack';
 export type AlertDeliveryStatus = 'pending' | 'sent' | 'failed' | 'suppressed';
 export type AnalyticsGranularity = 'hour' | 'day';
+export type DeviceType = 'desktop' | 'mobile' | 'tablet' | 'bot' | 'unknown';
+export type AnalyticsBreakdownDimension =
+  | 'platform'
+  | 'device_type'
+  | 'os'
+  | 'browser'
+  | 'route'
+  | 'release';
 export type PropertyValue = string | number | boolean | null;
 export type Properties = Record<string, PropertyValue>;
 export type Mechanism =
@@ -35,7 +43,15 @@ export interface EventContext {
   span_id?: string;
   user_id?: string;
   session_id?: string;
+  device_id?: string;
   route?: string;
+  platform?: string;
+  device_type?: DeviceType;
+  os?: string;
+  browser?: string;
+  referrer_host?: string;
+  locale?: string;
+  viewport?: string;
 }
 export interface TelemetryEvent {
   id: string;
@@ -226,6 +242,17 @@ export interface AnalyticsRetentionResponse {
   return_event: string;
   periods: number;
   cohorts: AnalyticsRetentionCohort[];
+}
+export interface AnalyticsBreakdownItem {
+  value: string;
+  event_count: number;
+  error_count: number;
+  unique_users: number;
+}
+export interface AnalyticsBreakdownResponse {
+  dimension: AnalyticsBreakdownDimension;
+  range: { from: string; to: string };
+  items: AnalyticsBreakdownItem[];
 }
 export interface SourceMapMeta {
   project_id: string;

@@ -8,7 +8,7 @@
 - **安全开箱模式与严格合规模式**：项目级 `policy_mode: "standard" | "strict"`。`standard` 默认支持动态事件/属性/错误码/Span，内置全链路自动 PII 脱敏引擎（敏感键名、Bearer/JWT、API Key、邮箱、Luhn 银行卡、URL 凭证与查询参数）及脱敏前端堆栈采集；高敏项目可切换 `strict` 强制双端白名单。
 - **错误 Issue 聚合与 SourceMap 闭环**：基于 16 分片防热锁计数与受影响用户去重实时聚合 Issue，支持 `open`/`resolved`/`ignored` 状态流转与已解决回归自动检测；支持服务端 SourceMap 上传（`POST /v1/sourcemaps`）在线按需还原（`?symbolicate=true`）与 CLI 本地离线还原。
 - **实时多通道告警引擎**：事务型 Outbox + 多副本无状态 HA Worker（`apps/worker`，`SKIP LOCKED` + Advisory Lock 选主），支持新错误、回归、错误数阈值和 Trace P95 延迟告警，内置冷却去重、SSRF 防护与 Webhook（HMAC 签名）/ 飞书 / 钉钉 / Slack 通道。
-- **PostgreSQL 18 单栈产品分析引擎**：16 分片小时级事件与链路（12 桶对数延迟直方图）预聚合 + DAU 宽表，支持 90 天时间序列（含 P50/P95/P99 与 UV）、Top 排行、多步转化漏斗与 N 天留存分析。
+- **PostgreSQL 18 单栈产品分析引擎**：16 分片小时级事件与链路（12 桶对数延迟直方图）预聚合 + DAU 宽表（`user_id → device_id → session_id` 三层去重），支持 90 天时间序列（含 P50/P95/P99 与 UV）、Top 排行、多步转化漏斗、N 天留存与按端/设备/浏览器/系统/路由/版本维度拆解（`breakdown`）。
 - **动态配置控制面**：PostgreSQL 持久化控制面（`TELEMETRY_CONFIG_SOURCE=database`）+ Admin API/CLI 动态管理项目、浏览器密钥与服务端 Token（创建自动返回 DSN，库内仅存 SHA-256），配置变更自动热生效，支持永不过期或显式有效期窗口。
 - **强持久性与高可用底座**：PostgreSQL 18 同步事务确认、幂等收据表、强制 RLS 隔离、审计屏障、Group Commit 批量合并、分区维护与分片压缩；提供一键 `docker-compose.yml`、原生 Linux `systemd` 与三区 Patroni HA 渲染模板。
 
@@ -28,8 +28,9 @@ docker compose logs bootstrap
 
 - **Next.js 前端**（[SDK 文档](packages/sdk/README.md)）：
   ```ts
-  import { initNextTelemetry } from '@oneaster/telemetry/next/client';
-  export const telemetry = initNextTelemetry({ dsn: process.env.NEXT_PUBLIC_TELEMETRY_DSN! });
+  import { initNextTelemetry, telemetry } from '@oneaster/telemetry/next/client';
+  initNextTelemetry({ dsn: process.env.NEXT_PUBLIC_TELEMETRY_DSN! });
+  telemetry.identify(user.id);
   telemetry.track('checkout_clicked', { plan: 'pro' });
   ```
 - **Node/Bun 服务端**（[SDK 文档](packages/sdk/README.md)）：

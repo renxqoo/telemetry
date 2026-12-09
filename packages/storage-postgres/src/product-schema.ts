@@ -298,11 +298,11 @@ BEGIN
  INSERT INTO telemetry.daily_active_users
   (project_id,environment,day,service,event_name,user_hash,retain_until)
  SELECT DISTINCT p_project_id,p_environment,v_day,p_service,u.name,
-        md5(COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id',''))),
+        md5(COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id',''))),
         p_retain
  FROM unnest(p_names,p_contexts) AS u(name,ctx)
  WHERE u.ctx IS NOT NULL
-   AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
+   AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
  ON CONFLICT DO NOTHING;
 
  IF EXISTS (SELECT 1 FROM unnest(p_kinds,p_fingerprints) AS u(kind,fp) WHERE u.kind='error' AND u.fp IS NOT NULL) THEN
@@ -323,11 +323,11 @@ BEGIN
   INSERT INTO telemetry.issue_affected_users
    (project_id,environment,fingerprint,user_hash,service,first_seen_at)
   SELECT DISTINCT p_project_id,p_environment,u.fp,
-         md5(COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id',''))),
+         md5(COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id',''))),
          p_service,p_now
   FROM unnest(p_kinds,p_fingerprints,p_contexts) AS u(kind,fp,ctx)
   WHERE u.kind='error' AND u.fp IS NOT NULL AND u.ctx IS NOT NULL
-    AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
+    AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
   ON CONFLICT DO NOTHING;
 
   WITH dedup AS (

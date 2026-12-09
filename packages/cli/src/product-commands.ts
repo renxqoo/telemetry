@@ -1,5 +1,6 @@
-import { open } from 'node:fs/promises';
+import { open, readdir, unlink } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
 import { projectIdSchema, uuidSchema } from '../../protocol/src/index.js';
 
 export interface ProductCliAuth {
@@ -78,7 +79,28 @@ export const productCommandOptions: Record<string, string[]> = {
     'service',
     'credentials',
   ],
+  'analytics breakdown': [
+    'environment',
+    'dimension',
+    'from',
+    'to',
+    'service',
+    'source',
+    'kind',
+    'event_name',
+    'limit',
+    'credentials',
+  ],
   'sourcemaps upload': ['service', 'release', 'build_id', 'file_path', 'map', 'credentials'],
+  'sourcemaps upload-dir': [
+    'service',
+    'release',
+    'build_id',
+    'dir',
+    'url_prefix',
+    'delete_after_upload',
+    'credentials',
+  ],
   'sourcemaps list': ['service', 'release', 'build_id', 'limit', 'credentials'],
   'sourcemaps delete': ['service', 'release', 'build_id', 'file_path', 'credentials'],
   'projects list': ['credentials'],
@@ -279,6 +301,94 @@ export async function runProductCommand(
       'service',
     ]);
     await helpers.writeJson(await helpers.request(`/v1/analytics/retention?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'analytics breakdown') {
+    helpers.ensure(options, ['environment', 'dimension']);
+    const params = buildParams(options, [
+      'environment',
+      'dimension',
+      'from',
+      'to',
+      'service',
+      'source',
+      'kind',
+      'event_name',
+      'limit',
+    ]);
+    await helpers.writeJson(await helpers.request(`/v1/analytics/breakdown?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'sourcemaps upload-dir') {
+    helpers.ensure(options, ['service', 'release', 'build_id', 'dir']);
+    const rootDir = resolve(options.dir!);
+    const rawPrefix = options.url_prefix ?? '/';
+    const prefix = `/${rawPrefix.replace(/^\/+|\/+$/g, '')}`;
+    const deleteAfter = options.delete_after_upload === 'true';
+    const collected: string[] = [];
+    async function walk(current: string): Promise<void> {
+      const entries = await readdir(current, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue;
+        const full = join(current, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else if (entry.isFile() && entry.name.endsWith('.map')) {
+          collected.push(full);
+        }
+      }
+    }
+    await walk(rootDir);
+    const files: { file_path: string; byte_size: number; deleted: boolean }[] = [];
+    let totalBytes = 0;
+    let deletedCount = 0;
+    for (const mapPath of collected) {
+      const relPosix = relative(rootDir, mapPath).split(sep).join('/');
+      const withoutExt = relPosix.slice(0, -4);
+      const filePath = prefix === '/' ? `/${withoutExt}` : `${prefix}/${withoutExt}`;
+      const handle = await open(mapPath, safeReadFlags);
+      let rawMap: string;
+      let byteSize: number;
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.size === 0 || info.size > 16 * 1024 * 1024)
+          helpers.fail(`Invalid source map file: ${mapPath}`, 2);
+        byteSize = info.size;
+        rawMap = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
+      await helpers.request('/v1/sourcemaps', auth, {
+        method: 'POST',
+        body: {
+          service: options.service,
+          release: options.release,
+          build_id: options.build_id,
+          file_path: filePath,
+          map: rawMap,
+        },
+      });
+      let wasDeleted = false;
+      if (deleteAfter) {
+        await unlink(mapPath);
+        wasDeleted = true;
+        deletedCount += 1;
+      }
+      totalBytes += byteSize;
+      files.push({ file_path: filePath, byte_size: byteSize, deleted: wasDeleted });
+    }
+    await helpers.writeJson({
+      service: options.service,
+      release: options.release,
+      build_id: options.build_id,
+      uploaded: files.length,
+      deleted: deletedCount,
+      total_bytes: totalBytes,
+      files,
+    });
     return 0;
   }
 

@@ -105,9 +105,9 @@ await telemetry.close({ timeoutMs: 2000 });
 | createServerClient | 相同构建与范围配置，使用私密 writeToken，不提供全局用户设置方法，不自动修改进程致命错误处理 |
 | track | `track(name, properties, context?) -> string 或 null`，只接受注册事件与属性 |
 | captureError | `captureError(error: unknown, context?) -> string 或 null`，接受任意抛出值并安全规范化 |
-| context | 可选 requestId、traceId、spanId、userId、sessionId、route、operation；ID 字段映射 snake_case，operation 映射注册属性 |
-| setUser | 仅浏览器提供 `setUser(id: string 或 null)`，按协议限制校验；服务端每调用显式传 userId |
-| reset | 仅浏览器提供，清理用户并生成新内存 session；已排队事件保留捕获时的不可变上下文，不重标为新用户 |
+| context | 可选 requestId、traceId、spanId、userId、sessionId、deviceId、route、platform、deviceType、os、browser、referrerHost、locale、viewport、operation、handled；字段映射 snake_case，operation 映射属性 |
+| identify | 仅浏览器提供 `identify(id: string 或 null)`，按协议限制校验；服务端每调用显式传 userId |
+| reset | 仅浏览器提供 `reset({ resetDevice? })`，默认清理用户并轮换 session（保留持久化 device_id），`resetDevice: true` 可一并轮换设备标识；已排队事件保留捕获时的不可变上下文 |
 | flush / close | 都接受 timeoutMs，返回 FlushResult；close 还完成关闭状态与资源清理 |
 
 通用 SDK 只公开调用方需要的采集和生命周期能力；框架适配自行设置受支持的 mechanism，不向业务开放任意来源覆盖。所有事件在入队时复制并冻结逻辑快照，调用方后续修改 properties/context 不能改变重试载荷。

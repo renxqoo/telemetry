@@ -47,6 +47,7 @@ export function safeProperties(
       const descriptor = Object.getOwnPropertyDescriptor(input, key);
       if (!descriptor || !('value' in descriptor)) return null;
       const value: unknown = descriptor.value;
+      if (value === undefined && mode === 'standard') continue;
       if (hasRule) {
         const rule = definitions[key]!;
         if (value === null) {
@@ -101,10 +102,18 @@ export function safeProperties(
   }
 }
 
+const deviceTypeSet = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
+const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
+const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
+const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
+const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
+
 export function normalizeContext(
   input: CaptureContext | undefined,
   userId?: string,
   sessionId?: string,
+  deviceId?: string,
+  defaults?: Partial<CaptureContext>,
 ): { context: EventContext; truncated: boolean } {
   const result: EventContext = {};
   let truncated = false;
@@ -114,18 +123,63 @@ export function normalizeContext(
     ['spanId', 'span_id', 16],
     ['userId', 'user_id', 128],
     ['sessionId', 'session_id', 128],
+    ['deviceId', 'device_id', 128],
     ['route', 'route', 256],
+    ['platform', 'platform', 32],
+    ['deviceType', 'device_type', 16],
+    ['os', 'os', 64],
+    ['browser', 'browser', 64],
+    ['referrerHost', 'referrer_host', 128],
+    ['locale', 'locale', 32],
+    ['viewport', 'viewport', 32],
   ] as const;
   let rawSpan: string | undefined;
   let rawTrace: string | undefined;
   for (const [key, wireKey, maximum] of mappings) {
-    const value =
-      read(input, key) ?? (key === 'userId' ? userId : key === 'sessionId' ? sessionId : undefined);
+    const explicit = read(input, key);
+    const fallback =
+      key === 'userId'
+        ? userId
+        : key === 'sessionId'
+          ? sessionId
+          : key === 'deviceId'
+            ? deviceId
+            : defaults?.[key];
+    const value = explicit ?? fallback;
     if (value === undefined) continue;
     if (typeof value !== 'string' || value.includes('\0'))
       throw new Error('Invalid capture context');
     if (key === 'spanId') rawSpan = value;
     if (key === 'traceId') rawTrace = value;
+    if (key === 'deviceType') {
+      if (!deviceTypeSet.has(value)) throw new Error('Invalid capture context');
+      result.device_type = value as EventContext['device_type'];
+      continue;
+    }
+    if (key === 'platform') {
+      const lowered = value.toLowerCase();
+      if (!platformPattern.test(lowered)) throw new Error('Invalid capture context');
+      result.platform = lowered;
+      continue;
+    }
+    if (key === 'referrerHost') {
+      const lowered = value.toLowerCase();
+      if (!referrerHostPattern.test(lowered)) throw new Error('Invalid capture context');
+      result.referrer_host = lowered;
+      continue;
+    }
+    if (key === 'locale') {
+      if (!localePattern.test(value)) throw new Error('Invalid capture context');
+      result.locale = value;
+      continue;
+    }
+    if (key === 'viewport') {
+      if (!viewportPattern.test(value)) throw new Error('Invalid capture context');
+      result.viewport = value;
+      continue;
+    }
+    if (key === 'deviceId' && !value) continue;
+    if ((key === 'os' || key === 'browser') && !value) continue;
     const clean = key === 'route' ? value.split(/[?#]/, 1)[0] : value;
     result[wireKey] = clip(clean, maximum);
     truncated ||= result[wireKey] !== value;

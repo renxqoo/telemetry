@@ -104,4 +104,4 @@ GET /v1/spans 与 GET /v1/traces/:trace_id 使用 read:traces、固定筛选、�
 - **项目策略模式**：项目支持 `policy_mode: 'standard' | 'strict'` 与 `redact_keys`。`standard` 模式接受动态事件、属性、错误码、脱敏 `safe_message` 与 Span，并执行自动 PII 脱敏。
 - **错误 Issue 与在线 SourceMap**：`/v1/issues`、`/v1/issues/:fingerprint`（支持 `?symbolicate=true`）、`PATCH /v1/issues/:fingerprint`；`/v1/sourcemaps` 支持上传、列出与删除 v3 `.map` 工件，`GET /v1/errors/:source/:id?symbolicate=true` 支持按需还原。
 - **实时告警与 HA Worker**：`/v1/alerts/rules`、`/v1/alerts/rules/:id/test`、`/v1/alerts/deliveries`。独立进程 `apps/worker/src/main.ts`（默认端口 4322，提供 `/live`、`/ready`、`/metrics`）消费事务 Outbox 并按 Advisory Lock 评估阈值规则，支持 Webhook（HMAC-SHA256）、飞书、钉钉与 Slack 通道并内置 SSRF 防护与冷却去重。
-- **产品分析**：`/v1/analytics/timeseries`（小时/天趋势、UV 与 Trace P50/P95/P99）、`/v1/analytics/top`、`POST /v1/analytics/funnel`、`/v1/analytics/retention`。
+- **产品分析与端维度过滤**：`/v1/analytics/timeseries`（小时/天趋势、UV 与 Trace P50/P95/P99）、`/v1/analytics/top`、`POST /v1/analytics/funnel`、`/v1/analytics/retention`、`/v1/analytics/breakdown`（按 `platform`/`device_type`/`os`/`browser`/`route`/`release` 拆解事件、错误与去重用户数）；`/v1/events` 与 `/v1/errors` 支持 `device_id`、`platform`、`device_type`、`os`、`browser` 过滤。

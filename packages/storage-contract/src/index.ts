@@ -5,6 +5,8 @@ import type {
   AlertDeliveryStatus,
   AlertRule,
   AlertRuleKind,
+  AnalyticsBreakdownDimension,
+  AnalyticsBreakdownResponse,
   AnalyticsFunnelResponse,
   AnalyticsFunnelStep,
   AnalyticsGranularity,
@@ -79,6 +81,11 @@ export interface EventQuery {
   trace_id?: string;
   span_id?: string;
   user_id?: string;
+  device_id?: string;
+  platform?: string;
+  device_type?: string;
+  os?: string;
+  browser?: string;
   code?: string;
   fingerprint?: string;
   after?: PageKey;
@@ -416,6 +423,17 @@ export interface AnalyticsRetentionQuery {
   periods: number;
 }
 
+export interface AnalyticsBreakdownQuery {
+  from: string;
+  to: string;
+  dimension: AnalyticsBreakdownDimension;
+  service?: string;
+  source?: Source;
+  kind?: EventKind;
+  event_name?: string;
+  limit: number;
+}
+
 export interface AnalyticsStore {
   timeseries(
     query: AnalyticsTimeseriesQuery,
@@ -437,6 +455,11 @@ export interface AnalyticsStore {
     access: ProductAccess,
     options: OperationOptions,
   ): Promise<AnalyticsRetentionResponse>;
+  breakdown(
+    query: AnalyticsBreakdownQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsBreakdownResponse>;
 }
 
 export interface SourceMapUploadInput {

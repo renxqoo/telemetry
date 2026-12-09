@@ -420,4 +420,148 @@ describe('PostgreSQL 18 product storage capabilities', () => {
     const maint = await maintain(connectionString!, { prebuildDays: 7 });
     expect(maint.acquired).toBe(true);
   });
+
+  it('deduplicates anonymous actors by device_id across sessions, filters events by client context, and computes breakdown analytics', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const ctxProject = randomUUID();
+    const baseMs = Date.now();
+    const t1 = new Date(baseMs - 2000).toISOString();
+    const t2 = new Date(baseMs - 1000).toISOString();
+    const t3 = new Date(baseMs - 500).toISOString();
+
+    await collector.writer.appendBatch(
+      {
+        scope: {
+          projectId: ctxProject,
+          environment: 'production',
+          service: 'web',
+          source: 'browser',
+          release: '3.0.0',
+          buildId: 'b3',
+          policyVersion: '1',
+          retentionDays: 30,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: t1,
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: {
+                device_id: 'dev-ios-1',
+                session_id: 'sess-a',
+                route: '/home',
+                platform: 'mobile_web',
+                device_type: 'mobile',
+                os: 'iOS 18',
+                browser: 'Safari 18',
+              },
+            },
+            digest: 'a'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: t2,
+              kind: 'event',
+              name: 'checkout',
+              properties: {},
+              context: {
+                device_id: 'dev-ios-1',
+                session_id: 'sess-b',
+                route: '/checkout',
+                platform: 'mobile_web',
+                device_type: 'mobile',
+                os: 'iOS 18',
+                browser: 'Safari 18',
+              },
+            },
+            digest: 'b'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: t3,
+              kind: 'error',
+              name: 'runtime.error',
+              properties: {},
+              context: {
+                device_id: 'dev-mac-1',
+                session_id: 'sess-c',
+                route: '/checkout',
+                platform: 'web',
+                device_type: 'desktop',
+                os: 'macOS 15',
+                browser: 'Chrome 134',
+              },
+              error: {
+                type: 'TypeError',
+                mechanism: 'window_error',
+                handled: false,
+                frames: [],
+              },
+            },
+            digest: 'c'.repeat(64),
+            fingerprint: 'v1:fp_ctx_test',
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const from = new Date(baseMs - 60000).toISOString();
+    const to = new Date(baseMs + 60000).toISOString();
+
+    const filteredByFamily = await query.reader.findEvents(
+      { from, to, limit: 20, os: 'iOS', browser: 'Safari', device_type: 'mobile' },
+      {
+        ...access(ctxProject, ['web']),
+        allowedKinds: ['event', 'error'],
+        queryKind: 'events',
+      },
+      operation(),
+    );
+    const familyItems = JSON.parse(filteredByFamily.itemsJson) as { name: string }[];
+    expect(familyItems.length).toBe(2);
+
+    const filteredByDevice = await query.reader.findEvents(
+      { from, to, limit: 20, device_id: 'dev-mac-1', platform: 'web', browser: 'Chrome 134' },
+      {
+        ...access(ctxProject, ['web']),
+        allowedKinds: ['event', 'error'],
+        queryKind: 'events',
+      },
+      operation(),
+    );
+    const macItems = JSON.parse(filteredByDevice.itemsJson) as { kind: string }[];
+    expect(macItems.length).toBe(1);
+    expect(macItems[0]?.kind).toBe('error');
+
+    const funnel = await query.analytics!.funnel(
+      {
+        from,
+        to,
+        window_seconds: 3600,
+        steps: [{ name: 'page_view' }, { name: 'checkout' }],
+      },
+      access(ctxProject, ['web']),
+      operation(),
+    );
+    expect(funnel.steps[0]?.users).toBe(1);
+    expect(funnel.steps[1]?.users).toBe(1);
+
+    const breakdown = await query.analytics!.breakdown(
+      { from, to, dimension: 'browser', limit: 10 },
+      access(ctxProject, ['web']),
+      operation(),
+    );
+    expect(breakdown.items).toEqual([
+      { value: 'Safari 18', event_count: 2, error_count: 0, unique_users: 1 },
+      { value: 'Chrome 134', event_count: 0, error_count: 1, unique_users: 1 },
+    ]);
+  });
 });

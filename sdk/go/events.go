@@ -44,21 +44,37 @@ const (
 )
 
 type CaptureContext struct {
-	RequestID string
-	TraceID   string
-	SpanID    string
-	UserID    string
-	SessionID string
-	Route     string
+	RequestID    string
+	TraceID      string
+	SpanID       string
+	UserID       string
+	SessionID    string
+	DeviceID     string
+	Route        string
+	Platform     string
+	DeviceType   string
+	OS           string
+	Browser      string
+	ReferrerHost string
+	Locale       string
+	Viewport     string
 }
 
 type EventContext struct {
-	RequestID string `json:"request_id,omitempty"`
-	TraceID   string `json:"trace_id,omitempty"`
-	SpanID    string `json:"span_id,omitempty"`
-	UserID    string `json:"user_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	Route     string `json:"route,omitempty"`
+	RequestID    string `json:"request_id,omitempty"`
+	TraceID      string `json:"trace_id,omitempty"`
+	SpanID       string `json:"span_id,omitempty"`
+	UserID       string `json:"user_id,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
+	DeviceID     string `json:"device_id,omitempty"`
+	Route        string `json:"route,omitempty"`
+	Platform     string `json:"platform,omitempty"`
+	DeviceType   string `json:"device_type,omitempty"`
+	OS           string `json:"os,omitempty"`
+	Browser      string `json:"browser,omitempty"`
+	ReferrerHost string `json:"referrer_host,omitempty"`
+	Locale       string `json:"locale,omitempty"`
+	Viewport     string `json:"viewport,omitempty"`
 }
 
 type ErrorFrame struct {
@@ -1109,6 +1125,30 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		if capture.Route != "" {
 			merged.Route = capture.Route
 		}
+		if capture.DeviceID != "" {
+			merged.DeviceID = capture.DeviceID
+		}
+		if capture.Platform != "" {
+			merged.Platform = capture.Platform
+		}
+		if capture.DeviceType != "" {
+			merged.DeviceType = capture.DeviceType
+		}
+		if capture.OS != "" {
+			merged.OS = capture.OS
+		}
+		if capture.Browser != "" {
+			merged.Browser = capture.Browser
+		}
+		if capture.ReferrerHost != "" {
+			merged.ReferrerHost = capture.ReferrerHost
+		}
+		if capture.Locale != "" {
+			merged.Locale = capture.Locale
+		}
+		if capture.Viewport != "" {
+			merged.Viewport = capture.Viewport
+		}
 	}
 	fields := []string{
 		merged.RequestID,
@@ -1116,7 +1156,15 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		merged.SpanID,
 		merged.UserID,
 		merged.SessionID,
+		merged.DeviceID,
 		merged.Route,
+		merged.Platform,
+		merged.DeviceType,
+		merged.OS,
+		merged.Browser,
+		merged.ReferrerHost,
+		merged.Locale,
+		merged.Viewport,
 	}
 	for _, f := range fields {
 		if strings.ContainsRune(f, 0) {
@@ -1158,6 +1206,57 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		clipped := clipUTF8(merged.SessionID, 128)
 		truncated = truncated || clipped != merged.SessionID
 		out.SessionID = clipped
+		hasAny = true
+	}
+	if merged.DeviceID != "" {
+		clipped := clipUTF8(merged.DeviceID, 128)
+		truncated = truncated || clipped != merged.DeviceID
+		out.DeviceID = clipped
+		hasAny = true
+	}
+	if merged.Platform != "" {
+		clipped := clipUTF8(strings.ToLower(merged.Platform), 32)
+		truncated = truncated || clipped != merged.Platform
+		out.Platform = clipped
+		hasAny = true
+	}
+	if merged.DeviceType != "" {
+		switch merged.DeviceType {
+		case "desktop", "mobile", "tablet", "bot", "unknown":
+			out.DeviceType = merged.DeviceType
+			hasAny = true
+		default:
+			return nil, false, errInvalidConfig
+		}
+	}
+	if merged.OS != "" {
+		clipped := clipUTF8(merged.OS, 64)
+		truncated = truncated || clipped != merged.OS
+		out.OS = clipped
+		hasAny = true
+	}
+	if merged.Browser != "" {
+		clipped := clipUTF8(merged.Browser, 64)
+		truncated = truncated || clipped != merged.Browser
+		out.Browser = clipped
+		hasAny = true
+	}
+	if merged.ReferrerHost != "" {
+		clipped := clipUTF8(strings.ToLower(merged.ReferrerHost), 128)
+		truncated = truncated || clipped != merged.ReferrerHost
+		out.ReferrerHost = clipped
+		hasAny = true
+	}
+	if merged.Locale != "" {
+		clipped := clipUTF8(merged.Locale, 32)
+		truncated = truncated || clipped != merged.Locale
+		out.Locale = clipped
+		hasAny = true
+	}
+	if merged.Viewport != "" {
+		clipped := clipUTF8(merged.Viewport, 32)
+		truncated = truncated || clipped != merged.Viewport
+		out.Viewport = clipped
 		hasAny = true
 	}
 	if merged.Route != "" {

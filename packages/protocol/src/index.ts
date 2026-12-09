@@ -57,6 +57,11 @@ const errorTypePattern = /^[A-Za-z][A-Za-z0-9_.-]*$/;
 const hex32Pattern = /^[a-fA-F0-9]{32}$/;
 const hex16Pattern = /^[a-fA-F0-9]{16}$/;
 const allZeroPattern = /^0+$/;
+const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
+const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
+const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
+const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
+const validDeviceTypes = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
 const validMechanisms = new Set([
   'manual',
   'window_error',
@@ -241,8 +246,34 @@ function parseContext(raw: unknown, code: string): { context: EventContext; cano
       context.user_id = validateText(val, 128, 0, code);
     } else if (key === 'session_id') {
       context.session_id = validateText(val, 128, 0, code);
+    } else if (key === 'device_id') {
+      context.device_id = validateText(val, 128, 1, code);
     } else if (key === 'route') {
       context.route = validateText(val, 256, 0, code);
+    } else if (key === 'platform') {
+      const platform = validateText(val, 32, 1, code);
+      if (!platformPattern.test(platform)) throw new ProtocolError(code);
+      context.platform = platform;
+    } else if (key === 'device_type') {
+      const deviceType = validateText(val, 16, 1, code);
+      if (!validDeviceTypes.has(deviceType)) throw new ProtocolError(code);
+      context.device_type = deviceType as EventContext['device_type'];
+    } else if (key === 'os') {
+      context.os = validateText(val, 64, 1, code);
+    } else if (key === 'browser') {
+      context.browser = validateText(val, 64, 1, code);
+    } else if (key === 'referrer_host') {
+      const host = validateText(val, 128, 1, code);
+      if (!referrerHostPattern.test(host)) throw new ProtocolError(code);
+      context.referrer_host = host.toLowerCase();
+    } else if (key === 'locale') {
+      const locale = validateText(val, 32, 1, code);
+      if (!localePattern.test(locale)) throw new ProtocolError(code);
+      context.locale = locale;
+    } else if (key === 'viewport') {
+      const viewport = validateText(val, 32, 3, code);
+      if (!viewportPattern.test(viewport)) throw new ProtocolError(code);
+      context.viewport = viewport;
     } else {
       throw new ProtocolError(code);
     }

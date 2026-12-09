@@ -598,7 +598,7 @@ describe('event SDK property invariants and bug regressions', () => {
             },
             traceId: '1234567890abcdef1234567890abcdef',
           };
-          expect(() => client.setUser('bad\0user')).toThrow();
+          expect(() => client.identify('bad\0user')).toThrow();
           client.track('e', {}, ctx);
           expect(reads).toBe(1);
           const pendingFlush = client.flush({ timeoutMs: 200 });

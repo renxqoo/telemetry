@@ -1,16 +1,27 @@
 import type {
+  DeviceType,
   ErrorData,
   ErrorFrame,
   EventContext,
   Mechanism,
   PolicyMode,
-  Properties,
   PropertyValue,
   TelemetryEvent,
 } from '../../protocol/src/types.js';
 
+export type TrackProperties = Readonly<Record<string, PropertyValue | undefined>>;
+export type BrowserPersistence = 'localStorage' | 'memory';
+export interface BrowserIdentity {
+  deviceId?: string;
+  sessionId: string;
+  userId?: string;
+}
+export interface ResetOptions {
+  resetDevice?: boolean;
+}
+
 export type CaptureEvent = Readonly<Omit<TelemetryEvent, 'properties' | 'context' | 'error'>> & {
-  readonly properties: Readonly<Properties>;
+  readonly properties: Readonly<Record<string, PropertyValue>>;
   readonly context?: Readonly<EventContext>;
   readonly error?: Readonly<Omit<ErrorData, 'frames'>> & {
     readonly frames: readonly Readonly<ErrorFrame>[];
@@ -32,8 +43,17 @@ export interface CaptureContext {
   spanId?: string;
   userId?: string;
   sessionId?: string;
+  deviceId?: string;
   route?: string;
+  platform?: string;
+  deviceType?: DeviceType;
+  os?: string;
+  browser?: string;
+  referrerHost?: string;
+  locale?: string;
+  viewport?: string;
   operation?: string;
+  handled?: boolean;
 }
 export interface Limits {
   queueCapacity: number;
@@ -75,6 +95,11 @@ export interface CommonOptions {
 export interface BrowserOptions extends CommonOptions {
   projectKey?: string;
   captureGlobalErrors?: boolean;
+  persistence?: BrowserPersistence;
+  autoContext?: boolean;
+  autoPageView?: boolean;
+  platform?: string;
+  sessionTimeoutMs?: number;
 }
 export interface ServerOptions extends CommonOptions {
   writeToken?: string;
@@ -95,7 +120,12 @@ export interface Diagnostics {
   state: 'active' | 'flushing' | 'closing' | 'closed';
 }
 export interface TelemetryClient {
-  track(this: void, name: string, properties?: Properties, context?: CaptureContext): string | null;
+  track(
+    this: void,
+    name: string,
+    properties?: TrackProperties,
+    context?: CaptureContext,
+  ): string | null;
   captureError(this: void, error: unknown, context?: CaptureContext): string | null;
   flush(this: void, options?: FlushOptions): Promise<FlushResult>;
   close(this: void, options?: FlushOptions): Promise<FlushResult>;
@@ -104,8 +134,13 @@ export interface TelemetryClient {
   isEnabled(this: void): boolean;
 }
 export interface BrowserClient extends TelemetryClient {
-  setUser(this: void, id: string | null): void;
-  reset(this: void): void;
+  identify(this: void, id: string | null): void;
+  reset(this: void, options?: ResetOptions): void;
+  getIdentity(this: void): BrowserIdentity;
+}
+export interface DefaultTelemetry extends BrowserClient {
+  init(this: void, options: BrowserOptions): BrowserClient;
+  getClient(this: void): BrowserClient | null;
 }
 export interface InternalClient extends TelemetryClient {
   captureWithMechanism(
@@ -115,7 +150,13 @@ export interface InternalClient extends TelemetryClient {
     mechanism: Mechanism,
     handled: boolean,
   ): string | null;
-  setBrowserContext(this: void, userId: string | undefined, sessionId: string): void;
+  setBrowserContext(
+    this: void,
+    userId: string | undefined,
+    sessionId: string,
+    deviceId?: string,
+  ): void;
+  setContextProvider(this: void, provider: (() => Partial<CaptureContext>) | undefined): void;
   onClose(this: void, cleanup: () => void): void;
   supplementWithBeacon(this: void, send: (endpoint: string, body: string) => boolean): void;
 }

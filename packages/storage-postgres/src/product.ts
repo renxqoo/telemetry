@@ -4,6 +4,7 @@ import type {
   AlertDelivery,
   AlertRule,
   AlertRuleKind,
+  AnalyticsBreakdownResponse,
   AnalyticsFunnelResponse,
   AnalyticsRetentionResponse,
   AnalyticsTimeseriesPoint,
@@ -23,6 +24,7 @@ import {
   type AlertRuleCreateInput,
   type AlertRuleUpdateInput,
   type AlertStore,
+  type AnalyticsBreakdownQuery,
   type AnalyticsFunnelQuery,
   type AnalyticsRetentionQuery,
   type AnalyticsStore,
@@ -1112,7 +1114,7 @@ RETURNING o.*`,
         const names = [...new Set(input.steps.map((s) => s.name))];
         const res = await query(
           connection,
-          `SELECT COALESCE(NULLIF(context->>'user_id',''), NULLIF(context->>'session_id','')) AS actor,
+          `SELECT COALESCE(NULLIF(context->>'user_id',''), NULLIF(context->>'device_id',''), NULLIF(context->>'session_id','')) AS actor,
   name, service, occurred_at, received_at
  FROM telemetry.telemetry_events
  WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
@@ -1120,7 +1122,7 @@ RETURNING o.*`,
    AND retain_until > clock_timestamp()
    AND name = ANY($6::text[])
    AND context IS NOT NULL
-   AND COALESCE(NULLIF(context->>'user_id',''), NULLIF(context->>'session_id','')) IS NOT NULL
+   AND COALESCE(NULLIF(context->>'user_id',''), NULLIF(context->>'device_id',''), NULLIF(context->>'session_id','')) IS NOT NULL
  ORDER BY actor, occurred_at ASC, received_at ASC
  LIMIT 100000`,
           [
@@ -1294,6 +1296,73 @@ ORDER BY 1 ASC, 2 ASC`,
             return_event: input.return_event,
             periods,
             cohorts,
+          },
+        };
+      });
+    },
+
+    async breakdown(
+      input: AnalyticsBreakdownQuery,
+      access: ProductAccess,
+      operation: OperationOptions,
+    ): Promise<AnalyticsBreakdownResponse> {
+      if (runtime.role !== 'query') throw new StoreError('forbidden');
+      const exprMap: Record<AnalyticsBreakdownQuery['dimension'], string> = {
+        release: "NULLIF(release,'')",
+        platform: "NULLIF(context->>'platform','')",
+        device_type: "NULLIF(context->>'device_type','')",
+        os: "NULLIF(context->>'os','')",
+        browser: "NULLIF(context->>'browser','')",
+        route: "NULLIF(context->>'route','')",
+      };
+      const dimExpr = exprMap[input.dimension];
+      if (!dimExpr) throw new StoreError('invalid_request');
+      const limit = Math.min(100, Math.max(1, input.limit));
+      return transaction(operation, 'telemetry_events', async (connection, value) => {
+        const scope = setScopeSql(access, input.kind ? [input.kind] : ['event', 'error']);
+        await query(connection, scope.sql, scope.params, value);
+        const res = await query(
+          connection,
+          `SELECT COALESCE(${dimExpr}, 'unknown') AS dim_value,
+  count(*) FILTER (WHERE kind='event')::bigint AS event_count,
+  count(*) FILTER (WHERE kind='error')::bigint AS error_count,
+  count(DISTINCT COALESCE(NULLIF(context->>'user_id',''), NULLIF(context->>'device_id',''), NULLIF(context->>'session_id','')))::bigint AS unique_users
+ FROM telemetry.telemetry_events
+ WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
+   AND received_at >= $4::timestamptz AND received_at < $5::timestamptz
+   AND retain_until > clock_timestamp()
+   AND ($6::text IS NULL OR service=$6)
+   AND ($7::text IS NULL OR source=$7)
+   AND ($8::text IS NULL OR kind=$8)
+   AND ($9::text IS NULL OR name=$9)
+ GROUP BY 1
+ ORDER BY (count(*)) DESC, 1 ASC
+ LIMIT $10`,
+          [
+            access.projectId,
+            access.environment,
+            access.allowedServices,
+            input.from,
+            input.to,
+            input.service ?? null,
+            input.source ?? null,
+            input.kind ?? null,
+            input.event_name ?? null,
+            limit,
+          ],
+          value,
+        );
+        return {
+          verified: false,
+          result: {
+            dimension: input.dimension,
+            range: { from: input.from, to: input.to },
+            items: res.rows.map((row) => ({
+              value: String(row.dim_value),
+              event_count: Number(row.event_count ?? 0),
+              error_count: Number(row.error_count ?? 0),
+              unique_users: Number(row.unique_users ?? 0),
+            })),
           },
         };
       });
