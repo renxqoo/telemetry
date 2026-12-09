@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { Hono } from 'hono';
 import { z } from 'zod';
 import {
   isValidInstant,
@@ -24,20 +24,22 @@ import {
 } from './config.js';
 import { cursorCodec, type CursorKey } from './cursor.js';
 import { HttpError } from './errors.js';
+import { getRequestId, jsonResponse, queryParam, requestPathWithQuery } from './http.js';
 import { authenticateAccount, hash, sha256Hex } from './security.js';
 import { symbolicateStoredEvents } from './symbolicate.js';
 import { validateAlertChannelUrl } from './worker.js';
 
 export interface ProductRoutesRuntime {
-  app: FastifyInstance;
+  app: Hono;
   config: ConfigManager;
   store: TelemetryStore;
   cursorKeys: CursorKey[];
   adminTokenSha256?: string;
   now(): number;
-  context(request: FastifyRequest): { configuration: Configuration };
+  context(request: Request): { configuration: Configuration };
+  readJson(request: Request, maxBytes?: number): Promise<unknown>;
   operation<T>(
-    request: FastifyRequest,
+    request: Request,
     work: (options: OperationOptions) => Promise<T>,
     write?: boolean,
   ): Promise<T>;
@@ -373,15 +375,6 @@ function parseBody<T>(schema: z.ZodType<T>, raw: unknown): T {
   return parsed.data;
 }
 
-function queryParam(request: FastifyRequest, key: string): string | undefined {
-  const q = request.query as Record<string, unknown> | undefined;
-  if (!q || typeof q !== 'object' || !Object.hasOwn(q, key)) return undefined;
-  const val = q[key];
-  if (typeof val !== 'string' || !val || val.includes('\0') || utf8Bytes(val) > 8192)
-    throw new HttpError('invalid_request');
-  return val;
-}
-
 function cloneConfigMutable(configuration: Configuration): Record<string, any> {
   return JSON.parse(JSON.stringify(configuration)) as Record<string, any>;
 }
@@ -392,7 +385,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   let activeHeavyAnalytics = 0;
 
   async function runHeavyAnalytics<T>(
-    request: FastifyRequest,
+    request: Request,
     configuration: Configuration,
     work: (op: OperationOptions) => Promise<T>,
   ): Promise<T> {
@@ -410,11 +403,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   }
 
   function authorizeAny(
-    request: FastifyRequest,
+    request: Request,
     requiredAny: readonly string[],
   ): { configuration: Configuration; identity: CompiledAccount } {
     const { configuration } = runtime.context(request);
-    const identity = authenticateAccount(configuration, request.headers.authorization);
+    const identity = authenticateAccount(
+      configuration,
+      request.headers.get('authorization') ?? undefined,
+    );
     if (!requiredAny.some((perm) => identity.permissions.has(perm)))
       throw new HttpError('forbidden');
     runtime.consumeQueryQuota(
@@ -427,12 +423,12 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return { configuration, identity };
   }
 
-  function authorizeAdmin(request: FastifyRequest): {
+  function authorizeAdmin(request: Request): {
     configuration: Configuration;
     actorKeyId: string;
   } {
     const { configuration } = runtime.context(request);
-    const authHeader = request.headers.authorization ?? '';
+    const authHeader = request.headers.get('authorization') ?? '';
     if (runtime.adminTokenSha256 && authHeader.startsWith('Bearer ')) {
       const token = authHeader.slice(7).trim();
       if (token.length >= 32) {
@@ -449,7 +445,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   }
 
   function buildProductAccess(
-    request: FastifyRequest,
+    request: Request,
     configuration: Configuration,
     identity: CompiledAccount,
     environment: string,
@@ -462,25 +458,26 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       environment,
       allowedServices: identity.sortedServices,
       actorKeyId: identity.account.key_id,
-      requestId: request.id,
-      queryDigest: hash({ url: request.url, method: request.method }),
+      requestId: getRequestId(request),
+      queryDigest: hash({ url: requestPathWithQuery(request.url), method: request.method }),
       auditRetentionDays: configuration.retention.audit_days,
     };
   }
 
-  app.get('/v1/issues', async (request) => {
+  app.get('/v1/issues', async (c) => {
+    const request = c.req.raw;
     if (!store.issues) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:errors', 'manage:issues']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const service = queryParam(request, 'service');
-    const statusRaw = queryParam(request, 'status');
-    const release = queryParam(request, 'release');
-    const code = queryParam(request, 'code');
-    const from = queryParam(request, 'from');
-    const to = queryParam(request, 'to');
-    const sortRaw = queryParam(request, 'sort') ?? 'last_seen';
-    const limitRaw = queryParam(request, 'limit');
-    const cursorRaw = queryParam(request, 'cursor');
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const service = queryParam(request.url, 'service');
+    const statusRaw = queryParam(request.url, 'status');
+    const release = queryParam(request.url, 'release');
+    const code = queryParam(request.url, 'code');
+    const from = queryParam(request.url, 'from');
+    const to = queryParam(request.url, 'to');
+    const sortRaw = queryParam(request.url, 'sort') ?? 'last_seen';
+    const limitRaw = queryParam(request.url, 'limit');
+    const cursorRaw = queryParam(request.url, 'cursor');
     if (statusRaw && !['open', 'resolved', 'ignored'].includes(statusRaw))
       throw new HttpError('invalid_request');
     if (!['last_seen', 'count', 'first_seen'].includes(sortRaw))
@@ -526,21 +523,22 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const next_cursor = page.nextCursor
       ? issueCursor.encode({ binding, after: page.nextCursor, from: from ?? '', to: to ?? '' })
       : null;
-    return {
+    return jsonResponse({
       items: page.items,
       next_cursor,
       query_id: page.queryId,
       consistency: 'primary_committed',
       pagination: 'live-pagination',
-    };
+    });
   });
 
-  app.get('/v1/issues/:fingerprint', async (request) => {
+  app.get('/v1/issues/:fingerprint', async (c) => {
+    const request = c.req.raw;
     if (!store.issues) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:errors', 'manage:issues']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const symbolicate = queryParam(request, 'symbolicate') === 'true';
-    const { fingerprint } = request.params as { fingerprint: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const symbolicate = queryParam(request.url, 'symbolicate') === 'true';
+    const fingerprint = c.req.param('fingerprint');
     if (!fingerprint || utf8Bytes(fingerprint) > 256) throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment);
     const detail = await runtime.operation(request, (op) =>
@@ -552,16 +550,17 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         symbolicateStoredEvents(detail.recent_events, store.sourcemaps, op),
       );
     }
-    return detail;
+    return jsonResponse(detail);
   });
 
-  app.patch('/v1/issues/:fingerprint', async (request) => {
+  app.patch('/v1/issues/:fingerprint', async (c) => {
+    const request = c.req.raw;
     if (!store.issues) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:issues', 'admin:control']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const { fingerprint } = request.params as { fingerprint: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const fingerprint = c.req.param('fingerprint');
     if (!fingerprint || utf8Bytes(fingerprint) > 256) throw new HttpError('invalid_request');
-    const body = parseBody(issuePatchSchema, request.body);
+    const body = parseBody(issuePatchSchema, await runtime.readJson(request));
     const access = buildProductAccess(request, configuration, identity, environment);
     const updated = await runtime.operation(
       request,
@@ -569,16 +568,20 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       true,
     );
     if (!updated) throw new HttpError('not_found');
-    return updated;
+    return jsonResponse(updated);
   });
 
-  app.post('/v1/sourcemaps', { bodyLimit: 16 * 1024 * 1024 }, async (request) => {
+  app.post('/v1/sourcemaps', async (c) => {
+    const request = c.req.raw;
     if (!store.sourcemaps) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'manage:sourcemaps',
       'admin:control',
     ]);
-    const body = parseBody(sourceMapUploadSchema, request.body);
+    const body = parseBody(
+      sourceMapUploadSchema,
+      await runtime.readJson(request, 16 * 1024 * 1024),
+    );
     if (!identity.services.has(body.service)) throw new HttpError('forbidden');
     const filePath = sanitizeFrameFile(body.file_path);
     if (!filePath) throw new HttpError('invalid_request');
@@ -600,7 +603,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       identity.account.environments[0]!,
       body.service,
     );
-    return runtime.operation(
+    const result = await runtime.operation(
       request,
       (op) =>
         store.sourcemaps!.upsert(
@@ -619,19 +622,21 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         ),
       true,
     );
+    return jsonResponse(result);
   });
 
-  app.get('/v1/sourcemaps', async (request) => {
+  app.get('/v1/sourcemaps', async (c) => {
+    const request = c.req.raw;
     if (!store.sourcemaps) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'read:errors',
       'manage:sourcemaps',
       'admin:control',
     ]);
-    const service = queryParam(request, 'service');
-    const release = queryParam(request, 'release');
-    const build_id = queryParam(request, 'build_id');
-    const limitRaw = queryParam(request, 'limit');
+    const service = queryParam(request.url, 'service');
+    const release = queryParam(request.url, 'release');
+    const build_id = queryParam(request.url, 'build_id');
+    const limitRaw = queryParam(request.url, 'limit');
     const limit = limitRaw ? Number(limitRaw) : 100;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200)
       throw new HttpError('invalid_request');
@@ -645,19 +650,20 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const items = await runtime.operation(request, (op) =>
       store.sourcemaps!.list({ service, release, build_id, limit }, access, op),
     );
-    return { items };
+    return jsonResponse({ items });
   });
 
-  app.delete('/v1/sourcemaps', async (request) => {
+  app.delete('/v1/sourcemaps', async (c) => {
+    const request = c.req.raw;
     if (!store.sourcemaps) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'manage:sourcemaps',
       'admin:control',
     ]);
-    const service = queryParam(request, 'service') ?? '';
-    const release = queryParam(request, 'release') ?? '';
-    const build_id = queryParam(request, 'build_id') ?? '';
-    const file_path = queryParam(request, 'file_path') ?? '';
+    const service = queryParam(request.url, 'service') ?? '';
+    const release = queryParam(request.url, 'release') ?? '';
+    const build_id = queryParam(request.url, 'build_id') ?? '';
+    const file_path = queryParam(request.url, 'file_path') ?? '';
     if (!service || !release || !build_id || !file_path) throw new HttpError('invalid_request');
     const access = buildProductAccess(
       request,
@@ -672,24 +678,25 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       true,
     );
     if (!removed) throw new HttpError('not_found');
-    return { deleted: true };
+    return jsonResponse({ deleted: true });
   });
 
-  app.get('/v1/analytics/timeseries', async (request) => {
+  app.get('/v1/analytics/timeseries', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'read:events',
       'read:errors',
       'read:traces',
     ]);
-    const environment = queryParam(request, 'environment') ?? '';
-    const service = queryParam(request, 'service');
-    const event_name = queryParam(request, 'event_name');
-    const granularity = (queryParam(request, 'granularity') ?? 'hour') as 'hour' | 'day';
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const service = queryParam(request.url, 'service');
+    const event_name = queryParam(request.url, 'event_name');
+    const granularity = (queryParam(request.url, 'granularity') ?? 'hour') as 'hour' | 'day';
     if (granularity !== 'hour' && granularity !== 'day') throw new HttpError('invalid_request');
     const nowMs = runtime.now();
-    const from = queryParam(request, 'from') ?? new Date(nowMs - 86400000).toISOString();
-    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 86400000).toISOString();
+    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
     if (
       !isValidInstant(from) ||
       !isValidInstant(to) ||
@@ -698,29 +705,32 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     )
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runtime.operation(request, (op) =>
-      store.analytics!.timeseries({ from, to, granularity, service, event_name }, access, op),
+    return jsonResponse(
+      await runtime.operation(request, (op) =>
+        store.analytics!.timeseries({ from, to, granularity, service, event_name }, access, op),
+      ),
     );
   });
 
-  app.get('/v1/analytics/top', async (request) => {
+  app.get('/v1/analytics/top', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'read:events',
       'read:errors',
       'read:traces',
     ]);
-    const environment = queryParam(request, 'environment') ?? '';
-    const kind = (queryParam(request, 'kind') ?? 'events') as 'events' | 'errors' | 'spans';
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const kind = (queryParam(request.url, 'kind') ?? 'events') as 'events' | 'errors' | 'spans';
     if (!['events', 'errors', 'spans'].includes(kind)) throw new HttpError('invalid_request');
-    const service = queryParam(request, 'service');
-    const limitRaw = queryParam(request, 'limit');
+    const service = queryParam(request.url, 'service');
+    const limitRaw = queryParam(request.url, 'limit');
     const limit = limitRaw ? Number(limitRaw) : 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100)
       throw new HttpError('invalid_request');
     const nowMs = runtime.now();
-    const from = queryParam(request, 'from') ?? new Date(nowMs - 86400000).toISOString();
-    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 86400000).toISOString();
+    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
     if (
       !isValidInstant(from) ||
       !isValidInstant(to) ||
@@ -732,13 +742,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const items = await runtime.operation(request, (op) =>
       store.analytics!.top({ from, to, kind, service, limit }, access, op),
     );
-    return { kind, range: { from, to }, items };
+    return jsonResponse({ kind, range: { from, to }, items });
   });
 
-  app.post('/v1/analytics/funnel', async (request) => {
+  app.post('/v1/analytics/funnel', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(funnelSchema, request.body);
+    const body = parseBody(funnelSchema, await runtime.readJson(request));
     const nowMs = runtime.now();
     const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
     const to = body.to ?? new Date(nowMs + 1).toISOString();
@@ -748,27 +759,30 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       if (step.service && !identity.services.has(step.service)) throw new HttpError('forbidden');
     }
     const access = buildProductAccess(request, configuration, identity, body.environment);
-    return runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.funnel(
-        {
-          from,
-          to,
-          window_seconds: body.window_seconds,
-          steps: body.steps,
-          filters: body.filters,
-          join_property: body.join_property,
-          group_by: body.group_by,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runHeavyAnalytics(request, configuration, (op) =>
+        store.analytics!.funnel(
+          {
+            from,
+            to,
+            window_seconds: body.window_seconds,
+            steps: body.steps,
+            filters: body.filters,
+            join_property: body.join_property,
+            group_by: body.group_by,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.post('/v1/analytics/query', async (request) => {
+  app.post('/v1/analytics/query', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
-    const body = parseBody(analyticsQuerySchema, request.body);
+    const body = parseBody(analyticsQuerySchema, await runtime.readJson(request));
     const hasReadEvents = identity.permissions.has('read:events');
     if (!hasReadEvents && body.kind === 'event') throw new HttpError('forbidden');
     const effectiveKind = body.kind ?? (hasReadEvents ? undefined : 'error');
@@ -784,55 +798,59 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.query(
-        {
-          from,
-          to,
-          event_name: body.event_name,
-          kind: effectiveKind,
-          service: body.service,
-          metric: body.metric,
-          metric_property: body.metric_property,
-          filters: body.filters,
-          group_by: body.group_by,
-          granularity: body.granularity,
-          limit: body.limit,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runHeavyAnalytics(request, configuration, (op) =>
+        store.analytics!.query(
+          {
+            from,
+            to,
+            event_name: body.event_name,
+            kind: effectiveKind,
+            service: body.service,
+            metric: body.metric,
+            metric_property: body.metric_property,
+            filters: body.filters,
+            group_by: body.group_by,
+            granularity: body.granularity,
+            limit: body.limit,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.get('/v1/users/:id/profile', async (request) => {
+  app.get('/v1/users/:id/profile', async (c) => {
+    const request = c.req.raw;
     if (!store.profiles) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const { id } = request.params as { id: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const id = c.req.param('id');
     if (!id || id.includes('\0') || utf8Bytes(id) > 128) throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment);
     const profile = await runtime.operation(request, (op) => store.profiles!.get(id, access, op));
     if (!profile) throw new HttpError('not_found');
-    return profile;
+    return jsonResponse(profile);
   });
 
-  app.get('/v1/users/:id/timeline', async (request) => {
+  app.get('/v1/users/:id/timeline', async (c) => {
+    const request = c.req.raw;
     if (!store.profiles) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const { id } = request.params as { id: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const id = c.req.param('id');
     if (!id || id.includes('\0') || utf8Bytes(id) > 128) throw new HttpError('invalid_request');
-    const service = queryParam(request, 'service');
-    const orderRaw = queryParam(request, 'order') ?? 'desc';
+    const service = queryParam(request.url, 'service');
+    const orderRaw = queryParam(request.url, 'order') ?? 'desc';
     if (orderRaw !== 'asc' && orderRaw !== 'desc') throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request, 'limit');
+    const limitRaw = queryParam(request.url, 'limit');
     const limit = limitRaw ? Number(limitRaw) : 100;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500)
       throw new HttpError('invalid_request');
     const nowMs = runtime.now();
-    const from = queryParam(request, 'from') ?? new Date(nowMs - 30 * 86400000).toISOString();
-    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 30 * 86400000).toISOString();
+    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
     if (
       !isValidInstant(from) ||
       !isValidInstant(to) ||
@@ -841,61 +859,67 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     )
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runtime.operation(request, (op) =>
-      store.profiles!.timeline(
-        {
-          actorId: id,
-          from,
-          to,
-          service,
-          limit,
-          order: orderRaw,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runtime.operation(request, (op) =>
+        store.profiles!.timeline(
+          {
+            actorId: id,
+            from,
+            to,
+            service,
+            limit,
+            order: orderRaw,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.get('/v1/diagnostics/rejections', async (request) => {
+  app.get('/v1/diagnostics/rejections', async (c) => {
+    const request = c.req.raw;
     if (!store.diagnostics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'read:events',
       'read:errors',
       'admin:control',
     ]);
-    const environment = queryParam(request, 'environment') ?? '';
-    const service = queryParam(request, 'service');
-    const code = queryParam(request, 'code');
-    const from = queryParam(request, 'from');
-    const to = queryParam(request, 'to');
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const service = queryParam(request.url, 'service');
+    const code = queryParam(request.url, 'code');
+    const from = queryParam(request.url, 'from');
+    const to = queryParam(request.url, 'to');
     if (from && !isValidInstant(from)) throw new HttpError('invalid_request');
     if (to && !isValidInstant(to)) throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request, 'limit');
+    const limitRaw = queryParam(request.url, 'limit');
     const limit = limitRaw ? Number(limitRaw) : 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200)
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runtime.operation(request, (op) =>
-      store.diagnostics!.listRejections({ service, code, from, to, limit }, access, op),
+    return jsonResponse(
+      await runtime.operation(request, (op) =>
+        store.diagnostics!.listRejections({ service, code, from, to, limit }, access, op),
+      ),
     );
   });
 
-  app.get('/v1/analytics/retention', async (request) => {
+  app.get('/v1/analytics/retention', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const cohort_event = queryParam(request, 'cohort_event') ?? '';
-    const return_event = queryParam(request, 'return_event') ?? cohort_event;
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const cohort_event = queryParam(request.url, 'cohort_event') ?? '';
+    const return_event = queryParam(request.url, 'return_event') ?? cohort_event;
     if (!cohort_event) throw new HttpError('invalid_request');
-    const service = queryParam(request, 'service');
-    const periodsRaw = queryParam(request, 'periods');
+    const service = queryParam(request.url, 'service');
+    const periodsRaw = queryParam(request.url, 'periods');
     const periods = periodsRaw ? Number(periodsRaw) : 7;
     if (!Number.isInteger(periods) || periods < 1 || periods > 30)
       throw new HttpError('invalid_request');
     const nowMs = runtime.now();
-    const from = queryParam(request, 'from') ?? new Date(nowMs - 14 * 86400000).toISOString();
-    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 14 * 86400000).toISOString();
+    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
     if (
       !isValidInstant(from) ||
       !isValidInstant(to) ||
@@ -904,20 +928,23 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     )
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runtime.operation(request, (op) =>
-      store.analytics!.retention(
-        { from, to, cohort_event, return_event, service, periods },
-        access,
-        op,
+    return jsonResponse(
+      await runtime.operation(request, (op) =>
+        store.analytics!.retention(
+          { from, to, cohort_event, return_event, service, periods },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.get('/v1/analytics/breakdown', async (request) => {
+  app.get('/v1/analytics/breakdown', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const dimension = queryParam(request, 'dimension') ?? '';
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const dimension = queryParam(request.url, 'dimension') ?? '';
     if (
       ![
         'platform',
@@ -932,11 +959,11 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       ].includes(dimension)
     )
       throw new HttpError('invalid_request');
-    const service = queryParam(request, 'service');
-    const sourceRaw = queryParam(request, 'source');
+    const service = queryParam(request.url, 'service');
+    const sourceRaw = queryParam(request.url, 'source');
     if (sourceRaw && sourceRaw !== 'browser' && sourceRaw !== 'server')
       throw new HttpError('invalid_request');
-    const kindRaw = queryParam(request, 'kind');
+    const kindRaw = queryParam(request.url, 'kind');
     if (kindRaw && kindRaw !== 'event' && kindRaw !== 'error')
       throw new HttpError('invalid_request');
     const hasReadEvents = identity.permissions.has('read:events');
@@ -945,14 +972,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       | 'event'
       | 'error'
       | undefined;
-    const event_name = queryParam(request, 'event_name');
-    const limitRaw = queryParam(request, 'limit');
+    const event_name = queryParam(request.url, 'event_name');
+    const limitRaw = queryParam(request.url, 'limit');
     const limit = limitRaw ? Number(limitRaw) : 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100)
       throw new HttpError('invalid_request');
     const nowMs = runtime.now();
-    const from = queryParam(request, 'from') ?? new Date(nowMs - 86400000).toISOString();
-    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 86400000).toISOString();
+    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
     if (
       !isValidInstant(from) ||
       !isValidInstant(to) ||
@@ -961,37 +988,40 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     )
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.breakdown(
-        {
-          from,
-          to,
-          dimension: dimension as
-            | 'platform'
-            | 'device_type'
-            | 'os'
-            | 'browser'
-            | 'route'
-            | 'release'
-            | 'country'
-            | 'region'
-            | 'city',
-          service,
-          source: sourceRaw as 'browser' | 'server' | undefined,
-          kind: effectiveKind,
-          event_name,
-          limit,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runHeavyAnalytics(request, configuration, (op) =>
+        store.analytics!.breakdown(
+          {
+            from,
+            to,
+            dimension: dimension as
+              | 'platform'
+              | 'device_type'
+              | 'os'
+              | 'browser'
+              | 'route'
+              | 'release'
+              | 'country'
+              | 'region'
+              | 'city',
+            service,
+            source: sourceRaw as 'browser' | 'server' | undefined,
+            kind: effectiveKind,
+            event_name,
+            limit,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.post('/v1/analytics/sql', async (request, reply) => {
+  app.post('/v1/analytics/sql', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(analyticsSqlSchema, request.body);
+    const body = parseBody(analyticsSqlSchema, await runtime.readJson(request));
     const access = buildProductAccess(request, configuration, identity, body.environment);
     const allowTraces = identity.permissions.has('read:traces');
     const allowErrors = identity.permissions.has('read:errors');
@@ -1003,19 +1033,23 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       ),
     );
     if (body.format === 'csv') {
-      return reply
-        .header('x-telemetry-truncated', String(result.truncated))
-        .header('x-telemetry-row-count', String(result.row_count))
-        .type('text/csv; charset=utf-8')
-        .send(formatAnalyticsCsv(result.columns, result.rows));
+      return new Response(formatAnalyticsCsv(result.columns, result.rows), {
+        status: 200,
+        headers: {
+          'content-type': 'text/csv; charset=utf-8',
+          'x-telemetry-truncated': String(result.truncated),
+          'x-telemetry-row-count': String(result.row_count),
+        },
+      });
     }
-    return result;
+    return jsonResponse(result);
   });
 
-  app.post('/v1/analytics/path', async (request) => {
+  app.post('/v1/analytics/path', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(analyticsPathSchema, request.body);
+    const body = parseBody(analyticsPathSchema, await runtime.readJson(request));
     const nowMs = runtime.now();
     const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
     const to = body.to ?? new Date(nowMs + 1).toISOString();
@@ -1028,36 +1062,39 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.path(
-        {
-          from,
-          to,
-          direction: body.direction,
-          mode: body.mode,
-          anchor_event: body.anchor_event,
-          anchor_route: body.anchor_route,
-          max_steps: body.max_steps,
-          session_gap_seconds: body.session_gap_seconds,
-          service: body.service,
-          filters: body.filters,
-          limit: body.limit,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runHeavyAnalytics(request, configuration, (op) =>
+        store.analytics!.path(
+          {
+            from,
+            to,
+            direction: body.direction,
+            mode: body.mode,
+            anchor_event: body.anchor_event,
+            anchor_route: body.anchor_route,
+            max_steps: body.max_steps,
+            session_gap_seconds: body.session_gap_seconds,
+            service: body.service,
+            filters: body.filters,
+            limit: body.limit,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.get('/v1/analytics/sessions', async (request) => {
+  app.get('/v1/analytics/sessions', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const service = queryParam(request, 'service');
-    const sourceRaw = queryParam(request, 'source');
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const service = queryParam(request.url, 'service');
+    const sourceRaw = queryParam(request.url, 'source');
     if (sourceRaw && sourceRaw !== 'browser' && sourceRaw !== 'server')
       throw new HttpError('invalid_request');
-    const groupByRaw = queryParam(request, 'group_by');
+    const groupByRaw = queryParam(request.url, 'group_by');
     if (
       groupByRaw &&
       ![
@@ -1072,13 +1109,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       ].includes(groupByRaw)
     )
       throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request, 'limit');
+    const limitRaw = queryParam(request.url, 'limit');
     const limit = limitRaw ? Number(limitRaw) : 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100)
       throw new HttpError('invalid_request');
     const nowMs = runtime.now();
-    const from = queryParam(request, 'from') ?? new Date(nowMs - 7 * 86400000).toISOString();
-    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 7 * 86400000).toISOString();
+    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
     if (
       !isValidInstant(from) ||
       !isValidInstant(to) ||
@@ -1087,35 +1124,38 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     )
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.sessions(
-        {
-          from,
-          to,
-          service,
-          source: sourceRaw as 'browser' | 'server' | undefined,
-          group_by: groupByRaw as
-            | 'platform'
-            | 'device_type'
-            | 'os'
-            | 'browser'
-            | 'utm_source'
-            | 'release'
-            | 'country'
-            | 'region'
-            | undefined,
-          limit,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runHeavyAnalytics(request, configuration, (op) =>
+        store.analytics!.sessions(
+          {
+            from,
+            to,
+            service,
+            source: sourceRaw as 'browser' | 'server' | undefined,
+            group_by: groupByRaw as
+              | 'platform'
+              | 'device_type'
+              | 'os'
+              | 'browser'
+              | 'utm_source'
+              | 'release'
+              | 'country'
+              | 'region'
+              | undefined,
+            limit,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.post('/v1/analytics/distribution', async (request) => {
+  app.post('/v1/analytics/distribution', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
-    const body = parseBody(analyticsDistributionSchema, request.body);
+    const body = parseBody(analyticsDistributionSchema, await runtime.readJson(request));
     if (body.mode === 'property' && !body.property) throw new HttpError('invalid_request');
     const hasReadEvents = identity.permissions.has('read:events');
     if (!hasReadEvents && body.kind === 'event') throw new HttpError('forbidden');
@@ -1132,29 +1172,32 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.distribution(
-        {
-          from,
-          to,
-          event_name: body.event_name,
-          kind: effectiveKind,
-          service: body.service,
-          mode: body.mode,
-          property: body.property,
-          buckets: body.buckets,
-          filters: body.filters,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runHeavyAnalytics(request, configuration, (op) =>
+        store.analytics!.distribution(
+          {
+            from,
+            to,
+            event_name: body.event_name,
+            kind: effectiveKind,
+            service: body.service,
+            mode: body.mode,
+            property: body.property,
+            buckets: body.buckets,
+            filters: body.filters,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.post('/v1/analytics/interval', async (request) => {
+  app.post('/v1/analytics/interval', async (c) => {
+    const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(analyticsIntervalSchema, request.body);
+    const body = parseBody(analyticsIntervalSchema, await runtime.readJson(request));
     const nowMs = runtime.now();
     const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
     const to = body.to ?? new Date(nowMs + 1).toISOString();
@@ -1167,43 +1210,47 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.interval(
-        {
-          from,
-          to,
-          start_event: body.start_event,
-          end_event: body.end_event,
-          start_filters: body.start_filters,
-          end_filters: body.end_filters,
-          join_property: body.join_property,
-          window_seconds: body.window_seconds,
-          service: body.service,
-          buckets_ms: body.buckets_ms,
-        },
-        access,
-        op,
+    return jsonResponse(
+      await runHeavyAnalytics(request, configuration, (op) =>
+        store.analytics!.interval(
+          {
+            from,
+            to,
+            start_event: body.start_event,
+            end_event: body.end_event,
+            start_filters: body.start_filters,
+            end_filters: body.end_filters,
+            join_property: body.join_property,
+            window_seconds: body.window_seconds,
+            service: body.service,
+            buckets_ms: body.buckets_ms,
+          },
+          access,
+          op,
+        ),
       ),
     );
   });
 
-  app.get('/v1/alerts/rules', async (request) => {
+  app.get('/v1/alerts/rules', async (c) => {
+    const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'read:errors',
       'manage:alerts',
       'admin:control',
     ]);
-    const environment = queryParam(request, 'environment') ?? '';
+    const environment = queryParam(request.url, 'environment') ?? '';
     const access = buildProductAccess(request, configuration, identity, environment);
     const items = await runtime.operation(request, (op) => store.alerts!.listRules(access, op));
-    return { items };
+    return jsonResponse({ items });
   });
 
-  app.post('/v1/alerts/rules', async (request, reply) => {
+  app.post('/v1/alerts/rules', async (c) => {
+    const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
-    const body = parseBody(alertRuleCreateSchema, request.body);
+    const body = parseBody(alertRuleCreateSchema, await runtime.readJson(request));
     if (
       (body.kind === 'error_threshold' ||
         body.kind === 'trace_latency' ||
@@ -1234,32 +1281,34 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       (op) => store.alerts!.createRule(body, access, op),
       true,
     );
-    return reply.code(201).send(created);
+    return jsonResponse(created, 201);
   });
 
-  app.get('/v1/alerts/rules/:id', async (request) => {
+  app.get('/v1/alerts/rules/:id', async (c) => {
+    const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'read:errors',
       'manage:alerts',
       'admin:control',
     ]);
-    const environment = queryParam(request, 'environment') ?? '';
-    const { id } = request.params as { id: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment);
     const rule = await runtime.operation(request, (op) => store.alerts!.getRule(id, access, op));
     if (!rule) throw new HttpError('not_found');
-    return rule;
+    return jsonResponse(rule);
   });
 
-  app.patch('/v1/alerts/rules/:id', async (request) => {
+  app.patch('/v1/alerts/rules/:id', async (c) => {
+    const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const { id } = request.params as { id: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
-    const body = parseBody(alertRuleUpdateSchema, request.body);
+    const body = parseBody(alertRuleUpdateSchema, await runtime.readJson(request));
     if (body.channels) {
       const allowPrivate = configuration.profile === 'development';
       for (const ch of body.channels) {
@@ -1283,14 +1332,15 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       true,
     );
     if (!updated) throw new HttpError('not_found');
-    return updated;
+    return jsonResponse(updated);
   });
 
-  app.delete('/v1/alerts/rules/:id', async (request) => {
+  app.delete('/v1/alerts/rules/:id', async (c) => {
+    const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const { id } = request.params as { id: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment);
     const deleted = await runtime.operation(
@@ -1299,14 +1349,15 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       true,
     );
     if (!deleted) throw new HttpError('not_found');
-    return { deleted: true };
+    return jsonResponse({ deleted: true });
   });
 
-  app.post('/v1/alerts/rules/:id/test', async (request) => {
+  app.post('/v1/alerts/rules/:id/test', async (c) => {
+    const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
-    const environment = queryParam(request, 'environment') ?? '';
-    const { id } = request.params as { id: string };
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment);
     const item = await runtime.operation(
@@ -1315,20 +1366,21 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       true,
     );
     if (!item) throw new HttpError('not_found');
-    return { queued: true, outbox_id: item.id };
+    return jsonResponse({ queued: true, outbox_id: item.id });
   });
 
-  app.get('/v1/alerts/deliveries', async (request) => {
+  app.get('/v1/alerts/deliveries', async (c) => {
+    const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
       'read:errors',
       'manage:alerts',
       'admin:control',
     ]);
-    const environment = queryParam(request, 'environment') ?? '';
-    const rule_id = queryParam(request, 'rule_id');
+    const environment = queryParam(request.url, 'environment') ?? '';
+    const rule_id = queryParam(request.url, 'rule_id');
     if (rule_id && !uuidSchema.safeParse(rule_id).success) throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request, 'limit');
+    const limitRaw = queryParam(request.url, 'limit');
     const limit = limitRaw ? Number(limitRaw) : 50;
     if (!Number.isInteger(limit) || limit < 1 || limit > 200)
       throw new HttpError('invalid_request');
@@ -1336,11 +1388,11 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const items = await runtime.operation(request, (op) =>
       store.alerts!.listDeliveries(access, { rule_id, limit }, op),
     );
-    return { items };
+    return jsonResponse({ items });
   });
 
   async function commitControlChange(
-    request: FastifyRequest,
+    request: Request,
     nextConfig: Record<string, any>,
     actorKeyId: string,
     action: string,
@@ -1368,9 +1420,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return config.update(saved.config).value;
   }
 
-  app.get('/v1/admin/settings', async (request) => {
-    const { configuration } = authorizeAdmin(request);
-    return {
+  app.get('/v1/admin/settings', async (c) => {
+    const { configuration } = authorizeAdmin(c.req.raw);
+    return jsonResponse({
       revision: configuration.revision,
       profile: configuration.profile,
       endpoints: configuration.endpoints,
@@ -1378,12 +1430,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       limits: configuration.limits,
       retention: configuration.retention,
       expires_at: configuration.expires_at ?? null,
-    };
+    });
   });
 
-  app.patch('/v1/admin/settings', async (request) => {
+  app.patch('/v1/admin/settings', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const body = parseBody(settingsPatchSchema, request.body);
+    const body = parseBody(settingsPatchSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     if (body.endpoints) mutable.endpoints = body.endpoints;
     if (body.trusted_proxies) mutable.trusted_proxies = body.trusted_proxies;
@@ -1395,19 +1448,19 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       'update_settings',
       'settings',
     );
-    return {
+    return jsonResponse({
       revision: updated.revision,
       profile: updated.profile,
       endpoints: updated.endpoints,
       trusted_proxies: updated.trusted_proxies,
       limits: updated.limits,
       retention: updated.retention,
-    };
+    });
   });
 
-  app.get('/v1/admin/projects', async (request) => {
-    const { configuration } = authorizeAdmin(request);
-    return {
+  app.get('/v1/admin/projects', async (c) => {
+    const { configuration } = authorizeAdmin(c.req.raw);
+    return jsonResponse({
       revision: configuration.revision,
       items: configuration.projects.map((p) => ({
         id: p.id,
@@ -1424,12 +1477,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         trace_quota: p.trace_quota,
         query_quota: p.query_quota,
       })),
-    };
+    });
   });
 
-  app.post('/v1/admin/projects', async (request, reply) => {
+  app.post('/v1/admin/projects', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const body = parseBody(projectCreateSchema, request.body);
+    const body = parseBody(projectCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const id = body.id ?? randomUUID();
     if (mutable.projects.some((p: { id: string }) => p.id === id))
@@ -1454,55 +1508,61 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     };
     mutable.projects.push(newProject);
     const updated = await commitControlChange(request, mutable, actorKeyId, 'create_project', id);
-    return reply.code(201).send({
-      revision: updated.revision,
-      project: updated.projects.find((p) => p.id === id),
+    return jsonResponse(
+      {
+        revision: updated.revision,
+        project: updated.projects.find((p) => p.id === id),
+      },
+      201,
+    );
+  });
+
+  app.get('/v1/admin/projects/:id', async (c) => {
+    const { configuration } = authorizeAdmin(c.req.raw);
+    const id = c.req.param('id');
+    const found = configuration.projects.find((p) => p.id === id);
+    if (!found) throw new HttpError('not_found');
+    return jsonResponse({
+      ...found,
+      service_accounts: found.service_accounts.map(({ secret_sha256: _hash, ...rest }) => rest),
     });
   });
 
-  app.get('/v1/admin/projects/:id', async (request) => {
-    const { configuration } = authorizeAdmin(request);
-    const { id } = request.params as { id: string };
-    const found = configuration.projects.find((p) => p.id === id);
-    if (!found) throw new HttpError('not_found');
-    return {
-      ...found,
-      service_accounts: found.service_accounts.map(({ secret_sha256: _hash, ...rest }) => rest),
-    };
-  });
-
-  app.patch('/v1/admin/projects/:id', async (request) => {
+  app.patch('/v1/admin/projects/:id', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const { id } = request.params as { id: string };
-    const body = parseBody(projectPatchSchema, request.body);
+    const id = c.req.param('id');
+    const body = parseBody(projectPatchSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
     Object.assign(target, body);
     const updated = await commitControlChange(request, mutable, actorKeyId, 'update_project', id);
     const out = updated.projects.find((p) => p.id === id)!;
-    return {
+    return jsonResponse({
       ...out,
       service_accounts: out.service_accounts.map(({ secret_sha256: _hash, ...rest }) => rest),
-    };
+    });
   });
 
-  app.delete('/v1/admin/projects/:id', async (request) => {
+  app.delete('/v1/admin/projects/:id', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const { id } = request.params as { id: string };
+    const id = c.req.param('id');
     const mutable = cloneConfigMutable(configuration);
     const idx = mutable.projects.findIndex((p: { id: string }) => p.id === id);
     if (idx < 0) throw new HttpError('not_found');
     if (mutable.projects.length <= 1) throw new HttpError('invalid_request');
     mutable.projects.splice(idx, 1);
     const updated = await commitControlChange(request, mutable, actorKeyId, 'delete_project', id);
-    return { deleted: true, revision: updated.revision };
+    return jsonResponse({ deleted: true, revision: updated.revision });
   });
 
-  app.post('/v1/admin/projects/:id/browser-keys', async (request, reply) => {
+  app.post('/v1/admin/projects/:id/browser-keys', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const { id } = request.params as { id: string };
-    const body = parseBody(browserKeyCreateSchema, request.body);
+    const id = c.req.param('id');
+    const body = parseBody(browserKeyCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
@@ -1523,19 +1583,24 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const primaryEndpoint = updated.endpoints[0]!;
     const parsedOrigin = new URL(primaryEndpoint);
     const dsn = `${parsedOrigin.protocol}//${encodeURIComponent(key)}@${parsedOrigin.host}/${encodeURIComponent(body.environment)}/${encodeURIComponent(body.service)}`;
-    return reply.code(201).send({
-      revision: updated.revision,
-      key,
-      environment: body.environment,
-      service: body.service,
-      origins: body.origins,
-      dsn,
-    });
+    return jsonResponse(
+      {
+        revision: updated.revision,
+        key,
+        environment: body.environment,
+        service: body.service,
+        origins: body.origins,
+        dsn,
+      },
+      201,
+    );
   });
 
-  app.delete('/v1/admin/projects/:id/browser-keys/:key', async (request) => {
+  app.delete('/v1/admin/projects/:id/browser-keys/:key', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const { id, key } = request.params as { id: string; key: string };
+    const id = c.req.param('id');
+    const key = c.req.param('key');
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
@@ -1549,13 +1614,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       'revoke_browser_key',
       key,
     );
-    return { deleted: true, revision: updated.revision };
+    return jsonResponse({ deleted: true, revision: updated.revision });
   });
 
-  app.post('/v1/admin/projects/:id/service-accounts', async (request, reply) => {
+  app.post('/v1/admin/projects/:id/service-accounts', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const { id } = request.params as { id: string };
-    const body = parseBody(serviceAccountCreateSchema, request.body);
+    const id = c.req.param('id');
+    const body = parseBody(serviceAccountCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
@@ -1584,20 +1650,25 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.services.length === 1
         ? `${parsedOrigin.protocol}//${encodeURIComponent(token)}@${parsedOrigin.host}/${encodeURIComponent(body.environments[0]!)}/${encodeURIComponent(body.services[0]!)}`
         : undefined;
-    return reply.code(201).send({
-      revision: updated.revision,
-      key_id: keyId,
-      token,
-      environments: body.environments,
-      services: body.services,
-      permissions: body.permissions,
-      ...(dsn ? { dsn } : {}),
-    });
+    return jsonResponse(
+      {
+        revision: updated.revision,
+        key_id: keyId,
+        token,
+        environments: body.environments,
+        services: body.services,
+        permissions: body.permissions,
+        ...(dsn ? { dsn } : {}),
+      },
+      201,
+    );
   });
 
-  app.delete('/v1/admin/projects/:id/service-accounts/:key_id', async (request) => {
+  app.delete('/v1/admin/projects/:id/service-accounts/:key_id', async (c) => {
+    const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request);
-    const { id, key_id } = request.params as { id: string; key_id: string };
+    const id = c.req.param('id');
+    const key_id = c.req.param('key_id');
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
@@ -1613,6 +1684,6 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       'revoke_service_account',
       key_id,
     );
-    return { deleted: true, revision: updated.revision };
+    return jsonResponse({ deleted: true, revision: updated.revision });
   });
 }

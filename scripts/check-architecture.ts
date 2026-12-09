@@ -125,8 +125,8 @@ try {
               failures.push(`${file}: forbidden dependency ${imported}`);
           }
           const serverRuntime =
-            isBuiltin(imported) || /^(?:node:|bun:|(?:bun|pg|fastify)(?:\/|$))/.test(imported);
-          const forbiddenSdkRuntime = /^(?:pg|fastify)(?:\/|$)/.test(imported);
+            isBuiltin(imported) || /^(?:node:|bun:|(?:bun|pg|hono)(?:\/|$))/.test(imported);
+          const forbiddenSdkRuntime = /^(?:pg|hono)(?:\/|$)/.test(imported);
           if (module === 'protocol' && (serverRuntime || imported.startsWith('react')))
             failures.push(`${file}: protocol must be runtime independent`);
           if (module === 'sdk' && forbiddenSdkRuntime)

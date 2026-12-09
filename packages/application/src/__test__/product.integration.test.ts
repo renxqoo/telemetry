@@ -1,3 +1,4 @@
+import { inject } from './inject.js';
 import { createHmac, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -238,7 +239,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       names: ['submitOrder'],
       mappings: 'AAAAA',
     });
-    const uploadRes = await queryApi.inject({
+    const uploadRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/sourcemaps',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -252,7 +253,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(uploadRes.statusCode).toBe(200);
 
-    const ruleRes = await queryApi.inject({
+    const ruleRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/alerts/rules',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -272,7 +273,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
 
     const errId = randomUUID();
     const nowIso = new Date().toISOString();
-    const ingestRes = await collector.inject({
+    const ingestRes = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
@@ -324,7 +325,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(ingestRes.statusCode).toBe(200);
 
-    const errDetailRes = await queryApi.inject({
+    const errDetailRes = await inject(queryApi, {
       method: 'GET',
       url: `/v1/errors/browser/${errId}?environment=production&service=web&symbolicate=true`,
       headers: { authorization: operatorAuth },
@@ -339,7 +340,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       column: 0,
     });
 
-    const eventsRes = await queryApi.inject({
+    const eventsRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/events?environment=production&name=checkout_clicked',
       headers: { authorization: operatorAuth },
@@ -350,7 +351,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(ev.properties.custom_secret).toBe('[REDACTED]');
     expect(ev.properties.note).toBe('email [REDACTED_EMAIL]');
 
-    const issuesRes = await queryApi.inject({
+    const issuesRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/issues?environment=production',
       headers: { authorization: operatorAuth },
@@ -360,7 +361,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(issuesBody.items.length).toBe(1);
     const fp = issuesBody.items[0].fingerprint as string;
 
-    const patchRes = await queryApi.inject({
+    const patchRes = await inject(queryApi, {
       method: 'PATCH',
       url: `/v1/issues/${encodeURIComponent(fp)}?environment=production`,
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -392,7 +393,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(deliveredRequests[0]?.url).toBe('https://alerts.example.com/hook');
     expect(deliveredRequests[0]?.sig).toMatch(/^sha256=[a-f0-9]{64}$/);
 
-    const deliveriesRes = await queryApi.inject({
+    const deliveriesRes = await inject(queryApi, {
       method: 'GET',
       url: `/v1/alerts/deliveries?environment=production&rule_id=${rule.id}`,
       headers: { authorization: operatorAuth },
@@ -400,7 +401,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(deliveriesRes.statusCode).toBe(200);
     expect(deliveriesRes.json().items[0].status).toBe('sent');
 
-    const tsRes = await queryApi.inject({
+    const tsRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/timeseries?environment=production&granularity=hour',
       headers: { authorization: operatorAuth },
@@ -408,7 +409,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(tsRes.statusCode).toBe(200);
     expect(tsRes.json().points.length).toBeGreaterThanOrEqual(1);
 
-    const createProjRes = await queryApi.inject({
+    const createProjRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/admin/projects',
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -422,7 +423,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     const createdProj = createProjRes.json().project as { id: string; policy_mode: string };
     expect(createdProj.policy_mode).toBe('standard');
 
-    const saRes = await queryApi.inject({
+    const saRes = await inject(queryApi, {
       method: 'POST',
       url: `/v1/admin/projects/${createdProj.id}/service-accounts`,
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -437,7 +438,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(sa.token).toContain('.');
     expect(sa.dsn).toContain('production/billing-api');
 
-    const badSaRes = await queryApi.inject({
+    const badSaRes = await inject(queryApi, {
       method: 'POST',
       url: `/v1/admin/projects/${createdProj.id}/service-accounts`,
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -449,7 +450,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(badSaRes.statusCode).toBe(400);
 
-    const serverIngestWithNewKey = await collector.inject({
+    const serverIngestWithNewKey = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: { authorization: `Bearer ${sa.token}`, 'content-type': 'application/json' },
@@ -473,7 +474,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(serverIngestWithNewKey.statusCode).toBe(200);
     expect(writerAuth).toBeTruthy();
 
-    const issueDetailRes = await queryApi.inject({
+    const issueDetailRes = await inject(queryApi, {
       method: 'GET',
       url: `/v1/issues/${encodeURIComponent(fp)}?environment=production&symbolicate=true`,
       headers: { authorization: operatorAuth },
@@ -481,7 +482,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(issueDetailRes.statusCode).toBe(200);
     expect(issueDetailRes.json().recent_events[0].error.frames[0].file).toBe('src/checkout.ts');
 
-    const mapListRes = await queryApi.inject({
+    const mapListRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/sourcemaps?service=web&release=2.0.0&build_id=web-build-2',
       headers: { authorization: operatorAuth },
@@ -489,14 +490,14 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(mapListRes.statusCode).toBe(200);
     expect(mapListRes.json().items.length).toBe(1);
 
-    const mapDelRes = await queryApi.inject({
+    const mapDelRes = await inject(queryApi, {
       method: 'DELETE',
       url: '/v1/sourcemaps?service=web&release=2.0.0&build_id=web-build-2&file_path=%2Fassets%2Fapp.js',
       headers: { authorization: operatorAuth },
     });
     expect(mapDelRes.statusCode).toBe(200);
 
-    const topRes = await queryApi.inject({
+    const topRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/top?environment=production&kind=events&limit=10',
       headers: { authorization: operatorAuth },
@@ -504,7 +505,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(topRes.statusCode).toBe(200);
     expect(topRes.json().items[0].key).toBe('checkout_clicked');
 
-    const funnelRes = await queryApi.inject({
+    const funnelRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/funnel',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -517,7 +518,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(funnelRes.statusCode).toBe(200);
     expect(funnelRes.json().steps).toHaveLength(2);
 
-    const retentionRes = await queryApi.inject({
+    const retentionRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/retention?environment=production&cohort_event=checkout_clicked&periods=3',
       headers: { authorization: operatorAuth },
@@ -525,7 +526,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(retentionRes.statusCode).toBe(200);
     expect(retentionRes.json().cohorts.length).toBeGreaterThanOrEqual(1);
 
-    const listRulesRes = await queryApi.inject({
+    const listRulesRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/alerts/rules?environment=production',
       headers: { authorization: operatorAuth },
@@ -533,14 +534,14 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(listRulesRes.statusCode).toBe(200);
     expect(listRulesRes.json().items.length).toBe(1);
 
-    const getRuleRes = await queryApi.inject({
+    const getRuleRes = await inject(queryApi, {
       method: 'GET',
       url: `/v1/alerts/rules/${rule.id}?environment=production`,
       headers: { authorization: operatorAuth },
     });
     expect(getRuleRes.statusCode).toBe(200);
 
-    const patchRuleRes = await queryApi.inject({
+    const patchRuleRes = await inject(queryApi, {
       method: 'PATCH',
       url: `/v1/alerts/rules/${rule.id}?environment=production`,
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -549,7 +550,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(patchRuleRes.statusCode).toBe(200);
     expect(patchRuleRes.json().name).toBe('Renamed Crash Rule');
 
-    const testTriggerRes = await queryApi.inject({
+    const testTriggerRes = await inject(queryApi, {
       method: 'POST',
       url: `/v1/alerts/rules/${rule.id}/test?environment=production`,
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -557,7 +558,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(testTriggerRes.statusCode).toBe(200);
 
-    const thresholdRuleRes = await queryApi.inject({
+    const thresholdRuleRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/alerts/rules',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -582,9 +583,9 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
 
     const workerHealth = worker.createHealthApp();
     apps.push(workerHealth);
-    expect((await workerHealth.inject({ method: 'GET', url: '/live' })).statusCode).toBe(200);
-    expect((await workerHealth.inject({ method: 'GET', url: '/ready' })).statusCode).toBe(200);
-    expect((await workerHealth.inject({ method: 'GET', url: '/metrics' })).body).toContain(
+    expect((await inject(workerHealth, { method: 'GET', url: '/live' })).statusCode).toBe(200);
+    expect((await inject(workerHealth, { method: 'GET', url: '/ready' })).statusCode).toBe(200);
+    expect((await inject(workerHealth, { method: 'GET', url: '/metrics' })).body).toContain(
       'telemetry_worker_alerts_sent_total',
     );
     worker.start();
@@ -592,7 +593,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
 
     expect(
       (
-        await queryApi.inject({
+        await inject(queryApi, {
           method: 'DELETE',
           url: `/v1/alerts/rules/${thresholdRule.id}?environment=production`,
           headers: { authorization: operatorAuth },
@@ -600,13 +601,13 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       ).statusCode,
     ).toBe(200);
 
-    const getSettingsRes = await queryApi.inject({
+    const getSettingsRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/admin/settings',
       headers: { authorization: `Bearer ${adminSecret}` },
     });
     expect(getSettingsRes.statusCode).toBe(200);
-    const patchSettingsRes = await queryApi.inject({
+    const patchSettingsRes = await inject(queryApi, {
       method: 'PATCH',
       url: '/v1/admin/settings',
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -614,7 +615,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(patchSettingsRes.statusCode).toBe(200);
 
-    const listProjRes = await queryApi.inject({
+    const listProjRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/admin/projects',
       headers: { authorization: `Bearer ${adminSecret}` },
@@ -622,14 +623,14 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(listProjRes.statusCode).toBe(200);
     expect(listProjRes.json().items.length).toBe(2);
 
-    const getProjRes = await queryApi.inject({
+    const getProjRes = await inject(queryApi, {
       method: 'GET',
       url: `/v1/admin/projects/${createdProj.id}`,
       headers: { authorization: `Bearer ${adminSecret}` },
     });
     expect(getProjRes.statusCode).toBe(200);
 
-    const patchProjRes = await queryApi.inject({
+    const patchProjRes = await inject(queryApi, {
       method: 'PATCH',
       url: `/v1/admin/projects/${createdProj.id}`,
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -637,7 +638,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(patchProjRes.statusCode).toBe(200);
 
-    const bkRes = await queryApi.inject({
+    const bkRes = await inject(queryApi, {
       method: 'POST',
       url: `/v1/admin/projects/${createdProj.id}/browser-keys`,
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -651,7 +652,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     const bkKey = bkRes.json().key as string;
     expect(
       (
-        await queryApi.inject({
+        await inject(queryApi, {
           method: 'DELETE',
           url: `/v1/admin/projects/${createdProj.id}/browser-keys/${encodeURIComponent(bkKey)}`,
           headers: { authorization: `Bearer ${adminSecret}` },
@@ -662,7 +663,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     const saKeyId = (saRes.json() as { key_id: string }).key_id;
     expect(
       (
-        await queryApi.inject({
+        await inject(queryApi, {
           method: 'DELETE',
           url: `/v1/admin/projects/${createdProj.id}/service-accounts/${saKeyId}`,
           headers: { authorization: `Bearer ${adminSecret}` },
@@ -671,7 +672,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     ).toBe(200);
     expect(
       (
-        await queryApi.inject({
+        await inject(queryApi, {
           method: 'DELETE',
           url: `/v1/admin/projects/${createdProj.id}`,
           headers: { authorization: `Bearer ${adminSecret}` },
@@ -683,7 +684,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     const desktopErrId = randomUUID();
     const ctxNowIso = new Date().toISOString();
 
-    const ctxIngestRes = await collector.inject({
+    const ctxIngestRes = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: {
@@ -743,7 +744,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(ctxIngestRes.statusCode).toBe(200);
 
-    const mobileQuery = await queryApi.inject({
+    const mobileQuery = await inject(queryApi, {
       method: 'GET',
       url: '/v1/events?environment=production&platform=mobile_web&device_type=mobile&os=iOS&browser=Safari&device_id=dev-http-ios',
       headers: { authorization: operatorAuth },
@@ -751,14 +752,14 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(mobileQuery.statusCode).toBe(200);
     expect(mobileQuery.json().items.map((i: { id: string }) => i.id)).toEqual([mobileEventId]);
 
-    const badDeviceType = await queryApi.inject({
+    const badDeviceType = await inject(queryApi, {
       method: 'GET',
       url: '/v1/events?environment=production&device_type=fridge',
       headers: { authorization: operatorAuth },
     });
     expect(badDeviceType.statusCode).toBe(400);
 
-    const errQuery = await queryApi.inject({
+    const errQuery = await inject(queryApi, {
       method: 'GET',
       url: '/v1/errors?environment=production&browser=Chrome&device_id=dev-http-mac',
       headers: { authorization: operatorAuth },
@@ -766,7 +767,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(errQuery.statusCode).toBe(200);
     expect(errQuery.json().items.map((i: { id: string }) => i.id)).toEqual([desktopErrId]);
 
-    const breakdownRes = await queryApi.inject({
+    const breakdownRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/breakdown?environment=production&dimension=platform&service=web',
       headers: { authorization: operatorAuth },
@@ -782,7 +783,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     );
     expect(breakdownBody.items.some((i) => i.value === 'web' && i.error_count >= 1)).toBe(true);
 
-    const dryRunRes = await collector.inject({
+    const dryRunRes = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/browser?dry_run=true',
       headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
@@ -809,14 +810,14 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(dryRunRes.json().valid).toBe(true);
     expect(dryRunRes.json().projected_events[0].properties.password).toBe('[REDACTED]');
 
-    const verifyNotStored = await queryApi.inject({
+    const verifyNotStored = await inject(queryApi, {
       method: 'GET',
       url: '/v1/events?environment=production&name=dry_run_only_event',
       headers: { authorization: operatorAuth },
     });
     expect(verifyNotStored.json().items.length).toBe(0);
 
-    const profRes = await collector.inject({
+    const profRes = await inject(collector, {
       method: 'POST',
       url: '/v1/profiles/browser',
       headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
@@ -836,7 +837,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(profRes.json().profile.properties.password).toBe('[REDACTED]');
     expect(profRes.json().profile.properties.tier).toBe('enterprise');
 
-    const getProfRes = await queryApi.inject({
+    const getProfRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/users/u-http-linked/profile?environment=production',
       headers: { authorization: operatorAuth },
@@ -844,7 +845,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(getProfRes.statusCode).toBe(200);
     expect(getProfRes.json().linked_device_ids).toContain('dev-http-ios');
 
-    const timelineRes = await queryApi.inject({
+    const timelineRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/users/dev-http-ios/timeline?environment=production&order=asc',
       headers: { authorization: operatorAuth },
@@ -855,7 +856,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       true,
     );
 
-    const sessQuery = await queryApi.inject({
+    const sessQuery = await inject(queryApi, {
       method: 'GET',
       url: '/v1/events?environment=production&session_id=sess-http-1',
       headers: { authorization: operatorAuth },
@@ -863,7 +864,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(sessQuery.statusCode).toBe(200);
     expect(sessQuery.json().items.map((i: { id: string }) => i.id)).toEqual([mobileEventId]);
 
-    const genericQueryRes = await queryApi.inject({
+    const genericQueryRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/query',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -881,7 +882,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       value: 1,
     });
 
-    const diagRes = await queryApi.inject({
+    const diagRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/diagnostics/rejections?environment=production',
       headers: { authorization: operatorAuth },
@@ -890,7 +891,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(Array.isArray(diagRes.json().items)).toBe(true);
 
     const p1Now = Date.now();
-    const p1Ingest = await collector.inject({
+    const p1Ingest = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
@@ -933,7 +934,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(p1Ingest.statusCode).toBe(200);
 
-    const sqlJsonRes = await queryApi.inject({
+    const sqlJsonRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/sql',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -946,7 +947,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(sqlJsonRes.statusCode).toBe(200);
     expect(sqlJsonRes.json().rows[0]).toEqual({ name: 'order_paid', cnt: 1 });
 
-    const sqlCsvRes = await queryApi.inject({
+    const sqlCsvRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/sql',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -960,7 +961,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(sqlCsvRes.headers['content-type']).toContain('text/csv');
     expect(sqlCsvRes.body).toBe('name,cnt\norder_paid,1\n');
 
-    const sqlBlocked = await queryApi.inject({
+    const sqlBlocked = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/sql',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -971,7 +972,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(sqlBlocked.statusCode).toBe(400);
 
-    const pathRes = await queryApi.inject({
+    const pathRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/path',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -985,7 +986,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(pathRes.statusCode).toBe(200);
     expect(pathRes.json().edges[0]).toMatchObject({ from: 'view_cart', to: 'order_paid' });
 
-    const sessionsRes = await queryApi.inject({
+    const sessionsRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/sessions?environment=production&group_by=platform',
       headers: { authorization: operatorAuth },
@@ -994,7 +995,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(sessionsRes.json().summary.total_sessions).toBeGreaterThanOrEqual(1);
     expect(Array.isArray(sessionsRes.json().groups)).toBe(true);
 
-    const distRes = await queryApi.inject({
+    const distRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/distribution',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -1008,7 +1009,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(distRes.statusCode).toBe(200);
     expect(distRes.json().max).toBe(180);
 
-    const intervalRes = await queryApi.inject({
+    const intervalRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/analytics/interval',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -1024,7 +1025,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(intervalRes.json().matched_pairs).toBe(1);
     expect(intervalRes.json().p50_ms).toBe(5000);
 
-    const badDropRule = await queryApi.inject({
+    const badDropRule = await inject(queryApi, {
       method: 'POST',
       url: '/v1/alerts/rules',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -1039,7 +1040,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(badDropRule.statusCode).toBe(400);
 
-    const bizRuleRes = await queryApi.inject({
+    const bizRuleRes = await inject(queryApi, {
       method: 'POST',
       url: '/v1/alerts/rules',
       headers: { authorization: operatorAuth, 'content-type': 'application/json' },
@@ -1094,7 +1095,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     apps.push(geoCollector);
 
-    const geoDryRun = await geoCollector.inject({
+    const geoDryRun = await inject(geoCollector, {
       method: 'POST',
       url: '/v1/ingest/browser?dry_run=true',
       headers: {
@@ -1130,7 +1131,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
 
     const geoEventId = randomUUID();
-    const geoIngest = await geoCollector.inject({
+    const geoIngest = await inject(geoCollector, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: {
@@ -1172,7 +1173,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     apps.push(untrustedCollector);
 
-    const spoofBlockedDryRun = await untrustedCollector.inject({
+    const spoofBlockedDryRun = await inject(untrustedCollector, {
       method: 'POST',
       url: '/v1/ingest/browser?dry_run=true',
       headers: {
@@ -1202,7 +1203,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(spoofBlockedDryRun.statusCode).toBe(200);
     expect(spoofBlockedDryRun.json().projected_events[0].context).toBeUndefined();
 
-    const resolverDryRun = await geoCollector.inject({
+    const resolverDryRun = await inject(geoCollector, {
       method: 'POST',
       url: '/v1/ingest/browser?dry_run=true',
       headers: {
@@ -1234,7 +1235,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       city: 'Singapore',
     });
 
-    const serverNoAutoGeo = await geoCollector.inject({
+    const serverNoAutoGeo = await inject(geoCollector, {
       method: 'POST',
       url: '/v1/ingest/server?dry_run=true',
       headers: {
@@ -1262,7 +1263,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(serverNoAutoGeo.statusCode).toBe(200);
     expect(serverNoAutoGeo.json().projected_events[0].context).toBeUndefined();
 
-    const geoQueryList = await queryApi.inject({
+    const geoQueryList = await inject(queryApi, {
       method: 'GET',
       url: '/v1/events?environment=production&country=cn&region=GD&city=Shenzhen',
       headers: { authorization: operatorAuth },
@@ -1270,7 +1271,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(geoQueryList.statusCode).toBe(200);
     expect(geoQueryList.json().items.map((i: { id: string }) => i.id)).toEqual([geoEventId]);
 
-    const geoBreakdownRes = await queryApi.inject({
+    const geoBreakdownRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/breakdown?environment=production&dimension=country&event_name=geo_landing',
       headers: { authorization: operatorAuth },
@@ -1278,7 +1279,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(geoBreakdownRes.statusCode).toBe(200);
     expect(geoBreakdownRes.json().items[0]).toMatchObject({ value: 'CN', event_count: 1 });
 
-    const geoSessionsRes = await queryApi.inject({
+    const geoSessionsRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/sessions?environment=production&group_by=country',
       headers: { authorization: operatorAuth },
@@ -1288,7 +1289,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       true,
     );
 
-    const patchRequiredRes = await queryApi.inject({
+    const patchRequiredRes = await inject(queryApi, {
       method: 'PATCH',
       url: `/v1/admin/projects/${projectId}`,
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -1311,7 +1312,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(patchRequiredRes.json().events.api_request_finalized.api_key_id.required).toBe(true);
 
     const missingRequiredId = randomUUID();
-    const missingRequiredDryRun = await collector.inject({
+    const missingRequiredDryRun = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/server?dry_run=true',
       headers: { authorization: writerAuth, 'content-type': 'application/json' },
@@ -1338,7 +1339,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       { index: 0, id: missingRequiredId, reason: 'missing_required_property' },
     ]);
 
-    const missingRequiredIngest = await collector.inject({
+    const missingRequiredIngest = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: { authorization: writerAuth, 'content-type': 'application/json' },
@@ -1361,7 +1362,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(missingRequiredIngest.statusCode).toBe(422);
 
-    const rejCheck = await queryApi.inject({
+    const rejCheck = await inject(queryApi, {
       method: 'GET',
       url: '/v1/diagnostics/rejections?environment=production',
       headers: { authorization: operatorAuth },
@@ -1402,7 +1403,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       ],
     };
 
-    const firstBillingIngest = await collector.inject({
+    const firstBillingIngest = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: { authorization: writerAuth, 'content-type': 'application/json' },
@@ -1411,7 +1412,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(firstBillingIngest.statusCode).toBe(200);
     expect(firstBillingIngest.json().acknowledged[0].status).toBe('stored');
 
-    const retryBillingIngest = await collector.inject({
+    const retryBillingIngest = await inject(collector, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: { authorization: writerAuth, 'content-type': 'application/json' },
@@ -1420,7 +1421,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(retryBillingIngest.statusCode).toBe(200);
     expect(retryBillingIngest.json().acknowledged[0].status).toBe('already_present');
 
-    const storedBillingRes = await queryApi.inject({
+    const storedBillingRes = await inject(queryApi, {
       method: 'GET',
       url: `/v1/events/server/${billingEventId}?environment=production&service=api`,
       headers: { authorization: operatorAuth },
@@ -1435,7 +1436,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       api_key: '[REDACTED]',
     });
 
-    const patchHardeningRes = await queryApi.inject({
+    const patchHardeningRes = await inject(queryApi, {
       method: 'PATCH',
       url: `/v1/admin/projects/${projectId}`,
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
@@ -1451,7 +1452,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       burst: 2,
     });
 
-    const blockedBrowserProfile = await collector.inject({
+    const blockedBrowserProfile = await inject(collector, {
       method: 'POST',
       url: '/v1/profiles/browser',
       headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
@@ -1466,7 +1467,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(blockedBrowserProfile.statusCode).toBe(403);
 
-    const serverProfileAllowed = await collector.inject({
+    const serverProfileAllowed = await inject(collector, {
       method: 'POST',
       url: '/v1/profiles/server',
       headers: { authorization: writerAuth, 'content-type': 'application/json' },
@@ -1493,7 +1494,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     apps.push(ipLimitedCollector);
 
     const browserBatchForIp = (ipHeader: string, count: number) =>
-      ipLimitedCollector.inject({
+      inject(ipLimitedCollector, {
         method: 'POST',
         url: '/v1/ingest/browser',
         headers: {

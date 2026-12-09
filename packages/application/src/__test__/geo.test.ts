@@ -314,8 +314,7 @@ describe('geo enrichment and MMDB reader', () => {
       resolveRequestGeo(
         {
           headers: { 'cf-ipcountry': 'US', 'cf-ipcity': 'SpoofCity' },
-          ip: '198.51.100.1',
-          raw: { socket: { remoteAddress: '198.51.100.1' } },
+          remoteAddress: '198.51.100.1',
         },
         untrustedCfg,
       ),
@@ -325,8 +324,20 @@ describe('geo enrichment and MMDB reader', () => {
       resolveRequestGeo(
         {
           headers: { 'cf-ipcountry': 'CN' },
-          ip: '203.0.113.10',
-          raw: { socket: { remoteAddress: '127.0.0.1' } },
+          remoteAddress: '127.0.0.1',
+        },
+        trustedCfg,
+        fakeResolver,
+      ),
+    ).toEqual({
+      country: 'CN',
+    });
+
+    expect(
+      resolveRequestGeo(
+        {
+          headers: new Headers({ 'cf-ipcountry': 'CN', 'x-forwarded-for': '203.0.113.10' }),
+          remoteAddress: '127.0.0.1',
         },
         trustedCfg,
         fakeResolver,
@@ -345,8 +356,7 @@ describe('geo enrichment and MMDB reader', () => {
             'cf-connecting-ip': '198.51.100.88',
             'x-real-ip': '198.51.100.77',
           },
-          ip: '203.0.113.5',
-          raw: { socket: { remoteAddress: '203.0.113.5' } },
+          remoteAddress: '203.0.113.5',
         },
         untrustedCfg,
       ),
@@ -359,7 +369,7 @@ describe('geo enrichment and MMDB reader', () => {
       resolveClientIp(
         {
           headers: { 'x-forwarded-for': '198.51.100.99, 203.0.113.10, 10.1.2.3' },
-          raw: { socket: { remoteAddress: '127.0.0.1' } },
+          remoteAddress: '127.0.0.1',
         },
         proxyChainCfg,
       ),
@@ -369,7 +379,7 @@ describe('geo enrichment and MMDB reader', () => {
       resolveClientIp(
         {
           headers: { 'cf-connecting-ip': '203.0.113.44' },
-          raw: { socket: { remoteAddress: '127.0.0.1' } },
+          remoteAddress: '127.0.0.1',
         },
         trustedCfg,
       ),

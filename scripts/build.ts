@@ -39,7 +39,7 @@ const browser = await build({
 });
 const forbidden = Object.keys(browser.metafile?.inputs ?? {}).filter(
   (input) =>
-    /node_modules\/(pg|fastify)\//.test(input) ||
+    /node_modules\/(pg|hono)\//.test(input) ||
     /storage-postgres|sdk\/src\/tracing|node_modules\/@opentelemetry\//.test(input),
 );
 if (forbidden.length) throw new Error('Browser bundle includes server dependencies');
@@ -56,7 +56,7 @@ const browserPlugins = await build({
 });
 const forbiddenPlugins = Object.keys(browserPlugins.metafile?.inputs ?? {}).filter(
   (input) =>
-    /node_modules\/(zod|react|pg|fastify)\//.test(input) ||
+    /node_modules\/(zod|react|pg|hono)\//.test(input) ||
     /storage-postgres|sdk\/src\/tracing|node_modules\/@opentelemetry\//.test(input),
 );
 if (forbiddenPlugins.length)

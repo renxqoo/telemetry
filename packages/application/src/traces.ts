@@ -1,8 +1,7 @@
-import { Transform } from 'node:stream';
-import { canonicalTrace, canonicalTraceSpan } from '../../protocol/src/traces/canonical.js';
 import { gunzip } from 'node:zlib';
 import { promisify } from 'node:util';
-import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import type { Hono } from 'hono';
+import { canonicalTrace, canonicalTraceSpan } from '../../protocol/src/traces/canonical.js';
 import { isValidInstant, utf8Bytes } from '../../protocol/src/index.js';
 import {
   decodeTraces,
@@ -25,6 +24,8 @@ import { compileConfig, type Configuration } from './config.js';
 import { authenticateAccount, createTokenBucket, hash, sha256Hex } from './security.js';
 import { HttpError } from './errors.js';
 import { cursorCodec, type CursorKey } from './cursor.js';
+import { getRequestId, jsonResponse, parseQueryStrings } from './http.js';
+
 const unzip = promisify(gunzip);
 const protobufContentTypePattern = /^application\/x-protobuf(?:\s*;\s*charset=utf-8)?$/i;
 const traceContentTypePattern = /^application\/(?:json|x-protobuf)(?:\s*;\s*charset=utf-8)?$/i;
@@ -53,6 +54,7 @@ const spansAllowedParams = new Set([
   'min_duration_ns',
   'max_duration_ns',
 ]);
+
 export type TraceMetric =
   | 'received'
   | 'accepted'
@@ -67,27 +69,30 @@ export type TraceMetric =
   | 'decode_operations'
   | 'write_seconds'
   | 'unknown';
+
 interface TraceRuntime {
-  app: FastifyInstance;
+  app: Hono;
   now(): number;
   traceMetric(name: TraceMetric, amount: number): void;
-  context(request: FastifyRequest): { configuration: Configuration };
+  context(request: Request): { configuration: Configuration };
+  readBody(request: Request, maxBytes: number): Promise<Buffer>;
   operation<T>(
-    request: FastifyRequest,
+    request: Request,
     work: (options: OperationOptions) => Promise<T>,
     write?: boolean,
   ): Promise<T>;
 }
-function binaryRequest(request: FastifyRequest) {
-  return protobufContentTypePattern.test(request.headers['content-type'] ?? '');
+
+function binaryRequest(request: Request) {
+  return protobufContentTypePattern.test(request.headers.get('content-type') ?? '');
 }
-export function sendTraceFailure(
-  request: FastifyRequest,
-  reply: FastifyReply,
+
+export function buildTraceFailureResponse(
+  request: Request,
   status: number,
   message: string,
   retryMs = 0,
-) {
+): Response {
   const binary = binaryRequest(request);
   const code =
     status === 400
@@ -101,218 +106,197 @@ export function sendTraceFailure(
             : status === 415
               ? 12
               : 14;
-  reply
-    .header('X-Request-Id', request.id)
-    .header('Cache-Control', 'no-store')
-    .header('Connection', 'close');
+  const headers: Record<string, string> = {
+    'x-request-id': getRequestId(request),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    connection: 'close',
+    'content-type': binary ? 'application/x-protobuf' : 'application/json',
+  };
   if (status === 429 || status === 503)
-    reply.header('Retry-After', String(Math.max(1, Math.ceil(retryMs / 1000))));
+    headers['retry-after'] = String(Math.max(1, Math.ceil(retryMs / 1000)));
   const payload = encodeTraceStatus(binary, code, message);
-  return reply
-    .code(status)
-    .type(binary ? 'application/x-protobuf' : 'application/json')
-    .send(binary ? Buffer.from(payload as Uint8Array) : payload);
+  return new Response(binary ? new Uint8Array(payload as Uint8Array) : JSON.stringify(payload), {
+    status,
+    headers,
+  });
 }
-function traceAuthorization(runtime: TraceRuntime, request: FastifyRequest) {
+
+function traceAuthorization(runtime: TraceRuntime, request: Request) {
   const configuration = runtime.context(request).configuration;
-  const identity = authenticateAccount(configuration, request.headers.authorization);
-  if (request.headers.cookie || request.headers.origin || !identity.permissions.has('write:traces'))
+  const identity = authenticateAccount(
+    configuration,
+    request.headers.get('authorization') ?? undefined,
+  );
+  if (
+    request.headers.get('cookie') ||
+    request.headers.get('origin') ||
+    !identity.permissions.has('write:traces')
+  )
     throw new HttpError('forbidden');
-  const environment = request.headers['x-oneaster-environment'];
-  if (typeof environment !== 'string' || !environment) throw new HttpError('invalid_request');
+  const environment = request.headers.get('x-oneaster-environment');
+  if (!environment) throw new HttpError('invalid_request');
   const compiledProject = compileConfig(configuration).projectsById.get(identity.project.id);
   if (!compiledProject?.environments.has(environment) || !identity.environments.has(environment))
     throw new HttpError('forbidden');
-  if (!traceContentTypePattern.test(request.headers['content-type'] ?? ''))
+  if (!traceContentTypePattern.test(request.headers.get('content-type') ?? ''))
     throw new HttpError('unsupported_media');
-  const rawEncoding = request.headers['content-encoding'];
-  const encoding = rawEncoding === undefined ? undefined : String(rawEncoding).toLowerCase();
+  const rawEncoding = request.headers.get('content-encoding');
+  const encoding = rawEncoding === null ? undefined : rawEncoding.trim().toLowerCase();
   if (encoding !== undefined && encoding !== 'identity' && encoding !== 'gzip')
     throw new HttpError('unsupported_media');
   return { configuration, identity, compiledProject, environment, encoding };
 }
+
 export function registerTraceCollector(runtime: TraceRuntime, store: TelemetryStore) {
   const consumeQuota = createTokenBucket();
-  void runtime.app.register(async (app) => {
-    const identities = new WeakMap<FastifyRequest, ReturnType<typeof traceAuthorization>>();
-    app.addHook('onRequest', async (request) => {
-      identities.set(request, traceAuthorization(runtime, request));
-    });
-    app.addHook('preParsing', async (request, reply, payload) => {
-      const limit = identities.get(request)!.configuration.limits.traces.body_bytes;
-      if (Number(request.headers['content-length']) > limit)
-        throw new HttpError('payload_too_large');
-      let bytes = 0;
-      const bounded = new Transform({
-        transform(chunk: Buffer, _encoding, callback) {
-          bytes += chunk.length;
-          if (bytes > limit) callback(new HttpError('payload_too_large'));
-          else callback(null, chunk);
-        },
-      });
-      Object.defineProperty(bounded, 'receivedEncodedLength', { get: () => bytes });
-      const failed = (error: Error) => bounded.destroy(error);
-      const aborted = () => bounded.destroy(new HttpError('storage_unavailable'));
-      const responseClosed = () => {
-        if (!bounded.destroyed) bounded.destroy();
-      };
-      payload.once('error', failed);
-      request.raw.once('aborted', aborted);
-      reply.raw.once('close', responseClosed);
-      bounded.once('close', () => {
-        payload.unpipe(bounded);
-        payload.removeListener('error', failed);
-        request.raw.removeListener('aborted', aborted);
-        reply.raw.removeListener('close', responseClosed);
-      });
-      payload.pipe(bounded);
-      return bounded;
-    });
-    app.removeAllContentTypeParsers();
-    app.addContentTypeParser('*', { parseAs: 'buffer' }, (_request, body, done) =>
-      done(null, body),
+  runtime.app.post('/v1/traces', async (c) => {
+    const request = c.req.raw;
+    const { configuration, identity, compiledProject, environment, encoding } = traceAuthorization(
+      runtime,
+      request,
     );
-    app.post('/v1/traces', { bodyLimit: 16777216 }, async (request, reply) => {
-      const { configuration, identity, compiledProject, environment, encoding } =
-        identities.get(request)!;
-      const { project, account } = identity;
-      const limits = configuration.limits.traces;
-      const body = request.body as Buffer;
-      runtime.traceMetric('compressed_bytes', body.length);
-      const decodingStarted = performance.now();
-      if (body.length > limits.body_bytes) throw new HttpError('payload_too_large');
-      const binary = binaryRequest(request);
-      let decoded;
-      try {
-        decoded = await runtime.operation(request, async (operation) => {
-          const uncompressed =
-            encoding === 'gzip' ? await unzip(body, { maxOutputLength: limits.body_bytes }) : body;
-          if (operation.signal.aborted) throw new HttpError('storage_unavailable');
-          runtime.traceMetric('decoded_bytes', uncompressed.length);
-          return decodeTraces(uncompressed, binary, limits);
-        });
-      } catch (error) {
-        if (error instanceof HttpError) throw error;
-        if (error instanceof TraceDecodeError)
-          throw new HttpError(error.status === 413 ? 'payload_too_large' : 'invalid_request');
-        if ((error as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE')
-          throw new HttpError('payload_too_large');
-        throw new HttpError('invalid_request');
+    const { project, account } = identity;
+    const limits = configuration.limits.traces;
+    const body = await runtime.readBody(request, limits.body_bytes);
+    runtime.traceMetric('compressed_bytes', body.length);
+    const decodingStarted = performance.now();
+    if (body.length > limits.body_bytes) throw new HttpError('payload_too_large');
+    const binary = binaryRequest(request);
+    let decoded;
+    try {
+      decoded = await runtime.operation(request, async (operation) => {
+        const uncompressed =
+          encoding === 'gzip' ? await unzip(body, { maxOutputLength: limits.body_bytes }) : body;
+        if (operation.signal.aborted) throw new HttpError('storage_unavailable');
+        runtime.traceMetric('decoded_bytes', uncompressed.length);
+        return decodeTraces(uncompressed, binary, limits);
+      });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (error instanceof TraceDecodeError)
+        throw new HttpError(error.status === 413 ? 'payload_too_large' : 'invalid_request');
+      if ((error as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE')
+        throw new HttpError('payload_too_large');
+      throw new HttpError('invalid_request');
+    }
+    runtime.traceMetric('decode_seconds', (performance.now() - decodingStarted) / 1000);
+    runtime.traceMetric('decode_operations', 1);
+    runtime.traceMetric('received', decoded.total);
+    runtime.traceMetric('unsupported', decoded.ignoredExtensions);
+    for (let i = 0; i < decoded.services.length; i += 1) {
+      const service = decoded.services[i]!;
+      if (!compiledProject.services.has(service) || !identity.services.has(service))
+        throw new HttpError('forbidden');
+    }
+    for (let i = 0; i < decoded.environments.length; i += 1) {
+      if (decoded.environments[i] !== environment) throw new HttpError('invalid_request');
+    }
+    consumeQuota(
+      configuration,
+      project.id,
+      Math.max(1, decoded.total),
+      project.trace_quota.spans_per_second,
+      project.trace_quota.burst,
+    );
+    const reasons = {
+      invalid_span: decoded.rejectedReasons.invalid_span,
+      span_too_large: decoded.rejectedReasons.span_too_large,
+      identity_conflict: 0,
+      span_expired: 0,
+    };
+    let rejected = decoded.rejected;
+    let warning = false;
+    let projectedDropped = 0;
+    const projectBatchSpan = createSpanProjector(
+      project.trace_policy,
+      project.policy_mode ?? 'strict',
+      new Set((project.redact_keys ?? []).map((key) => key.toLowerCase())),
+    );
+    const resourceCanonCache = new Map<SpanData['resource'], string>();
+    const scopeCanonCache = new Map<SpanData['scope'], string>();
+    const digestEnvPrefix = `{"canonicalization_version":1,"environment":${JSON.stringify(environment)},"service":`;
+    const serviceJsonCache = new Map<string, string>();
+    const spans: CanonicalSpans['spans'] = [];
+    for (let i = 0; i < decoded.candidates.length; i += 1) {
+      const { service, span } = decoded.candidates[i]!;
+      const { payload, serializedPayload, serializedBytes, droppedTotal } = projectBatchSpan(span);
+      if (serializedBytes > limits.max_safe_span_bytes) {
+        rejected += 1;
+        reasons.span_too_large += 1;
+        continue;
       }
-      runtime.traceMetric('decode_seconds', (performance.now() - decodingStarted) / 1000);
-      runtime.traceMetric('decode_operations', 1);
-      runtime.traceMetric('received', decoded.total);
-      runtime.traceMetric('unsupported', decoded.ignoredExtensions);
-      for (let i = 0; i < decoded.services.length; i += 1) {
-        const service = decoded.services[i]!;
-        if (!compiledProject.services.has(service) || !identity.services.has(service))
-          throw new HttpError('forbidden');
+      if (droppedTotal > 0) {
+        warning = true;
+        projectedDropped += droppedTotal;
       }
-      for (let i = 0; i < decoded.environments.length; i += 1) {
-        if (decoded.environments[i] !== environment) throw new HttpError('invalid_request');
+      let serviceJson = serviceJsonCache.get(service);
+      if (serviceJson === undefined) {
+        serviceJson = JSON.stringify(service);
+        serviceJsonCache.set(service, serviceJson);
       }
-      consumeQuota(
-        configuration,
-        project.id,
-        Math.max(1, decoded.total),
-        project.trace_quota.spans_per_second,
-        project.trace_quota.burst,
+      let resourceCanon = resourceCanonCache.get(span.resource);
+      if (resourceCanon === undefined) {
+        resourceCanon = canonicalTrace(span.resource);
+        resourceCanonCache.set(span.resource, resourceCanon);
+      }
+      let scopeCanon = scopeCanonCache.get(span.scope);
+      if (scopeCanon === undefined) {
+        scopeCanon = canonicalTrace(span.scope);
+        scopeCanonCache.set(span.scope, scopeCanon);
+      }
+      const digest = sha256Hex(
+        `${digestEnvPrefix}${serviceJson},"span":${canonicalTraceSpan(span, resourceCanon, scopeCanon)}}`,
       );
-      const reasons = {
-        invalid_span: decoded.rejectedReasons.invalid_span,
-        span_too_large: decoded.rejectedReasons.span_too_large,
-        identity_conflict: 0,
-        span_expired: 0,
-      };
-      let rejected = decoded.rejected;
-      let warning = false;
-      let projectedDropped = 0;
-      const projectBatchSpan = createSpanProjector(
-        project.trace_policy,
-        project.policy_mode ?? 'strict',
-        new Set((project.redact_keys ?? []).map((key) => key.toLowerCase())),
+      spans.push({
+        service,
+        payload,
+        digest,
+        serializedPayload,
+        serializedBytes,
+      });
+    }
+    if (spans.length) {
+      const writeStarted = performance.now();
+      const result = await runtime.operation(
+        request,
+        (options) =>
+          store.traces.appendSpans(
+            {
+              projectId: project.id,
+              environment,
+              allowedServices: account.services,
+              policyVersion: String(configuration.revision),
+              retentionDays: configuration.retention.trace_days,
+              receiptDays: configuration.retention.receipt_days,
+              spans,
+            },
+            options,
+          ),
+        true,
       );
-      const resourceCanonCache = new Map<SpanData['resource'], string>();
-      const scopeCanonCache = new Map<SpanData['scope'], string>();
-      const digestEnvPrefix = `{"canonicalization_version":1,"environment":${JSON.stringify(environment)},"service":`;
-      const serviceJsonCache = new Map<string, string>();
-      const spans: CanonicalSpans['spans'] = [];
-      for (let i = 0; i < decoded.candidates.length; i += 1) {
-        const { service, span } = decoded.candidates[i]!;
-        const { payload, serializedPayload, serializedBytes, droppedTotal } =
-          projectBatchSpan(span);
-        if (serializedBytes > limits.max_safe_span_bytes) {
-          rejected += 1;
-          reasons.span_too_large += 1;
-          continue;
-        }
-        if (droppedTotal > 0) {
-          warning = true;
-          projectedDropped += droppedTotal;
-        }
-        let serviceJson = serviceJsonCache.get(service);
-        if (serviceJson === undefined) {
-          serviceJson = JSON.stringify(service);
-          serviceJsonCache.set(service, serviceJson);
-        }
-        let resourceCanon = resourceCanonCache.get(span.resource);
-        if (resourceCanon === undefined) {
-          resourceCanon = canonicalTrace(span.resource);
-          resourceCanonCache.set(span.resource, resourceCanon);
-        }
-        let scopeCanon = scopeCanonCache.get(span.scope);
-        if (scopeCanon === undefined) {
-          scopeCanon = canonicalTrace(span.scope);
-          scopeCanonCache.set(span.scope, scopeCanon);
-        }
-        const digest = sha256Hex(
-          `${digestEnvPrefix}${serviceJson},"span":${canonicalTraceSpan(span, resourceCanon, scopeCanon)}}`,
-        );
-        spans.push({
-          service,
-          payload,
-          digest,
-          serializedPayload,
-          serializedBytes,
-        });
-      }
-      if (spans.length) {
-        const writeStarted = performance.now();
-        const result = await runtime.operation(
-          request,
-          (options) =>
-            store.traces.appendSpans(
-              {
-                projectId: project.id,
-                environment,
-                allowedServices: account.services,
-                policyVersion: String(configuration.revision),
-                retentionDays: configuration.retention.trace_days,
-                receiptDays: configuration.retention.receipt_days,
-                spans,
-              },
-              options,
-            ),
-          true,
-        );
-        rejected += result.rejectedSpans;
-        reasons.identity_conflict += result.conflictSpans ?? 0;
-        reasons.span_expired += result.expiredSpans ?? 0;
-        runtime.traceMetric('duplicate', result.duplicateSpans ?? 0);
-        runtime.traceMetric('conflict', result.conflictSpans ?? 0);
-        runtime.traceMetric('write_seconds', (performance.now() - writeStarted) / 1000);
-      }
-      runtime.traceMetric('accepted', decoded.total - rejected);
-      runtime.traceMetric('rejected', rejected);
-      runtime.traceMetric('projected', projectedDropped);
-      const payload = encodeTraceResponse(binary, rejected, warning, reasons);
-      return reply
-        .header('X-Request-Id', request.id)
-        .type(binary ? 'application/x-protobuf' : 'application/json')
-        .send(binary ? Buffer.from(payload as Uint8Array) : payload);
+      rejected += result.rejectedSpans;
+      reasons.identity_conflict += result.conflictSpans ?? 0;
+      reasons.span_expired += result.expiredSpans ?? 0;
+      runtime.traceMetric('duplicate', result.duplicateSpans ?? 0);
+      runtime.traceMetric('conflict', result.conflictSpans ?? 0);
+      runtime.traceMetric('write_seconds', (performance.now() - writeStarted) / 1000);
+    }
+    runtime.traceMetric('accepted', decoded.total - rejected);
+    runtime.traceMetric('rejected', rejected);
+    runtime.traceMetric('projected', projectedDropped);
+    const payload = encodeTraceResponse(binary, rejected, warning, reasons);
+    return new Response(binary ? new Uint8Array(payload as Uint8Array) : JSON.stringify(payload), {
+      status: 200,
+      headers: {
+        'x-request-id': getRequestId(request),
+        'content-type': binary ? 'application/x-protobuf' : 'application/json',
+      },
     });
   });
 }
+
 export function registerTraceQueries(
   runtime: TraceRuntime,
   store: TelemetryStore,
@@ -328,9 +312,13 @@ export function registerTraceQueries(
   const codec = cursorCodec<SpanPageKey>(keys, () => runtime.now());
   for (const detail of [false, true]) {
     const allowed = detail ? traceDetailAllowedParams : spansAllowedParams;
-    runtime.app.get(detail ? '/v1/traces/:trace_id' : '/v1/spans', async (request, reply) => {
+    runtime.app.get(detail ? '/v1/traces/:trace_id' : '/v1/spans', async (c) => {
+      const request = c.req.raw;
       const configuration = runtime.context(request).configuration;
-      const identity = authenticateAccount(configuration, request.headers.authorization);
+      const identity = authenticateAccount(
+        configuration,
+        request.headers.get('authorization') ?? undefined,
+      );
       if (!identity.permissions.has('read:traces')) throw new HttpError('forbidden');
       const { project, account } = identity;
       consumeQueryQuota?.(
@@ -340,22 +328,7 @@ export function registerTraceQueries(
         project.query_quota.requests_per_second,
         project.query_quota.burst,
       );
-      const params = request.query as Record<string, unknown>;
-      if (!params || typeof params !== 'object') throw new HttpError('invalid_request');
-      const p: Record<string, string> = {};
-      for (const key in params) {
-        if (!Object.hasOwn(params, key)) continue;
-        const value = params[key];
-        if (
-          !allowed.has(key) ||
-          typeof value !== 'string' ||
-          !value ||
-          value.includes('\0') ||
-          utf8Bytes(value) > (key === 'cursor' ? 8192 : 256)
-        )
-          throw new HttpError('invalid_request');
-        p[key] = value;
-      }
+      const p = parseQueryStrings(request.url, allowed);
       if (!p.environment || !identity.environments.has(p.environment))
         throw new HttpError('forbidden');
       if (p.service && !identity.services.has(p.service)) {
@@ -387,7 +360,7 @@ export function registerTraceQueries(
         pageBytes: configuration.limits.trace_queries.page_bytes,
       };
       try {
-        if (detail) query.trace_id = traceId((request.params as { trace_id: string }).trace_id);
+        if (detail) query.trace_id = traceId(c.req.param('trace_id'));
         else {
           if (p.trace_id) query.trace_id = traceId(p.trace_id);
           if (p.span_id) query.span_id = traceId(p.span_id, 16);
@@ -423,7 +396,7 @@ export function registerTraceQueries(
         environment: p.environment,
         allowedServices: identity.sortedServices,
         actorKeyId: account.key_id,
-        requestId: request.id,
+        requestId: getRequestId(request),
         queryKind: detail ? 'trace' : 'spans',
         queryDigest: '',
         auditRetentionDays: configuration.retention.audit_days,
@@ -454,7 +427,7 @@ export function registerTraceQueries(
         ? `{"items":${page.itemsJson},"next_cursor":${nextToken ? JSON.stringify(nextToken) : 'null'},"query_id":${JSON.stringify(page.queryId)},"consistency":${JSON.stringify(page.consistency)},"range":{"from":${JSON.stringify(page.range.from)},"to":${JSON.stringify(page.range.to)}},"pagination":"live-pagination","scope":"authorized_services","trace_id":${JSON.stringify(query.trace_id)},"completeness":"unknown"}`
         : `{"items":${page.itemsJson},"next_cursor":${nextToken ? JSON.stringify(nextToken) : 'null'},"query_id":${JSON.stringify(page.queryId)},"consistency":${JSON.stringify(page.consistency)},"range":{"from":${JSON.stringify(page.range.from)},"to":${JSON.stringify(page.range.to)}},"pagination":"live-pagination","scope":"authorized_services"}`;
       if (utf8Bytes(serialized) > query.pageBytes) throw new HttpError('storage_unavailable');
-      return reply.type('application/json; charset=utf-8').send(serialized);
+      return jsonResponse(serialized);
     });
   }
 }

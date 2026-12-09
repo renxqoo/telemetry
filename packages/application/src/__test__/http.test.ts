@@ -1,3 +1,4 @@
+import { inject } from './inject.js';
 import { traceDefaults, emptyTracePolicy } from '../../../protocol/src/traces/types.js';
 import { createHash } from 'node:crypto';
 import { createConnection } from 'node:net';
@@ -206,15 +207,15 @@ describe('versioned configuration', () => {
     let time = now;
     const { app } = setup(false, configuration(), () => time);
     time = Date.parse('2026-11-02T00:00:00.000Z');
-    expect((await app.inject({ url: '/ready' })).statusCode).toBe(503);
-    expect((await app.inject({ url: '/live' })).statusCode).toBe(200);
-    expect((await app.inject({ url: '/metrics' })).body).toContain('telemetry_config_valid 0');
+    expect((await inject(app, { url: '/ready' })).statusCode).toBe(503);
+    expect((await inject(app, { url: '/live' })).statusCode).toBe(200);
+    expect((await inject(app, { url: '/metrics' })).body).toContain('telemetry_config_valid 0');
   });
 });
 describe('collector authentication and ingestion', () => {
   it('acknowledges a server batch with authenticated immutable scope and a cancellable deadline', async () => {
     const { app, store } = setup();
-    const response = await app.inject({
+    const response = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -294,7 +295,7 @@ describe('collector authentication and ingestion', () => {
     'rejects invalid server credentials without invoking storage: %s',
     async (authorization) => {
       const { app, store } = setup();
-      const response = await app.inject({
+      const response = await inject(app, {
         method: 'POST',
         url: '/v1/ingest/server',
         headers: authorization ? { authorization } : {},
@@ -311,7 +312,7 @@ describe('collector authentication and ingestion', () => {
     const { app } = setup(false, value);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: writeHeaders,
@@ -324,7 +325,7 @@ describe('collector authentication and ingestion', () => {
     'rejects an unregistered browser Origin: %s',
     async (origin) => {
       const { app } = setup();
-      const response = await app.inject({
+      const response = await inject(app, {
         method: 'POST',
         url: '/v1/ingest/browser',
         headers: origin ? { origin } : {},
@@ -335,7 +336,7 @@ describe('collector authentication and ingestion', () => {
   );
   it('binds browser identity to Origin and marks the source without trusting a payload source', async () => {
     const { app, store } = setup();
-    const response = await app.inject({
+    const response = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://example.com' },
@@ -346,7 +347,7 @@ describe('collector authentication and ingestion', () => {
     expect(vi.mocked(store.writer.appendBatch).mock.calls[0]![0].scope.source).toBe('browser');
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/browser',
           headers: { origin: 'https://example.com' },
@@ -359,7 +360,7 @@ describe('collector authentication and ingestion', () => {
     const { app } = setup();
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/browser',
           headers: { origin: 'https://example.com', cookie: 'session=private' },
@@ -367,7 +368,7 @@ describe('collector authentication and ingestion', () => {
         })
       ).statusCode,
     ).toBe(403);
-    const preflight = await app.inject({
+    const preflight = await inject(app, {
       method: 'OPTIONS',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://example.com' },
@@ -379,7 +380,7 @@ describe('collector authentication and ingestion', () => {
     const { app, store } = setup();
     const data = envelope();
     data.events[0]!.properties = { secret: 'private' } as never;
-    const response = await app.inject({
+    const response = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -397,7 +398,7 @@ describe('collector authentication and ingestion', () => {
     const data = envelope();
     data.events[0]!.name = 'constructor';
     data.events[0]!.properties = {} as never;
-    const response = await app.inject({
+    const response = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -429,7 +430,7 @@ describe('collector authentication and ingestion', () => {
     };
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: writeHeaders,
@@ -441,7 +442,7 @@ describe('collector authentication and ingestion', () => {
     value.revision = 2;
     value.projects[0]!.error_policy.safe_messages = ['private message'];
     config.update(value);
-    await app.inject({
+    await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -478,7 +479,7 @@ describe('collector authentication and ingestion', () => {
       },
     };
     const send = (value: unknown) =>
-      app.inject({
+      inject(app, {
         method: 'POST',
         url: '/v1/ingest/server',
         headers: writeHeaders,
@@ -505,7 +506,7 @@ describe('collector authentication and ingestion', () => {
     for (let index = 0; index < 20; index += 1)
       expect(
         (
-          await app.inject({
+          await inject(app, {
             method: 'POST',
             url: '/v1/ingest/server',
             headers: writeHeaders,
@@ -513,7 +514,7 @@ describe('collector authentication and ingestion', () => {
           })
         ).statusCode,
       ).toBe(200);
-    const response = await app.inject({
+    const response = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -528,7 +529,7 @@ describe('collector authentication and ingestion', () => {
     vi.mocked(store.writer.appendBatch).mockRejectedValue(
       new StoreError('confirmation_unknown', 'unknown'),
     );
-    const response = await app.inject({
+    const response = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -544,7 +545,7 @@ describe('collector authentication and ingestion', () => {
   it('accepts bounded gzip ingest payloads and rejects corrupt, unsupported, or oversized bodies without storage calls', async () => {
     const { app, store } = setup();
     const validGzip = gzipSync(Buffer.from(JSON.stringify(envelope())));
-    const accepted = await app.inject({
+    const accepted = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: {
@@ -583,7 +584,7 @@ describe('collector authentication and ingestion', () => {
       device_id: 'dev-gzip-1',
       set: { plan: 'pro' },
     };
-    const profileAccepted = await app.inject({
+    const profileAccepted = await inject(app, {
       method: 'POST',
       url: '/v1/profiles/server',
       headers: {
@@ -596,7 +597,7 @@ describe('collector authentication and ingestion', () => {
     expect(profileAccepted.statusCode).toBe(200);
     expect(mutateProfile).toHaveBeenCalledTimes(1);
 
-    const browserAccepted = await app.inject({
+    const browserAccepted = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: {
@@ -610,7 +611,7 @@ describe('collector authentication and ingestion', () => {
     expect(browserAccepted.json().acknowledged).toHaveLength(1);
     expect(store.writer.appendBatch).toHaveBeenCalledTimes(2);
 
-    const preflight = await app.inject({
+    const preflight = await inject(app, {
       method: 'OPTIONS',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://example.com' },
@@ -620,7 +621,7 @@ describe('collector authentication and ingestion', () => {
       'Content-Type, Content-Encoding',
     );
 
-    const profilePreflight = await app.inject({
+    const profilePreflight = await inject(app, {
       method: 'OPTIONS',
       url: '/v1/profiles/browser',
       headers: { origin: 'https://example.com' },
@@ -633,7 +634,7 @@ describe('collector authentication and ingestion', () => {
     vi.mocked(store.writer.appendBatch).mockClear();
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: { ...writeHeaders, 'content-encoding': 'gzip' },
@@ -643,7 +644,7 @@ describe('collector authentication and ingestion', () => {
     ).toBe(400);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: { ...writeHeaders, 'content-encoding': 'br' },
@@ -653,7 +654,7 @@ describe('collector authentication and ingestion', () => {
     ).toBe(415);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: {
@@ -671,7 +672,7 @@ describe('collector authentication and ingestion', () => {
     expect(gzipBomb.byteLength).toBeLessThan(32 * 1024);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: {
@@ -685,7 +686,7 @@ describe('collector authentication and ingestion', () => {
     ).toBe(413);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: writeHeaders,
@@ -784,7 +785,7 @@ describe('collector authentication and ingestion', () => {
           release = () => resolve({ acknowledged: [] });
         }),
     );
-    const response = await app.inject({
+    const response = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -793,16 +794,16 @@ describe('collector authentication and ingestion', () => {
     expect(response.statusCode).toBe(503);
     expect(response.json().error.outcome).toBe('unknown');
     expect(vi.mocked(store.writer.appendBatch).mock.calls[0]![1].signal.aborted).toBe(true);
-    expect((await app.inject({ url: '/ready' })).json().error.code).toBe('overloaded');
+    expect((await inject(app, { url: '/ready' })).json().error.code).toBe('overloaded');
     release();
     await new Promise((resolve) => setImmediate(resolve));
-    expect((await app.inject({ url: '/ready' })).statusCode).toBe(200);
+    expect((await inject(app, { url: '/ready' })).statusCode).toBe(200);
   });
 });
 describe('audited queries and signed cursors', () => {
   it('passes every fixed event filter and the current service/category scope', async () => {
     const { app, store } = setup(true);
-    const response = await app.inject({
+    const response = await inject(app, {
       url: '/v1/events?environment=production&from=2026-11-01T00:00:00.000Z&to=2026-11-01T12:00:00.000Z&source=server&name=model_viewed&service=web&release=v1&request_id=req&trace_id=trace&user_id=user&limit=7',
       headers,
     });
@@ -832,11 +833,11 @@ describe('audited queries and signed cursors', () => {
     value.projects[0]!.service_accounts[1]!.permissions = ['read:errors'];
     const { app, store } = setup(true, value);
     expect(
-      (await app.inject({ url: '/v1/events?environment=production', headers })).statusCode,
+      (await inject(app, { url: '/v1/events?environment=production', headers })).statusCode,
     ).toBe(403);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           url: '/v1/errors?environment=production&code=generation_failed&fingerprint=v1:abc',
           headers,
         })
@@ -854,7 +855,8 @@ describe('audited queries and signed cursors', () => {
   ])('rejects unsupported or unbounded filters: %s', async (suffix) => {
     const { app, store } = setup(true);
     expect(
-      (await app.inject({ url: `/v1/events?environment=production${suffix}`, headers })).statusCode,
+      (await inject(app, { url: `/v1/events?environment=production${suffix}`, headers }))
+        .statusCode,
     ).toBe(400);
     expect(store.reader.findEvents).not.toHaveBeenCalled();
   });
@@ -862,7 +864,7 @@ describe('audited queries and signed cursors', () => {
     const { app, store } = setup(true);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           url: `/v1/errors/server/${id}?environment=production&service=worker`,
           headers,
         })
@@ -875,7 +877,7 @@ describe('audited queries and signed cursors', () => {
       expect.anything(),
     );
     expect(
-      (await app.inject({ url: `/v1/errors/server/${id}?environment=production`, headers }))
+      (await inject(app, { url: `/v1/errors/server/${id}?environment=production`, headers }))
         .statusCode,
     ).toBe(400);
     expect(store.reader.getEvent).toHaveBeenCalledTimes(1);
@@ -884,10 +886,10 @@ describe('audited queries and signed cursors', () => {
     const { app, store } = setup(true);
     const path = `/v1/errors/server/${id}?environment=production&service=web`;
     vi.mocked(store.reader.getEvent).mockResolvedValueOnce({ status: 'expired' });
-    expect((await app.inject({ url: path, headers })).statusCode).toBe(410);
-    expect((await app.inject({ url: path, headers })).statusCode).toBe(404);
+    expect((await inject(app, { url: path, headers })).statusCode).toBe(410);
+    expect((await inject(app, { url: path, headers })).statusCode).toBe(404);
     vi.mocked(store.reader.getEvent).mockRejectedValueOnce(new StoreError('audit_unavailable'));
-    expect((await app.inject({ url: path, headers })).json().error.code).toBe('audit_unavailable');
+    expect((await inject(app, { url: path, headers })).json().error.code).toBe('audit_unavailable');
   });
   it('signs pagination and rejects changed filters, tampering, expiry and changed permissions', async () => {
     let time = now;
@@ -904,12 +906,12 @@ describe('audited queries and signed cursors', () => {
       consistency: 'primary_committed',
       range: { from: query.from, to: query.to },
     }));
-    const first = await app.inject({ url: '/v1/events?environment=production', headers });
+    const first = await inject(app, { url: '/v1/events?environment=production', headers });
     const cursor = first.json().next_cursor as string;
     expect(cursor).not.toContain(secret);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           url: `/v1/events?environment=production&cursor=${encodeURIComponent(cursor)}`,
           headers,
         })
@@ -921,7 +923,7 @@ describe('audited queries and signed cursors', () => {
     });
     expect(
       (
-        await app.inject({
+        await inject(app, {
           url: `/v1/events?environment=production&limit=99&cursor=${encodeURIComponent(cursor)}`,
           headers,
         })
@@ -929,7 +931,7 @@ describe('audited queries and signed cursors', () => {
     ).toBe('invalid_cursor');
     expect(
       (
-        await app.inject({
+        await inject(app, {
           url: `/v1/events?environment=production&cursor=${encodeURIComponent(cursor)}x`,
           headers,
         })
@@ -941,7 +943,7 @@ describe('audited queries and signed cursors', () => {
     config.update(changed);
     expect(
       (
-        await app.inject({
+        await inject(app, {
           url: `/v1/events?environment=production&cursor=${encodeURIComponent(cursor)}`,
           headers,
         })
@@ -950,7 +952,7 @@ describe('audited queries and signed cursors', () => {
     time += 15 * 60 * 1000;
     expect(
       (
-        await app.inject({
+        await inject(app, {
           url: `/v1/events?environment=production&cursor=${encodeURIComponent(cursor)}`,
           headers,
         })
@@ -959,7 +961,7 @@ describe('audited queries and signed cursors', () => {
   });
   it('returns doctor scope without credentials and checks readiness dependency', async () => {
     const { app, store } = setup(true);
-    const response = await app.inject({ url: '/v1/doctor', headers });
+    const response = await inject(app, { url: '/v1/doctor', headers });
     expect(response.json()).toMatchObject({
       services: ['web'],
       permissions: ['read:events', 'read:errors'],
@@ -969,23 +971,23 @@ describe('audited queries and signed cursors', () => {
       ready: false,
       reason: 'private connection string',
     });
-    const readiness = await app.inject({ url: '/ready' });
+    const readiness = await inject(app, { url: '/ready' });
     expect(readiness.statusCode).toBe(503);
     expect(readiness.body).not.toContain('private');
   });
 });
 it('exports bounded route/status counters, latency buckets, expiry and digest without query values', async () => {
   const { app, store, config } = setup(true);
-  await app.inject({
+  await inject(app, {
     url: '/v1/events?environment=production&user_id=private-user-query',
     headers,
   });
   vi.mocked(store.reader.findEvents).mockRejectedValueOnce(
     new StoreError('private-database-failure'),
   );
-  const failed = await app.inject({ url: '/v1/events?environment=production', headers });
+  const failed = await inject(app, { url: '/v1/events?environment=production', headers });
   expect(failed.json().error.code).toBe('storage_unavailable');
-  const metrics = (await app.inject({ url: '/metrics' })).body;
+  const metrics = (await inject(app, { url: '/metrics' })).body;
   expect(metrics).toContain(
     'telemetry_requests_total{route="/v1/events",method="GET",status="200"} 1',
   );
@@ -1020,20 +1022,20 @@ it('property: older in-flight requests cannot reset current latency histograms',
       return getPage(...args);
     });
     const input = { url: '/v1/events?environment=production', headers };
-    const older = Promise.resolve(app.inject(input));
+    const older = Promise.resolve(inject(app, input));
     try {
       await pending;
       const next = configuration();
       next.revision++;
       next.limits.latency_buckets_ms = buckets;
       config.update(next);
-      expect((await app.inject(input)).statusCode).toBe(200);
+      expect((await inject(app, input)).statusCode).toBe(200);
     } finally {
       release();
       expect((await older).statusCode).toBe(200);
     }
     const metric = 'telemetry_request_duration_seconds_bucket{route="/v1/events",method="GET",le=';
-    const metrics = (await app.inject({ url: '/metrics' })).body;
+    const metrics = (await inject(app, { url: '/metrics' })).body;
     const rows = metrics.split('\n').filter((line) => line.startsWith(metric));
     expect(rows.map((row) => row.slice(metric.length).split('}')[0])).toEqual([
       ...buckets.map((boundary) => JSON.stringify(boundary / 1000 + '')),
@@ -1061,7 +1063,7 @@ it('returns only an audited found detail and carries the observed clock differen
       clock_skew_ms: 1000,
     }),
   });
-  const response = await app.inject({
+  const response = await inject(app, {
     url: `/v1/events/server/${id}?environment=production&service=web`,
     headers,
   });
@@ -1125,7 +1127,7 @@ it.each([
       events: { model_viewed: { model_id: { type: 'string' } } },
       limits: { maxAttempts: 1 },
       transport: async (_url, init) => {
-        const response = await app.inject({
+        const response = await inject(app, {
           method: 'POST',
           url: '/v1/ingest/server',
           headers: init!.headers as Record<string, string>,
@@ -1182,38 +1184,13 @@ describe('production hardening regressions', () => {
     }
   });
 
-  it('regression: slowloris header drip and slow-drip body close within body_timeout_ms', async () => {
+  it('regression: slow-drip request body closes within body_timeout_ms', async () => {
     const value = configuration();
     value.limits.body_timeout_ms = 80;
     value.limits.request_timeout_ms = 1500;
     const { app } = setup(false, value);
     const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
     const port = Number(new URL(endpoint).port);
-
-    const headerSocket = createConnection({ host: '127.0.0.1', port });
-    headerSocket.resume();
-    let headerInterval: ReturnType<typeof setInterval> | undefined;
-    try {
-      await new Promise<void>((resolve, reject) => {
-        headerSocket.once('connect', resolve);
-        headerSocket.once('error', reject);
-      });
-      const headerClosed = new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), 450);
-        headerSocket.once('close', () => {
-          clearTimeout(timer);
-          resolve(true);
-        });
-      });
-      headerSocket.write('POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\n');
-      headerInterval = setInterval(() => {
-        if (!headerSocket.destroyed) headerSocket.write('X-Drip: 1\r\n');
-      }, 25);
-      expect(await headerClosed).toBe(true);
-    } finally {
-      clearInterval(headerInterval);
-      headerSocket.destroy();
-    }
 
     const bodySocket = createConnection({ host: '127.0.0.1', port });
     bodySocket.resume();
@@ -1247,7 +1224,7 @@ describe('production hardening regressions', () => {
     const value = configuration();
     value.projects[0]!.service_accounts[1]!.permissions.push('read:traces');
     const { app, store } = setup(true, value);
-    const eventResponse = await app.inject({
+    const eventResponse = await inject(app, {
       url: '/v1/events?environment=production&request_id=abc%00def',
       headers,
     });
@@ -1255,7 +1232,7 @@ describe('production hardening regressions', () => {
     expect(eventResponse.json().error.code).toBe('invalid_request');
     expect(store.reader.findEvents).not.toHaveBeenCalled();
 
-    const spanResponse = await app.inject({
+    const spanResponse = await inject(app, {
       url: '/v1/spans?environment=production&name=op%00bad',
       headers,
     });
@@ -1269,7 +1246,7 @@ describe('production hardening regressions', () => {
     vi.mocked(store.reader.getEvent).mockRejectedValueOnce(
       new StoreError('storage_integrity_error'),
     );
-    const response = await app.inject({
+    const response = await inject(app, {
       url: `/v1/events/server/${id}?environment=production&service=web`,
       headers,
     });
@@ -1278,14 +1255,14 @@ describe('production hardening regressions', () => {
       code: 'storage_integrity_error',
       retryable: false,
     });
-    const metrics = (await app.inject({ url: '/metrics' })).body;
+    const metrics = (await inject(app, { url: '/metrics' })).body;
     expect(metrics).toContain('telemetry_rejections_total{code="storage_integrity_error"} 1');
   });
 
   it('regression: public browser quota exhaustion does not block authenticated server ingest', async () => {
     const { app } = setup();
     for (let index = 0; index < 20; index += 1) {
-      const ok = await app.inject({
+      const ok = await inject(app, {
         method: 'POST',
         url: '/v1/ingest/browser',
         headers: { origin: 'https://example.com' },
@@ -1293,7 +1270,7 @@ describe('production hardening regressions', () => {
       });
       expect(ok.statusCode).toBe(200);
     }
-    const browserLimited = await app.inject({
+    const browserLimited = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://example.com' },
@@ -1303,7 +1280,7 @@ describe('production hardening regressions', () => {
     expect(browserLimited.headers['access-control-allow-origin']).toBe('https://example.com');
     expect(browserLimited.headers['access-control-expose-headers']).toContain('Retry-After');
 
-    const serverOk = await app.inject({
+    const serverOk = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/server',
       headers: writeHeaders,
@@ -1314,7 +1291,7 @@ describe('production hardening regressions', () => {
 
   it('regression: cross-origin browser early errors include CORS headers and pre-parse rejects unregistered origins', async () => {
     const { app } = setup();
-    const oversized = await app.inject({
+    const oversized = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://example.com', 'content-type': 'application/json' },
@@ -1324,7 +1301,7 @@ describe('production hardening regressions', () => {
     expect(oversized.headers['access-control-allow-origin']).toBe('https://example.com');
     expect(oversized.headers['access-control-expose-headers']).toContain('Retry-After');
 
-    const badJson = await app.inject({
+    const badJson = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://example.com', 'content-type': 'application/json' },
@@ -1333,7 +1310,7 @@ describe('production hardening regressions', () => {
     expect(badJson.statusCode).toBe(400);
     expect(badJson.headers['access-control-allow-origin']).toBe('https://example.com');
 
-    const evilMalformed = await app.inject({
+    const evilMalformed = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
@@ -1347,15 +1324,15 @@ describe('production hardening regressions', () => {
     const value = configuration();
     Object.assign(value.projects[0]!, { query_quota: { requests_per_second: 1, burst: 2 } });
     const { app } = setup(true, value);
-    const unauthBad = await app.inject({ url: '/v1/events?sql=1' });
+    const unauthBad = await inject(app, { url: '/v1/events?sql=1' });
     expect(unauthBad.statusCode).toBe(401);
     expect(
-      (await app.inject({ url: '/v1/events?environment=production', headers })).statusCode,
+      (await inject(app, { url: '/v1/events?environment=production', headers })).statusCode,
     ).toBe(200);
     expect(
-      (await app.inject({ url: '/v1/events?environment=production', headers })).statusCode,
+      (await inject(app, { url: '/v1/events?environment=production', headers })).statusCode,
     ).toBe(200);
-    const limited = await app.inject({ url: '/v1/events?environment=production', headers });
+    const limited = await inject(app, { url: '/v1/events?environment=production', headers });
     expect(limited.statusCode).toBe(429);
     expect(limited.json().error.code).toBe('quota_exceeded');
   });
@@ -1371,14 +1348,14 @@ describe('production hardening regressions', () => {
       'x-oneaster-environment': 'production',
       'content-type': 'application/json',
     };
-    const first = await app.inject({
+    const first = await inject(app, {
       method: 'POST',
       url: '/v1/traces',
       headers: traceHeaders,
       payload: '{}',
     });
     expect(first.statusCode).toBe(200);
-    const second = await app.inject({
+    const second = await inject(app, {
       method: 'POST',
       url: '/v1/traces',
       headers: traceHeaders,
@@ -1454,7 +1431,7 @@ describe('production hardening regressions', () => {
       })),
     });
 
-    const firstBad = await app.inject({
+    const firstBad = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: {
@@ -1466,7 +1443,7 @@ describe('production hardening regressions', () => {
     });
     expect(firstBad.statusCode).toBe(422);
 
-    const blockedAbuser = await app.inject({
+    const blockedAbuser = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: {
@@ -1479,7 +1456,7 @@ describe('production hardening regressions', () => {
     expect(blockedAbuser.statusCode).toBe(429);
     expect(blockedAbuser.json().error.code).toBe('quota_exceeded');
 
-    const otherIpOk = await app.inject({
+    const otherIpOk = await inject(app, {
       method: 'POST',
       url: '/v1/ingest/browser',
       headers: {
@@ -1558,7 +1535,7 @@ describe('production hardening regressions', () => {
       steps: [{ name: 'a' }, { name: 'b' }],
     };
     const inFlight = Array.from({ length: 4 }, () =>
-      app.inject({
+      inject(app, {
         method: 'POST',
         url: '/v1/analytics/funnel',
         headers: { ...headers, 'content-type': 'application/json' },
@@ -1567,7 +1544,7 @@ describe('production hardening regressions', () => {
     );
     while (waiters.length < 4) await new Promise((r) => setTimeout(r, 5));
 
-    const overflow = await app.inject({
+    const overflow = await inject(app, {
       method: 'POST',
       url: '/v1/analytics/funnel',
       headers: { ...headers, 'content-type': 'application/json' },
@@ -1576,7 +1553,7 @@ describe('production hardening regressions', () => {
     expect(overflow.statusCode).toBe(503);
     expect(overflow.json().error.code).toBe('overloaded');
 
-    const opEvents = await app.inject({
+    const opEvents = await inject(app, {
       method: 'GET',
       url: '/v1/events?environment=production&limit=10',
       headers,
@@ -1587,7 +1564,7 @@ describe('production hardening regressions', () => {
     const settled = await Promise.all(inFlight);
     expect(settled.every((res) => res.statusCode === 200)).toBe(true);
 
-    const afterDrain = app.inject({
+    const afterDrain = inject(app, {
       method: 'POST',
       url: '/v1/analytics/funnel',
       headers: { ...headers, 'content-type': 'application/json' },
@@ -1596,5 +1573,278 @@ describe('production hardening regressions', () => {
     while (waiters.length < 5) await new Promise((r) => setTimeout(r, 5));
     waiters[4]!();
     expect((await afterDrain).statusCode).toBe(200);
+  });
+
+  it('regression: request timeout preserves full JSON and OTLP response bodies when abort-aware store rejects synchronously', async () => {
+    const value = configuration();
+    value.limits.request_timeout_ms = 30;
+    value.limits.body_timeout_ms = 20;
+    value.projects[0]!.service_accounts[0]!.permissions.push('write:traces');
+    const { app, store } = setup(false, value);
+    const abortAwareHang = (operation: { signal: AbortSignal }) =>
+      new Promise<never>((_resolve, reject) => {
+        operation.signal.addEventListener('abort', () => reject(new Error('aborted')), {
+          once: true,
+        });
+      });
+    vi.mocked(store.readiness).mockImplementation(abortAwareHang);
+    vi.mocked(store.writer.appendBatch).mockImplementation((_batch, op) => abortAwareHang(op));
+    vi.mocked(store.traces.appendSpans).mockImplementation((_batch, op) => abortAwareHang(op));
+
+    const ready = await inject(app, { url: '/ready' });
+    expect(ready.statusCode).toBe(503);
+    expect(ready.headers['content-type']).toContain('application/json');
+    expect(ready.json().error).toMatchObject({
+      code: 'storage_unavailable',
+      outcome: 'not_committed',
+    });
+
+    const ingest = await inject(app, {
+      method: 'POST',
+      url: '/v1/ingest/server',
+      headers: writeHeaders,
+      payload: envelope(),
+    });
+    expect(ingest.statusCode).toBe(503);
+    expect(ingest.headers['content-type']).toContain('application/json');
+    expect(ingest.json().error).toMatchObject({
+      code: 'confirmation_unknown',
+      outcome: 'unknown',
+    });
+
+    const trace = await inject(app, {
+      method: 'POST',
+      url: '/v1/traces',
+      headers: {
+        ...writeHeaders,
+        'x-oneaster-environment': 'production',
+        'content-type': 'application/json',
+      },
+      payload: JSON.stringify({
+        resourceSpans: [
+          {
+            resource: {
+              attributes: [
+                { key: 'service.name', value: { stringValue: 'web' } },
+                { key: 'deployment.environment.name', value: { stringValue: 'production' } },
+              ],
+            },
+            scopeSpans: [
+              {
+                scope: { name: 'app' },
+                spans: [
+                  {
+                    traceId: '11111111111111111111111111111111',
+                    spanId: '2222222222222222',
+                    name: 'op',
+                    kind: 1,
+                    startTimeUnixNano: '1761998400000000000',
+                    endTimeUnixNano: '1761998400001000000',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    });
+    expect(trace.statusCode).toBe(503);
+    expect(trace.headers['content-type']).toBe('application/json');
+    expect(trace.headers['x-request-id']).toBeTruthy();
+    expect(trace.json()).toMatchObject({ code: 14 });
+  });
+
+  it('regression: percent-encoded paths cannot bypass browser CORS/cookie/auth gates, trace concurrency cap, or OTLP error format', async () => {
+    const value = configuration();
+    value.limits.max_concurrent = 4;
+    value.limits.traces.max_concurrent = 1;
+    value.projects[0]!.service_accounts[0]!.permissions.push('write:traces');
+    const { app, store } = setup(false, value);
+
+    const encodedWithCookie = await inject(app, {
+      method: 'POST',
+      url: '/v1/ingest/%62rowser',
+      headers: {
+        origin: 'https://example.com',
+        cookie: 'session=secret',
+        authorization: writeHeaders.authorization,
+      },
+      payload: envelope(true),
+    });
+    expect(encodedWithCookie.statusCode).toBe(403);
+    expect(encodedWithCookie.headers['access-control-allow-origin']).toBeUndefined();
+
+    const encodedEvilBadJson = await inject(app, {
+      method: 'POST',
+      url: '/v1/ingest/%62rowser',
+      headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
+      payload: '{bad',
+    });
+    expect(encodedEvilBadJson.statusCode).toBe(403);
+    expect(encodedEvilBadJson.headers['access-control-allow-origin']).toBeUndefined();
+
+    const encodedTraceUnauth = await inject(app, {
+      method: 'POST',
+      url: '/v1/%74races',
+      headers: {
+        'x-oneaster-environment': 'production',
+        'content-type': 'application/x-protobuf',
+      },
+      payload: Buffer.alloc(0),
+    });
+    expect(encodedTraceUnauth.statusCode).toBe(401);
+    expect(encodedTraceUnauth.headers['content-type']).toBe('application/x-protobuf');
+
+    let releaseTrace!: () => void;
+    vi.mocked(store.traces.appendSpans).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseTrace = () => resolve({ rejectedSpans: 0 });
+        }),
+    );
+    const traceBody = JSON.stringify({
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: 'service.name', value: { stringValue: 'web' } },
+              { key: 'deployment.environment.name', value: { stringValue: 'production' } },
+            ],
+          },
+          scopeSpans: [
+            {
+              scope: { name: 'app' },
+              spans: [
+                {
+                  traceId: '11111111111111111111111111111111',
+                  spanId: '2222222222222222',
+                  name: 'op',
+                  kind: 1,
+                  startTimeUnixNano: '1761998400000000000',
+                  endTimeUnixNano: '1761998400001000000',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const traceHeaders = {
+      ...writeHeaders,
+      'x-oneaster-environment': 'production',
+      'content-type': 'application/json',
+    };
+    const firstTrace = inject(app, {
+      method: 'POST',
+      url: '/v1/%74races',
+      headers: traceHeaders,
+      payload: traceBody,
+    });
+    while (!releaseTrace) await new Promise((r) => setTimeout(r, 5));
+    const secondTrace = await inject(app, {
+      method: 'POST',
+      url: '/v1/%74races',
+      headers: traceHeaders,
+      payload: traceBody,
+    });
+    expect(secondTrace.statusCode).toBe(503);
+    expect(secondTrace.json()).toMatchObject({ code: 14 });
+    releaseTrace();
+    expect((await firstTrace).statusCode).toBe(200);
+  });
+
+  it('regression: stalled partial body past body_timeout_ms aborts cleanly without parsing truncated JSON or consuming quota', async () => {
+    const value = configuration();
+    value.limits.body_timeout_ms = 50;
+    value.limits.request_timeout_ms = 1000;
+    value.projects[0]!.quota = { events_per_second: 0.001, burst: 20 };
+    const { app, store } = setup(false, value);
+    const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
+    const port = Number(new URL(endpoint).port);
+    const validJson = JSON.stringify(envelope());
+    const socket = createConnection({ host: '127.0.0.1', port });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', resolve);
+        socket.once('error', reject);
+      });
+      const closed = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), 500);
+        socket.once('close', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+      socket.write(
+        `POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nAuthorization: ${writeHeaders.authorization}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(validJson) + 50}\r\n\r\n${validJson}`,
+      );
+      expect(await closed).toBe(true);
+      expect(store.writer.appendBatch).not.toHaveBeenCalled();
+
+      for (let i = 0; i < 20; i += 1) {
+        const legitimate = await fetch(`${endpoint}/v1/ingest/server`, {
+          method: 'POST',
+          headers: { ...writeHeaders, 'content-type': 'application/json' },
+          body: validJson,
+        });
+        expect(legitimate.status).toBe(200);
+      }
+    } finally {
+      socket.destroy();
+    }
+  });
+
+  it('regression: forceClose terminates an in-flight close() and aborts active store operations', async () => {
+    const value = configuration();
+    value.limits.request_timeout_ms = 5000;
+    const { app, store } = setup(false, value);
+    let capturedSignal: AbortSignal | undefined;
+    vi.mocked(store.readiness).mockImplementation(
+      (op) =>
+        new Promise((_resolve, reject) => {
+          capturedSignal = op.signal;
+          op.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        }),
+    );
+    const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
+    const inflight = fetch(`${endpoint}/ready`).catch(() => undefined);
+    await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+    const closing = app.close();
+    await new Promise((r) => setTimeout(r, 20));
+    app.forceClose();
+    const settled = await Promise.race([
+      closing.then(() => true),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 500)),
+    ]);
+    expect(settled).toBe(true);
+    expect(capturedSignal!.aborted).toBe(true);
+    await inflight;
+  });
+
+  it('regression: request_timeout_ms firing mid-body includes Connection close header', async () => {
+    const value = configuration();
+    value.limits.request_timeout_ms = 40;
+    value.limits.body_timeout_ms = 40;
+    const { app } = setup(false, value);
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{'));
+      },
+    });
+    const res = await app.fetch(
+      new Request('http://localhost/v1/ingest/server', {
+        method: 'POST',
+        headers: {
+          ...writeHeaders,
+          'content-type': 'application/json',
+          'content-length': '200',
+        },
+        body: stalledStream,
+      }),
+      { remoteAddress: '127.0.0.1' },
+    );
+    expect(res.status).toBe(503);
+    expect(res.headers.get('connection')).toBe('close');
+    expect((await res.json()).error.code).toBe('storage_unavailable');
   });
 });

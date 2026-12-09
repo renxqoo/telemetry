@@ -1,9 +1,15 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import type { IncomingHttpHeaders } from 'node:http';
 import { clipUtf8 } from '../../protocol/src/index.js';
 import type { Configuration } from './config.js';
+
+export type HeaderSource = Headers | Record<string, string | string[] | undefined>;
+
+export interface PeerRequest {
+  headers: HeaderSource;
+  remoteAddress?: string;
+}
 
 export interface GeoInfo {
   country?: string;
@@ -68,7 +74,14 @@ export function sanitizeGeoInfo(raw: GeoInfo | null | undefined): GeoInfo | unde
   };
 }
 
-function readHeader(headers: IncomingHttpHeaders, names: readonly string[]): string | undefined {
+function readHeader(headers: HeaderSource, names: readonly string[]): string | undefined {
+  if (headers instanceof Headers) {
+    for (const name of names) {
+      const raw = headers.get(name);
+      if (raw && raw.trim()) return raw;
+    }
+    return undefined;
+  }
   for (const name of names) {
     const raw = headers[name];
     if (typeof raw === 'string' && raw.trim()) return raw;
@@ -77,7 +90,7 @@ function readHeader(headers: IncomingHttpHeaders, names: readonly string[]): str
   return undefined;
 }
 
-export function extractGeoFromHeaders(headers: IncomingHttpHeaders): GeoInfo | undefined {
+export function extractGeoFromHeaders(headers: HeaderSource): GeoInfo | undefined {
   const country = readHeader(headers, [
     'cf-ipcountry',
     'x-vercel-ip-country',
@@ -494,14 +507,10 @@ export async function loadMmdbGeoResolver(filePath: string): Promise<GeoResolver
 }
 
 export function resolveClientIp(
-  request: {
-    headers: IncomingHttpHeaders;
-    ip?: string;
-    raw?: { socket?: { remoteAddress?: string } | null };
-  },
+  request: PeerRequest,
   configuration: Configuration,
 ): string | undefined {
-  const remoteAddress = normalizeIp(request.raw?.socket?.remoteAddress);
+  const remoteAddress = normalizeIp(request.remoteAddress);
   const trustedProxy = isTrustedProxyPeer(remoteAddress, configuration.trusted_proxies);
   if (trustedProxy) {
     const forwarded = readHeader(request.headers, ['x-forwarded-for']);
@@ -521,21 +530,17 @@ export function resolveClientIp(
     }
     const edgeIp = normalizeIp(readHeader(request.headers, ['cf-connecting-ip', 'x-real-ip']));
     if (edgeIp) return edgeIp;
-    return normalizeIp(request.ip) ?? remoteAddress;
+    return remoteAddress;
   }
-  return remoteAddress ?? normalizeIp(request.ip);
+  return remoteAddress;
 }
 
 export function resolveRequestGeo(
-  request: {
-    headers: IncomingHttpHeaders;
-    ip?: string;
-    raw?: { socket?: { remoteAddress?: string } | null };
-  },
+  request: PeerRequest,
   configuration: Configuration,
   geoResolver?: GeoResolver,
 ): GeoInfo | undefined {
-  const remoteAddress = request.raw?.socket?.remoteAddress;
+  const remoteAddress = request.remoteAddress;
   const trustedProxy = isTrustedProxyPeer(remoteAddress, configuration.trusted_proxies);
   const fromHeaders = trustedProxy ? extractGeoFromHeaders(request.headers) : undefined;
   let fromResolver: GeoInfo | undefined;

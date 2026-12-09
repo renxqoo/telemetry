@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
-import Fastify, { type FastifyInstance } from 'fastify';
+import { Hono } from 'hono';
+import { createBunHttpServer, type HttpApplication } from './http.js';
 import type { AlertChannel, AlertRule } from '../../protocol/src/types.js';
 import type {
   AlertOutboxItem,
@@ -441,15 +442,15 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     return stats;
   }
 
-  function createHealthApp(): FastifyInstance {
-    const app = Fastify({ logger: false });
-    app.get('/live', async () => ({ live: true, role: 'worker' }));
-    app.get('/ready', async (_req, reply) => {
+  function createHealthApp(): HttpApplication {
+    const app = new Hono();
+    app.get('/live', (c) => c.json({ live: true, role: 'worker' }));
+    app.get('/ready', async (c) => {
       const readiness = await options.store.readiness(op(2000));
-      if (!readiness.ready) return reply.code(503).send({ ready: false, reason: readiness.reason });
-      return { ready: true, role: 'worker', ...options.config.status() };
+      if (!readiness.ready) return c.json({ ready: false, reason: readiness.reason }, 503);
+      return c.json({ ready: true, role: 'worker', ...options.config.status() });
     });
-    app.get('/metrics', async (_req, reply) => {
+    app.get('/metrics', () => {
       const lines = [
         `telemetry_worker_outbox_processed_total ${metrics.outboxProcessed}`,
         `telemetry_worker_threshold_evaluated_total ${metrics.thresholdEvaluated}`,
@@ -457,9 +458,15 @@ export function createAlertWorker(options: AlertWorkerOptions) {
         `telemetry_worker_alerts_suppressed_total ${metrics.suppressed}`,
         `telemetry_worker_alerts_failed_total ${metrics.failed}`,
       ];
-      return reply.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`);
+      return new Response(`${lines.join('\n')}\n`, {
+        status: 200,
+        headers: { 'content-type': 'text/plain; version=0.0.4' },
+      });
     });
-    return app;
+    return createBunHttpServer(app, (request) => app.fetch(request), {
+      maxRequestBodySize: 32 * 1024,
+      keepAliveMs: 5000,
+    }).httpApp;
   }
 
   return {

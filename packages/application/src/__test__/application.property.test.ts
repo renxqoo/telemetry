@@ -1,4 +1,6 @@
+import { inject } from './inject.js';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -346,14 +348,14 @@ describe('application property invariants and bug regressions', () => {
           now: () => now,
         });
         try {
-          const unauthMalformed = await collector.inject({
+          const unauthMalformed = await inject(collector, {
             method: 'POST',
             url: '/v1/ingest/server',
             headers: { 'content-type': 'application/json' },
             payload: '{not valid json',
           });
           expect(unauthMalformed.statusCode).toBe(401);
-          const queryTracePost = await queryApi.inject({
+          const queryTracePost = await inject(queryApi, {
             method: 'POST',
             url: '/v1/traces',
             headers: { 'content-type': 'application/x-protobuf' },
@@ -363,7 +365,7 @@ describe('application property invariants and bug regressions', () => {
           expect(queryTracePost.headers['content-type']).toContain('application/json');
           expect(queryTracePost.json()).toMatchObject({ error: { code: 'not_found' } });
           const gzipBody = gzipSync(Buffer.from(JSON.stringify({ resourceSpans: [] })));
-          const traceOk = await collector.inject({
+          const traceOk = await inject(collector, {
             method: 'POST',
             url: '/v1/traces',
             headers: {
@@ -376,7 +378,7 @@ describe('application property invariants and bug regressions', () => {
           });
           expect(traceOk.statusCode).toBe(200);
           appendSpans.mockRejectedValueOnce(new StoreError('confirmation_unknown', 'unknown'));
-          const unknownReq = await collector.inject({
+          const unknownReq = await inject(collector, {
             method: 'POST',
             url: '/v1/traces',
             headers: {
@@ -409,11 +411,11 @@ describe('application property invariants and bug regressions', () => {
             }),
           });
           expect(unknownReq.statusCode).toBe(503);
-          const metrics = (await collector.inject({ url: '/metrics?probe=1' })).body;
+          const metrics = (await inject(collector, { url: '/metrics?probe=1' })).body;
           expect(metrics).toContain('telemetry_traces_unknown_total 1');
           expect(metrics).toContain('telemetry_rejections_total{code="confirmation_unknown"} 1');
           const svc = unauthSvc === 'web' ? 'other_svc' : unauthSvc;
-          const detail = await queryApi.inject({
+          const detail = await inject(queryApi, {
             url: `/v1/events/server/${eventId}?environment=test&service=${svc}`,
             headers: { authorization: `Bearer ${fixture.readToken}` },
           });
@@ -467,13 +469,13 @@ describe('application property invariants and bug regressions', () => {
             consistency: 'primary_committed',
             range: { from, to },
           });
-          const page1 = await queryApi.inject({
+          const page1 = await inject(queryApi, {
             url: `/v1/traces/${traceIdHex}?environment=test&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`,
             headers: { authorization: `Bearer ${fixture.readToken}` },
           });
           expect(page1.statusCode).toBe(200);
           const nextCursor = page1.json().next_cursor as string;
-          const page2 = await queryApi.inject({
+          const page2 = await inject(queryApi, {
             url: `/v1/traces/${traceIdHex}?environment=test&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&cursor=${encodeURIComponent(nextCursor)}`,
             headers: { authorization: `Bearer ${fixture.readToken}` },
           });
@@ -516,13 +518,13 @@ describe('application property invariants and bug regressions', () => {
         });
         try {
           for (let i = 0; i < burst; i += 1) {
-            const ok = await queryApi.inject({
+            const ok = await inject(queryApi, {
               url: '/v1/doctor',
               headers: { authorization: `Bearer ${dev.readToken}` },
             });
             expect(ok.statusCode).toBe(200);
           }
-          const limited = await queryApi.inject({
+          const limited = await inject(queryApi, {
             url: '/v1/doctor',
             headers: { authorization: `Bearer ${dev.readToken}` },
           });
@@ -544,7 +546,7 @@ describe('application property invariants and bug regressions', () => {
     const config = createConfigManager(equalTimeout.configuration);
     const collector = createCollector({ store, config });
     try {
-      const res = await collector.inject({
+      const res = await inject(collector, {
         method: 'POST',
         url: '/v1/ingest/server',
         headers: {
@@ -606,15 +608,36 @@ describe('application property invariants and bug regressions', () => {
       const { store } = mockStore();
       const config = createConfigManager(fixture.configuration);
       const collector = createCollector({ store, config });
+      const endpoint = await collector.listen({ host: '127.0.0.1', port: 0 });
+      const port = Number(new URL(endpoint).port);
+      const next = structuredClone(fixture.configuration);
+      next.revision = 2;
+      next.limits.body_timeout_ms = 60;
+      next.limits.request_timeout_ms = 1500;
+      config.update(next);
+      const socket = createConnection({ host: '127.0.0.1', port });
+      socket.resume();
       try {
-        expect(collector.server.headersTimeout).toBe(fixture.configuration.limits.body_timeout_ms);
-        const next = structuredClone(fixture.configuration);
-        next.revision = 2;
-        next.limits.body_timeout_ms = 1234;
-        config.update(next);
-        await collector.inject({ url: '/ready' });
-        expect(collector.server.headersTimeout).toBe(1234);
+        await new Promise<void>((resolve, reject) => {
+          socket.once('connect', resolve);
+          socket.once('error', reject);
+        });
+        const closed = new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 450);
+          socket.once('close', () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+        });
+        socket.write(
+          `POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${fixture.writeToken}\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{`,
+        );
+        expect(await closed).toBe(true);
+        const ready = await inject(collector, { url: '/ready' });
+        expect(ready.statusCode).toBe(200);
+        expect(ready.json().active_revision).toBe(2);
       } finally {
+        socket.destroy();
         await collector.close();
       }
     } finally {
@@ -718,12 +741,12 @@ describe('application property invariants and bug regressions', () => {
         arb.int(baseNow, baseNow + 30_000),
         async (nowMs) => {
           currentNow = nowMs;
-          const evRes = await api.inject({
+          const evRes = await inject(api, {
             method: 'GET',
             url: '/v1/events?environment=test',
             headers: { authorization: `Bearer ${fixture.readToken}` },
           });
-          const spRes = await api.inject({
+          const spRes = await inject(api, {
             method: 'GET',
             url: '/v1/spans?environment=test',
             headers: { authorization: `Bearer ${fixture.readToken}` },

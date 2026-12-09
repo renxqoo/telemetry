@@ -240,7 +240,7 @@ export async function startService(
       controller.signal.addEventListener(
         'abort',
         () => {
-          app?.server.closeAllConnections();
+          app?.forceClose();
           resolve();
         },
         { once: true },

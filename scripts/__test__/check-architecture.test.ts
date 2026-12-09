@@ -139,12 +139,7 @@ it.each([
     '__test__/cross.test.ts',
   ],
   ['server sdk importing pg', 'sdk', "import pg from 'pg';", 'server.ts'],
-  [
-    'tracing server sdk importing fastify',
-    'sdk',
-    "import fastify from 'fastify';",
-    'tracing/server.ts',
-  ],
+  ['tracing server sdk importing hono', 'sdk', "import { Hono } from 'hono';", 'tracing/server.ts'],
 ])('rejects %s boundary violations', async (_name, module, source, file) => {
   const result = await check(module, source, file);
   expect(result.status).not.toBe(0);
