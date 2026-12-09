@@ -438,3 +438,229 @@ it('regression: context filter indexes remain usable under telemetry_query RLS i
     await database.stop();
   }
 });
+
+it('regression: hot write tables avoid redundant FK and duplicate receipt unique indexes while maintaining name index, session_summaries, and in-DB funnel/interval evaluators', async () => {
+  const database = await startPostgres();
+  const admin = new Client({ connectionString: database.url });
+  const writer = createPostgresStore({
+    connectionString: database.url,
+    profile: 'development',
+    role: 'collector',
+    instanceId: 'stage2-write',
+    nodeId: 'local',
+  });
+  const reader = createPostgresStore({
+    connectionString: database.url,
+    profile: 'development',
+    role: 'query',
+    instanceId: 'stage2-query',
+    nodeId: 'local',
+  });
+  const projectId = randomUUID();
+  const operation = () => ({
+    signal: new AbortController().signal,
+    deadlineAtMs: Date.now() + 5000,
+  });
+  try {
+    await migrate(database.url);
+    await admin.connect();
+
+    const fks = await admin.query(
+      `SELECT c.relname, con.conname
+       FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'telemetry'
+         AND c.relname IN ('telemetry_events', 'trace_spans')
+         AND con.contype = 'f'`,
+    );
+    expect(fks.rowCount).toBe(0);
+
+    const spanReceiptUnique = await admin.query(
+      `SELECT con.conname
+       FROM pg_constraint con
+       JOIN pg_class c ON c.oid = con.conrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'telemetry' AND c.relname = 'span_receipts' AND con.contype = 'u'`,
+    );
+    expect(spanReceiptUnique.rowCount).toBe(0);
+
+    const nameIdx = await admin.query(
+      `SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'telemetry' AND c.relname = 'telemetry_name_idx'`,
+    );
+    expect(nameIdx.rowCount).toBe(1);
+
+    const funcs = await admin.query(
+      `SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'telemetry' AND p.proname IN ('eval_funnel_stream', 'eval_interval_stream', 'eval_path_stream')
+       ORDER BY p.proname`,
+    );
+    expect(funcs.rows.map((r) => r.proname)).toEqual([
+      'eval_funnel_stream',
+      'eval_interval_stream',
+      'eval_path_stream',
+    ]);
+
+    const t0 = Date.now() - 10_000;
+    await writer.writer.appendBatch(
+      {
+        scope: {
+          projectId,
+          environment: 'test',
+          service: 'web',
+          source: 'browser',
+          release: 'v2',
+          buildId: 'b2',
+          policyVersion: '1',
+          retentionDays: 30,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            digest: '1'.repeat(64),
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(t0).toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: { order_id: 'o1' },
+              context: {
+                user_id: 'u1',
+                device_id: 'd1',
+                session_id: 'sess-a',
+                country: 'US',
+                platform: 'web',
+              },
+            },
+          },
+          {
+            digest: '2'.repeat(64),
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(t0 + 4000).toISOString(),
+              kind: 'event',
+              name: 'order_paid',
+              properties: { order_id: 'o1', amount: 42 },
+              context: {
+                user_id: 'u1',
+                device_id: 'd1',
+                session_id: 'sess-a',
+                country: 'US',
+                platform: 'web',
+              },
+            },
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const sessRows = await admin.query(
+      'SELECT count(*)::int AS cnt, sum(event_count)::int AS evs FROM telemetry.session_summaries WHERE project_id=$1',
+      [projectId],
+    );
+    expect(sessRows.rows[0]).toEqual({ cnt: 1, evs: 2 });
+
+    const access = {
+      projectId,
+      environment: 'test',
+      allowedServices: ['web'],
+      actorKeyId: 'reader',
+      requestId: randomUUID(),
+      queryDigest: '0'.repeat(64),
+      auditRetentionDays: 90,
+    };
+    const from = new Date(Date.now() - 3600_000).toISOString();
+    const to = new Date(Date.now() + 60_000).toISOString();
+
+    const sessions = await reader.analytics!.sessions(
+      { from, to, group_by: 'country', limit: 10 },
+      access,
+      operation(),
+    );
+    expect(sessions.summary.total_sessions).toBe(1);
+    expect(sessions.summary.avg_duration_ms).toBe(4000);
+    expect(sessions.groups?.[0]?.value).toBe('US');
+
+    const funnel = await reader.analytics!.funnel(
+      {
+        from,
+        to,
+        window_seconds: 60,
+        join_property: 'order_id',
+        group_by: 'ctx.country',
+        steps: [{ name: 'page_view' }, { name: 'order_paid' }],
+      },
+      access,
+      operation(),
+    );
+    expect(funnel.steps.map((s) => s.users)).toEqual([1, 1]);
+    expect(funnel.groups?.[0]?.value).toBe('US');
+
+    const interval = await reader.analytics!.interval(
+      {
+        from,
+        to,
+        start_event: 'page_view',
+        end_event: 'order_paid',
+        join_property: 'order_id',
+        window_seconds: 60,
+      },
+      access,
+      operation(),
+    );
+    expect(interval.matched_pairs).toBe(1);
+    expect(interval.p50_ms).toBe(4000);
+
+    const path = await reader.analytics!.path(
+      {
+        from,
+        to,
+        direction: 'forward',
+        mode: 'event',
+        anchor_event: 'page_view',
+        max_steps: 4,
+        session_gap_seconds: 1800,
+        limit: 10,
+      },
+      access,
+      operation(),
+    );
+    expect(path.total_actors).toBe(1);
+    expect(path.top_paths[0]?.path).toEqual(['page_view', 'order_paid']);
+
+    const dist = await reader.analytics!.distribution(
+      {
+        from,
+        to,
+        event_name: 'order_paid',
+        mode: 'property',
+        property: 'amount',
+      },
+      access,
+      operation(),
+    );
+    expect(dist.total_samples).toBe(1);
+    expect(dist.min).toBe(42);
+    expect(dist.max).toBe(42);
+    expect(dist.buckets[0]?.count).toBe(1);
+
+    const emptyQuery = await reader.analytics!.query(
+      {
+        from,
+        to,
+        event_name: 'nonexistent_event',
+        metric: 'count',
+        limit: 10,
+      },
+      access,
+      operation(),
+    );
+    expect(emptyQuery.rows).toEqual([{ group: {}, value: 0, event_count: 0, unique_users: 0 }]);
+  } finally {
+    await Promise.allSettled([writer.close(operation()), reader.close(operation())]);
+    await admin.end();
+    await database.stop();
+  }
+});

@@ -133,7 +133,7 @@ fingerprint v1 使用项目、环境、服务、来源、release、错误类型�
 | telemetry_events | project_id / environment / received_at / service / source / event_id 复合主键；occurred_at、release、build_id、kind、name、properties、context、error、fingerprint、policy_version、retain_until | 不可变事件与有界检索；按 received_at UTC 日分区，主键顺序直接服务默认分页 |
 | query_audit | audit_id、project_id、environment、actor_key_id、request_id、query_kind、query_digest、as_of、row_count、created_at、retain_until | 查询访问记录、到期判定时刻和同一事务中的同步写入屏障 |
 
-source、kind 设检查约束；事件与收据的 kind 均非空且不可变。事件通过包含完整身份与 kind 的复合外键引用收据，保证类别一致；收据身份主键仍不包含 kind，同身份改换类别仍是载荷冲突。收据保留 kind 到 tombstone_until，事件物理删除后仍可执行类别授权。
+source、kind 设检查约束；事件与收据的 kind 均非空且不可变。收据与事件始终在同一写入事务（`append_events_tx` 或慢路）中成对落盘并校验类别一致，维护清理按 `NOT EXISTS` 先删事件再删收据；热写入表不设逐行外键锁以消除高并发写入的收据行锁与重复索引开销。收据身份主键仍不包含 kind，同身份改换类别仍是载荷冲突。收据保留 kind 到 tombstone_until，事件物理删除后仍可执行类别授权。
 
 关键范围、身份、接收时间和保留时间非空。收据和事件同事务写入；存储驱动禁止通过其他路径单独创建有效收据。仅当同一读取快照内，已授权收据在 as_of 尚未到期、原事件却缺失时，才返回完整性错误；不得把正常到期或越类别记录误报为损坏。
 
@@ -223,7 +223,7 @@ as_of 在取得父表锁和读取快照后生成，固定后不随第二条 SQL 
 
 初始验证策略为事件保留 30 天、审计 90 天、过期收据额外保留 7 天，均为待业务确认的设计默认。事件、span 和收据按首次接收时刻、审计按创建时刻计算绝对时长，每天 24 小时。重复上报沿用原收据的接收及到期时间。
 
-查询层按本次 as_of 与 retain_until 判断到期，不依赖清理任务准时运行；as_of 已到期的新查询立即隐藏数据，已经开始的查询遵守第 7 节的快照语义。物理删除异步执行。完整到期的日分区才允许移除，部分到期范围批量 DELETE，活跃读取由 MVCC 保留旧版本。清理按事件 → 收据顺序，收据及其 kind 保留到 tombstone_until；外键与并发写入须在集成测试验证。
+查询层按本次 as_of 与 retain_until 判断到期，不依赖清理任务准时运行；as_of 已到期的新查询立即隐藏数据，已经开始的查询遵守第 7 节的快照语义。物理删除异步执行。完整到期的日分区才允许移除，部分到期范围批量 DELETE，活跃读取由 MVCC 保留旧版本。清理按事件 → 收据顺序并以 `NOT EXISTS` 守卫收据删除，收据及其 kind 保留到 tombstone_until；聚合表与 `session_summaries` 同步按 `retain_until` 清理，并发写入与清理一致性须在集成测试验证。
 
 首期移除分区只使用需要父表 ACCESS EXCLUSIVE 锁的 DROP TABLE 或非 CONCURRENTLY 的 DETACH PARTITION，与 reader 提前取得的父表 ACCESS SHARE 锁互斥，避免两次详情读取之间分区消失。维护锁等待有界，拿不到锁则退出该次维护并稍后重试，不无限阻塞采集与查询。DETACH PARTITION CONCURRENTLY 不属于该锁协议，启用前须单独验证快照与目录可见性。[PostgreSQL 分区维护](https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-MAINTENANCE)
 
@@ -243,6 +243,6 @@ as_of 在取得父表锁和读取快照后生成，固定后不随第二条 SQL 
 
 TelemetryStore.traces 提供 appendSpans/findSpans，和 event writer/reader 共用连接与关闭生命周期，trace 的 QueryAccess 独立于事件类别。`span_receipts` 保证项目/环境/trace/span 的身份唯一；`trace_spans` 存安全投影和同事务派生的查询列，纳秒使用 numeric(20,0)，flags 用受 uint32 约束的 bigint。`trace_query_audit` 为独立的受 RLS 保护的审计表，不改变 event query_audit 的 allowed_kinds。
 
-全新 span 通过单入口 `append_spans_tx` 一次写入 `span_receipts` 与 `trace_spans`（零收据 UPDATE、零死元组放大；中小批次 `<= 128` spans 同 scope 高并发写入支持有界同步 group commit，单事务上限 32 个等待者 / 256 spans）。仅当存在已记录收据（重复、冲突或跨服务隐藏冲突）时，才走慢路调用受限 `confirm_span_receipts`，按 4 列主键与 `COLLATE "C"` 全序逐条加锁更新 nonce，确保冷统计下仍走主键索引且 `touched_count` 匹配候选数。新写、重放、存储冲突/到期判定及查询审计（`find_spans_tx` 按实际 `octet_length(meta) + 4` 精确计算响应字节）均遵守既有同步确认与 unknown 保护。列的纳秒范围、duration=end-start、父自身、收据关联和派生字节上限由数据库约束补充校验。
+全新 span 通过单入口 `append_spans_tx` 一次写入 `span_receipts` 与 `trace_spans`（零收据 UPDATE、零死元组放大；批次 `<= 256` spans 同 scope 高并发写入支持有界同步 group commit，单事务上限 32 个等待者 / 400 spans）。仅当存在已记录收据（重复、冲突或跨服务隐藏冲突）时，才走慢路调用受限 `confirm_span_receipts`，按 4 列主键与 `COLLATE "C"` 全序逐条加锁更新 nonce，确保冷统计下仍走主键索引且 `touched_count` 匹配候选数。新写、重放、存储冲突/到期判定及查询审计（`find_spans_tx` 按实际 `octet_length(meta) + 4` 精确计算响应字节）均遵守既有同步确认与 unknown 保护。列的纳秒范围、duration=end-start、父自身和派生字节上限由数据库约束补充校验，收据与 span 的生命周期一致性由写入事务与维护 `NOT EXISTS` 守卫共同保证。
 
 Trace 专用 canonicalization_version=1 按全部已知原始语义生成摘要，支持全部有限 binary64、类型化非有限 double 和解码后的规范 bytes；不套用 event 禁止不安全整数的属性约束。未知字段不入摘要，隐私投影不改变同身份异载荷判定。完整机制见 [链路架构](design/TRACES-ARCHITECTURE.md)。

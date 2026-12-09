@@ -62,8 +62,6 @@ CREATE TABLE IF NOT EXISTS telemetry.telemetry_events (
  ctx_session_id text GENERATED ALWAYS AS (context->>'session_id') STORED,
  ctx_country text GENERATED ALWAYS AS (context->>'country') STORED,
  PRIMARY KEY (project_id,environment,received_at,service,source,event_id),
- FOREIGN KEY (project_id,environment,service,source,event_id,kind)
- REFERENCES telemetry.ingest_receipts (project_id,environment,service,source,event_id,kind),
  CHECK (retain_until > received_at)
 ) PARTITION BY RANGE (received_at);
 ALTER TABLE telemetry.telemetry_events
@@ -73,14 +71,13 @@ ALTER TABLE telemetry.telemetry_events
  ADD COLUMN IF NOT EXISTS ctx_device_id text GENERATED ALWAYS AS (context->>'device_id') STORED,
  ADD COLUMN IF NOT EXISTS ctx_session_id text GENERATED ALWAYS AS (context->>'session_id') STORED,
  ADD COLUMN IF NOT EXISTS ctx_country text GENERATED ALWAYS AS (context->>'country') STORED;
-DO $$ DECLARE v_pk_3rd text; idx_name text; idx_def text; BEGIN
- SELECT a.attname INTO v_pk_3rd
- FROM pg_index i
- JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[2]
- WHERE i.indrelid='telemetry.telemetry_events'::regclass AND i.indisprimary;
- IF v_pk_3rd = 'received_at' THEN
-  DROP INDEX IF EXISTS telemetry.telemetry_page_idx;
- END IF;
+DO $$ DECLARE idx_name text; idx_def text; fk_name text; BEGIN
+ FOR fk_name IN
+  SELECT conname FROM pg_constraint
+  WHERE conrelid='telemetry.telemetry_events'::regclass AND contype='f'
+ LOOP
+  EXECUTE format('ALTER TABLE telemetry.telemetry_events DROP CONSTRAINT IF EXISTS %I', fk_name);
+ END LOOP;
  FOREACH idx_name IN ARRAY ARRAY[
   'telemetry_request_idx','telemetry_trace_idx','telemetry_user_idx',
   'telemetry_device_idx','telemetry_session_idx','telemetry_country_idx'
@@ -93,7 +90,8 @@ DO $$ DECLARE v_pk_3rd text; idx_name text; idx_def text; BEGIN
   END IF;
  END LOOP;
 END $$;
-DROP INDEX IF EXISTS telemetry.telemetry_detail_idx;
+CREATE INDEX IF NOT EXISTS telemetry_name_idx ON telemetry.telemetry_events
+ (project_id,environment,name,received_at DESC);
 CREATE INDEX IF NOT EXISTS telemetry_request_idx ON telemetry.telemetry_events
  (project_id,environment,ctx_request_id,received_at DESC) WHERE ctx_request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_trace_idx ON telemetry.telemetry_events
@@ -274,7 +272,7 @@ BEGIN
   IF v_ev <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
   PERFORM telemetry.record_event_aggregates(
    p_project_id,p_environment,p_service,p_source,p_release,v_now,v_retain,
-   p_ids,p_kinds,p_names,p_contexts,p_errors,p_fingerprints
+   p_ids,p_kinds,p_names,p_occurred_ats,p_properties,p_contexts,p_errors,p_fingerprints
   );
   SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
   INTO v_sync,v_msg,v_recovery;
@@ -295,9 +293,6 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean) TO telemetry_collector;
-DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean);
-DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text);
-DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text);
 CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
  p_project_id text,
  p_environment text,
@@ -1005,6 +1000,10 @@ export async function maintain(
           'WITH doomed AS (SELECT ctid FROM telemetry.hourly_active_users WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.hourly_active_users u USING doomed d WHERE u.ctid=d.ctid',
           [now, batchSize],
         );
+        const removedSessions = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.session_summaries WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.session_summaries s USING doomed d WHERE s.ctid=d.ctid',
+          [now, batchSize],
+        );
         const removedRejections = await client.query(
           'WITH doomed AS (SELECT ctid FROM telemetry.ingest_rejections WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.ingest_rejections r USING doomed d WHERE r.ctid=d.ctid',
           [now, batchSize],
@@ -1014,6 +1013,7 @@ export async function maintain(
           (removedTraceRollups.rowCount ?? 0) +
           (removedDau.rowCount ?? 0) +
           (removedHau.rowCount ?? 0) +
+          (removedSessions.rowCount ?? 0) +
           (removedRejections.rowCount ?? 0);
         result.rollupsDeleted = (result.rollupsDeleted ?? 0) + rollupsCount;
         const removedMaps = await client.query(

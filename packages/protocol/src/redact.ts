@@ -113,12 +113,50 @@ function isNumericTokenMetric(lower: string, isNumber: boolean): boolean {
   return true;
 }
 
+const defaultSensitiveKeyCache = new Map<string, boolean>();
+const maxSensitiveKeyCacheEntries = 4096;
+
+function isDefaultSensitiveLowerKey(lower: string): boolean {
+  const cached = defaultSensitiveKeyCache.get(lower);
+  if (cached !== undefined) return cached;
+  let sensitive = false;
+  if (!isSafeMetadataKey(lower)) {
+    for (let i = 0; i < defaultSensitiveKeyFragments.length; i++) {
+      if (lower.includes(defaultSensitiveKeyFragments[i]!)) {
+        sensitive = true;
+        break;
+      }
+    }
+  }
+  if (defaultSensitiveKeyCache.size >= maxSensitiveKeyCacheEntries) {
+    defaultSensitiveKeyCache.clear();
+  }
+  defaultSensitiveKeyCache.set(lower, sensitive);
+  return sensitive;
+}
+
 export function isSensitiveKey(key: string, extraKeys?: ReadonlySet<string>): boolean {
   const lower = key.toLowerCase();
   if (hasExtraSensitiveKey(key, lower, extraKeys)) return true;
-  if (isSafeMetadataKey(lower)) return false;
-  for (let i = 0; i < defaultSensitiveKeyFragments.length; i++) {
-    if (lower.includes(defaultSensitiveKeyFragments[i]!)) return true;
+  return isDefaultSensitiveLowerKey(lower);
+}
+
+function hasWhitespace(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 32 || (code >= 9 && code <= 13)) return true;
+  }
+  return false;
+}
+
+function hasAtLeastDigits(text: string, needed: number): boolean {
+  let digits = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 48 && code <= 57) {
+      digits += 1;
+      if (digits >= needed) return true;
+    }
   }
   return false;
 }
@@ -129,53 +167,68 @@ export function redactText(
 ): { value: string; redacted: boolean; truncated: boolean } {
   let text = input.includes('\0') ? input.replaceAll('\0', '') : input;
   let redacted = text !== input;
+  const initialLen = text.length;
 
-  const afterAuth = text.replace(authHeaderPattern, (_m, scheme: string) => `${scheme} [REDACTED]`);
-  if (afterAuth !== text) {
-    redacted = true;
-    text = afterAuth;
-  }
-
-  const afterJwt = text.replace(jwtPattern, '[REDACTED_JWT]');
-  if (afterJwt !== text) {
-    redacted = true;
-    text = afterJwt;
-  }
-
-  const afterKeys = text.replace(secretKeyPattern, '[REDACTED_KEY]');
-  if (afterKeys !== text) {
-    redacted = true;
-    text = afterKeys;
-  }
-
-  const afterUrls = text.replace(urlPattern, (raw) => {
-    try {
-      const parsed = new URL(raw);
-      const cleaned = `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-      return cleaned;
-    } catch {
-      return raw;
+  if (initialLen >= 14 && hasWhitespace(text)) {
+    const afterAuth = text.replace(
+      authHeaderPattern,
+      (_m, scheme: string) => `${scheme} [REDACTED]`,
+    );
+    if (afterAuth !== text) {
+      redacted = true;
+      text = afterAuth;
     }
-  });
-  if (afterUrls !== text) {
-    redacted = true;
-    text = afterUrls;
   }
 
-  const afterEmails = text.replace(emailPattern, '[REDACTED_EMAIL]');
-  if (afterEmails !== text) {
-    redacted = true;
-    text = afterEmails;
+  if (text.length >= 35 && text.includes('eyJ')) {
+    const afterJwt = text.replace(jwtPattern, '[REDACTED_JWT]');
+    if (afterJwt !== text) {
+      redacted = true;
+      text = afterJwt;
+    }
   }
 
-  const afterCards = text.replace(cardCandidatePattern, (raw) => {
-    const digits = raw.replace(/[ -]/g, '');
-    if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) return '[REDACTED_CARD]';
-    return raw;
-  });
-  if (afterCards !== text) {
-    redacted = true;
-    text = afterCards;
+  if (text.length >= 14) {
+    const afterKeys = text.replace(secretKeyPattern, '[REDACTED_KEY]');
+    if (afterKeys !== text) {
+      redacted = true;
+      text = afterKeys;
+    }
+  }
+
+  if (text.length >= 8 && text.includes('://')) {
+    const afterUrls = text.replace(urlPattern, (raw) => {
+      try {
+        const parsed = new URL(raw);
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+      } catch {
+        return raw;
+      }
+    });
+    if (afterUrls !== text) {
+      redacted = true;
+      text = afterUrls;
+    }
+  }
+
+  if (text.length >= 6 && text.includes('@')) {
+    const afterEmails = text.replace(emailPattern, '[REDACTED_EMAIL]');
+    if (afterEmails !== text) {
+      redacted = true;
+      text = afterEmails;
+    }
+  }
+
+  if (text.length >= 13 && hasAtLeastDigits(text, 13)) {
+    const afterCards = text.replace(cardCandidatePattern, (raw) => {
+      const digits = raw.replace(/[ -]/g, '');
+      if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) return '[REDACTED_CARD]';
+      return raw;
+    });
+    if (afterCards !== text) {
+      redacted = true;
+      text = afterCards;
+    }
   }
 
   const clipped = clipUtf8(text, maxBytes);

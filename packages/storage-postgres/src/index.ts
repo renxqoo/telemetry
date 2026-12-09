@@ -397,7 +397,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           const freshFirst = receiptById.get(freshSorted[0]!.payload.id)!;
           await connections.query(
             connection,
-            `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::jsonb[],$13::text[])`,
+            `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::timestamptz[],$12::jsonb[],$13::jsonb[],$14::jsonb[],$15::text[])`,
             [
               current.projectId,
               current.environment,
@@ -409,6 +409,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               freshSorted.map((e) => e.payload.id),
               freshSorted.map((e) => e.payload.kind),
               freshSorted.map((e) => e.payload.name),
+              freshSorted.map((e) => e.payload.occurred_at),
+              freshSorted.map((e) => JSON.stringify(e.payload.properties)),
               freshSorted.map((e) =>
                 e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
               ),

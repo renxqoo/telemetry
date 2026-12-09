@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS telemetry.span_receipts (
  project_id text NOT NULL,environment text NOT NULL,trace_id text NOT NULL,span_id text NOT NULL,service text NOT NULL,
  canonicalization_version integer NOT NULL DEFAULT 1 CHECK(canonicalization_version=1),payload_digest text NOT NULL CHECK(payload_digest ~ '^[a-f0-9]{64}$'),first_received_at timestamptz NOT NULL,retain_until timestamptz NOT NULL,tombstone_until timestamptz NOT NULL,
  first_operation_id uuid NOT NULL,confirmation_nonce uuid NOT NULL,policy_version text NOT NULL,
- PRIMARY KEY(project_id,environment,trace_id,span_id),UNIQUE(project_id,environment,trace_id,span_id,service),
+ PRIMARY KEY(project_id,environment,trace_id,span_id),
  CHECK(trace_id ~ '^[a-f0-9]{32}$' AND trace_id <> repeat('0',32)),CHECK(span_id ~ '^[a-f0-9]{16}$' AND span_id <> repeat('0',16)),
  CHECK(retain_until>first_received_at AND tombstone_until>retain_until)
 );
@@ -17,9 +17,21 @@ CREATE TABLE IF NOT EXISTS telemetry.trace_spans (
  status_code integer NOT NULL,duration_ns numeric(20,0) NOT NULL CHECK(duration_ns>=0 AND duration_ns<=18446744073709551615),
  safe_payload jsonb NOT NULL,safe_payload_bytes integer NOT NULL CONSTRAINT trace_spans_safe_payload_bytes_check CHECK(safe_payload_bytes>0 AND safe_payload_bytes<=${maxStoredSpanBytes}),
  PRIMARY KEY(project_id,environment,received_at,trace_id,span_id),
- FOREIGN KEY(project_id,environment,trace_id,span_id,service) REFERENCES telemetry.span_receipts(project_id,environment,trace_id,span_id,service),CHECK(retain_until>received_at),CHECK(duration_ns=end_ns-start_ns),CHECK(parent_span_id IS NULL OR (parent_span_id ~ '^[a-f0-9]{16}$' AND parent_span_id <> repeat('0',16) AND parent_span_id<>span_id))
+ CHECK(retain_until>received_at),CHECK(duration_ns=end_ns-start_ns),CHECK(parent_span_id IS NULL OR (parent_span_id ~ '^[a-f0-9]{16}$' AND parent_span_id <> repeat('0',16) AND parent_span_id<>span_id))
 ) PARTITION BY RANGE(received_at);
 DO $$ DECLARE v_con text; BEGIN
+ FOR v_con IN
+  SELECT conname FROM pg_constraint
+  WHERE conrelid='telemetry.trace_spans'::regclass AND contype='f'
+ LOOP
+  EXECUTE format('ALTER TABLE telemetry.trace_spans DROP CONSTRAINT IF EXISTS %I', v_con);
+ END LOOP;
+ FOR v_con IN
+  SELECT conname FROM pg_constraint
+  WHERE conrelid='telemetry.span_receipts'::regclass AND contype='u'
+ LOOP
+  EXECUTE format('ALTER TABLE telemetry.span_receipts DROP CONSTRAINT IF EXISTS %I', v_con);
+ END LOOP;
  SELECT conname INTO v_con FROM pg_constraint
  WHERE conrelid='telemetry.trace_spans'::regclass AND contype='c'
    AND pg_get_constraintdef(oid) LIKE '%safe_payload_bytes%'
@@ -31,7 +43,6 @@ DO $$ DECLARE v_con text; BEGIN
   UPDATE telemetry.trace_spans SET safe_payload_bytes=octet_length(safe_payload::text) WHERE safe_payload_bytes<>octet_length(safe_payload::text);
  END IF;
 END $$;
-DROP INDEX IF EXISTS telemetry.span_page_idx;
 CREATE INDEX IF NOT EXISTS span_trace_idx ON telemetry.trace_spans(project_id,environment,trace_id,received_at DESC,span_id DESC);
 CREATE INDEX IF NOT EXISTS span_service_idx ON telemetry.trace_spans(project_id,environment,service,received_at DESC,trace_id DESC,span_id DESC);
 CREATE INDEX IF NOT EXISTS span_retain_idx ON telemetry.trace_spans USING brin(retain_until);

@@ -37,7 +37,7 @@ interface TraceRuntime {
   verify(this: void, connection: Connection, value: Budget): Promise<void>;
 }
 
-const maxCoalescedSpans = 256;
+const maxCoalescedSpans = 400;
 const appendSpansSql =
   'SELECT telemetry.append_spans_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23) AS fast';
 const findSpansSql =
@@ -755,7 +755,7 @@ export function createTraceStore(runtime: TraceRuntime): {
       const leftMs = operation.deadlineAtMs - Date.now();
       if (
         closing ||
-        candidates.length > 128 ||
+        candidates.length > 256 ||
         runtime.maxConnections < 2 ||
         runtime.poolWaitMs < 50 ||
         leftMs < Math.max(runtime.statementTimeoutMs * 2, 1000)
