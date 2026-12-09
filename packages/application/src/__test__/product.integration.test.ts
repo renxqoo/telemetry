@@ -781,5 +781,112 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       true,
     );
     expect(breakdownBody.items.some((i) => i.value === 'web' && i.error_count >= 1)).toBe(true);
+
+    const dryRunRes = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser?dry_run=true',
+      headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.1.0',
+        build_id: 'b210',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: ctxNowIso,
+            kind: 'event',
+            name: 'dry_run_only_event',
+            properties: { password: 'should-redact', plan: 'pro' },
+          },
+        ],
+      },
+    });
+    expect(dryRunRes.statusCode).toBe(200);
+    expect(dryRunRes.json().dry_run).toBe(true);
+    expect(dryRunRes.json().valid).toBe(true);
+    expect(dryRunRes.json().projected_events[0].properties.password).toBe('[REDACTED]');
+
+    const verifyNotStored = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/events?environment=production&name=dry_run_only_event',
+      headers: { authorization: operatorAuth },
+    });
+    expect(verifyNotStored.json().items.length).toBe(0);
+
+    const profRes = await collector.inject({
+      method: 'POST',
+      url: '/v1/profiles/browser',
+      headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        user_id: 'u-http-linked',
+        device_id: 'dev-http-ios',
+        set: { tier: 'enterprise', password: 'secret' },
+        set_once: { first_utm_source: 'google' },
+        increment: { score: 10 },
+      },
+    });
+    expect(profRes.statusCode).toBe(200);
+    expect(profRes.json().profile.properties.password).toBe('[REDACTED]');
+    expect(profRes.json().profile.properties.tier).toBe('enterprise');
+
+    const getProfRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/users/u-http-linked/profile?environment=production',
+      headers: { authorization: operatorAuth },
+    });
+    expect(getProfRes.statusCode).toBe(200);
+    expect(getProfRes.json().linked_device_ids).toContain('dev-http-ios');
+
+    const timelineRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/users/dev-http-ios/timeline?environment=production&order=asc',
+      headers: { authorization: operatorAuth },
+    });
+    expect(timelineRes.statusCode).toBe(200);
+    expect(timelineRes.json().resolved_user_id).toBe('u-http-linked');
+    expect(timelineRes.json().events.some((e: { id: string }) => e.id === mobileEventId)).toBe(
+      true,
+    );
+
+    const sessQuery = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/events?environment=production&session_id=sess-http-1',
+      headers: { authorization: operatorAuth },
+    });
+    expect(sessQuery.statusCode).toBe(200);
+    expect(sessQuery.json().items.map((i: { id: string }) => i.id)).toEqual([mobileEventId]);
+
+    const genericQueryRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/query',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        event_name: 'page_view',
+        metric: 'unique_users',
+        group_by: ['user.tier'],
+        filters: [{ field: 'ctx.platform', op: 'eq', value: 'mobile_web' }],
+      },
+    });
+    expect(genericQueryRes.statusCode).toBe(200);
+    expect(genericQueryRes.json().rows[0]).toMatchObject({
+      group: { 'user.tier': 'enterprise' },
+      value: 1,
+    });
+
+    const diagRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/diagnostics/rejections?environment=production',
+      headers: { authorization: operatorAuth },
+    });
+    expect(diagRes.statusCode).toBe(200);
+    expect(Array.isArray(diagRes.json().items)).toBe(true);
   });
 });

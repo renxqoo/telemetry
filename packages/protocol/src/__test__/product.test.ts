@@ -3,10 +3,12 @@ import {
   isSensitiveKey,
   parseDsn,
   parseErrorStack,
+  parseProfileMutation,
   redactProperties,
   redactText,
   redactTraceAttributes,
   resolveIngestEndpoint,
+  resolveProfileEndpoint,
   resolveTracesEndpoint,
   sanitizeFrameFile,
   validateEvent,
@@ -222,6 +224,11 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
         referrer_host: 'Google.com',
         locale: 'zh-CN',
         viewport: '390x844',
+        utm_source: 'google',
+        utm_medium: 'cpc',
+        utm_campaign: 'spring_sale',
+        utm_term: 'telemetry',
+        utm_content: 'banner_a',
       },
     });
     expect(valid.context).toEqual({
@@ -236,6 +243,11 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
       referrer_host: 'google.com',
       locale: 'zh-CN',
       viewport: '390x844',
+      utm_source: 'google',
+      utm_medium: 'cpc',
+      utm_campaign: 'spring_sale',
+      utm_term: 'telemetry',
+      utm_content: 'banner_a',
     });
 
     for (const badContext of [
@@ -256,5 +268,35 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
         }),
       ).toThrow();
     }
+
+    const parsedProfile = parseProfileMutation(
+      {
+        schema_version: '1',
+        project_key: 'pub_1',
+        environment: 'production',
+        service: 'web',
+        user_id: 'u-1',
+        device_id: 'd-1',
+        set: { plan: 'pro' },
+        set_once: { first_utm_source: 'google' },
+        increment: { logins: 1 },
+        unset: ['legacy'],
+      },
+      'browser',
+    );
+    expect(parsedProfile.user_id).toBe('u-1');
+    expect(parsedProfile.increment).toEqual({ logins: 1 });
+    expect(() =>
+      parseProfileMutation({ environment: 'production', user_id: 'u-1' }, 'server'),
+    ).toThrow();
+    expect(() =>
+      parseProfileMutation({ environment: 'production', user_id: 'u-1', set: { a: 1 } }, 'browser'),
+    ).toThrow();
+    expect(
+      resolveProfileEndpoint('https://telemetry.example.com/v1/ingest/browser', 'browser'),
+    ).toBe('https://telemetry.example.com/v1/profiles/browser');
+    expect(resolveProfileEndpoint('https://app.example.com/proxy/v1/ingest/server', 'server')).toBe(
+      'https://app.example.com/proxy/v1/profiles/server',
+    );
   });
 });

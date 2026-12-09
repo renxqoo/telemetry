@@ -132,6 +132,11 @@ export function normalizeContext(
     ['referrerHost', 'referrer_host', 128],
     ['locale', 'locale', 32],
     ['viewport', 'viewport', 32],
+    ['utmSource', 'utm_source', 128],
+    ['utmMedium', 'utm_medium', 128],
+    ['utmCampaign', 'utm_campaign', 128],
+    ['utmTerm', 'utm_term', 128],
+    ['utmContent', 'utm_content', 128],
   ] as const;
   let rawSpan: string | undefined;
   let rawTrace: string | undefined;

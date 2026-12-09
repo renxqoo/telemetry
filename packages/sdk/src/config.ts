@@ -4,12 +4,14 @@ import {
   parseEnvelope,
   projectIdSchema,
   resolveIngestEndpoint,
+  resolveProfileEndpoint,
   utf8Bytes,
 } from '../../protocol/src/index.js';
 import type { Envelope, PolicyMode, Source } from '../../protocol/src/types.js';
 import type {
   BrowserOptions,
   CommonOptions,
+  DebugMode,
   Limits,
   PropertyDefinitions,
   ServerOptions,
@@ -35,11 +37,13 @@ const defaults: Limits = {
 export interface Configuration {
   source: Source;
   mode: PolicyMode;
+  debug: DebugMode;
   captureStackFrames: boolean;
   captureSafeMessage: boolean;
   redactKeys: ReadonlySet<string>;
   envelope: Omit<Envelope, 'events'>;
   endpoints: readonly string[];
+  profileEndpoints: readonly string[];
   token?: string;
   projectId?: string;
   events: Readonly<Record<string, PropertyDefinitions>>;
@@ -131,6 +135,12 @@ export function configuration(
   const buildId = options.buildId !== undefined ? options.buildId : 'unknown';
   const mode: PolicyMode = options.mode ?? 'strict';
   if (mode !== 'standard' && mode !== 'strict') throw new Error('Invalid telemetry mode');
+  const debug: DebugMode = options.debug ?? false;
+  if (debug !== false && debug !== true && debug !== 'dry_run')
+    throw new Error('Invalid debug mode');
+  const profileEndpoints = endpoints
+    .map((ep) => resolveProfileEndpoint(ep, source))
+    .filter((ep): ep is string => Boolean(ep));
   const captureStackFrames = options.captureStackFrames ?? mode === 'standard';
   const captureSafeMessage = options.captureSafeMessage ?? mode === 'standard';
   const redactKeys = new Set((options.redactKeys ?? []).map((key) => key.toLowerCase()));
@@ -219,11 +229,13 @@ export function configuration(
   return {
     source,
     mode,
+    debug,
     captureStackFrames,
     captureSafeMessage,
     redactKeys,
     envelope,
     endpoints,
+    profileEndpoints,
     token: writeToken,
     projectId: options.projectId,
     events,

@@ -1,12 +1,22 @@
-import type { DeviceType } from '../../protocol/src/types.js';
-import type { BrowserPersistence, CaptureContext } from './types.js';
+import type { DeviceType, Properties, TelemetryEvent } from '../../protocol/src/types.js';
+import type { BrowserPersistence, CaptureContext, QueuePersistenceAdapter } from './types.js';
 
 const deviceStorageKey = '__oa_telemetry_device_id';
 const sessionStorageKey = '__oa_telemetry_session';
+const utmStorageKey = '__oa_telemetry_utm';
+const firstTouchStorageKey = '__oa_telemetry_first_touch';
+const queueStoragePrefix = '__oa_telemetry_q_';
 const defaultSessionTimeoutMs = 30 * 60 * 1000;
 const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
 const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
+const utmKeys = [
+  ['utm_source', 'utmSource'],
+  ['utm_medium', 'utmMedium'],
+  ['utm_campaign', 'utmCampaign'],
+  ['utm_term', 'utmTerm'],
+  ['utm_content', 'utmContent'],
+] as const;
 
 interface NavigatorWithUAData extends Navigator {
   userAgentData?: {
@@ -43,6 +53,16 @@ function writeStorage(kind: 'local' | 'session', key: string, value: string): vo
   try {
     const store = kind === 'local' ? window.localStorage : window.sessionStorage;
     store?.setItem(key, value);
+  } catch {
+    return;
+  }
+}
+
+function removeStorage(kind: 'local' | 'session', key: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const store = kind === 'local' ? window.localStorage : window.sessionStorage;
+    store?.removeItem(key);
   } catch {
     return;
   }
@@ -226,8 +246,135 @@ export function currentBrowserRoute(): string | undefined {
   return path.split(/[?#]/, 1)[0];
 }
 
+export function extractUtmFromSearch(search: string | undefined): Partial<CaptureContext> {
+  if (!search || typeof search !== 'string') return {};
+  const result: Partial<CaptureContext> = {};
+  try {
+    const params = new URLSearchParams(search);
+    for (const [paramKey, ctxKey] of utmKeys) {
+      const raw = params.get(paramKey);
+      if (raw && !raw.includes('\0')) {
+        const trimmed = raw.trim().slice(0, 128);
+        if (trimmed) result[ctxKey] = trimmed;
+      }
+    }
+  } catch {}
+  return result;
+}
+
+export interface UtmTracker {
+  readCurrent(): Partial<CaptureContext>;
+  getFirstTouchProperties(): Properties;
+}
+
+export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
+  const useStorage = persistence === 'localStorage';
+  let lastTouch: Partial<CaptureContext> = {};
+  let firstTouch: Properties = {};
+
+  if (useStorage) {
+    const rawUtm = readStorage('local', utmStorageKey);
+    if (rawUtm) {
+      try {
+        const parsed = JSON.parse(rawUtm) as Record<string, unknown>;
+        for (const [, ctxKey] of utmKeys) {
+          const v = parsed[ctxKey];
+          if (typeof v === 'string' && v && !v.includes('\0')) lastTouch[ctxKey] = v.slice(0, 128);
+        }
+      } catch {}
+    }
+    const rawFirst = readStorage('local', firstTouchStorageKey);
+    if (rawFirst) {
+      try {
+        const parsed = JSON.parse(rawFirst) as Record<string, unknown>;
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && v && !v.includes('\0')) firstTouch[k] = v.slice(0, 256);
+        }
+      } catch {}
+    }
+  }
+
+  function refresh(): Partial<CaptureContext> {
+    if (typeof window === 'undefined') return lastTouch;
+    const fromUrl = extractUtmFromSearch(window.location?.search);
+    if (Object.keys(fromUrl).length > 0) {
+      lastTouch = { ...fromUrl };
+      if (useStorage) writeStorage('local', utmStorageKey, JSON.stringify(lastTouch));
+    }
+    if (Object.keys(firstTouch).length === 0) {
+      const nextFirst: Properties = { first_visit_at: new Date().toISOString() };
+      if (
+        typeof document !== 'undefined' &&
+        typeof document.referrer === 'string' &&
+        document.referrer
+      ) {
+        try {
+          const parsed = new URL(document.referrer);
+          if (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            parsed.hostname &&
+            referrerHostPattern.test(parsed.hostname)
+          ) {
+            nextFirst.first_referrer_host = parsed.hostname.toLowerCase();
+          }
+        } catch {}
+      }
+      for (const [paramKey, ctxKey] of utmKeys) {
+        const val = fromUrl[ctxKey] ?? lastTouch[ctxKey];
+        if (val) nextFirst[`first_${paramKey}`] = val;
+      }
+      firstTouch = nextFirst;
+      if (useStorage) writeStorage('local', firstTouchStorageKey, JSON.stringify(firstTouch));
+    }
+    return lastTouch;
+  }
+
+  refresh();
+  return {
+    readCurrent: refresh,
+    getFirstTouchProperties() {
+      refresh();
+      return { ...firstTouch };
+    },
+  };
+}
+
+export function createLocalQueueStorage(keyHash: string): QueuePersistenceAdapter {
+  const storageKey = `${queueStoragePrefix}${keyHash}`;
+  return {
+    load(): TelemetryEvent[] {
+      const raw = readStorage('local', storageKey);
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.slice(0, 100) as TelemetryEvent[];
+      } catch {
+        return [];
+      }
+    },
+    save(events: readonly TelemetryEvent[]): void {
+      if (events.length === 0) {
+        removeStorage('local', storageKey);
+        return;
+      }
+      const bounded = events.slice(-100);
+      let payload = JSON.stringify(bounded);
+      while (payload.length > 131072 && bounded.length > 1) {
+        bounded.shift();
+        payload = JSON.stringify(bounded);
+      }
+      if (payload.length <= 131072) writeStorage('local', storageKey, payload);
+    },
+    clear(): void {
+      removeStorage('local', storageKey);
+    },
+  };
+}
+
 export function readDynamicBrowserContext(
   staticContext: Partial<CaptureContext>,
+  utmTracker?: UtmTracker,
 ): Partial<CaptureContext> {
   if (typeof window === 'undefined') return staticContext;
   const result: Partial<CaptureContext> = { ...staticContext };
@@ -261,7 +408,71 @@ export function readDynamicBrowserContext(
   ) {
     result.viewport = `${width}x${height}`;
   }
+  if (utmTracker) {
+    Object.assign(result, utmTracker.readCurrent());
+  }
   return result;
+}
+
+export function watchPageLeave(
+  onLeave: (route: string, durationMs: number, nextRoute?: string) => void,
+): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  let activeRoute = currentBrowserRoute();
+  let accumulatedMs = 0;
+  let visibleSince: number | null =
+    typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      ? performance.now()
+      : null;
+
+  function flushDuration(nextRoute?: string): void {
+    const now = performance.now();
+    if (visibleSince !== null) {
+      accumulatedMs += Math.max(0, now - visibleSince);
+      visibleSince = null;
+    }
+    const durationMs = Math.round(accumulatedMs);
+    const route = activeRoute;
+    accumulatedMs = 0;
+    if (route && durationMs > 0) {
+      onLeave(route, durationMs, nextRoute);
+    }
+  }
+
+  const onVisibility = () => {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
+      if (visibleSince !== null) {
+        accumulatedMs += Math.max(0, performance.now() - visibleSince);
+        visibleSince = null;
+      }
+    } else if (visibleSince === null) {
+      visibleSince = performance.now();
+    }
+  };
+
+  const onPageHide = () => {
+    flushDuration(undefined);
+  };
+
+  const unwatchRoutes = watchBrowserRoutes((toRoute) => {
+    flushDuration(toRoute);
+    activeRoute = toRoute;
+    visibleSince =
+      typeof document === 'undefined' || document.visibilityState !== 'hidden'
+        ? performance.now()
+        : null;
+  });
+
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
+  window.addEventListener('pagehide', onPageHide);
+
+  return () => {
+    unwatchRoutes();
+    if (typeof document !== 'undefined')
+      document.removeEventListener('visibilitychange', onVisibility);
+    window.removeEventListener('pagehide', onPageHide);
+  };
 }
 
 export function watchBrowserRoutes(

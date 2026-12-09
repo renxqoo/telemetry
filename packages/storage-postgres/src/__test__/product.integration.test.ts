@@ -564,4 +564,239 @@ describe('PostgreSQL 18 product storage capabilities', () => {
       { value: 'Chrome 134', event_count: 0, error_count: 1, unique_users: 1 },
     ]);
   });
+
+  it('links anonymous device_id to user_id via identity_links, mutates user profiles, computes generic property/user analytics, sliding re-anchored funnels, real hourly UV, user timeline, and rejection quarantine', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const p0Project = randomUUID();
+    const baseMs = Date.now();
+    const scope = {
+      projectId: p0Project,
+      environment: 'production',
+      service: 'web',
+      source: 'browser' as const,
+      release: '4.0.0',
+      buildId: 'b4',
+      policyVersion: '1',
+      retentionDays: 30,
+      receiptDays: 7,
+    };
+
+    await collector.writer.appendBatch(
+      {
+        scope,
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 50000).toISOString(),
+              kind: 'event',
+              name: 'view_product',
+              properties: { order_id: 'ord-expired', amount: 10, plan: 'free' },
+              context: {
+                device_id: 'dev-stitch-1',
+                session_id: 'sess-1',
+                platform: 'web',
+                utm_source: 'google',
+              },
+            },
+            digest: '1'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 5000).toISOString(),
+              kind: 'event',
+              name: 'view_product',
+              properties: { order_id: 'ord-ok', amount: 100, plan: 'pro' },
+              context: {
+                device_id: 'dev-stitch-1',
+                session_id: 'sess-1',
+                platform: 'web',
+                utm_source: 'google',
+              },
+            },
+            digest: '2'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 2000).toISOString(),
+              kind: 'event',
+              name: 'pay_order',
+              properties: { order_id: 'ord-ok', amount: 100, plan: 'pro' },
+              context: {
+                user_id: 'user-stitch-1',
+                device_id: 'dev-stitch-1',
+                session_id: 'sess-2',
+                platform: 'web',
+                utm_source: 'google',
+              },
+            },
+            digest: '3'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 1000).toISOString(),
+              kind: 'event',
+              name: 'pay_order',
+              properties: { order_id: 'ord-2', amount: 300, plan: 'pro' },
+              context: {
+                user_id: 'user-stitch-2',
+                device_id: 'dev-stitch-2',
+                session_id: 'sess-3',
+                platform: 'mobile_web',
+                utm_source: 'newsletter',
+              },
+            },
+            digest: '4'.repeat(64),
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const prof1 = await collector.profiles!.mutate(
+      {
+        projectId: p0Project,
+        environment: 'production',
+        userId: 'user-stitch-1',
+        deviceId: 'dev-stitch-1',
+        set: { tier: 'vip', temp: 'remove-me' },
+        setOnce: { first_utm_source: 'google' },
+        increment: { total_spent: 100 },
+      },
+      operation(),
+    );
+    expect(prof1.properties).toEqual({
+      tier: 'vip',
+      temp: 'remove-me',
+      first_utm_source: 'google',
+      total_spent: 100,
+    });
+    expect(prof1.linked_device_ids).toContain('dev-stitch-1');
+
+    const prof1Updated = await collector.profiles!.mutate(
+      {
+        projectId: p0Project,
+        environment: 'production',
+        userId: 'user-stitch-1',
+        setOnce: { first_utm_source: 'should-not-overwrite' },
+        increment: { total_spent: 50 },
+        unset: ['temp'],
+      },
+      operation(),
+    );
+    expect(prof1Updated.properties).toEqual({
+      tier: 'vip',
+      first_utm_source: 'google',
+      total_spent: 150,
+    });
+
+    await collector.profiles!.mutate(
+      {
+        projectId: p0Project,
+        environment: 'production',
+        userId: 'user-stitch-2',
+        set: { tier: 'standard' },
+      },
+      operation(),
+    );
+
+    const from = new Date(baseMs - 120000).toISOString();
+    const to = new Date(baseMs + 60000).toISOString();
+
+    const funnel = await query.analytics!.funnel(
+      {
+        from,
+        to,
+        window_seconds: 10,
+        join_property: 'order_id',
+        group_by: 'ctx.platform',
+        steps: [
+          { name: 'view_product', filters: [{ field: 'prop.plan', op: 'eq', value: 'pro' }] },
+          { name: 'pay_order' },
+        ],
+      },
+      access(p0Project, ['web']),
+      operation(),
+    );
+    expect(funnel.steps[0]?.users).toBe(1);
+    expect(funnel.steps[1]?.users).toBe(1);
+    expect(funnel.groups?.[0]?.value).toBe('web');
+
+    const sumByTier = await query.analytics!.query(
+      {
+        from,
+        to,
+        event_name: 'pay_order',
+        metric: 'sum',
+        metric_property: 'prop.amount',
+        group_by: ['user.tier'],
+        filters: [{ field: 'prop.amount', op: 'gte', value: 100 }],
+        limit: 20,
+      },
+      access(p0Project, ['web']),
+      operation(),
+    );
+    expect(sumByTier.rows).toEqual([
+      { group: { 'user.tier': 'standard' }, value: 300, event_count: 1, unique_users: 1 },
+      { group: { 'user.tier': 'vip' }, value: 100, event_count: 1, unique_users: 1 },
+    ]);
+
+    const p95Res = await query.analytics!.query(
+      {
+        from,
+        to,
+        event_name: 'pay_order',
+        metric: 'p95',
+        metric_property: 'amount',
+        limit: 10,
+      },
+      access(p0Project, ['web']),
+      operation(),
+    );
+    expect(p95Res.rows[0]?.value).toBeGreaterThanOrEqual(280);
+
+    const hourlyTs = await query.analytics!.timeseries(
+      { from, to, granularity: 'hour', service: 'web' },
+      access(p0Project, ['web']),
+      operation(),
+    );
+    expect(hourlyTs.points.length).toBeGreaterThanOrEqual(1);
+    expect(hourlyTs.points.some((p) => p.unique_users >= 2)).toBe(true);
+
+    const timelineByDevice = await query.profiles!.timeline(
+      { actorId: 'dev-stitch-1', from, to, limit: 50, order: 'asc' },
+      access(p0Project, ['web']),
+      operation(),
+    );
+    expect(timelineByDevice.resolved_user_id).toBe('user-stitch-1');
+    expect(timelineByDevice.profile?.properties.tier).toBe('vip');
+    expect(timelineByDevice.events.length).toBe(3);
+    expect(timelineByDevice.sessions.map((s) => s.session_id)).toEqual(['sess-1', 'sess-2']);
+
+    await collector.diagnostics!.recordRejection(
+      {
+        projectId: p0Project,
+        environment: 'production',
+        service: 'web',
+        source: 'browser',
+        code: 'invalid_event',
+        reason: 'unregistered_event_or_property',
+        eventName: 'unknown_ev',
+        sample: { name: 'unknown_ev' },
+      },
+      operation(),
+    );
+    const rej = await query.diagnostics!.listRejections(
+      { limit: 20 },
+      access(p0Project, ['web']),
+      operation(),
+    );
+    expect(rej.items.length).toBe(1);
+    expect(rej.summary[0]?.count).toBe(1);
+    expect(rej.summary[0]?.event_name).toBe('unknown_ev');
+  });
 });

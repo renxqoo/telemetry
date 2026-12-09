@@ -43,6 +43,7 @@ const filters = [
   'trace_id',
   'span_id',
   'user_id',
+  'session_id',
   'device_id',
   'platform',
   'device_type',
@@ -65,6 +66,8 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
       'sourcemaps',
       'projects',
       'keys',
+      'users',
+      'diagnostics',
     ].includes(command)
   ) {
     command += ` ${argv[1] ?? ''}`;

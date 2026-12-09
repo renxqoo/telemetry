@@ -3,7 +3,13 @@ import { captureAdapted } from '../adapters.js';
 import type { CaptureContext, FlushOptions, TelemetryClient } from '../types.js';
 
 export { createServerClient } from '../server-client.js';
-export type { ServerOptions, TelemetryClient, CaptureContext, CaptureEvent } from '../types.js';
+export type {
+  ServerClient,
+  ServerOptions,
+  TelemetryClient,
+  CaptureContext,
+  CaptureEvent,
+} from '../types.js';
 
 export function createOnRequestError(
   client: TelemetryClient,

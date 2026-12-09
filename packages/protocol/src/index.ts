@@ -12,6 +12,7 @@ import type {
   ErrorItem,
   ErrorData,
   EventContext,
+  ProfileMutationRequest,
   Properties,
   PropertyValue,
   Source,
@@ -27,7 +28,13 @@ export {
   redactText,
   redactTraceAttributes,
 } from './redact.js';
-export { parseDsn, resolveIngestEndpoint, resolveTracesEndpoint, type ParsedDsn } from './dsn.js';
+export {
+  parseDsn,
+  resolveIngestEndpoint,
+  resolveProfileEndpoint,
+  resolveTracesEndpoint,
+  type ParsedDsn,
+} from './dsn.js';
 export { parseErrorStack, sanitizeFrameFile } from './stack.js';
 export {
   isValidInstant,
@@ -274,6 +281,16 @@ function parseContext(raw: unknown, code: string): { context: EventContext; cano
       const viewport = validateText(val, 32, 3, code);
       if (!viewportPattern.test(viewport)) throw new ProtocolError(code);
       context.viewport = viewport;
+    } else if (key === 'utm_source') {
+      context.utm_source = validateText(val, 128, 1, code);
+    } else if (key === 'utm_medium') {
+      context.utm_medium = validateText(val, 128, 1, code);
+    } else if (key === 'utm_campaign') {
+      context.utm_campaign = validateText(val, 128, 1, code);
+    } else if (key === 'utm_term') {
+      context.utm_term = validateText(val, 128, 1, code);
+    } else if (key === 'utm_content') {
+      context.utm_content = validateText(val, 128, 1, code);
     } else {
       throw new ProtocolError(code);
     }
@@ -654,4 +671,89 @@ export function parseEnvelopeWithCanonicals(
 
 export function parseEnvelope(input: unknown, source: Source): Envelope {
   return parseEnvelopeWithCanonicals(input, source).envelope;
+}
+
+export function parseProfileMutation(input: unknown, source: Source): ProfileMutationRequest {
+  if (!isPlainObject(input)) throw new ProtocolError('invalid_request');
+  const keys = Object.keys(input);
+  let projectKey: string | undefined;
+  let environment: string | undefined;
+  let service: string | undefined;
+  let userId: string | undefined;
+  let deviceId: string | undefined;
+  let setProps: Properties | undefined;
+  let setOnceProps: Properties | undefined;
+  let incrementProps: Record<string, number> | undefined;
+  let unsetKeys: string[] | undefined;
+
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    const val = readDataProp(input, key);
+    if (key === 'schema_version') {
+      if (val !== '1') throw new ProtocolError('unsupported_schema');
+    } else if (key === 'project_key') {
+      if (source !== 'browser') throw new ProtocolError('invalid_request');
+      projectKey = validateText(val, 128, 1, 'invalid_request');
+    } else if (key === 'environment') {
+      environment = validateText(val, 32, 1, 'invalid_request');
+    } else if (key === 'service') {
+      service = validateText(val, 64, 1, 'invalid_request');
+    } else if (key === 'user_id') {
+      userId = validateText(val, 128, 1, 'invalid_request');
+    } else if (key === 'device_id') {
+      deviceId = validateText(val, 128, 1, 'invalid_request');
+    } else if (key === 'set') {
+      setProps = parseProperties(val, 'invalid_request').properties;
+    } else if (key === 'set_once') {
+      setOnceProps = parseProperties(val, 'invalid_request').properties;
+    } else if (key === 'increment') {
+      if (!isPlainObject(val) || Object.hasOwn(val, '__proto__'))
+        throw new ProtocolError('invalid_request');
+      const incKeys = Object.keys(val);
+      if (incKeys.length > 32) throw new ProtocolError('invalid_request');
+      const inc: Record<string, number> = {};
+      for (const k of incKeys) {
+        if (!k || k.includes('\0') || utf8Bytes(k) > 128)
+          throw new ProtocolError('invalid_request');
+        const num = readDataProp(val, k);
+        if (!isSafeFiniteNumber(num)) throw new ProtocolError('invalid_request');
+        inc[k] = num === 0 ? 0 : num;
+      }
+      incrementProps = inc;
+    } else if (key === 'unset') {
+      if (!Array.isArray(val) || val.length > 32) throw new ProtocolError('invalid_request');
+      const list: string[] = [];
+      for (const item of val) {
+        const k = validateText(item, 128, 1, 'invalid_request');
+        if (k === '__proto__') throw new ProtocolError('invalid_request');
+        list.push(k);
+      }
+      unsetKeys = list;
+    } else {
+      throw new ProtocolError('invalid_request');
+    }
+  }
+
+  if (source === 'browser' && !projectKey) throw new ProtocolError('invalid_request');
+  if (!environment || !userId) throw new ProtocolError('invalid_request');
+  const hasOp =
+    Boolean(deviceId) ||
+    Boolean(setProps && Object.keys(setProps).length) ||
+    Boolean(setOnceProps && Object.keys(setOnceProps).length) ||
+    Boolean(incrementProps && Object.keys(incrementProps).length) ||
+    Boolean(unsetKeys && unsetKeys.length);
+  if (!hasOp) throw new ProtocolError('invalid_request');
+
+  return {
+    schema_version: '1',
+    ...(projectKey !== undefined ? { project_key: projectKey } : {}),
+    environment,
+    ...(service !== undefined ? { service } : {}),
+    user_id: userId,
+    ...(deviceId !== undefined ? { device_id: deviceId } : {}),
+    ...(setProps !== undefined ? { set: setProps } : {}),
+    ...(setOnceProps !== undefined ? { set_once: setOnceProps } : {}),
+    ...(incrementProps !== undefined ? { increment: incrementProps } : {}),
+    ...(unsetKeys !== undefined ? { unset: unsetKeys } : {}),
+  };
 }

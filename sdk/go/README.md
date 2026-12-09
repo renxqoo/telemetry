@@ -5,7 +5,7 @@
 ## 能力概览
 
 - **一体化入口（`Telemetry`）**：
-  - `New(Options{ DSN: ... })`：单 DSN 或根地址同时初始化 `Client` 与 `Tracer`，默认启用 `PolicyStandard` 安全开箱模式（支持动态事件/属性/错误码与自动 PII 脱敏）、提供统一的 `Track` / `CaptureError` / `WithSpan` / `Middleware` / `Flush` / `Close`。
+  - `New(Options{ DSN: ... })`：单 DSN 或根地址同时初始化 `Client` 与 `Tracer`，默认启用 `PolicyStandard` 安全开箱模式（支持动态事件/属性/错误码与自动 PII 脱敏）、提供统一的 `Track` / `RegisterProperties` / `TrackTimerStart` / `TrackTimerEnd` / `ProfileSet` / `ProfileSetOnce` / `ProfileIncrement` / `ProfileUnset` / `CaptureError` / `WithSpan` / `Middleware` / `Flush` / `Close`。
   - `ParseDSN`、`RedactText`、`RedactProperties`、`IsSensitiveKey` 可独立调用。
 - **埋点与错误客户端（`Client`）**：
   - `NewClient`、`Track`、`CaptureError`、`CaptureErrorWithProperties`、`CaptureErrorWithMechanism`、`Flush`、`Close`、`Diagnostics`。

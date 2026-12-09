@@ -441,5 +441,70 @@ describe('CLI product commands', () => {
     const breakdownCall = calls.find((c) => c.path.startsWith('/v1/analytics/breakdown?'))!;
     expect(breakdownCall.path).toContain('dimension=browser');
     expect(breakdownCall.path).toContain('kind=error');
+
+    expect(
+      (await run(['events', 'list', '--environment', 'production', '--session_id', 'sess-123']))
+        .code,
+    ).toBe(0);
+    expect(
+      (
+        await run([
+          'analytics',
+          'query',
+          '--environment',
+          'production',
+          '--metric',
+          'p95',
+          '--metric_property',
+          'amount',
+          '--group_by',
+          'prop.plan,user.tier',
+          '--filters',
+          '[{"field":"prop.plan","op":"eq","value":"pro"}]',
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await run([
+          'analytics',
+          'funnel',
+          '--environment',
+          'production',
+          '--steps',
+          'view,pay',
+          '--join_property',
+          'order_id',
+          '--group_by',
+          'ctx.platform',
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      (await run(['users', 'profile', '--environment', 'production', '--id', 'u-1'])).code,
+    ).toBe(0);
+    expect(
+      (
+        await run([
+          'users',
+          'timeline',
+          '--environment',
+          'production',
+          '--id',
+          'dev-1',
+          '--order',
+          'asc',
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      (await run(['diagnostics', 'rejections', '--environment', 'production', '--limit', '20']))
+        .code,
+    ).toBe(0);
+    expect(calls.some((c) => c.path.includes('session_id=sess-123'))).toBe(true);
+    expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/analytics/query')).toBe(true);
+    expect(calls.some((c) => c.path.startsWith('/v1/users/u-1/profile'))).toBe(true);
+    expect(calls.some((c) => c.path.startsWith('/v1/users/dev-1/timeline'))).toBe(true);
+    expect(calls.some((c) => c.path.startsWith('/v1/diagnostics/rejections'))).toBe(true);
   });
 });

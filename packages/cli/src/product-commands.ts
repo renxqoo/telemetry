@@ -68,7 +68,32 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics top': ['environment', 'kind', 'from', 'to', 'service', 'limit', 'credentials'],
-  'analytics funnel': ['environment', 'steps', 'window', 'from', 'to', 'credentials'],
+  'analytics funnel': [
+    'environment',
+    'steps',
+    'window',
+    'from',
+    'to',
+    'join_property',
+    'filters',
+    'group_by',
+    'credentials',
+  ],
+  'analytics query': [
+    'environment',
+    'metric',
+    'metric_property',
+    'event_name',
+    'kind',
+    'service',
+    'filters',
+    'group_by',
+    'granularity',
+    'from',
+    'to',
+    'limit',
+    'credentials',
+  ],
   'analytics retention': [
     'environment',
     'cohort_event',
@@ -119,6 +144,17 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'keys revoke-account': ['project', 'key_id', 'credentials'],
+  'users profile': ['environment', 'id', 'credentials'],
+  'users timeline': ['environment', 'id', 'from', 'to', 'service', 'limit', 'order', 'credentials'],
+  'diagnostics rejections': [
+    'environment',
+    'service',
+    'code',
+    'from',
+    'to',
+    'limit',
+    'credentials',
+  ],
 };
 
 function splitCsv(raw: string): string[] {
@@ -283,9 +319,74 @@ export async function runProductCommand(
     if (options.from) body.from = options.from;
     if (options.to) body.to = options.to;
     if (options.window) body.window_seconds = Number(options.window);
+    if (options.join_property) body.join_property = options.join_property;
+    if (options.group_by) body.group_by = options.group_by;
+    if (options.filters) {
+      try {
+        body.filters = JSON.parse(options.filters);
+      } catch {
+        helpers.fail('Invalid --filters JSON.', 2);
+      }
+    }
     await helpers.writeJson(
       await helpers.request('/v1/analytics/funnel', auth, { method: 'POST', body }),
     );
+    return 0;
+  }
+
+  if (command === 'analytics query') {
+    helpers.ensure(options, ['environment']);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      metric: options.metric ?? 'count',
+    };
+    if (options.metric_property) body.metric_property = options.metric_property;
+    if (options.event_name) body.event_name = options.event_name;
+    if (options.kind) body.kind = options.kind;
+    if (options.service) body.service = options.service;
+    if (options.granularity) body.granularity = options.granularity;
+    if (options.from) body.from = options.from;
+    if (options.to) body.to = options.to;
+    if (options.limit) body.limit = Number(options.limit);
+    if (options.group_by) body.group_by = splitCsv(options.group_by);
+    if (options.filters) {
+      try {
+        body.filters = JSON.parse(options.filters);
+      } catch {
+        helpers.fail('Invalid --filters JSON.', 2);
+      }
+    }
+    await helpers.writeJson(
+      await helpers.request('/v1/analytics/query', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'users profile') {
+    helpers.ensure(options, ['environment', 'id']);
+    const params = buildParams(options, ['environment']);
+    await helpers.writeJson(
+      await helpers.request(`/v1/users/${encodeURIComponent(options.id!)}/profile?${params}`, auth),
+    );
+    return 0;
+  }
+
+  if (command === 'users timeline') {
+    helpers.ensure(options, ['environment', 'id']);
+    const params = buildParams(options, ['environment', 'from', 'to', 'service', 'limit', 'order']);
+    await helpers.writeJson(
+      await helpers.request(
+        `/v1/users/${encodeURIComponent(options.id!)}/timeline?${params}`,
+        auth,
+      ),
+    );
+    return 0;
+  }
+
+  if (command === 'diagnostics rejections') {
+    helpers.ensure(options, ['environment']);
+    const params = buildParams(options, ['environment', 'service', 'code', 'from', 'to', 'limit']);
+    await helpers.writeJson(await helpers.request(`/v1/diagnostics/rejections?${params}`, auth));
     return 0;
   }
 

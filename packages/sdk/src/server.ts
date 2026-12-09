@@ -18,23 +18,29 @@ import type {
   Diagnostics,
   FlushOptions,
   FlushResult,
+  ServerClient,
   ServerOptions,
-  TelemetryClient,
+  SuperProperties,
   TrackProperties,
 } from './types.js';
+import type { PropertyValue } from '../../protocol/src/types.js';
 
 export { createServerClient };
 
 export type {
+  ServerClient,
   ServerOptions,
   TelemetryClient,
   CaptureContext,
   CaptureEvent,
+  DebugMode,
   FlushOptions,
   FlushResult,
   Diagnostics,
   PropertyDefinitions,
   PropertyRule,
+  SuperProperties,
+  TrackProperties,
 } from './types.js';
 export { extractTraceContext, injectTraceContext };
 export type {
@@ -66,6 +72,26 @@ export interface UnifiedTelemetry {
     context?: CaptureContext,
   ): string | null;
   captureError(this: void, error: unknown, context?: CaptureContext): string | null;
+  registerProperties(this: void, properties: SuperProperties): void;
+  unregisterProperty(this: void, key: string): void;
+  getRegisteredProperties(this: void): Record<string, PropertyValue>;
+  trackTimerStart(this: void, eventName: string): void;
+  trackTimerPause(this: void, eventName: string): void;
+  trackTimerResume(this: void, eventName: string): void;
+  trackTimerEnd(
+    this: void,
+    eventName: string,
+    properties?: TrackProperties,
+    context?: CaptureContext,
+  ): string | null;
+  profileSet(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
+  profileSetOnce(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
+  profileIncrement(
+    this: void,
+    userId: string,
+    deltas: Readonly<Record<string, number>>,
+  ): Promise<boolean>;
+  profileUnset(this: void, userId: string, keys: readonly string[]): Promise<boolean>;
   startSpan(this: void, options: StartSpanOptions): SpanHandle;
   withSpan<T>(this: void, options: StartSpanOptions, callback: (span: SpanHandle) => T): T;
   currentContext(this: void): SpanContext | undefined;
@@ -85,7 +111,7 @@ export interface UnifiedTelemetry {
     events: Diagnostics;
     traces?: ReturnType<Tracer['getDiagnostics']>;
   };
-  readonly client: TelemetryClient;
+  readonly client: ServerClient;
   readonly tracer?: Tracer;
 }
 
@@ -147,6 +173,19 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
     captureError(error, context) {
       return eventClient.captureError(error, mergeTraceContext(context));
     },
+    registerProperties: eventClient.registerProperties,
+    unregisterProperty: eventClient.unregisterProperty,
+    getRegisteredProperties: eventClient.getRegisteredProperties,
+    trackTimerStart: eventClient.trackTimerStart,
+    trackTimerPause: eventClient.trackTimerPause,
+    trackTimerResume: eventClient.trackTimerResume,
+    trackTimerEnd(eventName, properties, context) {
+      return eventClient.trackTimerEnd(eventName, properties, mergeTraceContext(context));
+    },
+    profileSet: eventClient.profileSet,
+    profileSetOnce: eventClient.profileSetOnce,
+    profileIncrement: eventClient.profileIncrement,
+    profileUnset: eventClient.profileUnset,
     startSpan(spanOptions) {
       if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
       return tracer.startSpan(spanOptions);

@@ -68,7 +68,7 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
 
 ## 统一安全开箱模式（推荐）
 
-除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、忽略 `undefined` 可选属性、脱敏前端堆栈采集（`captureStackFrames: true`）、三层身份标识（`localStorage` 持久化 `device_id`、`sessionStorage` 30 分钟滚动 `session_id`、`identify(userId)` 业务用户态，可通过 `persistence: 'memory'` 关闭本地存储）、结构化低熵端环境自动采集（`platform`、`device_type`、`os`、`browser`、`route`、`referrer_host`、`locale`、`viewport`，可通过 `autoContext: false` 关闭）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）：
+除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、忽略 `undefined` 可选属性、脱敏前端堆栈采集（`captureStackFrames: true`）、三层身份标识（`localStorage` 持久化 `device_id`、`sessionStorage` 30 分钟滚动 `session_id`、`identify(userId, traits?)` 业务用户态与首触归因，可通过 `persistence: 'memory'` 关闭本地存储）、结构化低熵端环境与 UTM 白名单自动采集（`platform`、`device_type`、`os`、`browser`、`route`、`referrer_host`、`locale`、`viewport`、`utm_*`，可通过 `autoContext: false` 关闭）、静态/动态公共属性（`registerProperties`）、单调事件计时器（`trackTimerStart`/`Pause`/`Resume`/`End` -> `event_duration_ms`）、用户画像原子操作（`profileSet`/`profileSetOnce`/`profileIncrement`/`profileUnset`）、浏览器离线队列持久化（`offlineQueue: true`）、页面停留时长（`autoPageLeave` -> `page_leave`）、调试与干跑模式（`debug: true | 'dry_run'`）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）：
 
 - **浏览器**：`createBrowserTelemetry({ dsn })` 或全局单例 `telemetry.init({ dsn })`（`@oneaster/telemetry/browser`）
 - **Next.js 前端**：`initNextTelemetry({ dsn })`（默认 `autoPageView: true`，适合 `instrumentation-client.ts`）+ 全局单例 `telemetry` + 内置 `<TelemetryProvider>` / `useTelemetry()` / `<TelemetryErrorBoundary>`（`@oneaster/telemetry/next/client`）

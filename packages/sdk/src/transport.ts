@@ -1,7 +1,13 @@
 import * as z from 'zod/mini';
 import { canonicalize, readBoundedBytes, utf8Bytes } from '../../protocol/src/index.js';
 import { projectIdSchema, timestampSchema, uuidSchema } from '../../protocol/src/schema.js';
-import type { ApiErrorBody, Envelope, IngestResponse, Source } from '../../protocol/src/types.js';
+import type {
+  ApiErrorBody,
+  Envelope,
+  IngestResponse,
+  ProfileMutationRequest,
+  Source,
+} from '../../protocol/src/types.js';
 
 const acknowledgementSchema = z
   .strictObject({
@@ -40,9 +46,16 @@ const errorSchema = z.strictObject({
     ),
   }),
 });
+export interface DryRunResult {
+  valid: boolean;
+  acceptedCount: number;
+  rejectedCount: number;
+  errors: readonly { index: number; id?: string; reason: string }[];
+}
 export interface AttemptResult {
   status: number;
   acknowledgement?: IngestResponse;
+  dryRun?: DryRunResult;
   error?: ApiErrorBody;
   retryAfterMs?: number;
 }
@@ -72,8 +85,10 @@ export async function sendAttempt(
   projectId: string | undefined,
   controller: AbortController,
   onRateLimit: (retryAfterMs: number) => void,
+  dryRun = false,
 ): Promise<AttemptResult> {
-  const response = await transport(endpoint, {
+  const targetUrl = dryRun ? `${endpoint}?dry_run=true` : endpoint;
+  const response = await transport(targetUrl, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -98,6 +113,28 @@ export async function sendAttempt(
     throw error;
   }
   if (response.status === 200) {
+    if (
+      dryRun &&
+      typeof payload === 'object' &&
+      payload !== null &&
+      (payload as { dry_run?: unknown }).dry_run === true
+    ) {
+      const p = payload as {
+        valid?: unknown;
+        accepted_count?: unknown;
+        rejected_count?: unknown;
+        errors?: { index: number; id?: string; reason: string }[];
+      };
+      return {
+        status: 200,
+        dryRun: {
+          valid: Boolean(p.valid),
+          acceptedCount: Number(p.accepted_count ?? 0),
+          rejectedCount: Number(p.rejected_count ?? 0),
+          errors: Array.isArray(p.errors) ? p.errors : [],
+        },
+      };
+    }
     const result = responseSchema.safeParse(payload);
     if (!result.success) return { status: 0 };
     const data = result.data;
@@ -132,4 +169,43 @@ export async function sendAttempt(
   }
   retryAfterMs = Math.max(retryAfterMs, data.error.retry_after_ms ?? 0);
   return { status: response.status, error: data, retryAfterMs };
+}
+
+export async function sendProfileMutation(
+  transport: typeof fetch,
+  endpoints: readonly string[],
+  mutation: ProfileMutationRequest,
+  token: string | undefined,
+  timeoutMs: number,
+  dryRun = false,
+): Promise<boolean> {
+  if (!endpoints.length) return false;
+  const body = canonicalize(mutation);
+  for (const endpoint of endpoints) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
+    if (typeof timer === 'object' && 'unref' in timer) timer.unref();
+    try {
+      const response = await transport(dryRun ? `${endpoint}?dry_run=true` : endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body,
+        signal: controller.signal,
+        credentials: 'omit',
+        redirect: 'error',
+        cache: 'no-store',
+      });
+      await response.body?.cancel?.().catch(() => undefined);
+      if (response.status === 200) return true;
+      if (response.status >= 400 && response.status < 500) return false;
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return false;
 }

@@ -2,7 +2,7 @@
 
 Run `bun packages/cli/src/main.ts` with one of these commands:
 
-- `events list --environment production` or `errors list --environment production`, with HTTP exact filters as `--from`, `--to`, `--source`, `--service`, `--release`, `--request_id`, `--device_id`, `--platform`, `--device_type`, `--os`, `--browser`, and the endpoint-specific `--name`, `--trace_id`, `--user_id` or `--code`, `--fingerprint`.
+- `events list --environment production` or `errors list --environment production`, with HTTP exact filters as `--from`, `--to`, `--source`, `--service`, `--release`, `--request_id`, `--session_id`, `--device_id`, `--platform`, `--device_type`, `--os`, `--browser`, and the endpoint-specific `--name`, `--trace_id`, `--user_id` or `--code`, `--fingerprint`.
 - `events get --environment production --service web --source server --id <uuid>` or `errors get` with the same identity dimensions.
 - `export --environment production --from <UTC-ms> --to <UTC-ms> --out /absolute/output.ndjson [--kind events|errors]`, with the same filters. Both the output and `<output>.manifest.json` are created exclusively with mode 0600. A partial export writes `complete: false` and exits 3; a complete traversal exits 0. The manifest states `live-pagination`, the received-time range, filter digest, count, and separate-snapshot/late-commit/retention limitations. It does not claim a strict point-in-time inventory.
 - `doctor` calls authenticated `GET /v1/doctor` and prints CLI/API version and current project, environment, service and permission scope. This endpoint requires a valid service token and does not return credentials.
@@ -32,8 +32,11 @@ Product management, issue triage, alerting, analytics, and source map commands:
 - `alerts list --environment production`, `alerts create --environment production --name <name> --kind new_issue|issue_regression|error_threshold|trace_latency --channel-type webhook|feishu|dingtalk|slack --channel-url <url> [--channel-secret <sec>] [--service <svc>] [--threshold <n>] [--window <sec>] [--cooldown <sec>]`, `alerts test`, `alerts delete`, `alerts deliveries`
 - `analytics timeseries --environment production [--granularity hour|day] [--from ...] [--to ...] [--service ...] [--event_name ...]`
 - `analytics top --environment production [--kind events|errors|spans] [--limit 20]`
-- `analytics funnel --environment production --steps page_view,checkout_started [--window 3600]`
+- `analytics funnel --environment production --steps page_view,checkout_started [--window 3600] [--join_property order_id] [--group_by ctx.platform] [--filters '[...]']`
+- `analytics query --environment production --metric count|unique_users|avg_per_user|distinct_count|sum|avg|min|max|p50|p95|p99 [--metric_property prop.amount] [--event_name pay] [--group_by prop.plan,user.tier] [--filters '[...]'] [--granularity hour|day]`
 - `analytics retention --environment production --cohort_event signup [--return_event purchase] [--periods 7]`
 - `analytics breakdown --environment production --dimension platform|device_type|os|browser|route|release [--service web] [--source browser] [--kind event|error] [--event_name page_view] [--limit 20]`
+- `users profile --environment production --id <user_id>` and `users timeline --environment production --id <user_or_device_id> [--from ...] [--to ...] [--order asc|desc] [--limit 100]`
+- `diagnostics rejections --environment production [--service web] [--code invalid_event] [--limit 50]`
 - `sourcemaps upload --service web --release 1.0.0 --build_id b1 --file_path /app.js --map /abs/app.js.map`, `sourcemaps upload-dir --service web --release 1.0.0 --build_id b1 --dir ./.next/static --url_prefix /_next/static [--delete_after_upload true]`, `sourcemaps list`, `sourcemaps delete`
 - `projects list|create|get|update|delete` and `keys create-browser|revoke-browser|create-account|revoke-account` (require `admin:control`)

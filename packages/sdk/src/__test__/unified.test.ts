@@ -27,6 +27,27 @@ function ackTransport() {
         headers: { 'content-type': 'application/json' },
       });
     }
+    if (url.includes('/v1/profiles/')) {
+      return new Response(
+        JSON.stringify({ request_id: '00000000-0000-4000-8000-000000000002', profile: body }),
+        {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        },
+      );
+    }
+    if (url.includes('dry_run=true')) {
+      return new Response(
+        JSON.stringify({
+          dry_run: true,
+          valid: true,
+          accepted_count: (body.events as unknown[])?.length ?? 0,
+          rejected_count: 0,
+          errors: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
     const now = new Date().toISOString();
     const retain = new Date(Date.now() + 86400000).toISOString();
     return new Response(
@@ -353,5 +374,171 @@ describe('unified ergonomic SDKs', () => {
     expect(boundaryHtml).toContain('ok');
     expect(client.getDiagnostics().state).toBe('active');
     await telemetry.close({ timeoutMs: 2000 });
+  });
+
+  it('supports super properties, event timers, UTM extraction, offline queue persistence, page_leave, profile mutations, and dry_run debug mode', async () => {
+    const localData = new Map<string, string>();
+    const sessionData = new Map<string, string>();
+    const makeStorage = (store: Map<string, string>) => ({
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    });
+    let currentPath = '/landing';
+    let currentSearch =
+      '?utm_source=google&utm_medium=cpc&utm_campaign=launch&token=secret_do_not_capture';
+    const origPush = (_data: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === 'string') {
+        const parsed = new URL(url, 'https://app.example.com');
+        currentPath = parsed.pathname;
+        currentSearch = parsed.search;
+      }
+    };
+    const origReplace = origPush;
+    const historyMock = { pushState: origPush, replaceState: origReplace };
+    const winListeners = new Map<string, Set<() => void>>();
+    vi.stubGlobal('window', {
+      localStorage: makeStorage(localData),
+      sessionStorage: makeStorage(sessionData),
+      location: {
+        origin: 'https://app.example.com',
+        get pathname() {
+          return currentPath;
+        },
+        get search() {
+          return currentSearch;
+        },
+      },
+      innerWidth: 1280,
+      innerHeight: 720,
+      history: historyMock,
+      addEventListener(name: string, fn: () => void) {
+        const set = winListeners.get(name) ?? new Set();
+        set.add(fn);
+        winListeners.set(name, set);
+      },
+      removeEventListener(name: string, fn: () => void) {
+        winListeners.get(name)?.delete(fn);
+      },
+    });
+    vi.stubGlobal('document', {
+      referrer: 'https://news.ycombinator.com/item?id=1',
+      visibilityState: 'visible',
+      addEventListener() {},
+      removeEventListener() {},
+    });
+
+    let dynamicCounter = 1;
+    const { requests, transport } = ackTransport();
+    const client = initNextTelemetry({
+      dsn: 'https://pub_p0@telemetry.example.com/production/web',
+      transport,
+      limits: { flushIntervalMs: 60000 },
+    });
+
+    client.registerProperties({
+      tenant: 'acme',
+      seq: () => dynamicCounter++,
+      override_me: 'base',
+    });
+    expect(client.getRegisteredProperties()).toMatchObject({ tenant: 'acme', override_me: 'base' });
+
+    client.identify('u-p0-1', { plan: 'pro' });
+    client.trackTimerStart('ai_generate');
+    await new Promise((r) => setTimeout(r, 15));
+    client.trackTimerPause('ai_generate');
+    client.trackTimerResume('ai_generate');
+    const timedId = client.trackTimerEnd('ai_generate', { override_me: 'custom' });
+    expect(timedId).toBeTruthy();
+
+    client.unregisterProperty('override_me');
+    await client.profileIncrement({ credits_used: 5 });
+    await client.profileSetOnce({ onboarded: true });
+    await client.profileUnset(['legacy_flag']);
+
+    historyMock.pushState({}, '', '/dashboard');
+
+    await client.flush({ timeoutMs: 2000 });
+    const sentEvents = requests
+      .filter((r) => r.url.includes('/v1/ingest/browser'))
+      .flatMap((r) => r.body.events as Record<string, any>[]);
+    const timedEv = sentEvents.find((e) => e.id === timedId)!;
+    expect(timedEv.properties.tenant).toBe('acme');
+    expect(timedEv.properties.override_me).toBe('custom');
+    expect(timedEv.properties.event_duration_ms).toBeGreaterThanOrEqual(5);
+    expect(timedEv.context.utm_source).toBe('google');
+    expect(timedEv.context.utm_medium).toBe('cpc');
+    expect(timedEv.context.utm_campaign).toBe('launch');
+    expect(JSON.stringify(timedEv)).not.toContain('secret_do_not_capture');
+
+    const leaveEv = sentEvents.find((e) => e.name === 'page_leave');
+    expect(leaveEv).toBeDefined();
+    expect(leaveEv?.properties.next_route).toBe('/dashboard');
+    expect(leaveEv?.properties.duration_ms).toBeGreaterThan(0);
+
+    const profileReqs = requests.filter((r) => r.url.endsWith('/v1/profiles/browser'));
+    expect(profileReqs.length).toBeGreaterThanOrEqual(4);
+    expect(profileReqs[0]?.body.set).toEqual({ plan: 'pro' });
+    expect(profileReqs[0]?.body.set_once?.first_utm_source).toBe('google');
+    expect(profileReqs[0]?.body.set_once?.first_referrer_host).toBe('news.ycombinator.com');
+
+    await client.close({ timeoutMs: 2000 });
+
+    const offlineClient = createBrowserTelemetry({
+      dsn: 'https://pub_offline@telemetry.example.com/production/web',
+      offlineQueue: true,
+      limits: { flushIntervalMs: 60000 },
+      transport: (async () => {
+        throw new Error('offline');
+      }) as typeof fetch,
+    });
+    const offlineEventId = offlineClient.track('queued_while_offline', { step: 1 });
+    expect(offlineEventId).toBeTruthy();
+
+    const onlineAck = ackTransport();
+    const restoredClient = createBrowserTelemetry({
+      dsn: 'https://pub_offline@telemetry.example.com/production/web',
+      offlineQueue: true,
+      transport: onlineAck.transport,
+    });
+    await restoredClient.flush({ timeoutMs: 2000 });
+    const restoredEvents = onlineAck.requests.flatMap(
+      (r) => r.body.events as Record<string, any>[],
+    );
+    expect(restoredEvents.some((e) => e.id === offlineEventId)).toBe(true);
+    await offlineClient.close({ timeoutMs: 50 });
+    await restoredClient.close({ timeoutMs: 2000 });
+
+    const dryAck = ackTransport();
+    const dryClient = createBrowserTelemetry({
+      dsn: 'https://pub_dry@telemetry.example.com/production/web',
+      debug: 'dry_run',
+      offlineQueue: false,
+      transport: dryAck.transport,
+    });
+    const dryId = dryClient.track('dry_check', { ok: true });
+    const dryFlush = await dryClient.flush({ timeoutMs: 2000 });
+    expect(dryFlush.acknowledgedIds).toContain(dryId);
+    expect(dryAck.requests[0]?.url).toContain('?dry_run=true');
+    await dryClient.close({ timeoutMs: 2000 });
+
+    const srvAck = ackTransport();
+    const srv = createTelemetry({
+      dsn: 'https://writer.0123456789abcdef0123456789abcdef@telemetry.example.com/production/core-api',
+      transport: srvAck.transport,
+    });
+    srv.registerProperties({ region: 'us-east' });
+    srv.trackTimerStart('db_job');
+    const srvEvId = srv.trackTimerEnd('db_job', { rows: 12 });
+    expect(srvEvId).toBeTruthy();
+    expect(await srv.profileSet('u-srv-1', { role: 'admin' })).toBe(true);
+    expect(await srv.profileIncrement('u-srv-1', { jobs: 1 })).toBe(true);
+    await srv.flush({ timeoutMs: 2000 });
+    expect(srvAck.requests.some((r) => r.url.endsWith('/v1/profiles/server'))).toBe(true);
+    await srv.close({ timeoutMs: 2000 });
   });
 });

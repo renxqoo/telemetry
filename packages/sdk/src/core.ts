@@ -1,5 +1,10 @@
 import { canonicalize, utf8Bytes, validateEvent } from '../../protocol/src/index.js';
-import type { Envelope, Mechanism, TelemetryEvent } from '../../protocol/src/types.js';
+import type {
+  Envelope,
+  Mechanism,
+  PropertyValue,
+  TelemetryEvent,
+} from '../../protocol/src/types.js';
 import { maximumTimerDelayMs, type Configuration } from './config.js';
 import { normalizeContext, normalizeError, read, safeProperties } from './normalize.js';
 import { sendAttempt, type AttemptResult } from './transport.js';
@@ -8,6 +13,9 @@ import type {
   FlushOptions,
   FlushResult,
   InternalClient,
+  QueuePersistenceAdapter,
+  SuperProperties,
+  SuperPropertyValue,
   TrackProperties,
 } from './types.js';
 
@@ -28,11 +36,22 @@ interface Observer {
   wake: () => void;
 }
 
-export function createClient(config: Configuration): InternalClient {
+interface TimerState {
+  accumulatedMs: number;
+  startedAt: number | null;
+}
+
+export function createClient(
+  config: Configuration,
+  queuePersistence?: QueuePersistenceAdapter,
+): InternalClient {
   const queue: Entry[] = [];
   const dropped: Record<string, number> = {};
   const observers = new Set<Observer>();
   const cleanups = new Set<() => void>();
+  const superProps = new Map<string, SuperPropertyValue>();
+  const timers = new Map<string, TimerState>();
+  const dryRunMode = config.debug === 'dry_run';
   let totalDropped = 0;
   let queuedBytes = 0;
   let state: 'active' | 'flushing' | 'closing' | 'closed' = 'active';
@@ -62,9 +81,24 @@ export function createClient(config: Configuration): InternalClient {
     for (const observer of observers) observer.wake();
   }
 
+  function persistQueue(): void {
+    if (!queuePersistence) return;
+    queuePersistence.save(queue.map((entry) => entry.event));
+  }
+
+  function debugLog(level: 'debug' | 'warn', message: string, detail?: unknown): void {
+    if (!config.debug) return;
+    const fn = level === 'warn' ? console.warn : console.debug;
+    try {
+      if (detail !== undefined) fn(`[telemetry] ${message}`, detail);
+      else fn(`[telemetry] ${message}`);
+    } catch {}
+  }
+
   function count(reason: string): void {
     dropped[reason] = (dropped[reason] ?? 0) + 1;
     totalDropped += 1;
+    debugLog('warn', `dropped: ${reason}`);
   }
 
   function remove(entry: Entry, reason?: string): void {
@@ -73,6 +107,7 @@ export function createClient(config: Configuration): InternalClient {
     queue.splice(index, 1);
     queuedBytes -= entry.bytes;
     if (reason) count(reason);
+    persistQueue();
     notify();
   }
 
@@ -180,6 +215,7 @@ export function createClient(config: Configuration): InternalClient {
           (retryAfterMs) => {
             abortResult = { status: 429, retryAfterMs };
           },
+          dryRunMode,
         ).catch(() => abortResult),
         cutoff,
       ]);
@@ -211,8 +247,22 @@ export function createClient(config: Configuration): InternalClient {
 
   function handle(entries: Entry[], result: AttemptResult): void {
     if (state === 'closed') return;
+    if (result.dryRun) {
+      if (result.dryRun.valid) {
+        debugLog('debug', `dry_run accepted ${result.dryRun.acceptedCount} event(s)`);
+        for (const entry of entries) {
+          for (const observer of observers) observer.acknowledged.add(entry.event.id);
+          remove(entry);
+        }
+      } else {
+        debugLog('warn', 'dry_run rejected batch', result.dryRun.errors);
+        for (const entry of entries) remove(entry, 'dry_run_rejected');
+      }
+      return;
+    }
     if (result.acknowledgement) {
       expectedProject ??= result.acknowledgement.project_id;
+      debugLog('debug', `acknowledged ${entries.length} event(s)`);
       for (const entry of entries) {
         for (const observer of observers) observer.acknowledged.add(entry.event.id);
         remove(entry);
@@ -409,8 +459,56 @@ export function createClient(config: Configuration): InternalClient {
       for (let index = 0; index < fullCount; index += 1) freshOrdinary[index]!.readyAt = enqueuedAt;
     }
     notify();
+    persistQueue();
     schedule();
     return snapshot.id;
+  }
+
+  if (queuePersistence) {
+    const restored = queuePersistence.load();
+    for (const rawEvent of restored) {
+      try {
+        const validated = validateEvent(rawEvent);
+        const serialized = canonicalize(validated);
+        const bytes = utf8Bytes(serialized);
+        if (
+          queue.length < config.limits.queueCapacity &&
+          queuedBytes + bytes <= config.limits.queueBytes
+        ) {
+          queue.push({
+            event: validated,
+            bytes,
+            attempts: 0,
+            readyAt: performance.now(),
+            inFlight: false,
+            supplemented: false,
+            regrouped: false,
+            split: false,
+            batchLimit: config.limits.batchSize,
+          });
+          queuedBytes += bytes;
+        }
+      } catch {}
+    }
+    if (queue.length > 0) schedule(0);
+  }
+
+  function evaluateSuperProperties(): Record<string, PropertyValue> {
+    const out: Record<string, PropertyValue> = {};
+    for (const [key, raw] of superProps.entries()) {
+      let resolved: PropertyValue | undefined;
+      if (typeof raw === 'function') {
+        try {
+          resolved = raw();
+        } catch {
+          continue;
+        }
+      } else {
+        resolved = raw;
+      }
+      if (resolved !== undefined) out[key] = resolved;
+    }
+    return out;
   }
 
   function allowed(): boolean {
@@ -545,48 +643,99 @@ export function createClient(config: Configuration): InternalClient {
     }
   }
 
-  return {
-    track(name: string, properties: TrackProperties = {}, context?: CaptureContext): string | null {
-      try {
-        if (!allowed()) return null;
-        const validName =
-          typeof name === 'string' && /^[a-z][a-z0-9_.-]*$/.test(name) && utf8Bytes(name) <= 64;
-        if (!validName || (config.mode === 'strict' && !Object.hasOwn(config.events, name))) {
-          count('unregistered_event');
-          return null;
-        }
-        const rate = config.sampleRate.event;
-        if (rate < 1 && Math.random() >= rate) {
-          count('sampled');
-          return null;
-        }
-        const sanitized = safeProperties(
-          properties,
-          Object.hasOwn(config.events, name) ? config.events[name]! : {},
-          config.mode,
-          config.redactKeys,
-        );
-        if (!sanitized) {
-          count('invalid_properties');
-          return null;
-        }
-        const defaults = contextProvider?.();
-        const normalized = normalizeContext(context, userId, sessionId, deviceId, defaults);
-        const wasTruncated = normalized.truncated || sanitized.truncated;
-        return enqueue({
-          id: crypto.randomUUID(),
-          occurred_at: new Date().toISOString(),
-          kind: 'event',
-          name,
-          properties: sanitized.properties,
-          context: normalized.context,
-          ...(wasTruncated ? { truncated: true } : {}),
-          ...(rate < 1 ? { sample_rate: rate } : {}),
-        });
-      } catch {
-        count('capture_failure');
+  function track(
+    name: string,
+    properties: TrackProperties = {},
+    context?: CaptureContext,
+  ): string | null {
+    try {
+      if (!allowed()) return null;
+      const validName =
+        typeof name === 'string' && /^[a-z][a-z0-9_.-]*$/.test(name) && utf8Bytes(name) <= 64;
+      if (!validName || (config.mode === 'strict' && !Object.hasOwn(config.events, name))) {
+        count('unregistered_event');
         return null;
       }
+      const rate = config.sampleRate.event;
+      if (rate < 1 && Math.random() >= rate) {
+        count('sampled');
+        return null;
+      }
+      const effectiveProperties: TrackProperties =
+        superProps.size > 0 ? { ...evaluateSuperProperties(), ...properties } : properties;
+      const sanitized = safeProperties(
+        effectiveProperties,
+        Object.hasOwn(config.events, name) ? config.events[name]! : {},
+        config.mode,
+        config.redactKeys,
+      );
+      if (!sanitized) {
+        count('invalid_properties');
+        return null;
+      }
+      const defaults = contextProvider?.();
+      const normalized = normalizeContext(context, userId, sessionId, deviceId, defaults);
+      const wasTruncated = normalized.truncated || sanitized.truncated;
+      return enqueue({
+        id: crypto.randomUUID(),
+        occurred_at: new Date().toISOString(),
+        kind: 'event',
+        name,
+        properties: sanitized.properties,
+        context: normalized.context,
+        ...(wasTruncated ? { truncated: true } : {}),
+        ...(rate < 1 ? { sample_rate: rate } : {}),
+      });
+    } catch {
+      count('capture_failure');
+      return null;
+    }
+  }
+
+  return {
+    track,
+    registerProperties(properties: SuperProperties) {
+      if (state === 'closing' || state === 'closed') return;
+      for (const [key, value] of Object.entries(properties)) {
+        if (!key || key === '__proto__' || key.includes('\0') || utf8Bytes(key) > 128) continue;
+        if (value === undefined) {
+          superProps.delete(key);
+        } else if (superProps.has(key) || superProps.size < 32) {
+          superProps.set(key, value);
+        }
+      }
+    },
+    unregisterProperty(key: string) {
+      superProps.delete(key);
+    },
+    getRegisteredProperties() {
+      return evaluateSuperProperties();
+    },
+    trackTimerStart(eventName: string) {
+      if (!allowed() || !eventName || timers.size >= 64) return;
+      timers.set(eventName, { accumulatedMs: 0, startedAt: performance.now() });
+    },
+    trackTimerPause(eventName: string) {
+      const current = timers.get(eventName);
+      if (!current || current.startedAt === null) return;
+      current.accumulatedMs += Math.max(0, performance.now() - current.startedAt);
+      current.startedAt = null;
+    },
+    trackTimerResume(eventName: string) {
+      const current = timers.get(eventName);
+      if (!current || current.startedAt !== null) return;
+      current.startedAt = performance.now();
+    },
+    trackTimerEnd(eventName: string, properties: TrackProperties = {}, context?: CaptureContext) {
+      const current = timers.get(eventName);
+      if (!current) return null;
+      timers.delete(eventName);
+      const elapsed =
+        current.accumulatedMs +
+        (current.startedAt !== null ? Math.max(0, performance.now() - current.startedAt) : 0);
+      const durationMs = Math.max(0, Math.round(elapsed));
+      const merged: TrackProperties = { ...properties, event_duration_ms: durationMs };
+      return track(eventName, merged, context);
     },
     setEnabled(nextEnabled: boolean) {
       if (state === 'closing' || state === 'closed') return;
@@ -599,6 +748,7 @@ export function createClient(config: Configuration): InternalClient {
         controller?.abort();
         controller = undefined;
         for (const entry of queue.slice()) remove(entry, 'disabled');
+        queuePersistence?.clear();
       }
     },
     isEnabled() {
@@ -639,6 +789,9 @@ export function createClient(config: Configuration): InternalClient {
         config.errorCodes = [];
         config.safeMessages = {};
         config.eventFilter = undefined;
+        superProps.clear();
+        timers.clear();
+        queuePersistence?.clear();
         result.droppedCount = totalDropped - before;
         notify();
         return result;

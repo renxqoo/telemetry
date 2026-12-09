@@ -3,17 +3,23 @@ import { createClient } from './core.js';
 import { captureAdapted, registerClient } from './adapters.js';
 import {
   createBrowserIdentityManager,
+  createLocalQueueStorage,
+  createUtmTracker,
   currentBrowserRoute,
   readDynamicBrowserContext,
   readStaticBrowserContext,
   watchBrowserRoutes,
+  watchPageLeave,
 } from './browser-env.js';
+import { safeProperties } from './normalize.js';
 import {
   getDefaultBrowserClient,
   setDefaultBrowserClient,
   setPendingDefaultUser,
 } from './singleton.js';
+import { sendProfileMutation } from './transport.js';
 import { utf8Bytes } from '../../protocol/src/index.js';
+import type { ProfileMutationRequest } from '../../protocol/src/types.js';
 import type {
   BrowserClient,
   BrowserIdentity,
@@ -24,6 +30,7 @@ import type {
   FlushResult,
   InternalClient,
   ResetOptions,
+  TrackProperties,
 } from './types.js';
 
 export type {
@@ -33,6 +40,7 @@ export type {
   BrowserPersistence,
   CaptureContext,
   CaptureEvent,
+  DebugMode,
   DefaultTelemetry,
   Diagnostics,
   FlushOptions,
@@ -40,6 +48,8 @@ export type {
   PropertyDefinitions,
   PropertyRule,
   ResetOptions,
+  SuperProperties,
+  SuperPropertyValue,
   TrackProperties,
 } from './types.js';
 
@@ -140,11 +150,33 @@ function listen(
   };
 }
 
+function stableStorageKey(parts: readonly (string | undefined)[]): string {
+  const joined = parts.filter(Boolean).join(':');
+  let hash = 5381;
+  for (let i = 0; i < joined.length; i += 1) {
+    hash = ((hash << 5) + hash + joined.charCodeAt(i)) >>> 0;
+  }
+  return hash.toString(36);
+}
+
 export function createBrowserClient(options: BrowserOptions): BrowserClient {
   const config = configuration(options, 'browser');
-  const internal = createClient(config);
   const persistence: BrowserPersistence =
     options.persistence ?? (config.mode === 'standard' ? 'localStorage' : 'memory');
+  const useOfflineQueue =
+    options.offlineQueue === true &&
+    persistence === 'localStorage' &&
+    typeof window !== 'undefined';
+  const queuePersistence = useOfflineQueue
+    ? createLocalQueueStorage(
+        stableStorageKey([
+          config.envelope.project_key,
+          config.envelope.environment,
+          config.envelope.service,
+        ]),
+      )
+    : undefined;
+  const internal = createClient(config, queuePersistence);
   const enableDeviceId = config.mode === 'standard' || options.persistence !== undefined;
   const autoContext = options.autoContext ?? config.mode === 'standard';
   const identityManager = createBrowserIdentityManager({
@@ -152,6 +184,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     enableDeviceId,
     sessionTimeoutMs: options.sessionTimeoutMs,
   });
+  const utmTracker = autoContext ? createUtmTracker(persistence) : undefined;
   let userId: string | undefined;
 
   function syncIdentity(touch = false): void {
@@ -163,7 +196,34 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
 
   if (autoContext) {
     const staticContext = readStaticBrowserContext(options.platform);
-    internal.setContextProvider(() => readDynamicBrowserContext(staticContext));
+    internal.setContextProvider(() => readDynamicBrowserContext(staticContext, utmTracker));
+  }
+
+  async function mutateProfile(
+    patch: Omit<
+      ProfileMutationRequest,
+      'schema_version' | 'project_key' | 'environment' | 'service' | 'user_id' | 'device_id'
+    >,
+  ): Promise<boolean> {
+    if (!internal.isEnabled() || !userId || !config.profileEndpoints.length) return false;
+    const deviceId = identityManager.getDeviceId();
+    const mutation: ProfileMutationRequest = {
+      schema_version: '1',
+      ...(config.envelope.project_key ? { project_key: config.envelope.project_key } : {}),
+      environment: config.envelope.environment,
+      service: config.envelope.service,
+      user_id: userId,
+      ...(deviceId ? { device_id: deviceId } : {}),
+      ...patch,
+    };
+    return sendProfileMutation(
+      config.transport,
+      config.profileEndpoints,
+      mutation,
+      undefined,
+      config.limits.requestTimeoutMs,
+      config.debug === 'dry_run',
+    );
   }
 
   const client: BrowserClient = {
@@ -175,16 +235,36 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
       syncIdentity(true);
       return internal.captureError(error, context);
     },
+    registerProperties: internal.registerProperties,
+    unregisterProperty: internal.unregisterProperty,
+    getRegisteredProperties: internal.getRegisteredProperties,
+    trackTimerStart: internal.trackTimerStart,
+    trackTimerPause: internal.trackTimerPause,
+    trackTimerResume: internal.trackTimerResume,
+    trackTimerEnd(eventName, properties, context) {
+      syncIdentity(true);
+      return internal.trackTimerEnd(eventName, properties, context);
+    },
     flush: internal.flush,
     close: internal.close,
     getDiagnostics: internal.getDiagnostics,
     setEnabled: internal.setEnabled,
     isEnabled: internal.isEnabled,
-    identify(id) {
+    identify(id, traits) {
       if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
         throw new Error('Invalid telemetry user ID');
       userId = id ?? undefined;
       syncIdentity(true);
+      if (userId && traits) {
+        const sanitized = safeProperties(traits, {}, 'standard', config.redactKeys);
+        const firstTouch = utmTracker?.getFirstTouchProperties();
+        if (sanitized && Object.keys(sanitized.properties).length > 0) {
+          void mutateProfile({
+            set: sanitized.properties,
+            ...(firstTouch && Object.keys(firstTouch).length ? { set_once: firstTouch } : {}),
+          });
+        }
+      }
     },
     reset(resetOptions?: ResetOptions) {
       userId = undefined;
@@ -200,8 +280,62 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
         ...(userId !== undefined ? { userId } : {}),
       };
     },
+    async profileSet(properties: TrackProperties): Promise<boolean> {
+      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
+      if (!sanitized || !Object.keys(sanitized.properties).length) return false;
+      const firstTouch = utmTracker?.getFirstTouchProperties();
+      return mutateProfile({
+        set: sanitized.properties,
+        ...(firstTouch && Object.keys(firstTouch).length ? { set_once: firstTouch } : {}),
+      });
+    },
+    async profileSetOnce(properties: TrackProperties): Promise<boolean> {
+      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
+      if (!sanitized || !Object.keys(sanitized.properties).length) return false;
+      return mutateProfile({ set_once: sanitized.properties });
+    },
+    async profileIncrement(deltas: Readonly<Record<string, number>>): Promise<boolean> {
+      const valid: Record<string, number> = {};
+      for (const [k, v] of Object.entries(deltas)) {
+        if (
+          k &&
+          k !== '__proto__' &&
+          !k.includes('\0') &&
+          utf8Bytes(k) <= 128 &&
+          typeof v === 'number' &&
+          Number.isFinite(v)
+        ) {
+          valid[k] = v;
+        }
+      }
+      if (!Object.keys(valid).length) return false;
+      return mutateProfile({ increment: valid });
+    },
+    async profileUnset(keys: readonly string[]): Promise<boolean> {
+      const valid = keys.filter(
+        (k) =>
+          typeof k === 'string' &&
+          k &&
+          k !== '__proto__' &&
+          !k.includes('\0') &&
+          utf8Bytes(k) <= 128,
+      );
+      if (!valid.length) return false;
+      return mutateProfile({ unset: valid });
+    },
   };
   registerClient(client, internal);
+  if (options.autoPageLeave && typeof window !== 'undefined') {
+    internal.onClose(
+      watchPageLeave((route, durationMs, nextRoute) => {
+        client.track(
+          'page_leave',
+          { duration_ms: durationMs, ...(nextRoute ? { next_route: nextRoute } : {}) },
+          { route },
+        );
+      }),
+    );
+  }
   internal.onClose(
     listen(
       client,
@@ -234,6 +368,7 @@ export function createBrowserTelemetry(options: BrowserOptions): BrowserClient {
     captureSafeMessage: true,
     autoContext: true,
     persistence: 'localStorage',
+    offlineQueue: true,
     ...options,
   });
 }
@@ -269,10 +404,31 @@ export const telemetry: DefaultTelemetry = {
   captureError(error, context) {
     return getDefaultBrowserClient()?.captureError(error, context) ?? null;
   },
-  identify(id) {
+  registerProperties(properties) {
+    getDefaultBrowserClient()?.registerProperties(properties);
+  },
+  unregisterProperty(key) {
+    getDefaultBrowserClient()?.unregisterProperty(key);
+  },
+  getRegisteredProperties() {
+    return getDefaultBrowserClient()?.getRegisteredProperties() ?? {};
+  },
+  trackTimerStart(eventName) {
+    getDefaultBrowserClient()?.trackTimerStart(eventName);
+  },
+  trackTimerPause(eventName) {
+    getDefaultBrowserClient()?.trackTimerPause(eventName);
+  },
+  trackTimerResume(eventName) {
+    getDefaultBrowserClient()?.trackTimerResume(eventName);
+  },
+  trackTimerEnd(eventName, properties, context) {
+    return getDefaultBrowserClient()?.trackTimerEnd(eventName, properties, context) ?? null;
+  },
+  identify(id, traits) {
     const client = getDefaultBrowserClient();
     if (client) {
-      client.identify(id);
+      client.identify(id, traits);
       return;
     }
     if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
@@ -285,6 +441,18 @@ export const telemetry: DefaultTelemetry = {
   },
   getIdentity() {
     return getDefaultBrowserClient()?.getIdentity() ?? { sessionId: '' };
+  },
+  async profileSet(properties) {
+    return (await getDefaultBrowserClient()?.profileSet(properties)) ?? false;
+  },
+  async profileSetOnce(properties) {
+    return (await getDefaultBrowserClient()?.profileSetOnce(properties)) ?? false;
+  },
+  async profileIncrement(deltas) {
+    return (await getDefaultBrowserClient()?.profileIncrement(deltas)) ?? false;
+  },
+  async profileUnset(keys) {
+    return (await getDefaultBrowserClient()?.profileUnset(keys)) ?? false;
   },
   setEnabled(enabled) {
     getDefaultBrowserClient()?.setEnabled(enabled);

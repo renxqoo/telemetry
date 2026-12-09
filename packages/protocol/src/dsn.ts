@@ -101,3 +101,23 @@ export function resolveTracesEndpoint(
   }
   throw new Error('Invalid trace endpoint');
 }
+
+export function resolveProfileEndpoint(
+  ingestEndpoint: string,
+  source: 'browser' | 'server',
+): string | undefined {
+  try {
+    const parsed = new URL(ingestEndpoint);
+    const ingestSuffix = `/v1/ingest/${source}`;
+    const profileSuffix = `/v1/profiles/${source}`;
+    if (parsed.pathname === ingestSuffix) {
+      return `${parsed.origin}${profileSuffix}`;
+    }
+    if (parsed.pathname.endsWith(ingestSuffix)) {
+      return `${parsed.origin}${parsed.pathname.slice(0, -ingestSuffix.length)}${profileSuffix}`;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}

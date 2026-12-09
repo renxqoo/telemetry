@@ -19,8 +19,11 @@ export type {
   BrowserPersistence,
   CaptureContext,
   CaptureEvent,
+  DebugMode,
   DefaultTelemetry,
   ResetOptions,
+  SuperProperties,
+  SuperPropertyValue,
   TrackProperties,
 } from '../types.js';
 
@@ -31,6 +34,8 @@ export function initializeNextClient(options: BrowserOptions): BrowserClient {
 export function initNextTelemetry(options: BrowserOptions): BrowserClient {
   return telemetry.init({
     autoPageView: true,
+    autoPageLeave: true,
+    offlineQueue: true,
     captureGlobalErrors: true,
     ...options,
   });

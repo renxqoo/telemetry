@@ -11,7 +11,9 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import {
   isValidInstant,
   parseEnvelopeWithCanonicals,
+  parseProfileMutation,
   ProtocolError,
+  redactProperties,
   utf8Bytes,
   uuidSchema,
 } from '../../protocol/src/index.js';
@@ -112,6 +114,7 @@ const sharedFilters = [
   'service',
   'release',
   'request_id',
+  'session_id',
   'device_id',
   'platform',
   'device_type',
@@ -323,7 +326,11 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       appliedRevision = configuration.revision;
       app.server.headersTimeout = configuration.limits.body_timeout_ms;
     }
-    if (role === 'collector' && pathname === '/v1/ingest/browser' && request.method === 'POST') {
+    if (
+      role === 'collector' &&
+      (pathname === '/v1/ingest/browser' || pathname === '/v1/profiles/browser') &&
+      request.method === 'POST'
+    ) {
       const origin = request.headers.origin;
       if (
         request.headers.authorization ||
@@ -571,26 +578,30 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
     if (!context) return;
     const q = request.url.indexOf('?');
     const pathname = q === -1 ? request.url : request.url.slice(0, q);
-    if (request.method === 'POST' && pathname === '/v1/ingest/server') {
+    if (
+      request.method === 'POST' &&
+      (pathname === '/v1/ingest/server' || pathname === '/v1/profiles/server')
+    ) {
       const identity = authenticateAccount(context.configuration, request.headers.authorization);
       if (!identity.permissions.has('write:server')) throw new HttpError('forbidden');
       serverIdentities.set(request, identity);
     }
   });
-  app.options('/v1/ingest/browser', async (request, reply) => {
-    const origin = request.headers.origin;
-    if (!hasAllowedBrowserOrigin(instance.context(request).configuration, origin))
-      throw new HttpError('forbidden');
-    return reply
-      .header('Access-Control-Allow-Origin', origin!)
-      .header('Vary', 'Origin')
-      .header('Access-Control-Allow-Methods', 'POST')
-      .header('Access-Control-Allow-Headers', 'Content-Type')
-      .header('Access-Control-Expose-Headers', 'Retry-After')
-      .header('Access-Control-Max-Age', '600')
-      .code(204)
-      .send();
-  });
+  for (const corsPath of ['/v1/ingest/browser', '/v1/profiles/browser'] as const)
+    app.options(corsPath, async (request, reply) => {
+      const origin = request.headers.origin;
+      if (!hasAllowedBrowserOrigin(instance.context(request).configuration, origin))
+        throw new HttpError('forbidden');
+      return reply
+        .header('Access-Control-Allow-Origin', origin!)
+        .header('Vary', 'Origin')
+        .header('Access-Control-Allow-Methods', 'POST')
+        .header('Access-Control-Allow-Headers', 'Content-Type')
+        .header('Access-Control-Expose-Headers', 'Retry-After')
+        .header('Access-Control-Max-Age', '600')
+        .code(204)
+        .send();
+    });
   for (const source of ['browser', 'server'] as const)
     app.post(`/v1/ingest/${source}`, async (request, reply) => {
       const context = instance.context(request);
@@ -640,7 +651,67 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
             !identity.services.has(envelope.service)))
       )
         throw new HttpError('forbidden');
-      const projected = projectEvents(envelope, project);
+      const dryRun =
+        request.query !== null &&
+        typeof request.query === 'object' &&
+        (request.query as Record<string, unknown>).dry_run === 'true';
+      let projected: TelemetryEvent[];
+      try {
+        projected = projectEvents(envelope, project);
+      } catch (error) {
+        if (error instanceof HttpError) {
+          if (dryRun) {
+            return {
+              dry_run: true,
+              valid: false,
+              request_id: request.id,
+              project_id: project.id,
+              environment: envelope.environment,
+              source,
+              service: envelope.service,
+              accepted_count: 0,
+              rejected_count: error.items?.length ?? envelope.events.length,
+              projected_events: [],
+              errors: error.items ?? [{ index: 0, reason: error.code }],
+            };
+          }
+          if (options.store.diagnostics && error.items?.length) {
+            const redactSet = new Set((project.redact_keys ?? []).map((k) => k.toLowerCase()));
+            const toRecord = error.items.slice(0, 3);
+            for (const item of toRecord) {
+              const rawEvent = envelope.events[item.index];
+              const safeSample = rawEvent
+                ? {
+                    kind: rawEvent.kind,
+                    name: rawEvent.name,
+                    properties: redactProperties(rawEvent.properties, redactSet).properties,
+                  }
+                : undefined;
+              await instance
+                .operation(
+                  request,
+                  (op) =>
+                    options.store.diagnostics!.recordRejection(
+                      {
+                        projectId: project.id,
+                        environment: envelope.environment,
+                        service: envelope.service,
+                        source,
+                        code: error.code,
+                        reason: item.reason,
+                        eventName: rawEvent?.name,
+                        sample: safeSample,
+                      },
+                      op,
+                    ),
+                  false,
+                )
+                .catch(() => undefined);
+            }
+          }
+        }
+        throw error;
+      }
       consumeQuota(
         configuration,
         `${project.id}:${source}`,
@@ -648,6 +719,21 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
         project.quota.events_per_second,
         project.quota.burst,
       );
+      if (dryRun) {
+        return {
+          dry_run: true,
+          valid: true,
+          request_id: request.id,
+          project_id: project.id,
+          environment: envelope.environment,
+          source,
+          service: envelope.service,
+          accepted_count: projected.length,
+          rejected_count: 0,
+          projected_events: projected,
+          errors: [],
+        };
+      }
       const digestPrefix = `{"build_id":${JSON.stringify(envelope.build_id)},"environment":${JSON.stringify(envelope.environment)},"event":`;
       const digestSuffix = `,"release":${JSON.stringify(envelope.release)},"service":${JSON.stringify(envelope.service)}}`;
       const events: {
@@ -697,6 +783,106 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
         .send(
           `{"request_id":${JSON.stringify(request.id)},"project_id":${JSON.stringify(project.id)},"environment":${JSON.stringify(envelope.environment)},"source":"${source}","service":${JSON.stringify(envelope.service)},"acknowledged":${ackJson}}`,
         );
+    });
+  for (const source of ['browser', 'server'] as const)
+    app.post(`/v1/profiles/${source}`, async (request, reply) => {
+      if (!options.store.profiles) throw new HttpError('storage_unavailable');
+      const context = instance.context(request);
+      const configuration = context.configuration;
+      if (
+        request.headers['content-encoding'] !== undefined ||
+        !jsonContentTypePattern.test(request.headers['content-type'] ?? '')
+      )
+        throw new HttpError('invalid_request');
+      const compiled = compileConfig(configuration);
+      const identity =
+        source === 'server'
+          ? (serverIdentities.get(request) ??
+            authenticateAccount(configuration, request.headers.authorization))
+          : undefined;
+      if (identity && !identity.permissions.has('write:server')) throw new HttpError('forbidden');
+      const mutation = parseProfileMutation(request.body, source);
+      let project = identity?.project;
+      if (source === 'browser') {
+        const entry = mutation.project_key
+          ? compiled.browserKeysByKey.get(mutation.project_key)
+          : undefined;
+        if (!entry) throw new HttpError('unauthenticated');
+        project = entry.project;
+        const origin = request.headers.origin;
+        if (
+          !origin ||
+          !entry.origins.has(origin) ||
+          entry.key.environment !== mutation.environment ||
+          (mutation.service && entry.key.service !== mutation.service)
+        ) {
+          if (!origin || !entry.origins.has(origin)) {
+            reply.removeHeader('Access-Control-Allow-Origin');
+            reply.removeHeader('Access-Control-Expose-Headers');
+          }
+          throw new HttpError('forbidden');
+        }
+      }
+      const compiledProject = project ? compiled.projectsById.get(project.id) : undefined;
+      if (
+        !project ||
+        !compiledProject ||
+        !compiledProject.environments.has(mutation.environment) ||
+        (identity && !identity.environments.has(mutation.environment))
+      )
+        throw new HttpError('forbidden');
+      consumeQuota(
+        configuration,
+        `${project.id}:${source}`,
+        1,
+        project.quota.events_per_second,
+        project.quota.burst,
+      );
+      const redactSet = new Set((project.redact_keys ?? []).map((k) => k.toLowerCase()));
+      const safeSet = mutation.set
+        ? redactProperties(mutation.set, redactSet).properties
+        : undefined;
+      const safeSetOnce = mutation.set_once
+        ? redactProperties(mutation.set_once, redactSet).properties
+        : undefined;
+      const dryRun =
+        request.query !== null &&
+        typeof request.query === 'object' &&
+        (request.query as Record<string, unknown>).dry_run === 'true';
+      if (dryRun) {
+        return {
+          dry_run: true,
+          valid: true,
+          request_id: request.id,
+          project_id: project.id,
+          environment: mutation.environment,
+          user_id: mutation.user_id,
+          ...(mutation.device_id ? { device_id: mutation.device_id } : {}),
+          ...(safeSet ? { set: safeSet } : {}),
+          ...(safeSetOnce ? { set_once: safeSetOnce } : {}),
+          ...(mutation.increment ? { increment: mutation.increment } : {}),
+          ...(mutation.unset ? { unset: mutation.unset } : {}),
+        };
+      }
+      const profile = await instance.operation(
+        request,
+        (operationOptions) =>
+          options.store.profiles!.mutate(
+            {
+              projectId: project.id,
+              environment: mutation.environment,
+              userId: mutation.user_id,
+              deviceId: mutation.device_id,
+              set: safeSet,
+              setOnce: safeSetOnce,
+              increment: mutation.increment,
+              unset: mutation.unset,
+            },
+            operationOptions,
+          ),
+        true,
+      );
+      return { request_id: request.id, profile };
     });
   return app;
 }

@@ -83,6 +83,43 @@ const issuePatchSchema = z.strictObject({
   resolved_in_release: z.string().min(1).max(128).optional(),
 });
 
+const scalarSchema = z.union([z.string().max(256), z.number().finite(), z.boolean(), z.null()]);
+
+const analyticsFilterSchema = z.strictObject({
+  field: z.string().min(1).max(128),
+  op: z.enum(['eq', 'neq', 'in', 'gt', 'gte', 'lt', 'lte', 'contains', 'exists']),
+  value: z.union([scalarSchema, z.array(scalarSchema).min(1).max(64)]).optional(),
+});
+
+const analyticsQuerySchema = z.strictObject({
+  environment: z.string().min(1).max(32),
+  from: z.string().refine(isValidInstant).optional(),
+  to: z.string().refine(isValidInstant).optional(),
+  event_name: z.string().min(1).max(64).optional(),
+  kind: z.enum(['event', 'error']).optional(),
+  service: z.string().min(1).max(64).optional(),
+  metric: z
+    .enum([
+      'count',
+      'unique_users',
+      'avg_per_user',
+      'distinct_count',
+      'sum',
+      'avg',
+      'min',
+      'max',
+      'p50',
+      'p95',
+      'p99',
+    ])
+    .default('count'),
+  metric_property: z.string().min(1).max(128).optional(),
+  filters: z.array(analyticsFilterSchema).max(16).optional(),
+  group_by: z.array(z.string().min(1).max(128)).max(3).optional(),
+  granularity: z.enum(['hour', 'day']).optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+});
+
 const funnelSchema = z.strictObject({
   environment: z.string().min(1).max(32),
   from: z.string().refine(isValidInstant).optional(),
@@ -93,11 +130,15 @@ const funnelSchema = z.strictObject({
     .min(1)
     .max(30 * 86400)
     .default(3600),
+  filters: z.array(analyticsFilterSchema).max(16).optional(),
+  join_property: z.string().min(1).max(128).optional(),
+  group_by: z.string().min(1).max(128).optional(),
   steps: z
     .array(
       z.strictObject({
         name: z.string().min(1).max(64),
         service: z.string().min(1).max(64).optional(),
+        filters: z.array(analyticsFilterSchema).max(16).optional(),
       }),
     )
     .min(2)
@@ -592,10 +633,134 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const access = buildProductAccess(request, configuration, identity, body.environment);
     return runtime.operation(request, (op) =>
       store.analytics!.funnel(
-        { from, to, window_seconds: body.window_seconds, steps: body.steps },
+        {
+          from,
+          to,
+          window_seconds: body.window_seconds,
+          steps: body.steps,
+          filters: body.filters,
+          join_property: body.join_property,
+          group_by: body.group_by,
+        },
         access,
         op,
       ),
+    );
+  });
+
+  app.post('/v1/analytics/query', async (request) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
+    const body = parseBody(analyticsQuerySchema, request.body);
+    const hasReadEvents = identity.permissions.has('read:events');
+    if (!hasReadEvents && body.kind === 'event') throw new HttpError('forbidden');
+    const effectiveKind = body.kind ?? (hasReadEvents ? undefined : 'error');
+    const nowMs = runtime.now();
+    const from = body.from ?? new Date(nowMs - 86400000).toISOString();
+    const to = body.to ?? new Date(nowMs + 1).toISOString();
+    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      body.environment,
+      body.service,
+    );
+    return runtime.operation(request, (op) =>
+      store.analytics!.query(
+        {
+          from,
+          to,
+          event_name: body.event_name,
+          kind: effectiveKind,
+          service: body.service,
+          metric: body.metric,
+          metric_property: body.metric_property,
+          filters: body.filters,
+          group_by: body.group_by,
+          granularity: body.granularity,
+          limit: body.limit,
+        },
+        access,
+        op,
+      ),
+    );
+  });
+
+  app.get('/v1/users/:id/profile', async (request) => {
+    if (!store.profiles) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
+    const environment = queryParam(request, 'environment') ?? '';
+    const { id } = request.params as { id: string };
+    if (!id || id.includes('\0') || utf8Bytes(id) > 128) throw new HttpError('invalid_request');
+    const access = buildProductAccess(request, configuration, identity, environment);
+    const profile = await runtime.operation(request, (op) => store.profiles!.get(id, access, op));
+    if (!profile) throw new HttpError('not_found');
+    return profile;
+  });
+
+  app.get('/v1/users/:id/timeline', async (request) => {
+    if (!store.profiles) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const environment = queryParam(request, 'environment') ?? '';
+    const { id } = request.params as { id: string };
+    if (!id || id.includes('\0') || utf8Bytes(id) > 128) throw new HttpError('invalid_request');
+    const service = queryParam(request, 'service');
+    const orderRaw = queryParam(request, 'order') ?? 'desc';
+    if (orderRaw !== 'asc' && orderRaw !== 'desc') throw new HttpError('invalid_request');
+    const limitRaw = queryParam(request, 'limit');
+    const limit = limitRaw ? Number(limitRaw) : 100;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500)
+      throw new HttpError('invalid_request');
+    const nowMs = runtime.now();
+    const from = queryParam(request, 'from') ?? new Date(nowMs - 30 * 86400000).toISOString();
+    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    if (
+      !isValidInstant(from) ||
+      !isValidInstant(to) ||
+      Date.parse(from) >= Date.parse(to) ||
+      Date.parse(to) - Date.parse(from) > 90 * 86400000
+    )
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(request, configuration, identity, environment, service);
+    return runtime.operation(request, (op) =>
+      store.profiles!.timeline(
+        {
+          actorId: id,
+          from,
+          to,
+          service,
+          limit,
+          order: orderRaw,
+        },
+        access,
+        op,
+      ),
+    );
+  });
+
+  app.get('/v1/diagnostics/rejections', async (request) => {
+    if (!store.diagnostics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, [
+      'read:events',
+      'read:errors',
+      'admin:control',
+    ]);
+    const environment = queryParam(request, 'environment') ?? '';
+    const service = queryParam(request, 'service');
+    const code = queryParam(request, 'code');
+    const from = queryParam(request, 'from');
+    const to = queryParam(request, 'to');
+    if (from && !isValidInstant(from)) throw new HttpError('invalid_request');
+    if (to && !isValidInstant(to)) throw new HttpError('invalid_request');
+    const limitRaw = queryParam(request, 'limit');
+    const limit = limitRaw ? Number(limitRaw) : 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200)
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(request, configuration, identity, environment, service);
+    return runtime.operation(request, (op) =>
+      store.diagnostics!.listRejections({ service, code, from, to, limit }, access, op),
     );
   });
 

@@ -58,6 +58,11 @@ type CaptureContext struct {
 	ReferrerHost string
 	Locale       string
 	Viewport     string
+	UTMSource    string
+	UTMMedium    string
+	UTMCampaign  string
+	UTMTerm      string
+	UTMContent   string
 }
 
 type EventContext struct {
@@ -75,6 +80,11 @@ type EventContext struct {
 	ReferrerHost string `json:"referrer_host,omitempty"`
 	Locale       string `json:"locale,omitempty"`
 	Viewport     string `json:"viewport,omitempty"`
+	UTMSource    string `json:"utm_source,omitempty"`
+	UTMMedium    string `json:"utm_medium,omitempty"`
+	UTMCampaign  string `json:"utm_campaign,omitempty"`
+	UTMTerm      string `json:"utm_term,omitempty"`
+	UTMContent   string `json:"utm_content,omitempty"`
 }
 
 type ErrorFrame struct {
@@ -267,6 +277,24 @@ type eventEntry struct {
 	batchLimit int
 }
 
+type goTimerState struct {
+	accumulated time.Duration
+	startedAt   time.Time
+	running     bool
+}
+
+type wireProfileMutation struct {
+	SchemaVersion string             `json:"schema_version"`
+	Environment   string             `json:"environment"`
+	Service       string             `json:"service,omitempty"`
+	UserID        string             `json:"user_id"`
+	DeviceID      string             `json:"device_id,omitempty"`
+	Set           map[string]any     `json:"set,omitempty"`
+	SetOnce       map[string]any     `json:"set_once,omitempty"`
+	Increment     map[string]float64 `json:"increment,omitempty"`
+	Unset         []string           `json:"unset,omitempty"`
+}
+
 type dedupeRecord struct {
 	id   string
 	seen time.Time
@@ -313,6 +341,8 @@ type Client struct {
 	authFailed     bool
 	dedupe         map[any]dedupeRecord
 	observers      map[*eventObserver]struct{}
+	superProps     map[string]any
+	timers         map[string]goTimerState
 	cancelInFlight context.CancelFunc
 	closeStarted   bool
 	closeDone      chan struct{}
@@ -670,6 +700,8 @@ func NewClient(options ClientOptions) (*Client, error) {
 		expectedProj:    options.ProjectID,
 		dedupe:          make(map[any]dedupeRecord),
 		observers:       make(map[*eventObserver]struct{}),
+		superProps:      make(map[string]any),
+		timers:          make(map[string]goTimerState),
 		closeDone:       make(chan struct{}),
 		wake:            make(chan struct{}, 1),
 		done:            make(chan struct{}),
@@ -695,7 +727,8 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 		c.countDrop("unregistered_event")
 		return ""
 	}
-	props, propTrunc, ok := validateModeProperties(properties, defs, c.mode, c.redactKeys)
+	mergedProps := c.mergeSuperProperties(properties)
+	props, propTrunc, ok := validateModeProperties(mergedProps, defs, c.mode, c.redactKeys)
 	if !ok {
 		c.countDrop("invalid_properties")
 		return ""
@@ -1149,6 +1182,21 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		if capture.Viewport != "" {
 			merged.Viewport = capture.Viewport
 		}
+		if capture.UTMSource != "" {
+			merged.UTMSource = capture.UTMSource
+		}
+		if capture.UTMMedium != "" {
+			merged.UTMMedium = capture.UTMMedium
+		}
+		if capture.UTMCampaign != "" {
+			merged.UTMCampaign = capture.UTMCampaign
+		}
+		if capture.UTMTerm != "" {
+			merged.UTMTerm = capture.UTMTerm
+		}
+		if capture.UTMContent != "" {
+			merged.UTMContent = capture.UTMContent
+		}
 	}
 	fields := []string{
 		merged.RequestID,
@@ -1165,6 +1213,11 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		merged.ReferrerHost,
 		merged.Locale,
 		merged.Viewport,
+		merged.UTMSource,
+		merged.UTMMedium,
+		merged.UTMCampaign,
+		merged.UTMTerm,
+		merged.UTMContent,
 	}
 	for _, f := range fields {
 		if strings.ContainsRune(f, 0) {
@@ -1257,6 +1310,36 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		clipped := clipUTF8(merged.Viewport, 32)
 		truncated = truncated || clipped != merged.Viewport
 		out.Viewport = clipped
+		hasAny = true
+	}
+	if merged.UTMSource != "" {
+		clipped := clipUTF8(merged.UTMSource, 128)
+		truncated = truncated || clipped != merged.UTMSource
+		out.UTMSource = clipped
+		hasAny = true
+	}
+	if merged.UTMMedium != "" {
+		clipped := clipUTF8(merged.UTMMedium, 128)
+		truncated = truncated || clipped != merged.UTMMedium
+		out.UTMMedium = clipped
+		hasAny = true
+	}
+	if merged.UTMCampaign != "" {
+		clipped := clipUTF8(merged.UTMCampaign, 128)
+		truncated = truncated || clipped != merged.UTMCampaign
+		out.UTMCampaign = clipped
+		hasAny = true
+	}
+	if merged.UTMTerm != "" {
+		clipped := clipUTF8(merged.UTMTerm, 128)
+		truncated = truncated || clipped != merged.UTMTerm
+		out.UTMTerm = clipped
+		hasAny = true
+	}
+	if merged.UTMContent != "" {
+		clipped := clipUTF8(merged.UTMContent, 128)
+		truncated = truncated || clipped != merged.UTMContent
+		out.UTMContent = clipped
 		hasAny = true
 	}
 	if merged.Route != "" {
@@ -2230,4 +2313,235 @@ func (c *Client) handleResultLocked(batch []*eventEntry, res attemptResult) {
 			c.cooldownUntil = readyAt
 		}
 	}
+}
+
+func (c *Client) RegisterProperties(properties map[string]any) {
+	if len(properties) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == "closing" || c.state == "closed" {
+		return
+	}
+	for k, v := range properties {
+		if k == "" || k == "__proto__" || strings.ContainsRune(k, 0) || len(k) > 128 {
+			continue
+		}
+		if v == nil {
+			delete(c.superProps, k)
+			continue
+		}
+		if _, exists := c.superProps[k]; exists || len(c.superProps) < 32 {
+			c.superProps[k] = v
+		}
+	}
+}
+
+func (c *Client) UnregisterProperty(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.superProps, key)
+}
+
+func (c *Client) mergeSuperProperties(properties map[string]any) map[string]any {
+	c.mu.Lock()
+	if len(c.superProps) == 0 {
+		c.mu.Unlock()
+		return properties
+	}
+	merged := make(map[string]any, len(c.superProps)+len(properties))
+	for k, v := range c.superProps {
+		if fn, ok := v.(func() any); ok {
+			if val := fn(); val != nil {
+				merged[k] = val
+			}
+		} else {
+			merged[k] = v
+		}
+	}
+	c.mu.Unlock()
+	for k, v := range properties {
+		merged[k] = v
+	}
+	return merged
+}
+
+func (c *Client) TrackTimerStart(eventName string) {
+	if eventName == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.state == "closing" || c.state == "closed" {
+		return
+	}
+	if _, exists := c.timers[eventName]; !exists && len(c.timers) >= 64 {
+		return
+	}
+	c.timers[eventName] = goTimerState{startedAt: time.Now(), running: true}
+}
+
+func (c *Client) TrackTimerPause(eventName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.timers[eventName]
+	if !ok || !st.running {
+		return
+	}
+	st.accumulated += time.Since(st.startedAt)
+	st.running = false
+	c.timers[eventName] = st
+}
+
+func (c *Client) TrackTimerResume(eventName string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, ok := c.timers[eventName]
+	if !ok || st.running {
+		return
+	}
+	st.startedAt = time.Now()
+	st.running = true
+	c.timers[eventName] = st
+}
+
+func (c *Client) TrackTimerEnd(ctx context.Context, eventName string, properties map[string]any, capture *CaptureContext) string {
+	c.mu.Lock()
+	st, ok := c.timers[eventName]
+	if !ok {
+		c.mu.Unlock()
+		return ""
+	}
+	delete(c.timers, eventName)
+	c.mu.Unlock()
+	elapsed := st.accumulated
+	if st.running {
+		elapsed += time.Since(st.startedAt)
+	}
+	ms := elapsed.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	merged := make(map[string]any, len(properties)+1)
+	for k, v := range properties {
+		merged[k] = v
+	}
+	merged["event_duration_ms"] = ms
+	return c.Track(ctx, eventName, merged, capture)
+}
+
+func (c *Client) ProfileSet(ctx context.Context, userID string, properties map[string]any) error {
+	props, _, ok := validateModeProperties(properties, nil, PolicyStandard, c.redactKeys)
+	if !ok || len(props) == 0 {
+		return errInvalidConfig
+	}
+	return c.sendProfile(ctx, wireProfileMutation{
+		SchemaVersion: "1",
+		Environment:   c.environment,
+		Service:       c.service,
+		UserID:        userID,
+		Set:           props,
+	})
+}
+
+func (c *Client) ProfileSetOnce(ctx context.Context, userID string, properties map[string]any) error {
+	props, _, ok := validateModeProperties(properties, nil, PolicyStandard, c.redactKeys)
+	if !ok || len(props) == 0 {
+		return errInvalidConfig
+	}
+	return c.sendProfile(ctx, wireProfileMutation{
+		SchemaVersion: "1",
+		Environment:   c.environment,
+		Service:       c.service,
+		UserID:        userID,
+		SetOnce:       props,
+	})
+}
+
+func (c *Client) ProfileIncrement(ctx context.Context, userID string, deltas map[string]float64) error {
+	if len(deltas) == 0 || len(deltas) > 32 {
+		return errInvalidConfig
+	}
+	valid := make(map[string]float64, len(deltas))
+	for k, v := range deltas {
+		if k == "" || k == "__proto__" || strings.ContainsRune(k, 0) || len(k) > 128 || math.IsNaN(v) || math.IsInf(v, 0) {
+			return errInvalidConfig
+		}
+		valid[k] = v
+	}
+	return c.sendProfile(ctx, wireProfileMutation{
+		SchemaVersion: "1",
+		Environment:   c.environment,
+		Service:       c.service,
+		UserID:        userID,
+		Increment:     valid,
+	})
+}
+
+func (c *Client) ProfileUnset(ctx context.Context, userID string, keys []string) error {
+	if len(keys) == 0 || len(keys) > 32 {
+		return errInvalidConfig
+	}
+	for _, k := range keys {
+		if k == "" || k == "__proto__" || strings.ContainsRune(k, 0) || len(k) > 128 {
+			return errInvalidConfig
+		}
+	}
+	return c.sendProfile(ctx, wireProfileMutation{
+		SchemaVersion: "1",
+		Environment:   c.environment,
+		Service:       c.service,
+		UserID:        userID,
+		Unset:         keys,
+	})
+}
+
+func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) error {
+	if mutation.UserID == "" || strings.ContainsRune(mutation.UserID, 0) || len(mutation.UserID) > 128 {
+		return errInvalidConfig
+	}
+	body, err := marshalCompact(mutation)
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var lastErr error
+	for _, ep := range c.endpoints {
+		if !strings.HasSuffix(ep, "/v1/ingest/server") {
+			continue
+		}
+		profileURL := strings.TrimSuffix(ep, "/v1/ingest/server") + "/v1/profiles/server"
+		reqCtx, cancel := context.WithTimeout(ctx, c.limits.RequestTimeout)
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, profileURL, bytes.NewReader(body))
+		if reqErr != nil {
+			cancel()
+			lastErr = reqErr
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+c.writeToken)
+		resp, doErr := c.httpClient.Do(req)
+		if doErr != nil {
+			cancel()
+			lastErr = doErr
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+		_ = resp.Body.Close()
+		cancel()
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+		lastErr = errors.New("profile request failed")
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			return lastErr
+		}
+	}
+	if lastErr == nil {
+		return errInvalidConfig
+	}
+	return lastErr
 }

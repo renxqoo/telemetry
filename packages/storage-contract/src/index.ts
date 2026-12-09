@@ -7,21 +7,29 @@ import type {
   AlertRuleKind,
   AnalyticsBreakdownDimension,
   AnalyticsBreakdownResponse,
+  AnalyticsFilter,
   AnalyticsFunnelResponse,
   AnalyticsFunnelStep,
   AnalyticsGranularity,
+  AnalyticsMetricOp,
+  AnalyticsQueryResponse,
   AnalyticsRetentionResponse,
   AnalyticsTimeseriesResponse,
   AnalyticsTopItem,
   ErrorIssue,
   ErrorItem,
   EventKind,
+  IngestRejection,
+  IngestRejectionsResponse,
   IssueDetail,
   IssueStatus,
   PolicyMode,
+  Properties,
   Source,
   SourceMapMeta,
   TelemetryEvent,
+  UserProfile,
+  UserTimelineResponse,
 } from '../../protocol/src/types.js';
 export interface OperationOptions {
   signal: AbortSignal;
@@ -81,6 +89,7 @@ export interface EventQuery {
   trace_id?: string;
   span_id?: string;
   user_id?: string;
+  session_id?: string;
   device_id?: string;
   platform?: string;
   device_type?: string;
@@ -144,6 +153,8 @@ export interface TelemetryStore {
   analytics?: AnalyticsStore;
   sourcemaps?: SourceMapStore;
   control?: ControlStore;
+  profiles?: ProfileStore;
+  diagnostics?: DiagnosticsStore;
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
 }
@@ -412,6 +423,23 @@ export interface AnalyticsFunnelQuery {
   to: string;
   window_seconds: number;
   steps: AnalyticsFunnelStep[];
+  filters?: AnalyticsFilter[];
+  join_property?: string;
+  group_by?: string;
+}
+
+export interface AnalyticsGenericQuery {
+  from: string;
+  to: string;
+  event_name?: string;
+  kind?: EventKind;
+  service?: string;
+  metric: AnalyticsMetricOp;
+  metric_property?: string;
+  filters?: AnalyticsFilter[];
+  group_by?: string[];
+  granularity?: AnalyticsGranularity;
+  limit: number;
 }
 
 export interface AnalyticsRetentionQuery {
@@ -460,7 +488,69 @@ export interface AnalyticsStore {
     access: ProductAccess,
     options: OperationOptions,
   ): Promise<AnalyticsBreakdownResponse>;
+  query(
+    query: AnalyticsGenericQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsQueryResponse>;
 }
+
+export interface ProfileMutationInput {
+  projectId: string;
+  environment: string;
+  userId: string;
+  deviceId?: string;
+  set?: Properties;
+  setOnce?: Properties;
+  increment?: Record<string, number>;
+  unset?: string[];
+}
+
+export interface UserTimelineQuery {
+  actorId: string;
+  from: string;
+  to: string;
+  service?: string;
+  limit: number;
+  order: 'asc' | 'desc';
+}
+
+export interface ProfileStore {
+  mutate(input: ProfileMutationInput, options: OperationOptions): Promise<UserProfile>;
+  get(
+    userId: string,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<UserProfile | null>;
+  timeline(
+    query: UserTimelineQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<UserTimelineResponse>;
+}
+
+export interface IngestRejectionRecordInput {
+  projectId: string;
+  environment: string;
+  service: string;
+  source: Source;
+  code: string;
+  reason: string;
+  eventName?: string;
+  sample?: Record<string, unknown>;
+  retentionDays?: number;
+}
+
+export interface DiagnosticsStore {
+  recordRejection(input: IngestRejectionRecordInput, options: OperationOptions): Promise<void>;
+  listRejections(
+    filter: { service?: string; code?: string; from?: string; to?: string; limit: number },
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<IngestRejectionsResponse>;
+}
+
+export type StoredIngestRejection = IngestRejection;
 
 export interface SourceMapUploadInput {
   service: string;

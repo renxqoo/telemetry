@@ -10,6 +10,9 @@ import type {
 } from '../../protocol/src/types.js';
 
 export type TrackProperties = Readonly<Record<string, PropertyValue | undefined>>;
+export type SuperPropertyValue = PropertyValue | undefined | (() => PropertyValue | undefined);
+export type SuperProperties = Readonly<Record<string, SuperPropertyValue>>;
+export type DebugMode = boolean | 'dry_run';
 export type BrowserPersistence = 'localStorage' | 'memory';
 export interface BrowserIdentity {
   deviceId?: string;
@@ -52,6 +55,11 @@ export interface CaptureContext {
   referrerHost?: string;
   locale?: string;
   viewport?: string;
+  utmSource?: string;
+  utmMedium?: string;
+  utmCampaign?: string;
+  utmTerm?: string;
+  utmContent?: string;
   operation?: string;
   handled?: boolean;
 }
@@ -80,6 +88,7 @@ export interface CommonOptions {
   buildId?: string;
   projectId?: string;
   mode?: PolicyMode;
+  debug?: DebugMode;
   captureStackFrames?: boolean;
   captureSafeMessage?: boolean;
   redactKeys?: readonly string[];
@@ -98,6 +107,8 @@ export interface BrowserOptions extends CommonOptions {
   persistence?: BrowserPersistence;
   autoContext?: boolean;
   autoPageView?: boolean;
+  autoPageLeave?: boolean;
+  offlineQueue?: boolean;
   platform?: string;
   sessionTimeoutMs?: number;
 }
@@ -127,16 +138,47 @@ export interface TelemetryClient {
     context?: CaptureContext,
   ): string | null;
   captureError(this: void, error: unknown, context?: CaptureContext): string | null;
+  registerProperties(this: void, properties: SuperProperties): void;
+  unregisterProperty(this: void, key: string): void;
+  getRegisteredProperties(this: void): Record<string, PropertyValue>;
+  trackTimerStart(this: void, eventName: string): void;
+  trackTimerPause(this: void, eventName: string): void;
+  trackTimerResume(this: void, eventName: string): void;
+  trackTimerEnd(
+    this: void,
+    eventName: string,
+    properties?: TrackProperties,
+    context?: CaptureContext,
+  ): string | null;
   flush(this: void, options?: FlushOptions): Promise<FlushResult>;
   close(this: void, options?: FlushOptions): Promise<FlushResult>;
   getDiagnostics(this: void): Diagnostics;
   setEnabled(this: void, enabled: boolean): void;
   isEnabled(this: void): boolean;
 }
+export interface ServerClient extends TelemetryClient {
+  profileSet(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
+  profileSetOnce(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
+  profileIncrement(
+    this: void,
+    userId: string,
+    deltas: Readonly<Record<string, number>>,
+  ): Promise<boolean>;
+  profileUnset(this: void, userId: string, keys: readonly string[]): Promise<boolean>;
+}
 export interface BrowserClient extends TelemetryClient {
-  identify(this: void, id: string | null): void;
+  identify(this: void, id: string | null, traits?: TrackProperties): void;
   reset(this: void, options?: ResetOptions): void;
   getIdentity(this: void): BrowserIdentity;
+  profileSet(this: void, properties: TrackProperties): Promise<boolean>;
+  profileSetOnce(this: void, properties: TrackProperties): Promise<boolean>;
+  profileIncrement(this: void, deltas: Readonly<Record<string, number>>): Promise<boolean>;
+  profileUnset(this: void, keys: readonly string[]): Promise<boolean>;
+}
+export interface QueuePersistenceAdapter {
+  load(): TelemetryEvent[];
+  save(events: readonly TelemetryEvent[]): void;
+  clear(): void;
 }
 export interface DefaultTelemetry extends BrowserClient {
   init(this: void, options: BrowserOptions): BrowserClient;

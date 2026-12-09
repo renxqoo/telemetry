@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,5 +161,120 @@ func TestStructuredClientContextFields(t *testing.T) {
 	}
 	if _, _, badErr := buildEventContext(context.Background(), &CaptureContext{DeviceType: "fridge"}); badErr == nil {
 		t.Fatalf("expected invalid device type to fail")
+	}
+}
+
+func TestSuperPropsTimersUTMAndProfiles(t *testing.T) {
+	var mu sync.Mutex
+	var gotEvents []CaptureEvent
+	var gotProfiles []wireProfileMutation
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest/server":
+			var env wireEnvelope
+			if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+				t.Errorf("decode events: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotEvents = append(gotEvents, env.Events...)
+			mu.Unlock()
+			acks := make([]wireAckItem, 0, len(env.Events))
+			for _, ev := range env.Events {
+				acks = append(acks, wireAckItem{
+					ID:          ev.ID,
+					Status:      "stored",
+					ReceivedAt:  "2026-12-09T01:00:00.000Z",
+					RetainUntil: "2027-01-09T01:00:00.000Z",
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(wireIngestResponse{
+				RequestID:    "ee31edb7-81b7-4c6d-afba-225a54f1c4b5",
+				ProjectID:    "0fcff045-b764-4f86-a82d-5b999b4b8a4f",
+				Environment:  env.Environment,
+				Source:       "server",
+				Service:      env.Service,
+				Acknowledged: acks,
+			})
+		case "/v1/profiles/server":
+			var mut wireProfileMutation
+			if err := json.NewDecoder(r.Body).Decode(&mut); err != nil {
+				t.Errorf("decode profile: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			gotProfiles = append(gotProfiles, mut)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"request_id":"ee31edb7-81b7-4c6d-afba-225a54f1c4b5"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	token := "writer.0123456789abcdef0123456789abcdef"
+	dsn := strings.Replace(server.URL, "http://", "http://"+token+"@", 1) + "/production/billing"
+	tel, err := New(Options{DSN: dsn, DisableTracing: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	counter := 0
+	tel.RegisterProperties(map[string]any{
+		"tenant": "acme",
+		"seq": func() any {
+			counter++
+			return counter
+		},
+	})
+	tel.TrackTimerStart("invoice.render")
+	time.Sleep(5 * time.Millisecond)
+	tel.TrackTimerPause("invoice.render")
+	tel.TrackTimerResume("invoice.render")
+	id := tel.TrackTimerEnd(context.Background(), "invoice.render", map[string]any{"pages": 3}, &CaptureContext{
+		UserID:      "u-go-1",
+		UTMSource:   "partner",
+		UTMCampaign: "q4",
+	})
+	if id == "" {
+		t.Fatalf("expected timed event id")
+	}
+	tel.UnregisterProperty("seq")
+
+	if err := tel.ProfileSet(context.Background(), "u-go-1", map[string]any{"plan": "pro"}); err != nil {
+		t.Fatalf("ProfileSet: %v", err)
+	}
+	if err := tel.ProfileSetOnce(context.Background(), "u-go-1", map[string]any{"first_utm_source": "partner"}); err != nil {
+		t.Fatalf("ProfileSetOnce: %v", err)
+	}
+	if err := tel.ProfileIncrement(context.Background(), "u-go-1", map[string]float64{"invoices": 1}); err != nil {
+		t.Fatalf("ProfileIncrement: %v", err)
+	}
+	if err := tel.ProfileUnset(context.Background(), "u-go-1", []string{"legacy"}); err != nil {
+		t.Fatalf("ProfileUnset: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tel.Close(ctx)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(gotEvents) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(gotEvents))
+	}
+	ev := gotEvents[0]
+	if ev.Properties["tenant"] != "acme" || ev.Properties["event_duration_ms"] == nil {
+		t.Fatalf("unexpected super props / duration: %+v", ev.Properties)
+	}
+	if ev.Context == nil || ev.Context.UTMSource != "partner" || ev.Context.UTMCampaign != "q4" {
+		t.Fatalf("unexpected UTM context: %+v", ev.Context)
+	}
+	if len(gotProfiles) != 4 {
+		t.Fatalf("expected 4 profile mutations, got %d", len(gotProfiles))
 	}
 }

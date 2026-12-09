@@ -135,6 +135,46 @@ func (t *Telemetry) Track(ctx context.Context, name string, properties map[strin
 	return t.client.Track(ctx, name, properties, capture)
 }
 
+func (t *Telemetry) RegisterProperties(properties map[string]any) {
+	t.client.RegisterProperties(properties)
+}
+
+func (t *Telemetry) UnregisterProperty(key string) {
+	t.client.UnregisterProperty(key)
+}
+
+func (t *Telemetry) TrackTimerStart(eventName string) {
+	t.client.TrackTimerStart(eventName)
+}
+
+func (t *Telemetry) TrackTimerPause(eventName string) {
+	t.client.TrackTimerPause(eventName)
+}
+
+func (t *Telemetry) TrackTimerResume(eventName string) {
+	t.client.TrackTimerResume(eventName)
+}
+
+func (t *Telemetry) TrackTimerEnd(ctx context.Context, eventName string, properties map[string]any, capture *CaptureContext) string {
+	return t.client.TrackTimerEnd(ctx, eventName, properties, capture)
+}
+
+func (t *Telemetry) ProfileSet(ctx context.Context, userID string, properties map[string]any) error {
+	return t.client.ProfileSet(ctx, userID, properties)
+}
+
+func (t *Telemetry) ProfileSetOnce(ctx context.Context, userID string, properties map[string]any) error {
+	return t.client.ProfileSetOnce(ctx, userID, properties)
+}
+
+func (t *Telemetry) ProfileIncrement(ctx context.Context, userID string, deltas map[string]float64) error {
+	return t.client.ProfileIncrement(ctx, userID, deltas)
+}
+
+func (t *Telemetry) ProfileUnset(ctx context.Context, userID string, keys []string) error {
+	return t.client.ProfileUnset(ctx, userID, keys)
+}
+
 func (t *Telemetry) CaptureError(ctx context.Context, err error, capture *CaptureContext) string {
 	return t.client.CaptureError(ctx, err, capture)
 }

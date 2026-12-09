@@ -52,6 +52,11 @@ export interface EventContext {
   referrer_host?: string;
   locale?: string;
   viewport?: string;
+  utm_source?: string;
+  utm_medium?: string;
+  utm_campaign?: string;
+  utm_term?: string;
+  utm_content?: string;
 }
 export interface TelemetryEvent {
   id: string;
@@ -215,9 +220,55 @@ export interface AnalyticsTopItem {
   error_count?: number;
   p95_ms?: number | null;
 }
+export type AnalyticsFilterOp =
+  | 'eq'
+  | 'neq'
+  | 'in'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'contains'
+  | 'exists';
+
+export interface AnalyticsFilter {
+  field: string;
+  op: AnalyticsFilterOp;
+  value?: PropertyValue | PropertyValue[];
+}
+
+export type AnalyticsMetricOp =
+  | 'count'
+  | 'unique_users'
+  | 'avg_per_user'
+  | 'distinct_count'
+  | 'sum'
+  | 'avg'
+  | 'min'
+  | 'max'
+  | 'p50'
+  | 'p95'
+  | 'p99';
+
+export interface AnalyticsQueryRow {
+  bucket?: string;
+  group: Record<string, string>;
+  value: number | null;
+  event_count: number;
+  unique_users: number;
+}
+
+export interface AnalyticsQueryResponse {
+  metric: AnalyticsMetricOp;
+  granularity?: AnalyticsGranularity;
+  range: { from: string; to: string };
+  rows: AnalyticsQueryRow[];
+}
+
 export interface AnalyticsFunnelStep {
   name: string;
   service?: string;
+  filters?: AnalyticsFilter[];
 }
 export interface AnalyticsFunnelStepResult {
   step: number;
@@ -226,10 +277,15 @@ export interface AnalyticsFunnelStepResult {
   conversion_from_previous: number;
   conversion_from_start: number;
 }
+export interface AnalyticsFunnelGroupResult {
+  value: string;
+  steps: AnalyticsFunnelStepResult[];
+}
 export interface AnalyticsFunnelResponse {
   range: { from: string; to: string };
   window_seconds: number;
   steps: AnalyticsFunnelStepResult[];
+  groups?: AnalyticsFunnelGroupResult[];
 }
 export interface AnalyticsRetentionCohort {
   cohort_day: string;
@@ -264,4 +320,66 @@ export interface SourceMapMeta {
   sha256: string;
   created_at: string;
   retain_until: string;
+}
+export interface ProfileMutationRequest {
+  schema_version?: '1';
+  project_key?: string;
+  environment: string;
+  service?: string;
+  user_id: string;
+  device_id?: string;
+  set?: Properties;
+  set_once?: Properties;
+  increment?: Record<string, number>;
+  unset?: string[];
+}
+export interface UserProfile {
+  project_id: string;
+  environment: string;
+  user_id: string;
+  properties: Properties;
+  linked_device_ids: string[];
+  first_seen_at: string;
+  last_seen_at: string;
+  updated_at: string;
+}
+export interface UserTimelineSession {
+  session_id: string;
+  started_at: string;
+  ended_at: string;
+  event_count: number;
+  error_count: number;
+  events: StoredEvent[];
+}
+export interface UserTimelineResponse {
+  actor_id: string;
+  resolved_user_id?: string;
+  linked_device_ids: string[];
+  profile: UserProfile | null;
+  sessions: UserTimelineSession[];
+  events: StoredEvent[];
+  range: { from: string; to: string };
+}
+export interface IngestRejection {
+  id: string;
+  project_id: string;
+  environment: string;
+  service: string;
+  source: Source;
+  code: string;
+  reason: string;
+  event_name?: string;
+  sample?: Record<string, unknown>;
+  occurred_at: string;
+}
+export interface IngestRejectionSummary {
+  code: string;
+  reason: string;
+  event_name?: string;
+  count: number;
+  last_seen_at: string;
+}
+export interface IngestRejectionsResponse {
+  items: IngestRejection[];
+  summary: IngestRejectionSummary[];
 }

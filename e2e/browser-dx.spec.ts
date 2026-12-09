@@ -20,6 +20,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
 }) => {
   const origin = 'https://dx-app.example:8443';
   const received: Envelope['events'] = [];
+  const profileCalls: Record<string, unknown>[] = [];
 
   await page.route('**/*', async (route) => {
     const request = route.request();
@@ -29,6 +30,14 @@ test('browser telemetry persists device_id and session_id across reload, capture
       'access-control-allow-methods': 'POST',
     };
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    if (request.method() === 'POST' && request.url().includes('/v1/profiles/browser')) {
+      profileCalls.push(request.postDataJSON() as Record<string, unknown>);
+      return route.fulfill({
+        status: 200,
+        headers: { ...cors, 'content-type': 'application/json' },
+        body: JSON.stringify({ request_id: 'ee31edb7-81b7-4c6d-afba-225a54f1c4b5' }),
+      });
+    }
     if (request.method() === 'POST' && request.url().includes('/v1/ingest/browser')) {
       const body = request.postDataJSON() as Envelope;
       received.push(...body.events);
@@ -57,7 +66,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
     });
   });
 
-  await page.goto(`${origin}/landing`);
+  await page.goto(`${origin}/landing?utm_source=google&utm_campaign=launch&token=secret_query`);
   await page.addScriptTag({ content: bundleSource });
 
   const firstRun = await page.evaluate(async () => {
@@ -69,10 +78,14 @@ test('browser telemetry persists device_id and session_id across reload, capture
     sdk.telemetry.init({
       dsn: 'https://pub_dx@dx-app.example:8443/production/web',
       autoPageView: true,
+      autoPageLeave: true,
     });
     const beforeIdentify = sdk.telemetry.getIdentity();
-    sdk.telemetry.identify('user-real-1');
-    sdk.telemetry.track('cta_click', { plan: 'pro', optional: undefined });
+    sdk.telemetry.registerProperties({ tenant: 'acme' });
+    sdk.telemetry.identify('user-real-1', { tier: 'pro' });
+    sdk.telemetry.trackTimerStart('cta_click');
+    await new Promise((r) => setTimeout(r, 15));
+    sdk.telemetry.trackTimerEnd('cta_click', { plan: 'pro', optional: undefined });
     history.pushState({}, '', '/checkout?token=secret');
     sdk.telemetry.captureError(new Error('checkout warning'), { handled: true, operation: 'pay' });
     await sdk.telemetry.flush({ timeoutMs: 3000 });
@@ -108,16 +121,30 @@ test('browser telemetry persists device_id and session_id across reload, capture
 
   const pageViews = received.filter((e) => e.name === 'page_view');
   expect(pageViews.map((e) => e.context?.route)).toEqual(['/landing', '/checkout']);
-  expect(pageViews[1]?.properties).toEqual({ from_route: '/landing' });
+  expect(pageViews[1]?.properties).toEqual({ from_route: '/landing', tenant: 'acme' });
+
+  const pageLeave = received.find((e) => e.name === 'page_leave');
+  expect(pageLeave).toBeDefined();
+  expect(pageLeave?.properties.next_route).toBe('/checkout');
+  expect(Number(pageLeave?.properties.duration_ms)).toBeGreaterThan(0);
 
   const click = received.find((e) => e.name === 'cta_click');
-  expect(click?.properties).toEqual({ plan: 'pro' });
+  expect(click?.properties.plan).toBe('pro');
+  expect(click?.properties.tenant).toBe('acme');
+  expect(Number(click?.properties.event_duration_ms)).toBeGreaterThanOrEqual(5);
   expect(click?.context?.user_id).toBe('user-real-1');
   expect(click?.context?.device_id).toBe(firstRun.deviceId);
   expect(click?.context?.platform).toBe('web');
   expect(click?.context?.device_type).toBeTruthy();
   expect(click?.context?.browser).toMatch(/Chrome \d+/);
   expect(click?.context?.viewport).toMatch(/^\d+x\d+$/);
+  expect(click?.context?.utm_source).toBe('google');
+  expect(click?.context?.utm_campaign).toBe('launch');
+  expect(JSON.stringify(received)).not.toContain('secret_query');
+
+  expect(profileCalls.length).toBeGreaterThanOrEqual(1);
+  expect(profileCalls[0]?.user_id).toBe('user-real-1');
+  expect(profileCalls[0]?.device_id).toBe(firstRun.deviceId);
 
   const err = received.find((e) => e.kind === 'error');
   expect(err?.error?.handled).toBe(true);
