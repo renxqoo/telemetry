@@ -2233,7 +2233,8 @@ edge_rows AS (
  SELECT g.step, p.seq[g.step] AS from_node, p.seq[g.step + 1] AS to_node,
         count(*)::bigint AS cnt, count(DISTINCT p.actor)::bigint AS unique_users
  FROM paths p
- CROSS JOIN LATERAL generate_series(1, GREATEST(0, COALESCE(array_length(p.seq, 1), 0) - 1)) AS g(step)
+ CROSS JOIN generate_series(1, ${maxSteps - 1}) AS g(step)
+ WHERE g.step < COALESCE(array_length(p.seq, 1), 0)
  GROUP BY 1, 2, 3
  ORDER BY g.step ASC, cnt DESC, from_node ASC
  LIMIT $${edgeLimitIdx}

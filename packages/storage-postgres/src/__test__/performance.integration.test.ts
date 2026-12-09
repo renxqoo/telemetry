@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { createPostgresStore, migrate } from '../index.js';
+import { budget, createConnections } from '../connections.js';
 import { startPostgres } from '../../../../tests/support/postgres.js';
 import { arb, forAllAsync } from '../../../../tests/support/property.js';
 import type { CanonicalBatch } from '../../../storage-contract/src/index.js';
@@ -729,6 +730,222 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
     expect(emptyQuery.rows).toEqual([{ group: {}, value: 0, event_count: 0, unique_users: 0 }]);
   } finally {
     await Promise.allSettled([writer.close(operation()), reader.close(operation())]);
+    await admin.end();
+    await database.stop();
+  }
+});
+
+it('regression: analytics path avoids million-row planner cost inflation and data sessions disable JIT to prevent 503 statement timeouts', async () => {
+  const database = await startPostgres();
+  const admin = new Client({ connectionString: database.url });
+  const writer = createPostgresStore({
+    connectionString: database.url,
+    profile: 'development',
+    role: 'collector',
+    instanceId: 'jit-write',
+    nodeId: 'local',
+  });
+  const reader = createPostgresStore({
+    connectionString: database.url,
+    profile: 'development',
+    role: 'query',
+    instanceId: 'jit-query',
+    nodeId: 'local',
+  });
+  const queryPool = createConnections({
+    connectionString: database.url,
+    profile: 'development',
+    role: 'query',
+    instanceId: 'jit-pool',
+    nodeId: 'local',
+  });
+  const projectId = randomUUID();
+  const operation = () => ({
+    signal: new AbortController().signal,
+    deadlineAtMs: Date.now() + 5000,
+  });
+  try {
+    await migrate(database.url);
+    await admin.connect();
+
+    const prorows = await admin.query(
+      `SELECT p.proname, p.prorows::int AS prorows
+       FROM pg_proc p
+       JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'telemetry'
+         AND p.proname IN ('eval_funnel_stream', 'eval_interval_stream', 'eval_path_stream')
+       ORDER BY p.proname`,
+    );
+    expect(prorows.rows).toEqual([
+      { proname: 'eval_funnel_stream', prorows: 1 },
+      { proname: 'eval_interval_stream', prorows: 2 },
+      { proname: 'eval_path_stream', prorows: 2 },
+    ]);
+
+    const connBudget = budget(operation());
+    const conn = await queryPool.acquire(connBudget);
+    try {
+      const jitRes = await queryPool.query(conn, 'SHOW jit', undefined, connBudget);
+      expect(jitRes.rows[0]?.jit).toBe('off');
+    } finally {
+      queryPool.release(conn);
+    }
+
+    const nowMs = Date.now();
+    await writer.writer.appendBatch(
+      {
+        scope: {
+          projectId,
+          environment: 'production',
+          service: 'web',
+          source: 'browser',
+          release: '1.0.0',
+          buildId: 'b1',
+          policyVersion: '1',
+          retentionDays: 30,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            digest: '0'.repeat(64),
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(nowMs - 12000).toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: { user_id: 'u1', session_id: 's1', route: '/home', platform: 'web' },
+            },
+          },
+          {
+            digest: '1'.repeat(64),
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(nowMs - 8000).toISOString(),
+              kind: 'event',
+              name: 'view_cart',
+              properties: {},
+              context: { user_id: 'u1', session_id: 's1', route: '/cart', platform: 'web' },
+            },
+          },
+          {
+            digest: '2'.repeat(64),
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(nowMs - 3000).toISOString(),
+              kind: 'event',
+              name: 'order_paid',
+              properties: {},
+              context: { user_id: 'u1', session_id: 's1', route: '/paid', platform: 'web' },
+            },
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const from = new Date(nowMs - 7 * 86_400_000).toISOString();
+    const to = new Date(Date.now() + 60_000).toISOString();
+    const pathAccess = {
+      projectId,
+      environment: 'production',
+      allowedServices: ['web'],
+      actorKeyId: 'reader',
+      requestId: randomUUID(),
+      queryDigest: '0'.repeat(64),
+      auditRetentionDays: 30,
+    };
+    const pathMax2 = await reader.analytics!.path(
+      {
+        from,
+        to,
+        direction: 'forward',
+        mode: 'event',
+        anchor_event: 'page_view',
+        max_steps: 2,
+        session_gap_seconds: 1800,
+        limit: 20,
+      },
+      pathAccess,
+      operation(),
+    );
+    expect(pathMax2.edges).toEqual([
+      { step: 1, from: 'page_view', to: 'view_cart', count: 1, unique_users: 1 },
+    ]);
+
+    const pathMax5 = await reader.analytics!.path(
+      {
+        from,
+        to,
+        direction: 'forward',
+        mode: 'event',
+        anchor_event: 'page_view',
+        max_steps: 5,
+        session_gap_seconds: 1800,
+        limit: 20,
+      },
+      pathAccess,
+      operation(),
+    );
+    expect(pathMax5.edges).toEqual([
+      { step: 1, from: 'page_view', to: 'view_cart', count: 1, unique_users: 1 },
+      { step: 2, from: 'view_cart', to: 'order_paid', count: 1, unique_users: 1 },
+    ]);
+
+    const pathMax8 = await reader.analytics!.path(
+      {
+        from,
+        to,
+        direction: 'forward',
+        mode: 'event',
+        anchor_event: 'page_view',
+        max_steps: 8,
+        session_gap_seconds: 1800,
+        limit: 20,
+      },
+      pathAccess,
+      operation(),
+    );
+    expect(pathMax8.edges).toEqual(pathMax5.edges);
+
+    await admin.query('BEGIN');
+    await admin.query('SET LOCAL ROLE telemetry_query');
+    await admin.query(
+      "SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment','production',true),set_config('telemetry.services','{web}',true),set_config('telemetry.kinds','{event,error}',true)",
+      [projectId],
+    );
+    const planRes = await admin.query(
+      `EXPLAIN (FORMAT JSON)
+       WITH actor_streams AS (
+        SELECT 'u1'::text AS actor, ARRAY['view_cart','order_paid']::text[] AS names,
+               NULL::text[] AS routes, ARRAY[1.0, 2.0]::double precision[] AS ts_arr
+       ),
+       paths AS MATERIALIZED (
+        SELECT s.actor, p.seq
+        FROM actor_streams s
+        CROSS JOIN LATERAL telemetry.eval_path_stream('forward', false, 'view_cart', NULL, 5, 1800000, s.names, s.routes, s.ts_arr) AS p(seq)
+       ),
+       edge_rows AS (
+        SELECT g.step, p.seq[g.step] AS from_node, p.seq[g.step + 1] AS to_node,
+               count(*)::bigint AS cnt, count(DISTINCT p.actor)::bigint AS unique_users
+        FROM paths p
+        CROSS JOIN generate_series(1, 4) AS g(step)
+        WHERE g.step < COALESCE(array_length(p.seq, 1), 0)
+        GROUP BY 1, 2, 3
+        ORDER BY g.step ASC, cnt DESC, from_node ASC
+        LIMIT 80
+       )
+       SELECT count(*) FROM edge_rows`,
+    );
+    await admin.query('ROLLBACK');
+    const totalCost = Number(planRes.rows[0]['QUERY PLAN'][0].Plan['Total Cost']);
+    expect(totalCost).toBeLessThan(1000);
+  } finally {
+    await Promise.allSettled([
+      writer.close(operation()),
+      reader.close(operation()),
+      queryPool.close(operation()),
+    ]);
     await admin.end();
     await database.stop();
   }

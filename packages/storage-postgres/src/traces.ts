@@ -343,7 +343,7 @@ export function createTraceStore(runtime: TraceRuntime): {
  FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::int[],$6::bigint[],$7::text[],$8::numeric[],$9::numeric[],$10::int[],$11::numeric[],$12::jsonb[])
   AS u(trace_id,span_id,name,parent_span_id,kind,flags,status_message,start_ns,end_ns,status_code,duration_ns,payload)
  JOIN telemetry.span_receipts r ON r.project_id=$13 AND r.environment=$14 AND r.trace_id=u.trace_id AND r.span_id=u.span_id
- WHERE r.first_operation_id=$15::uuid`,
+ WHERE r.first_operation_id=$15::uuid AND r.trace_id=ANY($1::text[]) AND r.span_id=ANY($2::text[])`,
           [
             freshCandidates.map((c) => c.trace_id),
             freshCandidates.map((c) => c.span_id),
@@ -384,30 +384,38 @@ export function createTraceStore(runtime: TraceRuntime): {
         );
       }
       if (duplicateAccepted.length) {
-        const receivedTimes = [
-          ...new Set(
-            duplicateAccepted.map((c) =>
-              new Date(receipts.get(c.key)!.first_received_at).toISOString(),
-            ),
-          ),
-        ].sort();
+        const duplicateTriples = duplicateAccepted.map((c) => ({
+          traceId: c.trace_id,
+          spanId: c.span_id,
+          receivedAt: new Date(receipts.get(c.key)!.first_received_at).toISOString(),
+        }));
+        const receivedTimes = [...new Set(duplicateTriples.map((item) => item.receivedAt))].sort();
+        await query(connection, 'SET LOCAL enable_sort=off', undefined, value);
         const present = await query(
           connection,
-          `SELECT s.trace_id, s.span_id, s.service, s.received_at FROM telemetry.trace_spans s
- WHERE s.project_id=$1 AND s.environment=$2
- AND s.received_at>=$3::timestamptz AND s.received_at<=$4::timestamptz
- AND s.received_at=ANY($5::timestamptz[]) AND s.trace_id=ANY($6::text[]) AND s.span_id=ANY($7::text[])`,
+          `SELECT found.trace_id, found.span_id, found.service, found.received_at
+ FROM unnest($5::timestamptz[], $6::text[], $7::text[]) AS u(received_at, trace_id, span_id)
+ CROSS JOIN LATERAL (
+  SELECT s.trace_id, s.span_id, s.service, s.received_at FROM telemetry.trace_spans s
+  WHERE s.project_id=$1 AND s.environment=$2
+    AND s.received_at>=$3::timestamptz AND s.received_at<=$4::timestamptz
+    AND s.received_at=u.received_at AND s.trace_id=u.trace_id
+    AND s.span_id>=u.span_id AND s.span_id<=u.span_id
+  ORDER BY s.project_id, s.environment, s.received_at, s.trace_id, s.span_id
+  LIMIT 1
+ ) found`,
           [
             batch.projectId,
             batch.environment,
             receivedTimes[0],
             receivedTimes.at(-1)!,
-            receivedTimes,
-            [...new Set(duplicateAccepted.map((c) => c.trace_id))],
-            [...new Set(duplicateAccepted.map((c) => c.span_id))],
+            duplicateTriples.map((item) => item.receivedAt),
+            duplicateTriples.map((item) => item.traceId),
+            duplicateTriples.map((item) => item.spanId),
           ],
           value,
         );
+        await query(connection, 'SET LOCAL enable_sort=on', undefined, value);
         const presentKeys = new Set(
           present.rows.map(
             (row) =>

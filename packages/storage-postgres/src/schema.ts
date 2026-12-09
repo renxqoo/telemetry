@@ -228,7 +228,7 @@ CREATE OR REPLACE FUNCTION telemetry.append_events_tx(
  p_sample_rates double precision[],
  p_require_ha boolean
 ) RETURNS TABLE(fast boolean, received_at timestamptz, retain_until timestamptz)
- LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+ LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
  v_now timestamptz;
  v_retain timestamptz;
@@ -339,7 +339,7 @@ CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
  last_service text,
  last_source text,
  last_id text
-) LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+) LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
  v_as_of timestamptz;
  v_where text;
@@ -600,7 +600,7 @@ CREATE OR REPLACE FUNCTION telemetry.get_event_tx(
  p_audit_days integer,
  p_require_ha boolean
 ) RETURNS TABLE(status text, event_json text)
- LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+ LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
  v_as_of timestamptz;
  v_status text := 'absent';

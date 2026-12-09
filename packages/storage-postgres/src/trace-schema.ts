@@ -261,7 +261,7 @@ CREATE OR REPLACE FUNCTION telemetry.find_spans_tx(
  last_received_at timestamptz,
  last_trace_id text,
  last_span_id text
-) LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+) LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
  v_as_of timestamptz;
  v_sql text;

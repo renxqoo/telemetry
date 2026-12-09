@@ -320,7 +320,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  WHERE project_id=$1 AND environment=$2 AND service=$3 AND source=$4 AND event_id=ANY($5::text[]) AND first_operation_id<>$7::uuid
  ORDER BY event_id COLLATE "C" FOR UPDATE)
  UPDATE telemetry.ingest_receipts r SET confirmation_nonce=$6::uuid FROM locked l
- WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=l.event_id`,
+ WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=ANY($5::text[]) AND r.event_id=l.event_id`,
           [
             current.projectId,
             current.environment,
@@ -368,7 +368,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  FROM unnest($1::text[],$9::timestamptz[],$10::text[],$11::jsonb[],$12::jsonb[],$13::jsonb[],$14::text[],$15::boolean[],$16::double precision[])
   AS u(id,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate)
  JOIN telemetry.ingest_receipts r ON r.project_id=$2 AND r.environment=$3 AND r.service=$4 AND r.source=$5 AND r.event_id=u.id
- WHERE r.first_operation_id=$8::uuid`,
+ WHERE r.first_operation_id=$8::uuid AND r.event_id=ANY($1::text[])`,
             [
               freshSorted.map((e) => e.payload.id),
               current.projectId,
@@ -424,19 +424,26 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           (event) => receiptById.get(event.payload.id)!.first_operation_id !== operationId,
         );
         if (duplicateEvents.length) {
-          const receivedTimes = [
-            ...new Set(
-              duplicateEvents.map((event) =>
-                new Date(receiptById.get(event.payload.id)!.first_received_at).toISOString(),
-              ),
-            ),
-          ].sort();
+          const duplicatePairs = duplicateEvents.map((event) => ({
+            id: event.payload.id,
+            receivedAt: new Date(
+              receiptById.get(event.payload.id)!.first_received_at,
+            ).toISOString(),
+          }));
+          const receivedTimes = [...new Set(duplicatePairs.map((item) => item.receivedAt))].sort();
+          await connections.query(connection, 'SET LOCAL enable_sort=off', undefined, value);
           const present = await connections.query(
             connection,
-            `SELECT e.event_id, e.received_at, e.kind FROM telemetry.telemetry_events e
- WHERE e.project_id=$1 AND e.environment=$2 AND e.service=$3 AND e.source=$4
- AND e.received_at>=$5::timestamptz AND e.received_at<=$6::timestamptz
- AND e.received_at=ANY($7::timestamptz[]) AND e.event_id=ANY($8::text[])`,
+            `SELECT found.event_id, found.received_at, found.kind
+ FROM unnest($7::timestamptz[], $8::text[]) AS u(received_at, event_id)
+ CROSS JOIN LATERAL (
+  SELECT e.event_id, e.received_at, e.kind FROM telemetry.telemetry_events e
+  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=$3 AND e.source=$4
+    AND e.received_at>=$5::timestamptz AND e.received_at<=$6::timestamptz
+    AND e.received_at=u.received_at AND e.event_id>=u.event_id AND e.event_id<=u.event_id
+  ORDER BY e.project_id, e.environment, e.received_at, e.service, e.source, e.event_id
+  LIMIT 1
+ ) found`,
             [
               current.projectId,
               current.environment,
@@ -444,11 +451,12 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               current.source,
               receivedTimes[0],
               receivedTimes.at(-1)!,
-              receivedTimes,
-              duplicateEvents.map((e) => e.payload.id),
+              duplicatePairs.map((item) => item.receivedAt),
+              duplicatePairs.map((item) => item.id),
             ],
             value,
           );
+          await connections.query(connection, 'SET LOCAL enable_sort=on', undefined, value);
           const presentKeys = new Set(
             present.rows.map(
               (row) => `${row.event_id}:${new Date(row.received_at).getTime()}:${row.kind}`,
@@ -523,7 +531,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  WHERE project_id=$1 AND environment=$2 AND service=$3 AND source=$4 AND event_id=ANY($5::text[])
  ORDER BY event_id COLLATE "C" FOR UPDATE)
  UPDATE telemetry.ingest_receipts r SET confirmation_nonce=$6::uuid FROM locked l
- WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=l.event_id`,
+ WHERE r.project_id=$1 AND r.environment=$2 AND r.service=$3 AND r.source=$4 AND r.event_id=ANY($5::text[]) AND r.event_id=l.event_id`,
               [
                 current.projectId,
                 current.environment,

@@ -729,7 +729,7 @@ export function createConnections(
                   throw new StoreError('storage_unavailable');
               }
               await client.query(
-                `SET ROLE ${purpose === 'maintenance' ? 'telemetry_owner' : `telemetry_${input.role}`}; SET SESSION client_min_messages=warning`,
+                `SET ROLE ${purpose === 'maintenance' ? 'telemetry_owner' : `telemetry_${input.role}`}; SET SESSION client_min_messages=warning; SET SESSION jit=off`,
               );
               const messages = await client.query(
                 "SELECT current_setting('client_min_messages') AS messages, r.rolsuper,r.rolbypassrls FROM pg_roles r WHERE rolname=current_user",

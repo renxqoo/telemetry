@@ -664,7 +664,7 @@ CREATE OR REPLACE FUNCTION telemetry.mutate_user_profile_tx(
  out_last_seen_at timestamptz,
  out_updated_at timestamptz
 )
- LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+ LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
  v_existing jsonb;
  v_next jsonb;
@@ -756,7 +756,7 @@ CREATE OR REPLACE FUNCTION telemetry.eval_funnel_stream(
  p_ts double precision[],
  p_groups text[]
 ) RETURNS TABLE(max_step integer, first_group text)
- LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog AS $$
+ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
  v_len integer;
  v_i integer;
@@ -812,7 +812,7 @@ CREATE OR REPLACE FUNCTION telemetry.eval_interval_stream(
  p_ends boolean[],
  p_ts double precision[]
 ) RETURNS SETOF double precision
- LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog AS $$
+ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE ROWS 2 SET search_path=pg_catalog AS $$
 DECLARE
  v_len integer;
  v_i integer;
@@ -849,7 +849,7 @@ CREATE OR REPLACE FUNCTION telemetry.eval_path_stream(
  p_routes text[],
  p_ts double precision[]
 ) RETURNS SETOF text[]
- LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE SET search_path=pg_catalog AS $$
+ LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE ROWS 2 SET search_path=pg_catalog AS $$
 DECLARE
  v_len integer;
  v_start integer := 1;
