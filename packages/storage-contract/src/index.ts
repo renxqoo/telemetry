@@ -699,6 +699,8 @@ export interface ControlProjectRecord {
   error_policy: Record<string, unknown>;
   trace_policy: Record<string, unknown>;
   redact_keys: string[];
+  allow_browser_profiles?: boolean;
+  browser_ip_quota?: { events_per_second: number; burst: number };
   quota: { events_per_second: number; burst: number };
   trace_quota: { spans_per_second: number; burst: number };
   query_quota: { requests_per_second: number; burst: number };

@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **统一极简 SDK（TS/JS + React + Next + Go）**：单 DSN 或根地址一键初始化（`createTelemetry`、`createBrowserTelemetry`、`initNextTelemetry`、Go `telemetry.New`）；埋点、错误与链路一体化入口，TS 服务端 `AsyncLocalStorage` 与 Go `context.Context` 自动透传关联 `trace_id`/`span_id`。
-- **安全开箱模式与严格合规模式**：项目级 `policy_mode: "standard" | "strict"`。`standard` 默认支持动态事件/属性/错误码/Span，内置全链路精确 PII 脱敏引擎（敏感键名、Bearer/JWT、API Key、邮箱、Luhn 银行卡、URL 凭证与查询参数；保留 `api_key_id`/`token_id`/`*_prefix` 等安全元信息键及 `input_tokens`/`output_tokens` 等数值 token 计数，同时继续扫描其值中的泄露密钥）及脱敏前端堆栈采集；`project.events` 属性策略支持 `required: true` 必填校验，高敏项目可切换 `strict` 强制双端白名单。
+- **安全开箱模式与严格合规模式**：项目级 `policy_mode: "standard" | "strict"`。`standard` 默认支持动态事件/属性/错误码/Span，内置全链路精确 PII 脱敏引擎（敏感键名、Bearer/JWT、API Key、邮箱、Luhn 银行卡、URL 凭证与查询参数；保留 `api_key_id`/`token_id`/`*_prefix` 等安全元信息键及 `input_tokens`/`output_tokens` 等数值 token 计数，同时继续扫描其值中的泄露密钥）及脱敏前端堆栈采集；`project.events` 属性策略支持 `required: true` 必填校验，高敏项目可切换 `strict` 强制双端白名单。Collector 在事件校验前即扣除配额，并为浏览器端点内置有界 LRU 单 IP 限流（`browser_ip_quota`，默认 60 events/s、burst 120，结合 `trusted_proxies` 抗 `X-Forwarded-For` 伪造）及项目级浏览器画像写入开关（`allow_browser_profiles`，设为 `false` 时仅允许后端 `/v1/profiles/server` 修改画像）。
 - **服务端强幂等与业务时间戳**：TS（`deterministicEventId`）与 Go（`DeterministicEventID`）SDK 均支持在 `CaptureContext` 中显式传入确定性 UUID v4 `eventId` 与业务发生时间 `occurredAt`，供 Outbox 重试或异步抄送直接命中 Collector 幂等收据。
 - **错误 Issue 聚合与 SourceMap 闭环**：基于 16 分片防热锁计数与受影响用户去重实时聚合 Issue，支持 `open`/`resolved`/`ignored` 状态流转与已解决回归自动检测；支持服务端 SourceMap 上传（`POST /v1/sourcemaps`）在线按需还原（`?symbolicate=true`）与 CLI 本地离线还原。
 - **实时多通道告警引擎**：事务型 Outbox + 多副本无状态 HA Worker（`apps/worker`，`SKIP LOCKED` + Advisory Lock 选主），支持新错误、回归、错误数阈值、Trace P95 延迟以及业务事件峰值/骤降告警（`event_threshold`/`event_drop` + `event_name`），内置冷却去重、SSRF 防护与 Webhook（HMAC 签名）/ 飞书 / 钉钉 / Slack 通道。

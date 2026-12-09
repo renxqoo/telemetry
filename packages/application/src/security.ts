@@ -57,11 +57,11 @@ function quotaState(rate: number, burst: number, at: bigint) {
   return { at, capacity, refillPerNanosecond, tokens: capacity, unitsPerToken };
 }
 
-export function createTokenBucket(now = () => process.hrtime.bigint()) {
+export function createTokenBucket(now = () => process.hrtime.bigint(), maxEntries?: number) {
   const revisions = new WeakMap<Configuration, Map<string, ReturnType<typeof quotaState>>>();
   return function consume(
     configuration: Configuration,
-    projectId: string,
+    key: string,
     cost: number,
     rate: number,
     burst: number,
@@ -72,10 +72,17 @@ export function createTokenBucket(now = () => process.hrtime.bigint()) {
       revisions.set(configuration, buckets);
     }
     const time = now();
-    let bucket = buckets.get(projectId);
+    let bucket = buckets.get(key);
     if (!bucket) {
+      if (maxEntries !== undefined && maxEntries > 0 && buckets.size >= maxEntries) {
+        const oldest = buckets.keys().next().value;
+        if (oldest !== undefined) buckets.delete(oldest);
+      }
       bucket = quotaState(rate, burst, time);
-      buckets.set(projectId, bucket);
+      buckets.set(key, bucket);
+    } else if (maxEntries !== undefined && maxEntries > 0) {
+      buckets.delete(key);
+      buckets.set(key, bucket);
     }
     if (time > bucket.at) {
       const available = bucket.tokens + (time - bucket.at) * bucket.refillPerNanosecond;

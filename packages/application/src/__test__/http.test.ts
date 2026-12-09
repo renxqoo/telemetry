@@ -8,6 +8,7 @@ import {
   createQueryApi,
   type Configuration,
 } from '../index.js';
+import { createTokenBucket } from '../security.js';
 import type {
   CanonicalBatch,
   EventQuery,
@@ -84,6 +85,8 @@ function configuration(): Configuration {
         trace_policy: structuredClone(emptyTracePolicy),
         trace_quota: { spans_per_second: 2000, burst: 4000 },
         quota: { events_per_second: 1, burst: 20 },
+        allow_browser_profiles: true,
+        browser_ip_quota: { events_per_second: 60, burst: 120 },
         query_quota: { requests_per_second: 100, burst: 200 },
       },
     ],
@@ -1285,5 +1288,92 @@ describe('production hardening regressions', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('regression: invalid events consume quota before validation and browser_ip_quota isolates abusive IPs with bounded LRU', async () => {
+    let fakeNs = 1_000_000_000n;
+    const bounded = createTokenBucket(() => fakeNs, 2);
+    const cfg = configuration();
+    bounded(cfg, 'ip-1', 2, 1, 2);
+    bounded(cfg, 'ip-2', 1, 1, 2);
+    bounded(cfg, 'ip-1', 0, 1, 2);
+    bounded(cfg, 'ip-3', 1, 1, 2);
+    expect(() => bounded(cfg, 'ip-1', 1, 1, 2)).toThrow();
+    bounded(cfg, 'ip-2', 2, 1, 2);
+
+    const value = configuration();
+    value.trusted_proxies = ['loopback'];
+    value.projects[0]!.quota = { events_per_second: 1, burst: 20 };
+    value.projects[0]!.browser_ip_quota = { events_per_second: 0.001, burst: 2 };
+    const { app } = setup(false, value);
+
+    const makeInvalidPayload = (n: number) => ({
+      schema_version: '1',
+      project_key: 'pub_example',
+      environment: 'production',
+      service: 'web',
+      release: '1.0.0',
+      build_id: 'b1',
+      events: Array.from({ length: n }, () => ({
+        id: crypto.randomUUID(),
+        occurred_at: '2026-11-01T12:00:00.000Z',
+        kind: 'event',
+        name: 'unregistered_event_name',
+        properties: {},
+      })),
+    });
+
+    const firstBad = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: {
+        origin: 'https://example.com',
+        'content-type': 'application/json',
+        'x-forwarded-for': '203.0.113.10',
+      },
+      payload: makeInvalidPayload(2),
+    });
+    expect(firstBad.statusCode).toBe(422);
+
+    const blockedAbuser = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: {
+        origin: 'https://example.com',
+        'content-type': 'application/json',
+        'x-forwarded-for': '198.51.100.77, 203.0.113.10',
+      },
+      payload: makeInvalidPayload(1),
+    });
+    expect(blockedAbuser.statusCode).toBe(429);
+    expect(blockedAbuser.json().error.code).toBe('quota_exceeded');
+
+    const otherIpOk = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: {
+        origin: 'https://example.com',
+        'content-type': 'application/json',
+        'x-forwarded-for': '203.0.113.20',
+      },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_example',
+        environment: 'production',
+        service: 'web',
+        release: '1.0.0',
+        build_id: 'b1',
+        events: [
+          {
+            id: crypto.randomUUID(),
+            occurred_at: '2026-11-01T12:00:00.000Z',
+            kind: 'event',
+            name: 'model_viewed',
+            properties: { model_id: 'm1' },
+          },
+        ],
+      },
+    });
+    expect(otherIpOk.statusCode).toBe(200);
   });
 });

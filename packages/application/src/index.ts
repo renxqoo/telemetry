@@ -9,6 +9,7 @@ import {
   extractGeoFromHeaders,
   isTrustedProxyPeer,
   loadMmdbGeoResolver,
+  resolveClientIp,
   resolveRequestGeo,
   type GeoInfo,
   type GeoResolver,
@@ -18,6 +19,7 @@ export {
   extractGeoFromHeaders,
   isTrustedProxyPeer,
   loadMmdbGeoResolver,
+  resolveClientIp,
   type GeoInfo,
   type GeoResolver,
 };
@@ -594,6 +596,7 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
   const { app } = instance;
   registerTraceCollector(instance, options.store);
   const consumeQuota = createTokenBucket();
+  const consumeBrowserIpQuota = createTokenBucket(undefined, 10_000);
   const serverIdentities = new WeakMap<FastifyRequest, CompiledAccount>();
   app.addHook('onRequest', async (request) => {
     const context = instance.context(request);
@@ -673,6 +676,25 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
             !identity.services.has(envelope.service)))
       )
         throw new HttpError('forbidden');
+      if (source === 'browser') {
+        const clientIp = resolveClientIp(request, configuration);
+        if (clientIp) {
+          consumeBrowserIpQuota(
+            configuration,
+            `${project.id}:${clientIp}`,
+            envelope.events.length,
+            project.browser_ip_quota.events_per_second,
+            project.browser_ip_quota.burst,
+          );
+        }
+      }
+      consumeQuota(
+        configuration,
+        `${project.id}:${source}`,
+        envelope.events.length,
+        project.quota.events_per_second,
+        project.quota.burst,
+      );
       const dryRun =
         request.query !== null &&
         typeof request.query === 'object' &&
@@ -734,13 +756,6 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
         }
         throw error;
       }
-      consumeQuota(
-        configuration,
-        `${project.id}:${source}`,
-        envelope.events.length,
-        project.quota.events_per_second,
-        project.quota.burst,
-      );
       if (source === 'browser') {
         const edgeGeo = resolveRequestGeo(request, configuration, options.geoResolver);
         if (edgeGeo) {
@@ -865,6 +880,19 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
         (identity && !identity.environments.has(mutation.environment))
       )
         throw new HttpError('forbidden');
+      if (source === 'browser' && !project.allow_browser_profiles) throw new HttpError('forbidden');
+      if (source === 'browser') {
+        const clientIp = resolveClientIp(request, configuration);
+        if (clientIp) {
+          consumeBrowserIpQuota(
+            configuration,
+            `${project.id}:${clientIp}`,
+            1,
+            project.browser_ip_quota.events_per_second,
+            project.browser_ip_quota.burst,
+          );
+        }
+      }
       consumeQuota(
         configuration,
         `${project.id}:${source}`,

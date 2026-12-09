@@ -141,6 +141,13 @@ const project = z.strictObject({
     events_per_second: z.number().positive().finite(),
     burst: z.number().int().min(20),
   }),
+  allow_browser_profiles: z.boolean().default(true),
+  browser_ip_quota: z
+    .strictObject({
+      events_per_second: z.number().positive().finite(),
+      burst: z.number().int().min(1),
+    })
+    .default({ events_per_second: 60, burst: 120 }),
   query_quota: z
     .strictObject({
       requests_per_second: z.number().positive().finite(),

@@ -809,12 +809,28 @@ describe('CLI product commands', () => {
         '0fcff045-b764-4f86-a82d-5b999b4b8a4f',
         '--redact_keys',
         'secret_token,phone',
+        '--allow_browser_profiles',
+        'false',
+        '--browser_ip_quota',
+        '{"events_per_second":20,"burst":40}',
         '--events_file',
         eventsSchemaFile,
         '--error_policy',
         '{"codes":["E_PAY"]}',
       ]);
       expect(projUpdate.code).toBe(0);
+      expect(
+        (
+          await run([
+            'projects',
+            'update',
+            '--id',
+            '0fcff045-b764-4f86-a82d-5b999b4b8a4f',
+            '--allow_browser_profiles',
+            'maybe',
+          ])
+        ).code,
+      ).toBe(2);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -826,6 +842,8 @@ describe('CLI product commands', () => {
     );
     expect(patchProj?.body).toMatchObject({
       redact_keys: ['secret_token', 'phone'],
+      allow_browser_profiles: false,
+      browser_ip_quota: { events_per_second: 20, burst: 40 },
       events: { order_paid: { amount: { type: 'number', minimum: 0 } } },
       error_policy: { codes: ['E_PAY'] },
     });

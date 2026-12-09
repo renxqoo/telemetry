@@ -1434,5 +1434,94 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       output_tokens: 340,
       api_key: '[REDACTED]',
     });
+
+    const patchHardeningRes = await queryApi.inject({
+      method: 'PATCH',
+      url: `/v1/admin/projects/${projectId}`,
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: {
+        allow_browser_profiles: false,
+        browser_ip_quota: { events_per_second: 0.001, burst: 2 },
+      },
+    });
+    expect(patchHardeningRes.statusCode).toBe(200);
+    expect(patchHardeningRes.json().allow_browser_profiles).toBe(false);
+    expect(patchHardeningRes.json().browser_ip_quota).toEqual({
+      events_per_second: 0.001,
+      burst: 2,
+    });
+
+    const blockedBrowserProfile = await collector.inject({
+      method: 'POST',
+      url: '/v1/profiles/browser',
+      headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        user_id: 'u-victim',
+        set: { tier: 'hacked' },
+      },
+    });
+    expect(blockedBrowserProfile.statusCode).toBe(403);
+
+    const serverProfileAllowed = await collector.inject({
+      method: 'POST',
+      url: '/v1/profiles/server',
+      headers: { authorization: writerAuth, 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        environment: 'production',
+        service: 'api',
+        user_id: 'u-victim',
+        set: { tier: 'verified_server' },
+      },
+    });
+    expect(serverProfileAllowed.statusCode).toBe(200);
+    expect(serverProfileAllowed.json().profile.properties.tier).toBe('verified_server');
+
+    const ipLimitedConfig = createConfigManager({
+      ...config.current().value,
+      revision: config.current().value.revision + 20,
+      trusted_proxies: ['loopback'],
+    });
+    const ipLimitedCollector = createCollector({
+      store: collectorStore,
+      config: ipLimitedConfig,
+    });
+    apps.push(ipLimitedCollector);
+
+    const browserBatchForIp = (ipHeader: string, count: number) =>
+      ipLimitedCollector.inject({
+        method: 'POST',
+        url: '/v1/ingest/browser',
+        headers: {
+          origin: 'https://app.example.com',
+          'content-type': 'application/json',
+          'x-forwarded-for': ipHeader,
+        },
+        payload: {
+          schema_version: '1',
+          project_key: 'pub_demo',
+          environment: 'production',
+          service: 'web',
+          release: '2.4.0',
+          build_id: 'web-build-6',
+          events: Array.from({ length: count }, () => ({
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'page_viewed',
+            properties: {},
+          })),
+        },
+      });
+
+    expect((await browserBatchForIp('203.0.113.10', 2)).statusCode).toBe(200);
+    const ipAThrottled = await browserBatchForIp('198.51.100.1, 203.0.113.10', 1);
+    expect(ipAThrottled.statusCode).toBe(429);
+    expect(ipAThrottled.json().error.code).toBe('quota_exceeded');
+    expect((await browserBatchForIp('203.0.113.20', 1)).statusCode).toBe(200);
   });
 });

@@ -60,6 +60,10 @@ fixture.configuration.projects[0].quota = {
   events_per_second: rate * 2,
   burst: Math.max(20, rate * 4),
 };
+fixture.configuration.projects[0].browser_ip_quota = {
+  events_per_second: rate * 2,
+  burst: Math.max(20, rate * 4),
+};
 fixture.configuration.projects[0].query_quota = {
   requests_per_second: Math.max(100, (queryRate + traceQueryRate) * 4),
   burst: Math.max(200, (queryRate + traceQueryRate) * 8),

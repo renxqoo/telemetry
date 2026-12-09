@@ -493,6 +493,39 @@ export async function loadMmdbGeoResolver(filePath: string): Promise<GeoResolver
   }
 }
 
+export function resolveClientIp(
+  request: {
+    headers: IncomingHttpHeaders;
+    ip?: string;
+    raw?: { socket?: { remoteAddress?: string } | null };
+  },
+  configuration: Configuration,
+): string | undefined {
+  const remoteAddress = normalizeIp(request.raw?.socket?.remoteAddress);
+  const trustedProxy = isTrustedProxyPeer(remoteAddress, configuration.trusted_proxies);
+  if (trustedProxy) {
+    const forwarded = readHeader(request.headers, ['x-forwarded-for']);
+    if (forwarded) {
+      const hops: string[] = [];
+      for (const part of forwarded.split(',')) {
+        const parsed = normalizeIp(part);
+        if (parsed) hops.push(parsed);
+      }
+      if (hops.length > 0) {
+        for (let i = hops.length - 1; i >= 0; i -= 1) {
+          const hop = hops[i]!;
+          if (!isTrustedProxyPeer(hop, configuration.trusted_proxies)) return hop;
+        }
+        return hops[0];
+      }
+    }
+    const edgeIp = normalizeIp(readHeader(request.headers, ['cf-connecting-ip', 'x-real-ip']));
+    if (edgeIp) return edgeIp;
+    return normalizeIp(request.ip) ?? remoteAddress;
+  }
+  return remoteAddress ?? normalizeIp(request.ip);
+}
+
 export function resolveRequestGeo(
   request: {
     headers: IncomingHttpHeaders;
@@ -507,7 +540,7 @@ export function resolveRequestGeo(
   const fromHeaders = trustedProxy ? extractGeoFromHeaders(request.headers) : undefined;
   let fromResolver: GeoInfo | undefined;
   if (geoResolver && (!fromHeaders?.country || !fromHeaders.region || !fromHeaders.city)) {
-    const clientIp = normalizeIp(request.ip ?? remoteAddress);
+    const clientIp = resolveClientIp(request, configuration);
     if (clientIp) {
       try {
         fromResolver = sanitizeGeoInfo(geoResolver(clientIp));

@@ -247,6 +247,13 @@ const projectCreateSchema = z.strictObject({
   environments: z.array(z.string().min(1).max(32)).min(1).default(['production', 'staging']),
   services: z.array(z.string().min(1).max(64)).min(1).default(['web', 'api']),
   redact_keys: z.array(z.string().min(1).max(64)).max(64).default([]),
+  allow_browser_profiles: z.boolean().default(true),
+  browser_ip_quota: z
+    .strictObject({
+      events_per_second: z.number().positive().finite(),
+      burst: z.number().int().min(1),
+    })
+    .default({ events_per_second: 60, burst: 120 }),
   events: z.record(z.string(), z.record(z.string(), z.any())).default({}),
   error_policy: z
     .strictObject({
@@ -281,6 +288,13 @@ const projectPatchSchema = z.strictObject({
   environments: z.array(z.string().min(1).max(32)).min(1).optional(),
   services: z.array(z.string().min(1).max(64)).min(1).optional(),
   redact_keys: z.array(z.string().min(1).max(64)).max(64).optional(),
+  allow_browser_profiles: z.boolean().optional(),
+  browser_ip_quota: z
+    .strictObject({
+      events_per_second: z.number().positive().finite(),
+      burst: z.number().int().min(1),
+    })
+    .optional(),
   events: z.record(z.string(), z.record(z.string(), z.any())).optional(),
   error_policy: z
     .strictObject({
@@ -1383,6 +1397,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         environments: p.environments,
         services: p.services,
         redact_keys: p.redact_keys,
+        allow_browser_profiles: p.allow_browser_profiles,
+        browser_ip_quota: p.browser_ip_quota,
         browser_key_count: p.browser_keys.length,
         service_account_count: p.service_accounts.length,
         quota: p.quota,
@@ -1404,6 +1420,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       name: body.name,
       policy_mode: body.policy_mode,
       redact_keys: body.redact_keys,
+      allow_browser_profiles: body.allow_browser_profiles,
+      browser_ip_quota: body.browser_ip_quota,
       environments: body.environments,
       services: body.services,
       events: body.events,

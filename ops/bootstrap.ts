@@ -117,6 +117,8 @@ try {
           ],
           trace_policy: emptyTracePolicy,
           quota: { events_per_second: 1000, burst: 2000 },
+          allow_browser_profiles: true,
+          browser_ip_quota: { events_per_second: 60, burst: 120 },
           trace_quota: { spans_per_second: 2000, burst: 4000 },
           query_quota: { requests_per_second: 200, burst: 400 },
         },

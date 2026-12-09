@@ -189,7 +189,15 @@ export const productCommandOptions: Record<string, string[]> = {
   'sourcemaps list': ['service', 'release', 'build_id', 'limit', 'credentials'],
   'sourcemaps delete': ['service', 'release', 'build_id', 'file_path', 'credentials'],
   'projects list': ['credentials'],
-  'projects create': ['name', 'policy_mode', 'environments', 'services', 'credentials'],
+  'projects create': [
+    'name',
+    'policy_mode',
+    'environments',
+    'services',
+    'allow_browser_profiles',
+    'browser_ip_quota',
+    'credentials',
+  ],
   'projects get': ['id', 'credentials'],
   'projects update': [
     'id',
@@ -198,6 +206,8 @@ export const productCommandOptions: Record<string, string[]> = {
     'environments',
     'services',
     'redact_keys',
+    'allow_browser_profiles',
+    'browser_ip_quota',
     'events',
     'events_file',
     'error_policy',
@@ -783,6 +793,18 @@ export async function runProductCommand(
     if (options.policy_mode) body.policy_mode = options.policy_mode;
     if (options.environments) body.environments = splitCsv(options.environments);
     if (options.services) body.services = splitCsv(options.services);
+    if (options.allow_browser_profiles !== undefined) {
+      if (options.allow_browser_profiles !== 'true' && options.allow_browser_profiles !== 'false')
+        helpers.fail('Invalid --allow_browser_profiles (true|false).', 2);
+      body.allow_browser_profiles = options.allow_browser_profiles === 'true';
+    }
+    if (options.browser_ip_quota) {
+      try {
+        body.browser_ip_quota = JSON.parse(options.browser_ip_quota);
+      } catch {
+        helpers.fail('Invalid --browser_ip_quota JSON.', 2);
+      }
+    }
     await helpers.writeJson(
       await helpers.request('/v1/admin/projects', auth, { method: 'POST', body }),
     );
@@ -811,6 +833,18 @@ export async function runProductCommand(
     if (options.environments) body.environments = splitCsv(options.environments);
     if (options.services) body.services = splitCsv(options.services);
     if (options.redact_keys) body.redact_keys = splitCsv(options.redact_keys);
+    if (options.allow_browser_profiles !== undefined) {
+      if (options.allow_browser_profiles !== 'true' && options.allow_browser_profiles !== 'false')
+        helpers.fail('Invalid --allow_browser_profiles (true|false).', 2);
+      body.allow_browser_profiles = options.allow_browser_profiles === 'true';
+    }
+    if (options.browser_ip_quota) {
+      try {
+        body.browser_ip_quota = JSON.parse(options.browser_ip_quota);
+      } catch {
+        helpers.fail('Invalid --browser_ip_quota JSON.', 2);
+      }
+    }
     if (options.events) {
       try {
         body.events = JSON.parse(options.events);

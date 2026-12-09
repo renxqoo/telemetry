@@ -7,6 +7,7 @@ import {
   extractGeoFromHeaders,
   isTrustedProxyPeer,
   loadMmdbGeoResolver,
+  resolveClientIp,
   resolveRequestGeo,
   sanitizeCountry,
   sanitizeGeoLabel,
@@ -335,5 +336,43 @@ describe('geo enrichment and MMDB reader', () => {
       region: 'SH',
       city: 'Shanghai',
     });
+
+    expect(
+      resolveClientIp(
+        {
+          headers: {
+            'x-forwarded-for': '198.51.100.99',
+            'cf-connecting-ip': '198.51.100.88',
+            'x-real-ip': '198.51.100.77',
+          },
+          ip: '203.0.113.5',
+          raw: { socket: { remoteAddress: '203.0.113.5' } },
+        },
+        untrustedCfg,
+      ),
+    ).toBe('203.0.113.5');
+
+    const proxyChainCfg = {
+      trusted_proxies: ['loopback', '10.0.0.0/8'],
+    } as unknown as Configuration;
+    expect(
+      resolveClientIp(
+        {
+          headers: { 'x-forwarded-for': '198.51.100.99, 203.0.113.10, 10.1.2.3' },
+          raw: { socket: { remoteAddress: '127.0.0.1' } },
+        },
+        proxyChainCfg,
+      ),
+    ).toBe('203.0.113.10');
+
+    expect(
+      resolveClientIp(
+        {
+          headers: { 'cf-connecting-ip': '203.0.113.44' },
+          raw: { socket: { remoteAddress: '127.0.0.1' } },
+        },
+        trustedCfg,
+      ),
+    ).toBe('203.0.113.44');
   });
 });
