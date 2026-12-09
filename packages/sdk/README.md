@@ -1,6 +1,6 @@
 # @oneaster/telemetry
 
-浏览器、服务端与框架分别从 `@oneaster/telemetry/browser`、`/server`、`/react`、`/next/client`、`/next/server` 导入。通用入口不加载 React、Next、Node 或数据库运行时。
+浏览器、服务端与框架分别从 `@oneaster/telemetry/browser`、`/browser/plugins`、`/server`、`/react`、`/next/client`、`/next/server` 导入。通用入口不加载 React、Next、Node 或数据库运行时。
 
 绝对 endpoints 只允许 HTTPS 或 loopback HTTP（127.0.0.1、localhost、[::1]）；浏览器还支持同源相对路径。相对端点在创建时按实际页面的 location.origin 固定为绝对地址，不受 document.baseURI 或后续 base 标签变化影响，并沿用页面协议；没有可用页面 origin 时须配置绝对端点。端点不得携带凭证、查询、片段、反斜杠或控制字符。
 
@@ -71,5 +71,10 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
 除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、忽略 `undefined` 可选属性、脱敏前端堆栈采集（`captureStackFrames: true`）、三层身份标识（`localStorage` 持久化 `device_id`、`sessionStorage` 30 分钟滚动 `session_id`、`identify(userId, traits?)` 业务用户态与首触归因，可通过 `persistence: 'memory'` 关闭本地存储）、结构化低熵端环境与 UTM 白名单自动采集（`platform`、`device_type`、`os`、`browser`、`route`、`referrer_host`、`locale`、`viewport`、`utm_*`，可通过 `autoContext: false` 关闭）、静态/动态公共属性（`registerProperties`）、单调事件计时器（`trackTimerStart`/`Pause`/`Resume`/`End` -> `event_duration_ms`）、用户画像原子操作（`profileSet`/`profileSetOnce`/`profileIncrement`/`profileUnset`）、浏览器离线队列持久化（`offlineQueue: true`）、页面停留时长（`autoPageLeave` -> `page_leave`）、调试与干跑模式（`debug: true | 'dry_run'`）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）：
 
 - **浏览器**：`createBrowserTelemetry({ dsn })` 或全局单例 `telemetry.init({ dsn })`（`@oneaster/telemetry/browser`）
+- **可选轻量浏览器插件**（独立零 Zod/零 React 入口 `@oneaster/telemetry/browser/plugins`，按需引入、不增加核心包体积）：
+  - `installExposurePlugin`：基于 `IntersectionObserver` + `MutationObserver` 自动采集 `[data-telemetry-expose]` 元素曝光（支持 `threshold`、`minDurationMs`、`once` 与 `data-telemetry-props`）-> `element_expose`。
+  - `installAutoClickPlugin`：单事件委托采集点击（默认仅采集显式 `[data-telemetry-click]`，可选 `explicitOnly: false` 覆盖 `a`/`button`/`[role="button"]`，自动跳过密码框与 `[data-telemetry-ignore]`，链接剥离 query/hash，默认不采文本）-> `element_click`。
+  - `installWebVitalsPlugin`：基于 `PerformanceObserver` 采集 `LCP`、`CLS`、`INP`、`TTFB` 及 Core Web Vitals 评级 -> `web_vital`。
+  - `installBrowserPlugins(client?, { exposure, autoClick, webVitals })`：组合安装并返回统一清理函数（省略 `client` 时自动绑定全局 `telemetry` 单例）。
 - **Next.js 前端**：`initNextTelemetry({ dsn })`（默认 `autoPageView: true`，适合 `instrumentation-client.ts`）+ 全局单例 `telemetry` + 内置 `<TelemetryProvider>` / `useTelemetry()` / `<TelemetryErrorBoundary>`（`@oneaster/telemetry/next/client`）
 - **Node/Bun 服务端一体化（事件 + 错误 + 链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用 `track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。

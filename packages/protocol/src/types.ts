@@ -2,7 +2,13 @@ export type Source = 'browser' | 'server';
 export type EventKind = 'event' | 'error';
 export type PolicyMode = 'standard' | 'strict';
 export type IssueStatus = 'open' | 'resolved' | 'ignored';
-export type AlertRuleKind = 'new_issue' | 'issue_regression' | 'error_threshold' | 'trace_latency';
+export type AlertRuleKind =
+  | 'new_issue'
+  | 'issue_regression'
+  | 'error_threshold'
+  | 'trace_latency'
+  | 'event_threshold'
+  | 'event_drop';
 export type AlertChannelType = 'webhook' | 'feishu' | 'dingtalk' | 'slack';
 export type AlertDeliveryStatus = 'pending' | 'sent' | 'failed' | 'suppressed';
 export type AnalyticsGranularity = 'hour' | 'day';
@@ -174,6 +180,7 @@ export interface AlertRule {
   enabled: boolean;
   kind: AlertRuleKind;
   service?: string;
+  event_name?: string;
   threshold_value?: number;
   window_seconds: number;
   cooldown_seconds: number;
@@ -309,6 +316,99 @@ export interface AnalyticsBreakdownResponse {
   dimension: AnalyticsBreakdownDimension;
   range: { from: string; to: string };
   items: AnalyticsBreakdownItem[];
+}
+export interface AnalyticsSqlResponse {
+  columns: string[];
+  rows: Record<string, unknown>[];
+  row_count: number;
+  truncated: boolean;
+  duration_ms: number;
+}
+export type AnalyticsPathDirection = 'forward' | 'backward';
+export type AnalyticsPathMode = 'event' | 'route';
+export interface AnalyticsPathEdge {
+  step: number;
+  from: string;
+  to: string;
+  count: number;
+  unique_users: number;
+}
+export interface AnalyticsPathSequence {
+  path: string[];
+  count: number;
+  unique_users: number;
+}
+export interface AnalyticsPathResponse {
+  direction: AnalyticsPathDirection;
+  mode: AnalyticsPathMode;
+  anchor_event: string;
+  range: { from: string; to: string };
+  total_actors: number;
+  edges: AnalyticsPathEdge[];
+  top_paths: AnalyticsPathSequence[];
+}
+export interface AnalyticsSessionSummary {
+  total_sessions: number;
+  unique_users: number;
+  sessions_per_user: number;
+  avg_duration_ms: number;
+  p50_duration_ms: number;
+  p95_duration_ms: number;
+  avg_events_per_session: number;
+  avg_page_views_per_session: number;
+  bounce_rate: number;
+  error_session_rate: number;
+}
+export interface AnalyticsSessionGroup extends AnalyticsSessionSummary {
+  value: string;
+}
+export interface AnalyticsSessionsResponse {
+  range: { from: string; to: string };
+  summary: AnalyticsSessionSummary;
+  groups?: AnalyticsSessionGroup[];
+}
+export interface AnalyticsDistributionBucket {
+  label: string;
+  min: number;
+  max: number | null;
+  count: number;
+  share: number;
+}
+export interface AnalyticsDistributionResponse {
+  mode: 'frequency' | 'property';
+  event_name: string;
+  property?: string;
+  range: { from: string; to: string };
+  total_samples: number;
+  min: number | null;
+  max: number | null;
+  avg: number | null;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+  buckets: AnalyticsDistributionBucket[];
+}
+export interface AnalyticsIntervalBucket {
+  label: string;
+  min_ms: number;
+  max_ms: number | null;
+  count: number;
+}
+export interface AnalyticsIntervalResponse {
+  start_event: string;
+  end_event: string;
+  range: { from: string; to: string };
+  matched_pairs: number;
+  unique_users: number;
+  min_ms: number | null;
+  avg_ms: number | null;
+  p50_ms: number | null;
+  p75_ms: number | null;
+  p90_ms: number | null;
+  p95_ms: number | null;
+  p99_ms: number | null;
+  max_ms: number | null;
+  histogram: AnalyticsIntervalBucket[];
 }
 export interface SourceMapMeta {
   project_id: string;

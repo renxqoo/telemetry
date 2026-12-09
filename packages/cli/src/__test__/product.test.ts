@@ -507,4 +507,325 @@ describe('CLI product commands', () => {
     expect(calls.some((c) => c.path.startsWith('/v1/users/dev-1/timeline'))).toBe(true);
     expect(calls.some((c) => c.path.startsWith('/v1/diagnostics/rejections'))).toBe(true);
   });
+
+  it('supports P1 analytics sql/path/sessions/distribution/interval, CSV export, NDJSON import, business alerts, and schema updates', async () => {
+    const calls: { method: string; path: string; body?: Record<string, unknown> }[] = [];
+    const env = {
+      TELEMETRY_TOKEN: `operator.${'c'.repeat(40)}`,
+      TELEMETRY_ENDPOINTS: 'https://query.telemetry.example',
+    };
+    const sampleEvent = {
+      project_id: '0fcff045-b764-4f86-a82d-5b999b4b8a4f',
+      environment: 'production',
+      service: 'web',
+      source: 'browser',
+      id: '44bf94dc-17a7-4462-9528-dd16b4978cad',
+      occurred_at: '2026-12-09T00:10:00.000Z',
+      kind: 'event',
+      name: 'order_paid',
+      properties: { amount: 99, note: 'hello, "world"' },
+      context: { user_id: 'u-1', platform: 'web' },
+      release: '1.0.0',
+      build_id: 'b-1',
+      received_at: '2026-12-09T00:10:01.000Z',
+      retain_until: '2027-01-09T00:10:01.000Z',
+      policy_version: '1',
+      clock_skew_ms: 1000,
+    };
+
+    const fetchMock = (async (input: string | URL | Request, init?: RequestInit) => {
+      const rawUrl =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const url = new URL(rawUrl);
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : undefined;
+      calls.push({ method: init?.method ?? 'GET', path: url.pathname + url.search, body });
+
+      if (url.pathname === '/v1/analytics/sql' && body?.format === 'csv') {
+        return new Response('name,cnt\norder_paid,5\n', {
+          status: 200,
+          headers: { 'content-type': 'text/csv; charset=utf-8' },
+        });
+      }
+      if (url.pathname === '/v1/events') {
+        return new Response(
+          JSON.stringify({
+            items: [sampleEvent],
+            next_cursor: null,
+            query_id: 'q-csv',
+            consistency: 'primary_committed',
+            range: { from: '2026-12-09T00:00:00.000Z', to: '2026-12-09T01:00:00.000Z' },
+            pagination: 'live-pagination',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.pathname === '/v1/ingest/server') {
+        const events = Array.isArray(body?.events) ? (body.events as Array<{ id: string }>) : [];
+        if (url.searchParams.get('dry_run') === 'true') {
+          return new Response(
+            JSON.stringify({
+              dry_run: true,
+              accepted_count: events.length,
+              rejected_count: 0,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            accepted_ids: events.map((e) => e.id),
+            duplicate_ids: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, path: url.pathname }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    async function run(argv: string[]) {
+      let stdout = '';
+      let stderr = '';
+      const code = await runCli(argv, {
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
+        env,
+        fetch: fetchMock,
+      });
+      return { code, stdout, stderr };
+    }
+
+    const sqlJson = await run([
+      'analytics',
+      'sql',
+      '--environment',
+      'production',
+      '--sql',
+      'SELECT name FROM telemetry_events',
+      '--limit',
+      '10',
+    ]);
+    expect(sqlJson.code).toBe(0);
+
+    const sqlCsv = await run([
+      'analytics',
+      'sql',
+      '--environment',
+      'production',
+      '--sql',
+      'SELECT name, count(*) AS cnt FROM telemetry_events GROUP BY 1',
+      '--format',
+      'csv',
+    ]);
+    expect(sqlCsv.code).toBe(0);
+    expect(sqlCsv.stdout).toBe('name,cnt\norder_paid,5\n');
+
+    expect(
+      (
+        await run([
+          'analytics',
+          'path',
+          '--environment',
+          'production',
+          '--anchor_event',
+          'page_view',
+          '--direction',
+          'forward',
+          '--mode',
+          'route',
+          '--max_steps',
+          '4',
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await run([
+          'analytics',
+          'sessions',
+          '--environment',
+          'production',
+          '--group_by',
+          'platform',
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await run([
+          'analytics',
+          'distribution',
+          '--environment',
+          'production',
+          '--event_name',
+          'order_paid',
+          '--mode',
+          'property',
+          '--property',
+          'amount',
+          '--buckets',
+          '0,100,500',
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await run([
+          'analytics',
+          'interval',
+          '--environment',
+          'production',
+          '--start_event',
+          'view_item',
+          '--end_event',
+          'order_paid',
+          '--join_property',
+          'order_id',
+          '--window',
+          '3600',
+          '--buckets_ms',
+          '0,1000,10000',
+        ])
+      ).code,
+    ).toBe(0);
+
+    expect(
+      (
+        await run([
+          'alerts',
+          'create',
+          '--environment',
+          'production',
+          '--name',
+          'Order Drop',
+          '--kind',
+          'event_drop',
+          '--event_name',
+          'order_paid',
+          '--threshold',
+          '50',
+          '--channel-type',
+          'webhook',
+          '--channel-url',
+          'https://hooks.example.com/drop',
+        ])
+      ).code,
+    ).toBe(0);
+
+    const dir = await mkdtemp(join(tmpdir(), 'cli-p1-'));
+    try {
+      const csvOut = join(dir, 'events.csv');
+      const expRes = await run([
+        'export',
+        '--environment',
+        'production',
+        '--from',
+        '2026-12-09T00:00:00.000Z',
+        '--to',
+        '2026-12-09T01:00:00.000Z',
+        '--format',
+        'csv',
+        '--out',
+        csvOut,
+      ]);
+      expect(expRes.code).toBe(0);
+      const csvText = await readFile(csvOut, 'utf8');
+      expect(csvText.split('\n')[0]).toContain('id,kind,name,service');
+      expect(csvText).toContain('order_paid');
+      expect(csvText).toContain('"{""amount"":99,""note"":""hello, \\""world\\""""}"');
+      const manifest = JSON.parse(await readFile(`${csvOut}.manifest.json`, 'utf8')) as {
+        format: string;
+        count: number;
+      };
+      expect(manifest.format).toBe('csv');
+      expect(manifest.count).toBe(1);
+
+      const ndjsonPath = join(dir, 'import.ndjson');
+      await writeFile(
+        ndjsonPath,
+        [
+          JSON.stringify({ name: 'signup', properties: { plan: 'free' } }),
+          JSON.stringify({ name: 'order_paid', properties: { amount: 120 } }),
+        ].join('\n') + '\n',
+      );
+      const dryImport = await run([
+        'import',
+        '--file',
+        ndjsonPath,
+        '--environment',
+        'production',
+        '--service',
+        'api',
+        '--dry_run',
+        'true',
+      ]);
+      expect(dryImport.code).toBe(0);
+      expect(JSON.parse(dryImport.stdout)).toMatchObject({
+        dry_run: true,
+        total_events: 2,
+        accepted: 2,
+        rejected: 0,
+      });
+
+      const realImport = await run([
+        'import',
+        '--file',
+        ndjsonPath,
+        '--environment',
+        'production',
+        '--service',
+        'api',
+        '--batch_size',
+        '1',
+      ]);
+      expect(realImport.code).toBe(0);
+      expect(JSON.parse(realImport.stdout)).toMatchObject({
+        dry_run: false,
+        total_events: 2,
+        batches: 2,
+        accepted: 2,
+      });
+
+      const eventsSchemaFile = join(dir, 'events.json');
+      await writeFile(
+        eventsSchemaFile,
+        JSON.stringify({ order_paid: { amount: { type: 'number', minimum: 0 } } }),
+      );
+      const projUpdate = await run([
+        'projects',
+        'update',
+        '--id',
+        '0fcff045-b764-4f86-a82d-5b999b4b8a4f',
+        '--redact_keys',
+        'secret_token,phone',
+        '--events_file',
+        eventsSchemaFile,
+        '--error_policy',
+        '{"codes":["E_PAY"]}',
+      ]);
+      expect(projUpdate.code).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+
+    const alertCall = calls.find((c) => c.path === '/v1/alerts/rules');
+    expect(alertCall?.body).toMatchObject({ kind: 'event_drop', event_name: 'order_paid' });
+    const patchProj = calls.find(
+      (c) => c.method === 'PATCH' && c.path.includes('/v1/admin/projects/'),
+    );
+    expect(patchProj?.body).toMatchObject({
+      redact_keys: ['secret_token', 'phone'],
+      events: { order_paid: { amount: { type: 'number', minimum: 0 } } },
+      error_policy: { codes: ['E_PAY'] },
+    });
+  });
 });

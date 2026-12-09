@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
+import { Client } from 'pg';
 import { createPostgresStore, maintain, migrate } from '../index.js';
 import type {
   CanonicalBatch,
@@ -798,5 +799,407 @@ describe('PostgreSQL 18 product storage capabilities', () => {
     expect(rej.items.length).toBe(1);
     expect(rej.summary[0]?.count).toBe(1);
     expect(rej.summary[0]?.event_name).toBe('unknown_ev');
+  });
+
+  it('executes tenant-isolated read-only SQL, blocks unsafe/control queries, computes path/sessions/distribution/interval analytics, and evaluates event_threshold and event_drop alerts', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const worker = makeStore('worker');
+    const p1Project = randomUUID();
+    const otherP1Project = randomUUID();
+    const baseMs = Date.now();
+    const scope = {
+      projectId: p1Project,
+      environment: 'production',
+      service: 'web',
+      source: 'browser' as const,
+      release: '5.0.0',
+      buildId: 'b5',
+      policyVersion: '1',
+      retentionDays: 30,
+      receiptDays: 7,
+    };
+
+    await collector.writer.appendBatch(
+      {
+        scope,
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 30000).toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: {
+                user_id: 'u-p1-a',
+                session_id: 'sess-p1-1',
+                route: '/home',
+                platform: 'web',
+              },
+            },
+            digest: 'a'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 25000).toISOString(),
+              kind: 'event',
+              name: 'view_item',
+              properties: { order_id: 'o-1' },
+              context: {
+                user_id: 'u-p1-a',
+                session_id: 'sess-p1-1',
+                route: '/item/1',
+                platform: 'web',
+              },
+            },
+            digest: 'b'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 20000).toISOString(),
+              kind: 'event',
+              name: 'pay_order',
+              properties: { order_id: 'o-1', amount: 120 },
+              context: {
+                user_id: 'u-p1-a',
+                session_id: 'sess-p1-1',
+                route: '/checkout',
+                platform: 'web',
+              },
+            },
+            digest: 'c'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 15000).toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: {
+                user_id: 'u-p1-b',
+                session_id: 'sess-p1-2',
+                route: '/home',
+                platform: 'mobile_web',
+              },
+            },
+            digest: 'd'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 14000).toISOString(),
+              kind: 'event',
+              name: 'page_leave',
+              properties: { duration_ms: 4500 },
+              context: {
+                user_id: 'u-p1-b',
+                session_id: 'sess-p1-2',
+                route: '/home',
+                platform: 'mobile_web',
+              },
+            },
+            digest: 'e'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 12000).toISOString(),
+              kind: 'event',
+              name: 'view_item',
+              properties: { order_id: 'o-2' },
+              context: {
+                user_id: 'u-p1-b',
+                session_id: 'sess-p1-3',
+                route: '/item/2',
+                platform: 'mobile_web',
+              },
+            },
+            digest: 'f'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 9000).toISOString(),
+              kind: 'event',
+              name: 'pay_order',
+              properties: { order_id: 'o-2', amount: 300 },
+              context: {
+                user_id: 'u-p1-b',
+                session_id: 'sess-p1-3',
+                route: '/checkout',
+                platform: 'mobile_web',
+              },
+            },
+            digest: '1'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 8000).toISOString(),
+              kind: 'error',
+              name: 'runtime.error',
+              properties: {},
+              context: {
+                user_id: 'u-p1-b',
+                session_id: 'sess-p1-3',
+                route: '/checkout',
+                platform: 'mobile_web',
+              },
+              error: {
+                type: 'Error',
+                mechanism: 'window_error',
+                handled: false,
+                frames: [],
+              },
+            },
+            digest: '2'.repeat(64),
+            fingerprint: 'v1:fp_p1_err',
+          },
+        ],
+      },
+      operation(),
+    );
+
+    await collector.writer.appendBatch(
+      {
+        scope: { ...scope, projectId: otherP1Project },
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs - 5000).toISOString(),
+              kind: 'event',
+              name: 'secret_other_tenant_event',
+              properties: {},
+              context: { user_id: 'u-other' },
+            },
+            digest: '3'.repeat(64),
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const from = new Date(baseMs - 120000).toISOString();
+    const to = new Date(baseMs + 60000).toISOString();
+    const p1Access = access(p1Project, ['web']);
+
+    const sqlRes = await query.analytics!.sql(
+      {
+        sql: 'SELECT name, count(*)::int AS cnt FROM telemetry_events GROUP BY name ORDER BY cnt DESC, name ASC',
+        limit: 20,
+        allowTraces: false,
+        allowErrors: true,
+      },
+      p1Access,
+      operation(),
+    );
+    expect(sqlRes.columns).toEqual(['name', 'cnt']);
+    expect(sqlRes.truncated).toBe(false);
+    expect(sqlRes.rows.some((r) => r.name === 'secret_other_tenant_event')).toBe(false);
+    expect(sqlRes.rows.some((r) => r.name === 'pay_order' && r.cnt === 2)).toBe(true);
+
+    const sqlTrunc = await query.analytics!.sql(
+      {
+        sql: 'SELECT name FROM telemetry_events ORDER BY name ASC',
+        limit: 1,
+        allowTraces: false,
+        allowErrors: true,
+      },
+      p1Access,
+      operation(),
+    );
+    expect(sqlTrunc.truncated).toBe(true);
+    expect(sqlTrunc.row_count).toBe(1);
+
+    await expect(
+      query.analytics!.sql(
+        { sql: 'SELECT * FROM control_settings', limit: 10, allowTraces: false },
+        p1Access,
+        operation(),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      query.analytics!.sql(
+        { sql: 'SELECT * FROM "control_settings"', limit: 10, allowTraces: false },
+        p1Access,
+        operation(),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      query.analytics!.sql(
+        { sql: 'DELETE FROM telemetry_events', limit: 10, allowTraces: false },
+        p1Access,
+        operation(),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      query.analytics!.sql(
+        { sql: 'SELECT * FROM trace_spans', limit: 10, allowTraces: false },
+        p1Access,
+        operation(),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      query.analytics!.sql(
+        { sql: 'SELECT * FROM error_issues', limit: 10, allowTraces: false, allowErrors: false },
+        p1Access,
+        operation(),
+      ),
+    ).rejects.toThrow();
+
+    const pathFwd = await query.analytics!.path(
+      {
+        from,
+        to,
+        direction: 'forward',
+        mode: 'event',
+        anchor_event: 'page_view',
+        max_steps: 4,
+        session_gap_seconds: 1800,
+        limit: 10,
+      },
+      p1Access,
+      operation(),
+    );
+    expect(pathFwd.total_actors).toBe(2);
+    expect(
+      pathFwd.top_paths.some(
+        (p) => p.path[0] === 'page_view' && p.path[1] === 'view_item' && p.path[2] === 'pay_order',
+      ),
+    ).toBe(true);
+
+    const pathBwd = await query.analytics!.path(
+      {
+        from,
+        to,
+        direction: 'backward',
+        mode: 'route',
+        anchor_event: 'pay_order',
+        max_steps: 3,
+        session_gap_seconds: 1800,
+        limit: 10,
+      },
+      p1Access,
+      operation(),
+    );
+    expect(pathBwd.total_actors).toBe(2);
+    expect(pathBwd.edges.some((e) => e.to === '/checkout')).toBe(true);
+
+    const sessRes = await query.analytics!.sessions(
+      { from, to, group_by: 'platform', limit: 10 },
+      p1Access,
+      operation(),
+    );
+    expect(sessRes.summary.total_sessions).toBe(3);
+    expect(sessRes.summary.unique_users).toBe(2);
+    expect(sessRes.summary.bounce_rate).toBeGreaterThan(0);
+    expect(sessRes.summary.error_session_rate).toBeGreaterThan(0);
+    expect(sessRes.summary.avg_duration_ms).toBeGreaterThan(1000);
+    expect(sessRes.groups?.length).toBe(2);
+
+    const distFreq = await query.analytics!.distribution(
+      { from, to, event_name: 'pay_order', mode: 'frequency' },
+      p1Access,
+      operation(),
+    );
+    expect(distFreq.total_samples).toBe(2);
+    expect(distFreq.min).toBe(1);
+    expect(distFreq.max).toBe(1);
+
+    const distProp = await query.analytics!.distribution(
+      {
+        from,
+        to,
+        event_name: 'pay_order',
+        mode: 'property',
+        property: 'amount',
+        buckets: [0, 200, 500],
+      },
+      p1Access,
+      operation(),
+    );
+    expect(distProp.total_samples).toBe(2);
+    expect(distProp.min).toBe(120);
+    expect(distProp.max).toBe(300);
+    expect(distProp.avg).toBe(210);
+    expect(distProp.buckets[0]?.count).toBe(1);
+    expect(distProp.buckets[1]?.count).toBe(1);
+
+    const intervalRes = await query.analytics!.interval(
+      {
+        from,
+        to,
+        start_event: 'view_item',
+        end_event: 'pay_order',
+        join_property: 'order_id',
+        window_seconds: 3600,
+        buckets_ms: [0, 4000, 10000],
+      },
+      p1Access,
+      operation(),
+    );
+    expect(intervalRes.matched_pairs).toBe(2);
+    expect(intervalRes.unique_users).toBe(2);
+    expect(intervalRes.min_ms).toBe(3000);
+    expect(intervalRes.max_ms).toBe(5000);
+    expect(intervalRes.p50_ms).toBe(4000);
+
+    const spikeRule = await query.alerts!.createRule(
+      {
+        name: 'Pay Order Spike',
+        enabled: true,
+        kind: 'event_threshold',
+        service: 'web',
+        event_name: 'pay_order',
+        threshold_value: 2,
+        window_seconds: 3600,
+        cooldown_seconds: 300,
+        channels: [{ type: 'webhook', url: 'https://hooks.example.com/spike' }],
+      },
+      p1Access,
+      operation(),
+    );
+    expect(spikeRule.event_name).toBe('pay_order');
+    const spikeEval = await worker.alerts!.evaluateThresholdRule(spikeRule, operation());
+    expect(spikeEval.observed_value).toBeGreaterThanOrEqual(2);
+    expect(spikeEval.breached).toBe(true);
+
+    const ownerClient = new Client({ connectionString: connectionString! });
+    await ownerClient.connect();
+    try {
+      await ownerClient.query(
+        `INSERT INTO telemetry.event_rollups_hourly
+         (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
+         VALUES
+         ($1,'production',date_trunc('hour', clock_timestamp()) - interval '1 hour','web','browser','event','checkout_drop',0,100,clock_timestamp() + interval '7 days'),
+         ($1,'production',date_trunc('hour', clock_timestamp()),'web','browser','event','checkout_drop',0,20,clock_timestamp() + interval '7 days')`,
+        [p1Project],
+      );
+    } finally {
+      await ownerClient.end();
+    }
+    const dropRule = await query.alerts!.createRule(
+      {
+        name: 'Checkout Drop',
+        enabled: true,
+        kind: 'event_drop',
+        service: 'web',
+        event_name: 'checkout_drop',
+        threshold_value: 50,
+        window_seconds: 3600,
+        cooldown_seconds: 300,
+        channels: [{ type: 'webhook', url: 'https://hooks.example.com/drop' }],
+      },
+      p1Access,
+      operation(),
+    );
+    const dropEval = await worker.alerts!.evaluateThresholdRule(dropRule, operation());
+    expect(dropEval.observed_value).toBe(80);
+    expect(dropEval.breached).toBe(true);
   });
 });

@@ -7,13 +7,20 @@ import type {
   AlertRuleKind,
   AnalyticsBreakdownDimension,
   AnalyticsBreakdownResponse,
+  AnalyticsDistributionResponse,
   AnalyticsFilter,
   AnalyticsFunnelResponse,
   AnalyticsFunnelStep,
   AnalyticsGranularity,
+  AnalyticsIntervalResponse,
   AnalyticsMetricOp,
+  AnalyticsPathDirection,
+  AnalyticsPathMode,
+  AnalyticsPathResponse,
   AnalyticsQueryResponse,
   AnalyticsRetentionResponse,
+  AnalyticsSessionsResponse,
+  AnalyticsSqlResponse,
   AnalyticsTimeseriesResponse,
   AnalyticsTopItem,
   ErrorIssue,
@@ -298,6 +305,7 @@ export interface AlertRuleCreateInput {
   enabled: boolean;
   kind: AlertRuleKind;
   service?: string;
+  event_name?: string;
   threshold_value?: number;
   window_seconds: number;
   cooldown_seconds: number;
@@ -308,6 +316,7 @@ export interface AlertRuleUpdateInput {
   name?: string;
   enabled?: boolean;
   service?: string | null;
+  event_name?: string | null;
   threshold_value?: number | null;
   window_seconds?: number;
   cooldown_seconds?: number;
@@ -462,6 +471,61 @@ export interface AnalyticsBreakdownQuery {
   limit: number;
 }
 
+export interface AnalyticsSqlQuery {
+  sql: string;
+  limit: number;
+  allowTraces: boolean;
+  allowErrors?: boolean;
+}
+
+export interface AnalyticsPathQuery {
+  from: string;
+  to: string;
+  direction: AnalyticsPathDirection;
+  mode: AnalyticsPathMode;
+  anchor_event: string;
+  anchor_route?: string;
+  max_steps: number;
+  session_gap_seconds: number;
+  service?: string;
+  filters?: AnalyticsFilter[];
+  limit: number;
+}
+
+export interface AnalyticsSessionsQuery {
+  from: string;
+  to: string;
+  service?: string;
+  source?: Source;
+  group_by?: 'platform' | 'device_type' | 'os' | 'browser' | 'utm_source' | 'release';
+  limit: number;
+}
+
+export interface AnalyticsDistributionQuery {
+  from: string;
+  to: string;
+  event_name: string;
+  kind?: EventKind;
+  service?: string;
+  mode: 'frequency' | 'property';
+  property?: string;
+  buckets?: number[];
+  filters?: AnalyticsFilter[];
+}
+
+export interface AnalyticsIntervalQuery {
+  from: string;
+  to: string;
+  start_event: string;
+  end_event: string;
+  start_filters?: AnalyticsFilter[];
+  end_filters?: AnalyticsFilter[];
+  join_property?: string;
+  window_seconds: number;
+  service?: string;
+  buckets_ms?: number[];
+}
+
 export interface AnalyticsStore {
   timeseries(
     query: AnalyticsTimeseriesQuery,
@@ -493,6 +557,31 @@ export interface AnalyticsStore {
     access: ProductAccess,
     options: OperationOptions,
   ): Promise<AnalyticsQueryResponse>;
+  sql(
+    query: AnalyticsSqlQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsSqlResponse>;
+  path(
+    query: AnalyticsPathQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsPathResponse>;
+  sessions(
+    query: AnalyticsSessionsQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsSessionsResponse>;
+  distribution(
+    query: AnalyticsDistributionQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsDistributionResponse>;
+  interval(
+    query: AnalyticsIntervalQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsIntervalResponse>;
 }
 
 export interface ProfileMutationInput {

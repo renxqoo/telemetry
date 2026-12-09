@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, open, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -8,6 +8,7 @@ import {
   isValidInstant,
   projectIdSchema,
   readBoundedBytes,
+  utf8Bytes,
   uuidSchema,
   validateEndpointUrl,
   validateEvent,
@@ -85,12 +86,13 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
       'events get',
       'errors get',
       'export',
+      'import',
       'doctor',
       'symbolicate',
     ].includes(command)
   )
     throw new CliError(
-      'Expected events/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys, export, symbolicate or doctor.',
+      'Expected events/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys/users/diagnostics, export, import, symbolicate or doctor.',
       2,
     );
   const allowed = knownProduct
@@ -119,10 +121,21 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
         : command === 'symbolicate'
           ? ['input', 'build-dir']
           : command === 'export'
-            ? [...filters, 'kind', 'out', 'credentials']
-            : command.endsWith('get')
-              ? ['environment', 'service', 'source', 'id', 'symbolicate', 'credentials']
-              : [...filters, 'cursor', 'credentials'];
+            ? [...filters, 'kind', 'format', 'out', 'credentials']
+            : command === 'import'
+              ? [
+                  'file',
+                  'environment',
+                  'service',
+                  'release',
+                  'build_id',
+                  'dry_run',
+                  'batch_size',
+                  'credentials',
+                ]
+              : command.endsWith('get')
+                ? ['environment', 'service', 'source', 'id', 'symbolicate', 'credentials']
+                : [...filters, 'cursor', 'credentials'];
   for (let index = offset; index < argv.length; index += 2) {
     const key = argv[index]?.replace(/^--/, '');
     const value = argv[index + 1];
@@ -206,16 +219,16 @@ function query(options: Record<string, string>): URLSearchParams {
   for (const key of [...filters, 'cursor']) if (options[key]) params.set(key, options[key]!);
   return params;
 }
-async function request(
+async function requestRawText(
   path: string,
   auth: { token: string; endpoints: string[]; activeIndex: number },
   io: CliIO,
-  opts: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown } = {},
-): Promise<unknown> {
+  opts: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown; retry?: boolean } = {},
+): Promise<string> {
   const method = opts.method ?? 'GET';
-  const retryable = method === 'GET';
+  const retryable = opts.retry ?? method === 'GET';
   const start = auth.activeIndex % auth.endpoints.length;
-  const maxAttempts = retryable ? auth.endpoints.length : 1;
+  const maxAttempts = retryable ? Math.max(auth.endpoints.length, opts.retry ? 3 : 1) : 1;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const index = (start + attempt) % auth.endpoints.length;
     const signal = AbortSignal.timeout(10000);
@@ -240,7 +253,12 @@ async function request(
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      if (retryable && response.status >= 500 && attempt + 1 < maxAttempts) continue;
+      if (
+        retryable &&
+        (response.status >= 500 || (opts.retry === true && response.status === 429)) &&
+        attempt + 1 < maxAttempts
+      )
+        continue;
       throw new CliError(`Request failed with HTTP ${response.status}.`);
     }
     if (!response.body) throw new CliError('Endpoint returned invalid JSON.');
@@ -254,14 +272,27 @@ async function request(
       throw new CliError('Endpoint connection failed while reading the response.');
     }
     try {
-      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(rawBytes));
+      const text = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes);
       auth.activeIndex = index;
-      return parsed;
+      return text;
     } catch {
-      throw new CliError('Endpoint returned invalid JSON.');
+      throw new CliError('Endpoint returned invalid response.');
     }
   }
   throw new CliError('No endpoints available.');
+}
+async function request(
+  path: string,
+  auth: { token: string; endpoints: string[]; activeIndex: number },
+  io: CliIO,
+  opts: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown; retry?: boolean } = {},
+): Promise<unknown> {
+  const text = await requestRawText(path, auth, io, opts);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new CliError('Endpoint returned invalid JSON.');
+  }
 }
 function isStoredEvent(value: unknown): value is StoredEvent {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -318,6 +349,71 @@ function eventPage(value: unknown): EventPage {
     throw new CliError('Endpoint returned an invalid page.');
   return page;
 }
+function csvCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const text =
+    typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+      ? String(value)
+      : JSON.stringify(value);
+  if (text.includes(',') || text.includes('"') || text.includes('\n') || text.includes('\r')) {
+    return `"${text.replaceAll('"', '""')}"`;
+  }
+  return text;
+}
+const exportCsvColumns = [
+  'id',
+  'kind',
+  'name',
+  'service',
+  'source',
+  'environment',
+  'release',
+  'build_id',
+  'occurred_at',
+  'received_at',
+  'user_id',
+  'session_id',
+  'device_id',
+  'route',
+  'platform',
+  'device_type',
+  'os',
+  'browser',
+  'utm_source',
+  'error_type',
+  'error_code',
+  'fingerprint',
+  'properties_json',
+] as const;
+function storedEventToCsvLine(event: StoredEvent): string {
+  const ctx = event.context;
+  const values: unknown[] = [
+    event.id,
+    event.kind,
+    event.name,
+    event.service,
+    event.source,
+    event.environment,
+    event.release,
+    event.build_id,
+    event.occurred_at,
+    event.received_at,
+    ctx?.user_id ?? '',
+    ctx?.session_id ?? '',
+    ctx?.device_id ?? '',
+    ctx?.route ?? '',
+    ctx?.platform ?? '',
+    ctx?.device_type ?? '',
+    ctx?.os ?? '',
+    ctx?.browser ?? '',
+    ctx?.utm_source ?? '',
+    event.error?.type ?? '',
+    event.error?.code ?? '',
+    event.fingerprint ?? '',
+    JSON.stringify(event.properties),
+  ];
+  return `${values.map(csvCell).join(',')}\n`;
+}
 async function exportEvents(
   options: Record<string, string>,
   auth: { token: string; endpoints: string[]; activeIndex: number },
@@ -325,7 +421,9 @@ async function exportEvents(
 ): Promise<number> {
   ensure(options, ['environment', 'from', 'to', 'out']);
   const kind = options.kind ?? 'events';
+  const format = options.format ?? 'ndjson';
   if (!['events', 'errors'].includes(kind)) throw new CliError('Invalid export kind.', 2);
+  if (!['ndjson', 'csv'].includes(format)) throw new CliError('Invalid export format.', 2);
   const path = resolve(options.out!);
   const manifestPath = `${path}.manifest.json`;
   try {
@@ -351,11 +449,16 @@ async function exportEvents(
   let range: EventPage['range'] = { from: options.from!, to: options.to! };
   const seen = new Set<string>();
   try {
+    if (format === 'csv') {
+      await output.writeFile(`${exportCsvColumns.join(',')}\n`);
+    }
     for (;;) {
       const page = eventPage(await request(`/v1/${kind}?${params}`, auth, io));
       range = page.range;
       for (const event of page.items) {
-        await output.writeFile(`${JSON.stringify(event)}\n`);
+        await output.writeFile(
+          format === 'csv' ? storedEventToCsvLine(event) : `${JSON.stringify(event)}\n`,
+        );
         count += 1;
       }
       if (!page.next_cursor) {
@@ -376,15 +479,133 @@ async function exportEvents(
         await output.close();
       }
       await manifestHandle.writeFile(
-        `${JSON.stringify({ schema_version: '1', kind, range, filter_digest: digest, count, complete, pagination: 'live-pagination', limitations: 'Pages use separate snapshots; late commits and retention expiry may change the observed set.', ...(failure ? { failure } : {}) }, null, 2)}\n`,
+        `${JSON.stringify({ schema_version: '1', kind, format, range, filter_digest: digest, count, complete, pagination: 'live-pagination', limitations: 'Pages use separate snapshots; late commits and retention expiry may change the observed set.', ...(failure ? { failure } : {}) }, null, 2)}\n`,
       );
       await manifestHandle.sync();
     } finally {
       await manifestHandle.close();
     }
   }
-  await io.stdout(`${JSON.stringify({ output: path, manifest: manifestPath, count, complete })}\n`);
+  await io.stdout(
+    `${JSON.stringify({ output: path, manifest: manifestPath, format, count, complete })}\n`,
+  );
   return complete ? 0 : 3;
+}
+async function importEvents(
+  options: Record<string, string>,
+  auth: { token: string; endpoints: string[]; activeIndex: number },
+  io: CliIO,
+): Promise<number> {
+  ensure(options, ['file', 'environment', 'service']);
+  const filePath = resolve(options.file!);
+  const release = options.release ?? 'import';
+  const buildId = options.build_id ?? 'import';
+  const dryRun = options.dry_run === 'true';
+  const batchSize = options.batch_size ? Number(options.batch_size) : 20;
+  if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 20)
+    throw new CliError('Invalid --batch_size (1..20).', 2);
+
+  const handle = await open(filePath, safeReadFlags);
+  let rawText: string;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > 32 * 1024 * 1024)
+      throw new CliError('Import file must be a regular file up to 32 MiB.', 2);
+    rawText = await handle.readFile('utf8');
+  } finally {
+    await handle.close();
+  }
+
+  const lines = rawText.split(/\r?\n/);
+  const events: ReturnType<typeof validateEvent>[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new CliError(`Invalid JSON at line ${i + 1}.`, 2);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CliError(`Invalid event object at line ${i + 1}.`, 2);
+    }
+    const obj = parsed as Record<string, unknown>;
+    const candidate = {
+      id: typeof obj.id === 'string' && obj.id ? obj.id : randomUUID(),
+      occurred_at:
+        typeof obj.occurred_at === 'string' && obj.occurred_at
+          ? obj.occurred_at
+          : new Date().toISOString(),
+      kind: obj.kind === 'error' ? 'error' : 'event',
+      name: obj.name,
+      properties: obj.properties ?? {},
+      ...(obj.context !== undefined ? { context: obj.context } : {}),
+      ...(obj.error !== undefined ? { error: obj.error } : {}),
+      ...(obj.truncated !== undefined ? { truncated: obj.truncated } : {}),
+      ...(obj.sample_rate !== undefined ? { sample_rate: obj.sample_rate } : {}),
+    };
+    try {
+      events.push(validateEvent(candidate));
+    } catch {
+      throw new CliError(`Invalid telemetry event at line ${i + 1}.`, 2);
+    }
+  }
+
+  const batches: ReturnType<typeof validateEvent>[][] = [];
+  let current: ReturnType<typeof validateEvent>[] = [];
+  let currentBytes = 256;
+  for (const ev of events) {
+    const evBytes = utf8Bytes(JSON.stringify(ev)) + 2;
+    if (current.length >= batchSize || (current.length > 0 && currentBytes + evBytes > 30000)) {
+      batches.push(current);
+      current = [];
+      currentBytes = 256;
+    }
+    current.push(ev);
+    currentBytes += evBytes;
+  }
+  if (current.length) batches.push(current);
+
+  const route = dryRun ? '/v1/ingest/server?dry_run=true' : '/v1/ingest/server';
+  let accepted = 0;
+  let duplicate = 0;
+  let rejected = 0;
+  for (const batch of batches) {
+    const res = (await request(route, auth, io, {
+      method: 'POST',
+      retry: true,
+      body: {
+        schema_version: '1',
+        environment: options.environment,
+        service: options.service,
+        release,
+        build_id: buildId,
+        events: batch,
+      },
+    })) as Record<string, unknown>;
+    if (dryRun) {
+      accepted += Number(res.accepted_count ?? 0);
+      rejected += Number(res.rejected_count ?? 0);
+    } else {
+      accepted += Array.isArray(res.accepted_ids) ? res.accepted_ids.length : 0;
+      duplicate += Array.isArray(res.duplicate_ids) ? res.duplicate_ids.length : 0;
+    }
+  }
+  await io.stdout(
+    `${JSON.stringify({
+      file: filePath,
+      environment: options.environment,
+      service: options.service,
+      dry_run: dryRun,
+      total_events: events.length,
+      batches: batches.length,
+      accepted,
+      duplicate,
+      rejected,
+    })}\n`,
+  );
+  return 0;
 }
 function tracePage(value: unknown): SpanPage {
   const page = value as SpanPage;
@@ -590,13 +811,18 @@ export async function runCli(argv: string[], overrides: Partial<CliIO> = {}): Pr
           throw new CliError(message, status);
         },
         request: (reqPath, reqAuth, reqOpts) => request(reqPath, reqAuth, io, reqOpts),
+        requestText: (reqPath, reqAuth, reqOpts) => requestRawText(reqPath, reqAuth, io, reqOpts),
         writeJson: async (value) => {
           await io.stdout(`${JSON.stringify(value)}\n`);
+        },
+        writeRaw: async (text) => {
+          await io.stdout(text);
         },
       });
     }
     if (command.startsWith('traces ')) return await traceCommand(command, options, auth, io);
     if (command === 'export') return await exportEvents(options, auth, io);
+    if (command === 'import') return await importEvents(options, auth, io);
     let path: string;
     if (command === 'doctor') path = '/v1/doctor';
     else if (command.endsWith('get')) {

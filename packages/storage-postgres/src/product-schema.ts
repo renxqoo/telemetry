@@ -118,8 +118,9 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_rules (
  environment text NOT NULL,
  name text NOT NULL,
  enabled boolean NOT NULL DEFAULT true,
- kind text NOT NULL CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency')),
+ kind text NOT NULL CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency','event_threshold','event_drop')),
  service text,
+ event_name text,
  threshold_value double precision,
  window_seconds integer NOT NULL CHECK (window_seconds >= 60 AND window_seconds <= 86400),
  cooldown_seconds integer NOT NULL CHECK (cooldown_seconds >= 0 AND cooldown_seconds <= 86400),
@@ -127,6 +128,23 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_rules (
  created_at timestamptz NOT NULL,
  updated_at timestamptz NOT NULL
 );
+ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS event_name text;
+DO $$ DECLARE c record; BEGIN
+ FOR c IN
+  SELECT conname FROM pg_constraint
+  WHERE conrelid='telemetry.alert_rules'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%kind IN%'
+ LOOP
+  EXECUTE format('ALTER TABLE telemetry.alert_rules DROP CONSTRAINT %I', c.conname);
+ END LOOP;
+ IF NOT EXISTS (
+  SELECT 1 FROM pg_constraint
+  WHERE conrelid='telemetry.alert_rules'::regclass AND conname='alert_rules_kind_check'
+ ) THEN
+  ALTER TABLE telemetry.alert_rules
+   ADD CONSTRAINT alert_rules_kind_check
+   CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency','event_threshold','event_drop'));
+ END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS alert_rules_scope_idx ON telemetry.alert_rules
  (project_id, environment, enabled, kind);
 

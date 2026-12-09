@@ -60,8 +60,16 @@ const alertRuleCreateSchema = z.strictObject({
   environment: z.string().min(1).max(32),
   name: z.string().min(1).max(128),
   enabled: z.boolean().default(true),
-  kind: z.enum(['new_issue', 'issue_regression', 'error_threshold', 'trace_latency']),
+  kind: z.enum([
+    'new_issue',
+    'issue_regression',
+    'error_threshold',
+    'trace_latency',
+    'event_threshold',
+    'event_drop',
+  ]),
   service: z.string().min(1).max(64).optional(),
+  event_name: z.string().min(1).max(64).optional(),
   threshold_value: z.number().positive().finite().optional(),
   window_seconds: z.number().int().min(60).max(86400).default(300),
   cooldown_seconds: z.number().int().min(0).max(86400).default(300),
@@ -72,6 +80,7 @@ const alertRuleUpdateSchema = z.strictObject({
   name: z.string().min(1).max(128).optional(),
   enabled: z.boolean().optional(),
   service: z.string().min(1).max(64).nullable().optional(),
+  event_name: z.string().min(1).max(64).nullable().optional(),
   threshold_value: z.number().positive().finite().nullable().optional(),
   window_seconds: z.number().int().min(60).max(86400).optional(),
   cooldown_seconds: z.number().int().min(0).max(86400).optional(),
@@ -144,6 +153,81 @@ const funnelSchema = z.strictObject({
     .min(2)
     .max(8),
 });
+
+const analyticsSqlSchema = z.strictObject({
+  environment: z.string().min(1).max(32),
+  sql: z.string().min(1).max(8192),
+  limit: z.number().int().min(1).max(5000).default(1000),
+  format: z.enum(['json', 'csv']).default('json'),
+});
+
+const analyticsPathSchema = z.strictObject({
+  environment: z.string().min(1).max(32),
+  from: z.string().refine(isValidInstant).optional(),
+  to: z.string().refine(isValidInstant).optional(),
+  direction: z.enum(['forward', 'backward']).default('forward'),
+  mode: z.enum(['event', 'route']).default('event'),
+  anchor_event: z.string().min(1).max(64),
+  anchor_route: z.string().min(1).max(512).optional(),
+  max_steps: z.number().int().min(2).max(8).default(5),
+  session_gap_seconds: z.number().int().min(60).max(86400).default(1800),
+  service: z.string().min(1).max(64).optional(),
+  filters: z.array(analyticsFilterSchema).max(16).optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+});
+
+const analyticsDistributionSchema = z.strictObject({
+  environment: z.string().min(1).max(32),
+  from: z.string().refine(isValidInstant).optional(),
+  to: z.string().refine(isValidInstant).optional(),
+  event_name: z.string().min(1).max(64),
+  kind: z.enum(['event', 'error']).optional(),
+  service: z.string().min(1).max(64).optional(),
+  mode: z.enum(['frequency', 'property']).default('frequency'),
+  property: z.string().min(1).max(128).optional(),
+  buckets: z.array(z.number().finite()).min(2).max(50).optional(),
+  filters: z.array(analyticsFilterSchema).max(16).optional(),
+});
+
+const analyticsIntervalSchema = z.strictObject({
+  environment: z.string().min(1).max(32),
+  from: z.string().refine(isValidInstant).optional(),
+  to: z.string().refine(isValidInstant).optional(),
+  start_event: z.string().min(1).max(64),
+  end_event: z.string().min(1).max(64),
+  start_filters: z.array(analyticsFilterSchema).max(16).optional(),
+  end_filters: z.array(analyticsFilterSchema).max(16).optional(),
+  join_property: z.string().min(1).max(128).optional(),
+  window_seconds: z
+    .number()
+    .int()
+    .min(1)
+    .max(30 * 86400)
+    .default(86400),
+  service: z.string().min(1).max(64).optional(),
+  buckets_ms: z.array(z.number().min(0).finite()).min(2).max(50).optional(),
+});
+
+function formatCsvCell(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  const text =
+    typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+      ? String(value)
+      : JSON.stringify(value);
+  if (text.includes(',') || text.includes('"') || text.includes('\n') || text.includes('\r')) {
+    return `"${text.replaceAll('"', '""')}"`;
+  }
+  return text;
+}
+
+function formatAnalyticsCsv(columns: string[], rows: Record<string, unknown>[]): string {
+  if (columns.length === 0) return '';
+  const lines = [columns.map(formatCsvCell).join(',')];
+  for (const row of rows) {
+    lines.push(columns.map((col) => formatCsvCell(row[col])).join(','));
+  }
+  return `${lines.join('\n')}\n`;
+}
 
 const sourceMapUploadSchema = z.strictObject({
   service: z.string().min(1).max(64),
@@ -856,6 +940,194 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     );
   });
 
+  app.post('/v1/analytics/sql', async (request, reply) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const body = parseBody(analyticsSqlSchema, request.body);
+    const access = buildProductAccess(request, configuration, identity, body.environment);
+    const allowTraces = identity.permissions.has('read:traces');
+    const allowErrors = identity.permissions.has('read:errors');
+    const result = await runtime.operation(request, (op) =>
+      store.analytics!.sql(
+        { sql: body.sql, limit: body.limit, allowTraces, allowErrors },
+        access,
+        op,
+      ),
+    );
+    if (body.format === 'csv') {
+      return reply
+        .header('x-telemetry-truncated', String(result.truncated))
+        .header('x-telemetry-row-count', String(result.row_count))
+        .type('text/csv; charset=utf-8')
+        .send(formatAnalyticsCsv(result.columns, result.rows));
+    }
+    return result;
+  });
+
+  app.post('/v1/analytics/path', async (request) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const body = parseBody(analyticsPathSchema, request.body);
+    const nowMs = runtime.now();
+    const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
+    const to = body.to ?? new Date(nowMs + 1).toISOString();
+    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      body.environment,
+      body.service,
+    );
+    return runtime.operation(request, (op) =>
+      store.analytics!.path(
+        {
+          from,
+          to,
+          direction: body.direction,
+          mode: body.mode,
+          anchor_event: body.anchor_event,
+          anchor_route: body.anchor_route,
+          max_steps: body.max_steps,
+          session_gap_seconds: body.session_gap_seconds,
+          service: body.service,
+          filters: body.filters,
+          limit: body.limit,
+        },
+        access,
+        op,
+      ),
+    );
+  });
+
+  app.get('/v1/analytics/sessions', async (request) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const environment = queryParam(request, 'environment') ?? '';
+    const service = queryParam(request, 'service');
+    const sourceRaw = queryParam(request, 'source');
+    if (sourceRaw && sourceRaw !== 'browser' && sourceRaw !== 'server')
+      throw new HttpError('invalid_request');
+    const groupByRaw = queryParam(request, 'group_by');
+    if (
+      groupByRaw &&
+      !['platform', 'device_type', 'os', 'browser', 'utm_source', 'release'].includes(groupByRaw)
+    )
+      throw new HttpError('invalid_request');
+    const limitRaw = queryParam(request, 'limit');
+    const limit = limitRaw ? Number(limitRaw) : 50;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+      throw new HttpError('invalid_request');
+    const nowMs = runtime.now();
+    const from = queryParam(request, 'from') ?? new Date(nowMs - 7 * 86400000).toISOString();
+    const to = queryParam(request, 'to') ?? new Date(nowMs + 1).toISOString();
+    if (
+      !isValidInstant(from) ||
+      !isValidInstant(to) ||
+      Date.parse(from) >= Date.parse(to) ||
+      Date.parse(to) - Date.parse(from) > 30 * 86400000
+    )
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(request, configuration, identity, environment, service);
+    return runtime.operation(request, (op) =>
+      store.analytics!.sessions(
+        {
+          from,
+          to,
+          service,
+          source: sourceRaw as 'browser' | 'server' | undefined,
+          group_by: groupByRaw as
+            | 'platform'
+            | 'device_type'
+            | 'os'
+            | 'browser'
+            | 'utm_source'
+            | 'release'
+            | undefined,
+          limit,
+        },
+        access,
+        op,
+      ),
+    );
+  });
+
+  app.post('/v1/analytics/distribution', async (request) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
+    const body = parseBody(analyticsDistributionSchema, request.body);
+    if (body.mode === 'property' && !body.property) throw new HttpError('invalid_request');
+    const hasReadEvents = identity.permissions.has('read:events');
+    if (!hasReadEvents && body.kind === 'event') throw new HttpError('forbidden');
+    const effectiveKind = body.kind ?? (hasReadEvents ? undefined : 'error');
+    const nowMs = runtime.now();
+    const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
+    const to = body.to ?? new Date(nowMs + 1).toISOString();
+    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      body.environment,
+      body.service,
+    );
+    return runtime.operation(request, (op) =>
+      store.analytics!.distribution(
+        {
+          from,
+          to,
+          event_name: body.event_name,
+          kind: effectiveKind,
+          service: body.service,
+          mode: body.mode,
+          property: body.property,
+          buckets: body.buckets,
+          filters: body.filters,
+        },
+        access,
+        op,
+      ),
+    );
+  });
+
+  app.post('/v1/analytics/interval', async (request) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const body = parseBody(analyticsIntervalSchema, request.body);
+    const nowMs = runtime.now();
+    const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
+    const to = body.to ?? new Date(nowMs + 1).toISOString();
+    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
+      throw new HttpError('invalid_request');
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      body.environment,
+      body.service,
+    );
+    return runtime.operation(request, (op) =>
+      store.analytics!.interval(
+        {
+          from,
+          to,
+          start_event: body.start_event,
+          end_event: body.end_event,
+          start_filters: body.start_filters,
+          end_filters: body.end_filters,
+          join_property: body.join_property,
+          window_seconds: body.window_seconds,
+          service: body.service,
+          buckets_ms: body.buckets_ms,
+        },
+        access,
+        op,
+      ),
+    );
+  });
+
   app.get('/v1/alerts/rules', async (request) => {
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, [
@@ -874,9 +1146,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
     const body = parseBody(alertRuleCreateSchema, request.body);
     if (
-      (body.kind === 'error_threshold' || body.kind === 'trace_latency') &&
+      (body.kind === 'error_threshold' ||
+        body.kind === 'trace_latency' ||
+        body.kind === 'event_threshold' ||
+        body.kind === 'event_drop') &&
       body.threshold_value === undefined
     )
+      throw new HttpError('invalid_request');
+    if (body.kind === 'event_drop' && (body.threshold_value ?? 0) > 100)
       throw new HttpError('invalid_request');
     const allowPrivate = configuration.profile === 'development';
     for (const ch of body.channels) {

@@ -888,5 +888,198 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(diagRes.statusCode).toBe(200);
     expect(Array.isArray(diagRes.json().items)).toBe(true);
+
+    const p1Now = Date.now();
+    const p1Ingest = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.2.0',
+        build_id: 'web-build-4',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: new Date(p1Now - 8000).toISOString(),
+            kind: 'event',
+            name: 'view_cart',
+            properties: { order_id: 'http-o-1' },
+            context: {
+              user_id: 'u-p1-http',
+              session_id: 'sess-p1-http',
+              route: '/cart',
+              platform: 'web',
+            },
+          },
+          {
+            id: randomUUID(),
+            occurred_at: new Date(p1Now - 3000).toISOString(),
+            kind: 'event',
+            name: 'order_paid',
+            properties: { order_id: 'http-o-1', amount: 180 },
+            context: {
+              user_id: 'u-p1-http',
+              session_id: 'sess-p1-http',
+              route: '/paid',
+              platform: 'web',
+            },
+          },
+        ],
+      },
+    });
+    expect(p1Ingest.statusCode).toBe(200);
+
+    const sqlJsonRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/sql',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        sql: "SELECT name, count(*)::int AS cnt FROM telemetry_events WHERE name='order_paid' GROUP BY 1",
+        format: 'json',
+      },
+    });
+    expect(sqlJsonRes.statusCode).toBe(200);
+    expect(sqlJsonRes.json().rows[0]).toEqual({ name: 'order_paid', cnt: 1 });
+
+    const sqlCsvRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/sql',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        sql: "SELECT name, count(*)::int AS cnt FROM telemetry_events WHERE name='order_paid' GROUP BY 1",
+        format: 'csv',
+      },
+    });
+    expect(sqlCsvRes.statusCode).toBe(200);
+    expect(sqlCsvRes.headers['content-type']).toContain('text/csv');
+    expect(sqlCsvRes.body).toBe('name,cnt\norder_paid,1\n');
+
+    const sqlBlocked = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/sql',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        sql: 'SELECT * FROM "control_settings"',
+      },
+    });
+    expect(sqlBlocked.statusCode).toBe(400);
+
+    const pathRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/path',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        direction: 'forward',
+        mode: 'event',
+        anchor_event: 'view_cart',
+      },
+    });
+    expect(pathRes.statusCode).toBe(200);
+    expect(pathRes.json().edges[0]).toMatchObject({ from: 'view_cart', to: 'order_paid' });
+
+    const sessionsRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/analytics/sessions?environment=production&group_by=platform',
+      headers: { authorization: operatorAuth },
+    });
+    expect(sessionsRes.statusCode).toBe(200);
+    expect(sessionsRes.json().summary.total_sessions).toBeGreaterThanOrEqual(1);
+    expect(Array.isArray(sessionsRes.json().groups)).toBe(true);
+
+    const distRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/distribution',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        event_name: 'order_paid',
+        mode: 'property',
+        property: 'amount',
+      },
+    });
+    expect(distRes.statusCode).toBe(200);
+    expect(distRes.json().max).toBe(180);
+
+    const intervalRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/interval',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        start_event: 'view_cart',
+        end_event: 'order_paid',
+        join_property: 'order_id',
+        window_seconds: 3600,
+      },
+    });
+    expect(intervalRes.statusCode).toBe(200);
+    expect(intervalRes.json().matched_pairs).toBe(1);
+    expect(intervalRes.json().p50_ms).toBe(5000);
+
+    const badDropRule = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/alerts/rules',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        name: 'Bad Drop',
+        kind: 'event_drop',
+        event_name: 'order_paid',
+        threshold_value: 150,
+        channels: [{ type: 'webhook', url: 'https://alerts.example.com/drop' }],
+      },
+    });
+    expect(badDropRule.statusCode).toBe(400);
+
+    const bizRuleRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/alerts/rules',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        name: 'Order Paid Spike',
+        enabled: true,
+        kind: 'event_threshold',
+        service: 'web',
+        event_name: 'order_paid',
+        threshold_value: 1,
+        window_seconds: 3600,
+        cooldown_seconds: 600,
+        channels: [{ type: 'webhook', url: 'https://alerts.example.com/biz' }],
+      },
+    });
+    expect(bizRuleRes.statusCode).toBe(201);
+    expect(bizRuleRes.json().event_name).toBe('order_paid');
+
+    const bizSent: { url: string; body: Record<string, unknown> }[] = [];
+    const bizWorker = createAlertWorker({
+      store: workerStore,
+      config,
+      allowPrivateWebhooks: false,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const urlStr =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        bizSent.push({
+          url: urlStr,
+          body: JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<
+            string,
+            unknown
+          >,
+        });
+        return new Response('ok', { status: 200 });
+      }) as typeof fetch,
+    });
+    await bizWorker.runOnce();
+    const spikeMsg = bizSent.find((m) => m.url === 'https://alerts.example.com/biz');
+    expect(spikeMsg?.body.title).toBe('[Event Spike] Order Paid Spike');
+    expect((spikeMsg?.body.details as Record<string, unknown>)?.event_name).toBe('order_paid');
   });
 });

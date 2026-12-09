@@ -3,6 +3,7 @@ import { build } from 'esbuild';
 import type { Envelope } from '../packages/protocol/src/types.js';
 
 let bundleSource: string;
+let pluginsBundleSource: string;
 test.beforeAll(async () => {
   const bundle = await build({
     entryPoints: ['packages/sdk/src/browser.ts'],
@@ -13,6 +14,15 @@ test.beforeAll(async () => {
     platform: 'browser',
   });
   bundleSource = bundle.outputFiles[0]!.text;
+  const pluginsBundle = await build({
+    entryPoints: ['packages/sdk/src/browser/plugins.ts'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    globalName: 'TelemetryPlugins',
+    platform: 'browser',
+  });
+  pluginsBundleSource = pluginsBundle.outputFiles[0]!.text;
 });
 
 test('browser telemetry persists device_id and session_id across reload, captures structured context, identify/reset, and SPA page_view', async ({
@@ -148,4 +158,112 @@ test('browser telemetry persists device_id and session_id across reload, capture
 
   const err = received.find((e) => e.kind === 'error');
   expect(err?.error?.handled).toBe(true);
+});
+
+test('browser optional plugins capture data-telemetry-click, data-telemetry-expose, and web_vital in Chromium', async ({
+  page,
+}) => {
+  const origin = 'https://plugins-app.example:8443';
+  const received: Envelope['events'] = [];
+
+  await page.route('**/*', async (route) => {
+    const request = route.request();
+    const cors = {
+      'access-control-allow-origin': origin,
+      'access-control-allow-headers': 'content-type',
+      'access-control-allow-methods': 'POST',
+    };
+    if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    if (request.method() === 'POST' && request.url().includes('/v1/ingest/browser')) {
+      const body = request.postDataJSON() as Envelope;
+      received.push(...body.events);
+      return route.fulfill({
+        status: 200,
+        headers: { ...cors, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          request_id: 'ee31edb7-81b7-4c6d-afba-225a54f1c4b5',
+          project_id: '0fcff045-b764-4f86-a82d-5b999b4b8a4f',
+          environment: body.environment,
+          service: body.service,
+          source: 'browser',
+          acknowledged: body.events.map((event) => ({
+            id: event.id,
+            status: 'stored',
+            received_at: '2026-12-09T01:00:00.000Z',
+            retain_until: '2027-01-09T01:00:00.000Z',
+          })),
+        }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: 'text/html',
+      body: `<!doctype html>
+        <div id="hero" style="width:200px;height:120px;background:#eee" data-telemetry-expose="hero_card" data-telemetry-props='{"slot":"above_fold"}'>Hero</div>
+        <a id="cta" href="https://plugins-app.example:8443/pricing?token=secret_q" data-telemetry-click="cta_pricing" data-telemetry-props='{"tier":"pro"}'>Pricing</a>
+        <button id="ignored" data-telemetry-ignore data-telemetry-click="ignored_btn">Secret</button>`,
+    });
+  });
+
+  await page.goto(`${origin}/`);
+  await page.addScriptTag({ content: bundleSource });
+  await page.addScriptTag({ content: pluginsBundleSource });
+
+  await page.evaluate(() => {
+    const sdk = (
+      globalThis as unknown as {
+        TelemetrySDK: typeof import('../packages/sdk/src/browser.js');
+      }
+    ).TelemetrySDK;
+    const plugins = (
+      globalThis as unknown as {
+        TelemetryPlugins: typeof import('../packages/sdk/src/browser/plugins.js');
+      }
+    ).TelemetryPlugins;
+    sdk.telemetry.init({
+      dsn: 'https://pub_dx@plugins-app.example:8443/production/web',
+      autoPageView: false,
+    });
+    const cleanup = plugins.installBrowserPlugins(undefined, {
+      exposure: { minDurationMs: 50, threshold: 0.5 },
+      autoClick: { explicitOnly: true },
+      webVitals: true,
+    });
+    (globalThis as unknown as { __cleanupPlugins?: () => void }).__cleanupPlugins = cleanup;
+    document.getElementById('cta')?.addEventListener('click', (e) => e.preventDefault());
+  });
+
+  await page.click('#cta');
+  await page.click('#ignored');
+  await page.waitForTimeout(150);
+
+  await page.evaluate(async () => {
+    const sdk = (
+      globalThis as unknown as {
+        TelemetrySDK: typeof import('../packages/sdk/src/browser.js');
+      }
+    ).TelemetrySDK;
+    (globalThis as unknown as { __cleanupPlugins?: () => void }).__cleanupPlugins?.();
+    await sdk.telemetry.close({ timeoutMs: 2000 });
+  });
+
+  const clickEv = received.find((e) => e.name === 'element_click');
+  expect(clickEv?.properties).toMatchObject({
+    element_id: 'cta_pricing',
+    tier: 'pro',
+    tag: 'a',
+    href_path: '/pricing',
+  });
+  expect(JSON.stringify(received)).not.toContain('secret_q');
+  expect(received.some((e) => e.properties.element_id === 'ignored_btn')).toBe(false);
+
+  const exposeEv = received.find((e) => e.name === 'element_expose');
+  expect(exposeEv?.properties).toMatchObject({
+    element_id: 'hero_card',
+    slot: 'above_fold',
+    tag: 'div',
+  });
+
+  const vitalEv = received.find((e) => e.name === 'web_vital');
+  expect(vitalEv?.properties.metric).toBe('TTFB');
 });

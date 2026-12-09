@@ -17,7 +17,13 @@ export interface ProductCliHelpers {
     auth: ProductCliAuth,
     opts?: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown },
   ): Promise<unknown>;
+  requestText(
+    path: string,
+    auth: ProductCliAuth,
+    opts?: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown },
+  ): Promise<string>;
   writeJson(value: unknown): Promise<void>;
+  writeRaw(text: string): Promise<void>;
 }
 
 const safeReadFlags =
@@ -47,6 +53,7 @@ export const productCommandOptions: Record<string, string[]> = {
     'name',
     'kind',
     'service',
+    'event_name',
     'threshold',
     'window',
     'cooldown',
@@ -116,6 +123,59 @@ export const productCommandOptions: Record<string, string[]> = {
     'limit',
     'credentials',
   ],
+  'analytics sql': ['environment', 'sql', 'limit', 'format', 'out', 'credentials'],
+  'analytics path': [
+    'environment',
+    'direction',
+    'mode',
+    'anchor_event',
+    'anchor_route',
+    'max_steps',
+    'session_gap_seconds',
+    'service',
+    'filters',
+    'from',
+    'to',
+    'limit',
+    'credentials',
+  ],
+  'analytics sessions': [
+    'environment',
+    'service',
+    'source',
+    'group_by',
+    'from',
+    'to',
+    'limit',
+    'credentials',
+  ],
+  'analytics distribution': [
+    'environment',
+    'event_name',
+    'mode',
+    'property',
+    'buckets',
+    'service',
+    'kind',
+    'filters',
+    'from',
+    'to',
+    'credentials',
+  ],
+  'analytics interval': [
+    'environment',
+    'start_event',
+    'end_event',
+    'join_property',
+    'window',
+    'service',
+    'start_filters',
+    'end_filters',
+    'buckets_ms',
+    'from',
+    'to',
+    'credentials',
+  ],
   'sourcemaps upload': ['service', 'release', 'build_id', 'file_path', 'map', 'credentials'],
   'sourcemaps upload-dir': [
     'service',
@@ -131,7 +191,18 @@ export const productCommandOptions: Record<string, string[]> = {
   'projects list': ['credentials'],
   'projects create': ['name', 'policy_mode', 'environments', 'services', 'credentials'],
   'projects get': ['id', 'credentials'],
-  'projects update': ['id', 'name', 'policy_mode', 'environments', 'services', 'credentials'],
+  'projects update': [
+    'id',
+    'name',
+    'policy_mode',
+    'environments',
+    'services',
+    'redact_keys',
+    'events',
+    'events_file',
+    'error_policy',
+    'credentials',
+  ],
   'projects delete': ['id', 'credentials'],
   'keys create-browser': ['project', 'environment', 'service', 'origins', 'key', 'credentials'],
   'keys revoke-browser': ['project', 'key', 'credentials'],
@@ -250,6 +321,7 @@ export async function runProductCommand(
       ],
     };
     if (options.service) body.service = options.service;
+    if (options.event_name) body.event_name = options.event_name;
     if (options.threshold) body.threshold_value = Number(options.threshold);
     if (options.window) body.window_seconds = Number(options.window);
     if (options.cooldown) body.cooldown_seconds = Number(options.cooldown);
@@ -422,6 +494,171 @@ export async function runProductCommand(
     return 0;
   }
 
+  if (command === 'analytics sql') {
+    helpers.ensure(options, ['environment', 'sql']);
+    const format = options.format ?? 'json';
+    if (format !== 'json' && format !== 'csv') helpers.fail('Invalid --format (json|csv).', 2);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      sql: options.sql,
+      format,
+    };
+    if (options.limit) body.limit = Number(options.limit);
+    if (format === 'csv') {
+      const csv = await helpers.requestText('/v1/analytics/sql', auth, { method: 'POST', body });
+      if (options.out) {
+        const outPath = resolve(options.out);
+        const handle = await open(outPath, 'wx', 0o600);
+        try {
+          await handle.writeFile(csv);
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
+        await helpers.writeJson({
+          output: outPath,
+          format: 'csv',
+          bytes: Buffer.byteLength(csv, 'utf8'),
+        });
+      } else {
+        await helpers.writeRaw(csv);
+      }
+      return 0;
+    }
+    const result = await helpers.request('/v1/analytics/sql', auth, { method: 'POST', body });
+    if (options.out) {
+      const outPath = resolve(options.out);
+      const serialized = `${JSON.stringify(result, null, 2)}\n`;
+      const handle = await open(outPath, 'wx', 0o600);
+      try {
+        await handle.writeFile(serialized);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await helpers.writeJson({
+        output: outPath,
+        format: 'json',
+        bytes: Buffer.byteLength(serialized, 'utf8'),
+      });
+    } else {
+      await helpers.writeJson(result);
+    }
+    return 0;
+  }
+
+  if (command === 'analytics path') {
+    helpers.ensure(options, ['environment', 'anchor_event']);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      anchor_event: options.anchor_event,
+    };
+    if (options.direction) body.direction = options.direction;
+    if (options.mode) body.mode = options.mode;
+    if (options.anchor_route) body.anchor_route = options.anchor_route;
+    if (options.max_steps) body.max_steps = Number(options.max_steps);
+    if (options.session_gap_seconds) body.session_gap_seconds = Number(options.session_gap_seconds);
+    if (options.service) body.service = options.service;
+    if (options.from) body.from = options.from;
+    if (options.to) body.to = options.to;
+    if (options.limit) body.limit = Number(options.limit);
+    if (options.filters) {
+      try {
+        body.filters = JSON.parse(options.filters);
+      } catch {
+        helpers.fail('Invalid --filters JSON.', 2);
+      }
+    }
+    await helpers.writeJson(
+      await helpers.request('/v1/analytics/path', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'analytics sessions') {
+    helpers.ensure(options, ['environment']);
+    const params = buildParams(options, [
+      'environment',
+      'service',
+      'source',
+      'group_by',
+      'from',
+      'to',
+      'limit',
+    ]);
+    await helpers.writeJson(await helpers.request(`/v1/analytics/sessions?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'analytics distribution') {
+    helpers.ensure(options, ['environment', 'event_name']);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      event_name: options.event_name,
+      mode: options.mode ?? 'frequency',
+    };
+    if (options.property) body.property = options.property;
+    if (options.service) body.service = options.service;
+    if (options.kind) body.kind = options.kind;
+    if (options.from) body.from = options.from;
+    if (options.to) body.to = options.to;
+    if (options.buckets) {
+      const nums = splitCsv(options.buckets).map(Number);
+      if (nums.length < 2 || nums.some((n) => !Number.isFinite(n)))
+        helpers.fail('Invalid --buckets numbers.', 2);
+      body.buckets = nums;
+    }
+    if (options.filters) {
+      try {
+        body.filters = JSON.parse(options.filters);
+      } catch {
+        helpers.fail('Invalid --filters JSON.', 2);
+      }
+    }
+    await helpers.writeJson(
+      await helpers.request('/v1/analytics/distribution', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'analytics interval') {
+    helpers.ensure(options, ['environment', 'start_event', 'end_event']);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      start_event: options.start_event,
+      end_event: options.end_event,
+    };
+    if (options.join_property) body.join_property = options.join_property;
+    if (options.window) body.window_seconds = Number(options.window);
+    if (options.service) body.service = options.service;
+    if (options.from) body.from = options.from;
+    if (options.to) body.to = options.to;
+    if (options.start_filters) {
+      try {
+        body.start_filters = JSON.parse(options.start_filters);
+      } catch {
+        helpers.fail('Invalid --start_filters JSON.', 2);
+      }
+    }
+    if (options.end_filters) {
+      try {
+        body.end_filters = JSON.parse(options.end_filters);
+      } catch {
+        helpers.fail('Invalid --end_filters JSON.', 2);
+      }
+    }
+    if (options.buckets_ms) {
+      const nums = splitCsv(options.buckets_ms).map(Number);
+      if (nums.length < 2 || nums.some((n) => !Number.isFinite(n) || n < 0))
+        helpers.fail('Invalid --buckets_ms numbers.', 2);
+      body.buckets_ms = nums;
+    }
+    await helpers.writeJson(
+      await helpers.request('/v1/analytics/interval', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
   if (command === 'sourcemaps upload-dir') {
     helpers.ensure(options, ['service', 'release', 'build_id', 'dir']);
     const rootDir = resolve(options.dir!);
@@ -566,11 +803,44 @@ export async function runProductCommand(
   if (command === 'projects update') {
     helpers.ensure(options, ['id']);
     if (!projectIdSchema.safeParse(options.id).success) helpers.fail('Invalid project ID.', 2);
+    if (options.events && options.events_file)
+      helpers.fail('Use either --events or --events_file, not both.', 2);
     const body: Record<string, unknown> = {};
     if (options.name) body.name = options.name;
     if (options.policy_mode) body.policy_mode = options.policy_mode;
     if (options.environments) body.environments = splitCsv(options.environments);
     if (options.services) body.services = splitCsv(options.services);
+    if (options.redact_keys) body.redact_keys = splitCsv(options.redact_keys);
+    if (options.events) {
+      try {
+        body.events = JSON.parse(options.events);
+      } catch {
+        helpers.fail('Invalid --events JSON.', 2);
+      }
+    }
+    if (options.events_file) {
+      const handle = await open(options.events_file, safeReadFlags);
+      let raw: string;
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.size > 1024 * 1024) helpers.fail('Invalid --events_file.', 2);
+        raw = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
+      try {
+        body.events = JSON.parse(raw);
+      } catch {
+        helpers.fail('Invalid --events_file JSON.', 2);
+      }
+    }
+    if (options.error_policy) {
+      try {
+        body.error_policy = JSON.parse(options.error_policy);
+      } catch {
+        helpers.fail('Invalid --error_policy JSON.', 2);
+      }
+    }
     await helpers.writeJson(
       await helpers.request(`/v1/admin/projects/${options.id}`, auth, { method: 'PATCH', body }),
     );

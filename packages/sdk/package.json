@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     "./browser": "./src/browser.ts",
+    "./browser/plugins": "./src/browser/plugins.ts",
     "./server": "./src/server.ts",
     "./react": "./src/react.tsx",
     "./next/client": "./src/next/client.ts",

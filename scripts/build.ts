@@ -43,6 +43,24 @@ const forbidden = Object.keys(browser.metafile?.inputs ?? {}).filter(
     /storage-postgres|sdk\/src\/tracing|node_modules\/@opentelemetry\//.test(input),
 );
 if (forbidden.length) throw new Error('Browser bundle includes server dependencies');
+const browserPlugins = await build({
+  entryPoints: ['packages/sdk/src/browser/plugins.ts'],
+  outfile: 'dist/telemetry-sdk/browser/plugins.js',
+  bundle: true,
+  platform: 'browser',
+  target: 'es2022',
+  format: 'esm',
+  minify: true,
+  metafile: true,
+  banner: { js: "'use client';" },
+});
+const forbiddenPlugins = Object.keys(browserPlugins.metafile?.inputs ?? {}).filter(
+  (input) =>
+    /node_modules\/(zod|react|pg|fastify)\//.test(input) ||
+    /storage-postgres|sdk\/src\/tracing|node_modules\/@opentelemetry\//.test(input),
+);
+if (forbiddenPlugins.length)
+  throw new Error('Browser plugins bundle includes forbidden dependencies');
 const serverEntries = await build({
   entryPoints: {
     server: 'packages/sdk/src/server.ts',
@@ -105,7 +123,15 @@ const zodRange = root.dependencies.zod.startsWith('^')
   ? root.dependencies.zod
   : `^${root.dependencies.zod}`;
 const exports = Object.fromEntries(
-  ['browser', 'server', 'react', 'next/client', 'next/server', 'tracing/server'].map((entry) => [
+  [
+    'browser',
+    'browser/plugins',
+    'server',
+    'react',
+    'next/client',
+    'next/server',
+    'tracing/server',
+  ].map((entry) => [
     `./${entry}`,
     { types: `./types/packages/sdk/src/${entry}.d.ts`, import: `./${entry}.js` },
   ]),

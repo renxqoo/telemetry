@@ -392,8 +392,19 @@ export function createAlertWorker(options: AlertWorkerOptions) {
           const title =
             rule.kind === 'error_threshold'
               ? `[Error Spike] ${rule.name}`
-              : `[High Latency] ${rule.name}`;
-          const unit = rule.kind === 'error_threshold' ? 'errors' : 'ms p95';
+              : rule.kind === 'event_threshold'
+                ? `[Event Spike] ${rule.name}`
+                : rule.kind === 'event_drop'
+                  ? `[Event Drop] ${rule.name}`
+                  : `[High Latency] ${rule.name}`;
+          const unit =
+            rule.kind === 'error_threshold'
+              ? 'errors'
+              : rule.kind === 'event_threshold'
+                ? 'events'
+                : rule.kind === 'event_drop'
+                  ? '% drop'
+                  : 'ms p95';
           const summary = `Observed ${result.observed_value} ${unit} >= threshold ${rule.threshold_value} ${unit} over ${rule.window_seconds}s`;
           await dispatchToRule(
             rule,
@@ -406,6 +417,7 @@ export function createAlertWorker(options: AlertWorkerOptions) {
               threshold_value: rule.threshold_value,
               window_seconds: rule.window_seconds,
               service: rule.service ?? 'all',
+              ...(rule.event_name ? { event_name: rule.event_name } : {}),
             },
             false,
             stats,

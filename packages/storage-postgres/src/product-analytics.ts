@@ -1,8 +1,14 @@
 import type {
+  AnalyticsDistributionBucket,
   AnalyticsFilter,
   AnalyticsFunnelGroupResult,
   AnalyticsFunnelStep,
   AnalyticsFunnelStepResult,
+  AnalyticsIntervalBucket,
+  AnalyticsPathDirection,
+  AnalyticsPathEdge,
+  AnalyticsPathMode,
+  AnalyticsPathSequence,
   Properties,
 } from '../../protocol/src/types.js';
 import { StoreError } from '../../storage-contract/src/index.js';
@@ -165,7 +171,10 @@ function readRowField(row: FunnelRow, field: string): string | null {
   return null;
 }
 
-function matchesInMemoryFilters(row: FunnelRow, filters: AnalyticsFilter[] | undefined): boolean {
+export function matchesInMemoryFilters(
+  row: FunnelRow,
+  filters: AnalyticsFilter[] | undefined,
+): boolean {
   if (!filters || filters.length === 0) return true;
   for (const filter of filters) {
     const raw = readRowField(row, filter.field);
@@ -333,4 +342,480 @@ export function computeFunnelResults(
       steps: buildStepResults(steps, counts),
     }));
   return { steps: overall, groups };
+}
+
+const forbiddenSqlKeywords = new Set([
+  'insert',
+  'update',
+  'delete',
+  'drop',
+  'alter',
+  'truncate',
+  'create',
+  'grant',
+  'revoke',
+  'copy',
+  'execute',
+  'call',
+  'do',
+  'set',
+  'reset',
+  'show',
+  'vacuum',
+  'analyze',
+  'lock',
+  'listen',
+  'notify',
+  'prepare',
+  'deallocate',
+  'into',
+  'pg_read_file',
+  'pg_read_binary_file',
+  'pg_ls_dir',
+  'pg_stat_activity',
+  'pg_terminate_backend',
+  'pg_cancel_backend',
+  'pg_sleep',
+  'dblink',
+  'lo_import',
+  'lo_export',
+  'set_config',
+  'current_setting',
+  'pg_catalog',
+  'information_schema',
+]);
+
+const forbiddenSqlRelations = new Set([
+  'control_settings',
+  'control_audit',
+  'source_maps',
+  'alert_rules',
+  'alert_outbox',
+  'alert_deliveries',
+  'query_audit',
+  'trace_query_audit',
+  'ingest_receipts',
+  'span_receipts',
+  'schema_version',
+  'issue_shards',
+  'issue_affected_users',
+]);
+
+function stripSqlStringLiterals(sql: string): string {
+  let out = '';
+  let inSingle = false;
+  let escapeSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (inSingle) {
+      if (escapeSingle && ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === "'" && sql[i + 1] === "'") {
+        i += 1;
+      } else if (ch === "'") {
+        inSingle = false;
+        escapeSingle = false;
+        out += ' ';
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') throw new StoreError('invalid_request');
+      if (ch === '"' && sql[i + 1] === '"') throw new StoreError('invalid_request');
+      if (ch === '"') {
+        inDouble = false;
+        out += ' ';
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (
+      (ch === 'u' || ch === 'U') &&
+      sql[i + 1] === '&' &&
+      (sql[i + 2] === '"' || sql[i + 2] === "'")
+    ) {
+      throw new StoreError('invalid_request');
+    }
+    if (ch === "'") {
+      const prev = i > 0 ? sql[i - 1] : '';
+      const beforePrev = i > 1 ? sql[i - 2] : '';
+      escapeSingle =
+        (prev === 'e' || prev === 'E') && (!beforePrev || !/[A-Za-z0-9_$]/.test(beforePrev));
+      inSingle = true;
+      out += ' ';
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  if (inSingle || inDouble) throw new StoreError('invalid_request');
+  return out;
+}
+
+export function validateReadOnlySelectSql(
+  rawSql: string,
+  allowTraces: boolean,
+  allowErrors = true,
+): string {
+  if (typeof rawSql !== 'string' || rawSql.includes('\0') || rawSql.length > 8192)
+    throw new StoreError('invalid_request');
+  const trimmed = rawSql.trim().replace(/;\s*$/, '').trim();
+  if (!trimmed) throw new StoreError('invalid_request');
+  const masked = stripSqlStringLiterals(trimmed);
+  if (
+    masked.includes(';') ||
+    masked.includes('--') ||
+    masked.includes('/*') ||
+    masked.includes('*/')
+  )
+    throw new StoreError('invalid_request');
+  if (masked.includes('$$')) throw new StoreError('invalid_request');
+  const tokens = masked.toLowerCase().match(/[a-z_][a-z0-9_$]*/g) ?? [];
+  if (!tokens.length || (tokens[0] !== 'select' && tokens[0] !== 'with'))
+    throw new StoreError('invalid_request');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.startsWith('pg_') || forbiddenSqlKeywords.has(tok) || forbiddenSqlRelations.has(tok))
+      throw new StoreError('invalid_request');
+    if (
+      tok === 'for' &&
+      (tokens[i + 1] === 'update' || tokens[i + 1] === 'share' || tokens[i + 1] === 'no')
+    )
+      throw new StoreError('invalid_request');
+    if (!allowTraces && (tok === 'trace_spans' || tok === 'trace_rollups_hourly'))
+      throw new StoreError('forbidden');
+    if (!allowErrors && tok === 'error_issues') throw new StoreError('forbidden');
+  }
+  return trimmed;
+}
+
+export interface PathRow {
+  actor: string;
+  name: string;
+  route?: string;
+  ts: number;
+}
+
+export function computePathAnalysis(
+  rows: PathRow[],
+  options: {
+    direction: AnalyticsPathDirection;
+    mode: AnalyticsPathMode;
+    anchorEvent: string;
+    anchorRoute?: string;
+    maxSteps: number;
+    sessionGapSeconds: number;
+    limit: number;
+  },
+): { totalActors: number; edges: AnalyticsPathEdge[]; topPaths: AnalyticsPathSequence[] } {
+  const byActor = new Map<string, PathRow[]>();
+  for (const r of rows) {
+    let list = byActor.get(r.actor);
+    if (!list) {
+      list = [];
+      byActor.set(r.actor, list);
+    }
+    list.push(r);
+  }
+  const gapMs = options.sessionGapSeconds * 1000;
+  const matchedActors = new Set<string>();
+  const edgeMap = new Map<
+    string,
+    { step: number; from: string; to: string; count: number; users: Set<string> }
+  >();
+  const pathMap = new Map<string, { path: string[]; count: number; users: Set<string> }>();
+
+  const labelOf = (row: PathRow): string =>
+    options.mode === 'route' ? row.route || row.name : row.name;
+
+  const isAnchor = (row: PathRow): boolean => {
+    if (row.name !== options.anchorEvent) return false;
+    if (options.anchorRoute && row.route !== options.anchorRoute) return false;
+    return true;
+  };
+
+  for (const [actor, actorRows] of byActor.entries()) {
+    const sessions: PathRow[][] = [];
+    let current: PathRow[] = [];
+    for (const row of actorRows) {
+      if (current.length > 0 && row.ts - current[current.length - 1]!.ts > gapMs) {
+        sessions.push(current);
+        current = [row];
+      } else {
+        current.push(row);
+      }
+    }
+    if (current.length) sessions.push(current);
+
+    for (const sess of sessions) {
+      for (let i = 0; i < sess.length; i += 1) {
+        if (!isAnchor(sess[i]!)) continue;
+        matchedActors.add(actor);
+        const seq: string[] = [];
+        if (options.direction === 'forward') {
+          for (let j = i; j < sess.length && seq.length < options.maxSteps; j += 1) {
+            const lbl = labelOf(sess[j]!);
+            if (options.mode === 'route' && seq.length > 0 && seq[seq.length - 1] === lbl) continue;
+            seq.push(lbl);
+          }
+        } else {
+          const rev: string[] = [];
+          for (let j = i; j >= 0 && rev.length < options.maxSteps; j -= 1) {
+            const lbl = labelOf(sess[j]!);
+            if (options.mode === 'route' && rev.length > 0 && rev[rev.length - 1] === lbl) continue;
+            rev.push(lbl);
+          }
+          rev.reverse();
+          seq.push(...rev);
+        }
+        const pathKey = seq.join('\u001f');
+        let pEntry = pathMap.get(pathKey);
+        if (!pEntry) {
+          pEntry = { path: seq, count: 0, users: new Set() };
+          pathMap.set(pathKey, pEntry);
+        }
+        pEntry.count += 1;
+        pEntry.users.add(actor);
+
+        for (let step = 0; step + 1 < seq.length; step += 1) {
+          const from = seq[step]!;
+          const to = seq[step + 1]!;
+          const eKey = `${step + 1}\u001f${from}\u001f${to}`;
+          let eEntry = edgeMap.get(eKey);
+          if (!eEntry) {
+            eEntry = { step: step + 1, from, to, count: 0, users: new Set() };
+            edgeMap.set(eKey, eEntry);
+          }
+          eEntry.count += 1;
+          eEntry.users.add(actor);
+        }
+        break;
+      }
+    }
+  }
+
+  const edges: AnalyticsPathEdge[] = [...edgeMap.values()]
+    .sort((a, b) => a.step - b.step || b.count - a.count || a.from.localeCompare(b.from))
+    .slice(0, options.limit * 4)
+    .map((e) => ({
+      step: e.step,
+      from: e.from,
+      to: e.to,
+      count: e.count,
+      unique_users: e.users.size,
+    }));
+
+  const topPaths: AnalyticsPathSequence[] = [...pathMap.values()]
+    .sort((a, b) => b.count - a.count || b.users.size - a.users.size)
+    .slice(0, options.limit)
+    .map((p) => ({
+      path: p.path,
+      count: p.count,
+      unique_users: p.users.size,
+    }));
+
+  return { totalActors: matchedActors.size, edges, topPaths };
+}
+
+export function percentileSorted(sorted: number[], p: number): number | null {
+  if (sorted.length === 0) return null;
+  if (sorted.length === 1) return Math.round(sorted[0]! * 10000) / 10000;
+  const idx = (sorted.length - 1) * p;
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  const weight = idx - lo;
+  const value = sorted[lo]! * (1 - weight) + sorted[hi]! * weight;
+  return Math.round(value * 10000) / 10000;
+}
+
+export function computeDistributionStats(
+  values: number[],
+  mode: 'frequency' | 'property',
+  customBuckets?: number[],
+): {
+  totalSamples: number;
+  min: number | null;
+  max: number | null;
+  avg: number | null;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+  buckets: AnalyticsDistributionBucket[];
+} {
+  const sorted = [...values].sort((a, b) => a - b);
+  const n = sorted.length;
+  if (n === 0) {
+    return {
+      totalSamples: 0,
+      min: null,
+      max: null,
+      avg: null,
+      p50: null,
+      p95: null,
+      p99: null,
+      buckets: [],
+    };
+  }
+  const minVal = sorted[0]!;
+  const maxVal = sorted[n - 1]!;
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const avg = Math.round((sum / n) * 10000) / 10000;
+
+  let edges: number[];
+  if (customBuckets && customBuckets.length >= 2) {
+    edges = [...new Set(customBuckets.filter((b) => Number.isFinite(b)))].sort((a, b) => a - b);
+  } else if (mode === 'frequency') {
+    edges = [1, 2, 3, 6, 11, 26, 51];
+  } else if (maxVal <= minVal) {
+    edges = [minVal, minVal + 1];
+  } else {
+    const step = (maxVal - minVal) / 6;
+    edges = Array.from({ length: 6 }, (_, i) => Math.round((minVal + step * i) * 100) / 100);
+  }
+
+  const buckets: AnalyticsDistributionBucket[] = [];
+  for (let i = 0; i < edges.length; i += 1) {
+    const lo = edges[i]!;
+    const hi = i + 1 < edges.length ? edges[i + 1]! : null;
+    const count = sorted.filter((v) => v >= lo && (hi === null || v < hi)).length;
+    const label = hi === null ? `${lo}+` : `[${lo}, ${hi})`;
+    buckets.push({
+      label,
+      min: lo,
+      max: hi,
+      count,
+      share: Math.round((count / n) * 10000) / 10000,
+    });
+  }
+
+  return {
+    totalSamples: n,
+    min: Math.round(minVal * 10000) / 10000,
+    max: Math.round(maxVal * 10000) / 10000,
+    avg,
+    p50: percentileSorted(sorted, 0.5),
+    p95: percentileSorted(sorted, 0.95),
+    p99: percentileSorted(sorted, 0.99),
+    buckets,
+  };
+}
+
+export interface IntervalRow {
+  actor: string;
+  name: string;
+  ts: number;
+  joinValue?: string;
+  isStart: boolean;
+  isEnd: boolean;
+}
+
+export function computeIntervalStats(
+  rows: IntervalRow[],
+  windowSeconds: number,
+  useJoinProperty: boolean,
+  customBucketsMs?: number[],
+): {
+  matchedPairs: number;
+  uniqueUsers: number;
+  minMs: number | null;
+  avgMs: number | null;
+  p50Ms: number | null;
+  p75Ms: number | null;
+  p90Ms: number | null;
+  p95Ms: number | null;
+  p99Ms: number | null;
+  maxMs: number | null;
+  histogram: AnalyticsIntervalBucket[];
+} {
+  const windowMs = windowSeconds * 1000;
+  const streams = new Map<string, { actor: string; rows: IntervalRow[] }>();
+  for (const r of rows) {
+    if (useJoinProperty && !r.joinValue) continue;
+    const key = useJoinProperty ? `${r.actor}\u001f${r.joinValue}` : r.actor;
+    let bucket = streams.get(key);
+    if (!bucket) {
+      bucket = { actor: r.actor, rows: [] };
+      streams.set(key, bucket);
+    }
+    bucket.rows.push(r);
+  }
+
+  const durations: number[] = [];
+  const matchedActors = new Set<string>();
+  for (const stream of streams.values()) {
+    let pendingStart: number | null = null;
+    for (const ev of stream.rows) {
+      if (pendingStart !== null && ev.isEnd && ev.ts >= pendingStart) {
+        const diff = ev.ts - pendingStart;
+        if (diff <= windowMs) {
+          durations.push(diff);
+          matchedActors.add(stream.actor);
+          pendingStart = null;
+          continue;
+        }
+        pendingStart = null;
+      }
+      if (ev.isStart) {
+        pendingStart = ev.ts;
+      }
+    }
+  }
+
+  const sorted = [...durations].sort((a, b) => a - b);
+  const n = sorted.length;
+  if (n === 0) {
+    return {
+      matchedPairs: 0,
+      uniqueUsers: 0,
+      minMs: null,
+      avgMs: null,
+      p50Ms: null,
+      p75Ms: null,
+      p90Ms: null,
+      p95Ms: null,
+      p99Ms: null,
+      maxMs: null,
+      histogram: [],
+    };
+  }
+  const avg = Math.round((sorted.reduce((a, b) => a + b, 0) / n) * 100) / 100;
+  const edges =
+    customBucketsMs && customBucketsMs.length >= 2
+      ? [...new Set(customBucketsMs.filter((b) => Number.isFinite(b) && b >= 0))].sort(
+          (a, b) => a - b,
+        )
+      : [0, 1000, 10000, 60000, 300000, 3600000, 86400000];
+  const histogram: AnalyticsIntervalBucket[] = [];
+  for (let i = 0; i < edges.length; i += 1) {
+    const lo = edges[i]!;
+    const hi = i + 1 < edges.length ? edges[i + 1]! : null;
+    const count = sorted.filter((v) => v >= lo && (hi === null || v < hi)).length;
+    histogram.push({
+      label: hi === null ? `${lo}ms+` : `${lo}ms-${hi}ms`,
+      min_ms: lo,
+      max_ms: hi,
+      count,
+    });
+  }
+  return {
+    matchedPairs: n,
+    uniqueUsers: matchedActors.size,
+    minMs: sorted[0]!,
+    avgMs: avg,
+    p50Ms: percentileSorted(sorted, 0.5),
+    p75Ms: percentileSorted(sorted, 0.75),
+    p90Ms: percentileSorted(sorted, 0.9),
+    p95Ms: percentileSorted(sorted, 0.95),
+    p99Ms: percentileSorted(sorted, 0.99),
+    maxMs: sorted[n - 1]!,
+    histogram,
+  };
 }
