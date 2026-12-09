@@ -1356,8 +1356,9 @@ describe('PostgreSQL 18 product storage capabilities', () => {
         `INSERT INTO telemetry.event_rollups_hourly
          (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
          VALUES
-         ($1,'production',date_trunc('hour', clock_timestamp()) - interval '1 hour','web','browser','event','checkout_drop',0,100,clock_timestamp() + interval '7 days'),
-         ($1,'production',date_trunc('hour', clock_timestamp()),'web','browser','event','checkout_drop',0,20,clock_timestamp() + interval '7 days')`,
+         ($1,'production',(date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '2 hours','web','browser','event','checkout_drop',0,100,clock_timestamp() + interval '7 days'),
+         ($1,'production',(date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '1 hour','web','browser','event','checkout_drop',0,20,clock_timestamp() + interval '7 days'),
+         ($1,'production',date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC','web','browser','event','checkout_drop',0,1,clock_timestamp() + interval '7 days')`,
         [p1Project],
       );
     } finally {
@@ -1479,5 +1480,600 @@ describe('PostgreSQL 18 product storage capabilities', () => {
     expect(geoQuery.rows).toEqual([
       { group: { 'ctx.country': 'CN' }, value: 1, event_count: 1, unique_users: 1 },
     ]);
+  });
+
+  it('property: SQL sandbox blocks injection/forbidden functions/tables while telemetry_sql_reader enforces expiry and signal isolation', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const sqlProject = randomUUID();
+    const otherSqlProject = randomUUID();
+    const nowIso = new Date().toISOString();
+    await collector.writer.appendBatch(
+      {
+        scope: {
+          projectId: sqlProject,
+          environment: 'production',
+          service: 'web',
+          source: 'browser',
+          release: '1.0.0',
+          buildId: 'b1',
+          policyVersion: '1',
+          retentionDays: 7,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: nowIso,
+              kind: 'event',
+              name: 'live_ev',
+              properties: { amount: 10 },
+            },
+            digest: 'a'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: nowIso,
+              kind: 'error',
+              name: 'live_err',
+              properties: {},
+              error: {
+                type: 'TypeError',
+                code: 'e1',
+                mechanism: 'manual',
+                handled: false,
+                frames: [{ file: '/app.js', line: 1, column: 0 }],
+              },
+            },
+            digest: 'b'.repeat(64),
+            fingerprint: 'v2:sql_sandbox_fp',
+          },
+        ],
+      },
+      operation(),
+    );
+    const admin = new Client({ connectionString: connectionString! });
+    await admin.connect();
+    try {
+      await admin.query(
+        `INSERT INTO telemetry.event_rollups_hourly
+         (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
+         VALUES
+         ($1,'production',date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC','web','browser','event','expired_rollup',0,99,clock_timestamp() - interval '1 hour'),
+         ($2,'production',date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC','web','browser','event','other_tenant_rollup',0,77,clock_timestamp() + interval '7 days')`,
+        [sqlProject, otherSqlProject],
+      );
+    } finally {
+      await admin.end();
+    }
+
+    const evOnlyAccess: ProductAccess = {
+      ...access(sqlProject, ['web']),
+      allowedKinds: ['event'],
+    };
+
+    await forAllAsync(
+      arb.constantFrom(
+        'SELECT $tag$SELECT 1$tag$ FROM telemetry_events',
+        "SELECT query_to_xml('SELECT * FROM telemetry.control_settings', true, true, '')",
+        "SELECT set_config('telemetry.project_id', 'x', true)",
+        "SELECT pg_read_file('/etc/passwd')",
+        'SELECT pg_sleep(1)',
+        'SELECT * FROM telemetry_events, control_settings',
+        'SELECT * FROM telemetry.control_settings',
+        'SELECT * FROM telemetry.alert_rules',
+        'SELECT * FROM telemetry.source_maps',
+        'SELECT * FROM telemetry.query_audit',
+        'SELECT * FROM pg_catalog.pg_roles',
+        'SELECT * FROM information_schema.tables',
+        'WITH x AS (SELECT * FROM control_settings) SELECT * FROM x',
+        'SELECT (SELECT count(*) FROM alert_rules) FROM telemetry_events',
+      ),
+      async (badSql) => {
+        await expect(
+          query.analytics!.sql(
+            { sql: badSql, limit: 10, allowTraces: false },
+            evOnlyAccess,
+            operation(),
+          ),
+        ).rejects.toThrow();
+      },
+      { seed: 811, runs: 14 },
+    );
+
+    const validRes = await query.analytics!.sql(
+      {
+        sql: `WITH cte AS (
+          SELECT name, EXTRACT(EPOCH FROM received_at) AS ts, TRIM(BOTH ' ' FROM name) AS trimmed
+          FROM telemetry_events
+        ) SELECT name, trimmed, count(*) AS cnt FROM cte GROUP BY 1, 2`,
+        limit: 50,
+        allowTraces: false,
+      },
+      evOnlyAccess,
+      operation(),
+    );
+    expect(validRes.rows.map((r) => r.name)).toEqual(['live_ev']);
+
+    const rollupSql = await query.analytics!.sql(
+      { sql: 'SELECT name FROM event_rollups_hourly ORDER BY name', limit: 50, allowTraces: false },
+      evOnlyAccess,
+      operation(),
+    );
+    expect(rollupSql.rows.map((r) => r.name)).toEqual(['live_ev']);
+
+    await expect(
+      query.analytics!.sql(
+        { sql: 'SELECT fingerprint FROM error_issues', limit: 50, allowTraces: false },
+        evOnlyAccess,
+        operation(),
+      ),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+    await expect(
+      query.analytics!.sql(
+        { sql: 'SELECT name FROM trace_rollups_hourly', limit: 50, allowTraces: false },
+        evOnlyAccess,
+        operation(),
+      ),
+    ).rejects.toMatchObject({ code: 'forbidden' });
+  });
+
+  it('property: concurrent new_issue ingest emits exactly one outbox entry and resolved_in_release blocks lagging pre-fix regressions', async () => {
+    const query = makeStore('query');
+    const worker = makeStore('worker');
+    const collectors = Array.from({ length: 4 }, () => makeStore('collector'));
+    const admin = new Client({ connectionString: connectionString! });
+    await admin.connect();
+    try {
+      await forAllAsync(
+        arb.int(2, 4),
+        async (concurrency) => {
+          const p = randomUUID();
+          const fp = `v2:race_${randomUUID()}`;
+          const nowIso = new Date().toISOString();
+          await Promise.all(
+            Array.from({ length: concurrency }, (_, i) =>
+              collectors[i]!.writer.appendBatch(
+                {
+                  scope: {
+                    projectId: p,
+                    environment: 'production',
+                    service: 'api',
+                    source: 'server',
+                    release: '1.0.0',
+                    buildId: `b${i}`,
+                    policyVersion: '1',
+                    retentionDays: 7,
+                    receiptDays: 7,
+                  },
+                  events: [
+                    {
+                      payload: {
+                        id: randomUUID(),
+                        occurred_at: nowIso,
+                        kind: 'error',
+                        name: 'runtime.error',
+                        properties: {},
+                        error: {
+                          type: 'RaceError',
+                          code: 'race',
+                          mechanism: 'manual',
+                          handled: false,
+                          frames: [{ file: '/app.js', line: 1, column: 0 }],
+                        },
+                      },
+                      digest: createHash('sha256').update(`${p}:${i}`).digest('hex'),
+                      fingerprint: fp,
+                    },
+                  ],
+                },
+                operation(10000),
+              ),
+            ),
+          );
+          const newOutbox = await admin.query(
+            `SELECT count(*)::int AS cnt FROM telemetry.alert_outbox WHERE project_id=$1 AND fingerprint=$2 AND kind='new_issue'`,
+            [p, fp],
+          );
+          expect(newOutbox.rows[0].cnt).toBe(1);
+
+          const pAccess = access(p, ['api']);
+          await query.issues!.updateIssue(
+            fp,
+            { status: 'resolved', resolved_in_release: '2.0.0' },
+            pAccess,
+            operation(),
+          );
+
+          await collectors[0]!.writer.appendBatch(
+            {
+              scope: {
+                projectId: p,
+                environment: 'production',
+                service: 'api',
+                source: 'server',
+                release: '1.0.0',
+                buildId: 'b-lag',
+                policyVersion: '1',
+                retentionDays: 7,
+                receiptDays: 7,
+              },
+              events: [
+                {
+                  payload: {
+                    id: randomUUID(),
+                    occurred_at: new Date().toISOString(),
+                    kind: 'error',
+                    name: 'runtime.error',
+                    properties: {},
+                    error: {
+                      type: 'RaceError',
+                      code: 'race',
+                      mechanism: 'manual',
+                      handled: false,
+                      frames: [{ file: '/app.js', line: 1, column: 0 }],
+                    },
+                  },
+                  digest: createHash('sha256').update(`${p}:lag`).digest('hex'),
+                  fingerprint: fp,
+                },
+              ],
+            },
+            operation(),
+          );
+          const stillResolved = await query.issues!.getIssue(fp, pAccess, operation());
+          expect(stillResolved?.issue.status).toBe('resolved');
+          expect(stillResolved?.issue.regression_count).toBe(0);
+
+          await collectors[0]!.writer.appendBatch(
+            {
+              scope: {
+                projectId: p,
+                environment: 'production',
+                service: 'api',
+                source: 'server',
+                release: '2.0.0',
+                buildId: 'b-fix',
+                policyVersion: '1',
+                retentionDays: 7,
+                receiptDays: 7,
+              },
+              events: [
+                {
+                  payload: {
+                    id: randomUUID(),
+                    occurred_at: new Date().toISOString(),
+                    kind: 'error',
+                    name: 'runtime.error',
+                    properties: {},
+                    error: {
+                      type: 'RaceError',
+                      code: 'race',
+                      mechanism: 'manual',
+                      handled: false,
+                      frames: [{ file: '/app.js', line: 1, column: 0 }],
+                    },
+                  },
+                  digest: createHash('sha256').update(`${p}:reg`).digest('hex'),
+                  fingerprint: fp,
+                },
+              ],
+            },
+            operation(),
+          );
+          const regressed = await query.issues!.getIssue(fp, pAccess, operation());
+          expect(regressed?.issue.status).toBe('open');
+          expect(regressed?.issue.regression_count).toBe(1);
+          const regOutbox = await admin.query(
+            `SELECT count(*)::int AS cnt FROM telemetry.alert_outbox WHERE project_id=$1 AND fingerprint=$2 AND kind='issue_regression'`,
+            [p, fp],
+          );
+          expect(regOutbox.rows[0].cnt).toBe(1);
+          await worker.alerts!.claimOutbox(20, operation());
+        },
+        { seed: 812, runs: 4 },
+      );
+    } finally {
+      await admin.end();
+    }
+  });
+
+  it('property: distribution and interval preserve histogram conservation with underflow/scientific values, chained same-event intervals, and null in-filters', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    await forAllAsync(
+      arb.record({
+        chainLen: arb.int(2, 5),
+        stepMs: arb.int(100, 900),
+      }),
+      async ({ chainLen, stepMs }) => {
+        const p = randomUUID();
+        const pAccess = access(p, ['web']);
+        const baseMs = Date.now() - 60_000;
+        const rawVals: Array<number | string> = [-50, 0.0001, 1.5e4, 250, '1e400', '9e999'];
+        const events = [
+          ...rawVals.map((val, idx) => ({
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs + idx * 100).toISOString(),
+              kind: 'event' as const,
+              name: 'metric_sample',
+              properties: {
+                val,
+                ...(idx === 0 ? { tag: 'vip' } : idx === 1 ? { tag: null } : {}),
+              },
+              context: { user_id: `u_${idx}` },
+            },
+            digest: createHash('sha256').update(`${p}:m:${idx}`).digest('hex'),
+          })),
+          ...Array.from({ length: chainLen }, (_, idx) => ({
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(baseMs + 5000 + idx * stepMs).toISOString(),
+              kind: 'event' as const,
+              name: 'heartbeat',
+              properties: {},
+              context: { user_id: 'u_chain' },
+            },
+            digest: createHash('sha256').update(`${p}:h:${idx}`).digest('hex'),
+          })),
+        ];
+        await collector.writer.appendBatch(
+          {
+            scope: {
+              projectId: p,
+              environment: 'production',
+              service: 'web',
+              source: 'browser',
+              release: '1.0.0',
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 7,
+              receiptDays: 7,
+            },
+            events,
+          },
+          operation(),
+        );
+        const from = new Date(baseMs - 60_000).toISOString();
+        const to = new Date(Date.now() + 60_000).toISOString();
+
+        const distAuto = await query.analytics!.distribution(
+          { from, to, event_name: 'metric_sample', mode: 'property', property: 'val' },
+          pAccess,
+          operation(),
+        );
+        expect(distAuto.total_samples).toBe(4);
+        expect(distAuto.buckets.reduce((s, b) => s + b.count, 0)).toBe(distAuto.total_samples);
+        expect(distAuto.min).toBe(-50);
+        expect(distAuto.max).toBe(15000);
+
+        const distCustom = await query.analytics!.distribution(
+          {
+            from,
+            to,
+            event_name: 'metric_sample',
+            mode: 'property',
+            property: 'val',
+            buckets: [0, 100, 1000],
+          },
+          pAccess,
+          operation(),
+        );
+        expect(distCustom.total_samples).toBe(4);
+        expect(distCustom.buckets.reduce((s, b) => s + b.count, 0)).toBe(distCustom.total_samples);
+
+        const iv = await query.analytics!.interval(
+          {
+            from,
+            to,
+            start_event: 'heartbeat',
+            end_event: 'heartbeat',
+            window_seconds: 60,
+            buckets_ms: [1000, 5000],
+          },
+          pAccess,
+          operation(),
+        );
+        expect(iv.matched_pairs).toBe(chainLen - 1);
+        expect(iv.histogram.reduce((s, b) => s + b.count, 0)).toBe(iv.matched_pairs);
+
+        const inNull = await query.analytics!.query(
+          {
+            from,
+            to,
+            event_name: 'metric_sample',
+            metric: 'count',
+            filters: [{ field: 'prop.tag', op: 'in', value: [null, 'vip'] }],
+            limit: 10,
+          },
+          pAccess,
+          operation(),
+        );
+        expect(inNull.rows[0]?.event_count).toBe(6);
+      },
+      { seed: 813, runs: 5 },
+    );
+  });
+
+  it('property: UTC day bucketing is PG timezone-invariant, shared devices never leak cross-user timeline, and maintain compacts trace rollup shards', async () => {
+    const collector = makeStore('collector');
+    const p = randomUUID();
+    const pAccess = access(p, ['web']);
+    const tNow = Date.now();
+    await collector.writer.appendBatch(
+      {
+        scope: {
+          projectId: p,
+          environment: 'production',
+          service: 'web',
+          source: 'browser',
+          release: '1.0.0',
+          buildId: 'b1',
+          policyVersion: '1',
+          retentionDays: 7,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(tNow - 4000).toISOString(),
+              kind: 'event',
+              name: 'user_a_private',
+              properties: {},
+              context: { user_id: 'user_A', device_id: 'shared_dev_1' },
+            },
+            digest: createHash('sha256').update(`${p}:a`).digest('hex'),
+          },
+        ],
+      },
+      operation(),
+    );
+    await collector.writer.appendBatch(
+      {
+        scope: {
+          projectId: p,
+          environment: 'production',
+          service: 'web',
+          source: 'browser',
+          release: '1.0.0',
+          buildId: 'b1',
+          policyVersion: '1',
+          retentionDays: 7,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(tNow - 3000).toISOString(),
+              kind: 'event',
+              name: 'anon_before_b',
+              properties: {},
+              context: { device_id: 'shared_dev_1' },
+            },
+            digest: createHash('sha256').update(`${p}:anon`).digest('hex'),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(tNow - 2000).toISOString(),
+              kind: 'event',
+              name: 'user_b_event',
+              properties: {},
+              context: { user_id: 'user_B', device_id: 'shared_dev_1' },
+            },
+            digest: createHash('sha256').update(`${p}:b`).digest('hex'),
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const makeTzQuery = (tz: string) => {
+      const url = new URL(connectionString!);
+      url.searchParams.set('options', `-c timezone=${tz}`);
+      const s = createPostgresStore({
+        connectionString: url.href,
+        profile: 'development',
+        role: 'query',
+        instanceId: `tz${++instance}`,
+        nodeId: 'test-node',
+      });
+      stores.push(s);
+      return s;
+    };
+    const qShanghai = makeTzQuery('Asia/Shanghai');
+    const qNewYork = makeTzQuery('America/New_York');
+    const from = new Date(tNow - 86_400_000).toISOString();
+    const to = new Date(tNow + 86_400_000).toISOString();
+
+    const tsSh = await qShanghai.analytics!.timeseries(
+      { from, to, granularity: 'day' },
+      pAccess,
+      operation(),
+    );
+    const tsNy = await qNewYork.analytics!.timeseries(
+      { from, to, granularity: 'day' },
+      pAccess,
+      operation(),
+    );
+    expect(tsSh.points).toEqual(tsNy.points);
+    expect(tsSh.points.length).toBeGreaterThanOrEqual(1);
+    for (const point of tsSh.points) {
+      expect(point.bucket.endsWith('T00:00:00.000Z')).toBe(true);
+    }
+
+    const timelineB = await qShanghai.profiles!.timeline(
+      { actorId: 'user_B', from, to, order: 'asc', limit: 50 },
+      pAccess,
+      operation(),
+    );
+    const namesB = timelineB.events.map((item) => item.name);
+    expect(namesB).toContain('user_b_event');
+    expect(namesB).toContain('anon_before_b');
+    expect(namesB).not.toContain('user_a_private');
+
+    const smMeta = await qNewYork.sourcemaps!.upsert(
+      {
+        service: 'web',
+        release: '1.0.0',
+        build_id: 'b-dst',
+        file_path: '/dst.js',
+        content_gzip: gzipSync(Buffer.from('{"version":3,"sources":[],"mappings":""}')),
+        byte_size: 40,
+        sha256: createHash('sha256').update('dst').digest('hex'),
+        retention_days: 1,
+      },
+      pAccess,
+      operation(),
+    );
+    expect(Date.parse(smMeta.retain_until) - Date.parse(smMeta.created_at)).toBe(86_400_000);
+
+    const admin = new Client({ connectionString: connectionString! });
+    await admin.connect();
+    try {
+      const oldHour = new Date(
+        Math.floor((Date.now() - 4 * 3600_000) / 3600_000) * 3600_000,
+      ).toISOString();
+      await admin.query(
+        `INSERT INTO telemetry.trace_rollups_hourly
+         (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until)
+         VALUES
+         ($1,'production',$2,'api','op.compact',1,1,10,0,50000,7000,ARRAY[2,3,5,0,0,0,0,0,0,0,0,0]::bigint[],clock_timestamp() + interval '7 days'),
+         ($1,'production',$2,'api','op.compact',1,2,15,2,90000,9500,ARRAY[1,4,10,0,0,0,0,0,0,0,0,0]::bigint[],clock_timestamp() + interval '7 days'),
+         ($1,'production',$2,'api','op.compact',1,3,5,1,20000,4000,ARRAY[0,1,4,0,0,0,0,0,0,0,0,0]::bigint[],clock_timestamp() + interval '7 days')`,
+        [p, oldHour],
+      );
+      await maintain(connectionString!);
+      const compacted = await admin.query(
+        `SELECT shard_id, span_count::int, error_count::int, duration_sum_ns::bigint::text, duration_max_ns::bigint::text, hist_buckets::int[]
+         FROM telemetry.trace_rollups_hourly
+         WHERE project_id=$1 AND bucket_hour=$2 AND name='op.compact'`,
+        [p, oldHour],
+      );
+      expect(compacted.rows).toEqual([
+        {
+          shard_id: 0,
+          span_count: 30,
+          error_count: 3,
+          duration_sum_ns: '160000',
+          duration_max_ns: '9500',
+          hist_buckets: [3, 8, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        },
+      ]);
+
+      await expect(
+        admin.query(
+          `SELECT telemetry.mutate_user_profile_tx($1,'production','u_ha',NULL,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,ARRAY[]::text[],now(),true)`,
+          [p],
+        ),
+      ).rejects.toThrow(/storage_unsafe_session/);
+    } finally {
+      await admin.end();
+    }
   });
 });

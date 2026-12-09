@@ -33,6 +33,22 @@ function digit(value: string, index: number): number {
   return code >= 0 && code <= 9 ? code : -1;
 }
 
+export function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    year < 1 ||
+    year > 9999 ||
+    month < 1 ||
+    month > 12
+  )
+    return false;
+  let maxDay = daysInMonth[month - 1]!;
+  if (month === 2 && ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0)) maxDay = 29;
+  return day >= 1 && day <= maxDay;
+}
+
 export function isValidInstant(value: string): boolean {
   if (
     value.length !== 24 ||
@@ -65,17 +81,33 @@ export function isValidInstant(value: string): boolean {
   if ((y0 | y1 | y2 | y3 | m0 | m1 | d0 | d1 | h0 | h1 | n0 | n1 | s0 | s1 | f0 | f1 | f2) < 0)
     return false;
   const year = y0 * 1000 + y1 * 100 + y2 * 10 + y3;
-  if (year < 1) return false;
   const month = m0 * 10 + m1;
-  if (month < 1 || month > 12) return false;
   const day = d0 * 10 + d1;
-  let maxDay = daysInMonth[month - 1]!;
-  if (month === 2 && ((year % 4 === 0 && year % 100 !== 0) || year % 400 === 0)) maxDay = 29;
-  if (day < 1 || day > maxDay) return false;
+  if (!isValidCalendarDate(year, month, day)) return false;
   const hour = h0 * 10 + h1;
   const minute = n0 * 10 + n1;
   const second = s0 * 10 + s1;
   return hour <= 23 && minute <= 59 && second <= 59;
+}
+
+export function hasDisallowedUrlChars(raw: string): boolean {
+  if (utf8Bytes(raw) > 2048 || raw.includes('?') || raw.includes('#')) return true;
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code <= 32 || code === 92 || code === 127 || (code >= 0x80 && /\s/.test(raw[i]!)))
+      return true;
+  }
+  return false;
+}
+
+export function extractRawHost(authority: string): string {
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close < 0) return '';
+    return authority.slice(0, close + 1).toLowerCase();
+  }
+  const colon = authority.indexOf(':');
+  return (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
 }
 
 export interface EndpointValidationOptions {
@@ -89,18 +121,8 @@ export function validateEndpointUrl(
   options: EndpointValidationOptions = {},
 ): string {
   const { allowRelativeOrigin, allowLoopbackHttp = true, requireRootPath = false } = options;
-  if (
-    typeof value !== 'string' ||
-    utf8Bytes(value) > 2048 ||
-    value.includes('?') ||
-    value.includes('#')
-  )
+  if (typeof value !== 'string' || hasDisallowedUrlChars(value))
     throw new Error('Invalid endpoint');
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 32 || code === 92 || code === 127 || (code >= 0x80 && /\s/.test(value[i]!)))
-      throw new Error('Invalid endpoint');
-  }
   const relative = allowRelativeOrigin !== undefined && value.startsWith('/');
   let rawHost = '';
   let rawPath = '';
@@ -115,14 +137,8 @@ export function validateEndpointUrl(
     const authority = slash >= 0 ? afterScheme.slice(0, slash) : afterScheme;
     rawPath = slash >= 0 ? afterScheme.slice(slash) : '';
     if (authority.includes('@')) throw new Error('Invalid endpoint');
-    if (authority.startsWith('[')) {
-      const close = authority.indexOf(']');
-      if (close < 0) throw new Error('Invalid endpoint');
-      rawHost = authority.slice(0, close + 1).toLowerCase();
-    } else {
-      const colon = authority.indexOf(':');
-      rawHost = (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
-    }
+    rawHost = extractRawHost(authority);
+    if (!rawHost) throw new Error('Invalid endpoint');
   }
   const base = relative ? new URL(allowRelativeOrigin) : undefined;
   const parsed = new URL(value, base);

@@ -110,8 +110,28 @@ export function installExposurePlugin(
   const exposed = new WeakSet<Element>();
   const timers = new Map<Element, ReturnType<typeof setTimeout>>();
 
+  function clearPendingTimer(el: Element): void {
+    const pending = timers.get(el);
+    if (pending !== undefined) {
+      clearTimeout(pending);
+      timers.delete(el);
+    }
+  }
+
+  function unobserveTree(rootNode: Element): void {
+    clearPendingTimer(rootNode);
+    io.unobserve(rootNode);
+    const descendants = rootNode.querySelectorAll(selector);
+    for (let i = 0; i < descendants.length; i += 1) {
+      const el = descendants[i]!;
+      clearPendingTimer(el);
+      io.unobserve(el);
+    }
+  }
+
   function emitExposure(el: Element, ratio: number): void {
     timers.delete(el);
+    if (el.isConnected === false) return;
     if (once && exposed.has(el)) return;
     if (isSensitiveElement(el)) return;
     const exposeId = el.getAttribute(attribute)?.trim();
@@ -147,11 +167,7 @@ export function installExposurePlugin(
             timers.set(el, handle);
           }
         } else {
-          const pending = timers.get(el);
-          if (pending !== undefined) {
-            clearTimeout(pending);
-            timers.delete(el);
-          }
+          clearPendingTimer(el);
         }
       }
     },
@@ -176,6 +192,10 @@ export function installExposurePlugin(
   if (typeof MutationObserver !== 'undefined' && document.documentElement) {
     mo = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
+        for (let i = 0; i < mutation.removedNodes.length; i += 1) {
+          const node = mutation.removedNodes[i];
+          if (node && node.nodeType === 1) unobserveTree(node as Element);
+        }
         for (let i = 0; i < mutation.addedNodes.length; i += 1) {
           const node = mutation.addedNodes[i];
           if (node && node.nodeType === 1) observeTree(node as Element);

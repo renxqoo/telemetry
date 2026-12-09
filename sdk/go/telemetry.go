@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"net/http"
+	"net/url"
 )
 
 type PolicyMode string
@@ -51,6 +52,14 @@ type UnifiedFlushResult struct {
 type Telemetry struct {
 	client *Client
 	tracer *Tracer
+}
+
+func toRootOrigin(raw string) string {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return raw
+	}
+	return parsed.Scheme + "://" + parsed.Host
 }
 
 func New(opts Options) (*Telemetry, error) {
@@ -106,10 +115,21 @@ func New(opts Options) (*Telemetry, error) {
 		if traceToken == "" {
 			traceToken = opts.WriteToken
 		}
+		traceEndpoint := ""
+		if opts.Endpoint != "" {
+			traceEndpoint = toRootOrigin(opts.Endpoint)
+		}
+		var traceEndpoints []string
+		if len(opts.Endpoints) > 0 {
+			traceEndpoints = make([]string, len(opts.Endpoints))
+			for i, ep := range opts.Endpoints {
+				traceEndpoints[i] = toRootOrigin(ep)
+			}
+		}
 		tracer, err = NewTracer(TracerOptions{
 			DSN:                opts.DSN,
-			Endpoint:           opts.Endpoint,
-			Endpoints:          opts.Endpoints,
+			Endpoint:           traceEndpoint,
+			Endpoints:          traceEndpoints,
 			Environment:        opts.Environment,
 			Service:            opts.Service,
 			WriteToken:         traceToken,

@@ -14,6 +14,7 @@ import {
 import { requireCapabilities, type TelemetryStore } from '../../storage-contract/src/index.js';
 const positive = z.number().int().positive();
 const instanceIdPattern = /^[a-zA-Z0-9_-]{1,16}$/;
+const sha256HexPattern = /^[a-f0-9]{64}$/i;
 const maxSecretsBytes = 1048576;
 export function emitLog(
   level: 'info' | 'warn' | 'error',
@@ -104,6 +105,12 @@ export async function startService(
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
   if (role === 'query' && !settings.cursor_keys?.length)
     throw new Error('Query cursor keys required');
+  if (
+    env.TELEMETRY_ADMIN_TOKEN_SHA256 !== undefined &&
+    env.TELEMETRY_ADMIN_TOKEN_SHA256 !== '' &&
+    !sha256HexPattern.test(env.TELEMETRY_ADMIN_TOKEN_SHA256)
+  )
+    throw new Error('Invalid TELEMETRY_ADMIN_TOKEN_SHA256');
   let metricsSink: ApplicationMetricsSink | undefined;
   const bufferedIncidents: StorageIncidentRecord[] = [];
   const instanceId = env.TELEMETRY_INSTANCE_ID ?? settings.store_options.instanceId;
@@ -293,6 +300,8 @@ export async function startService(
     lifecycle.signal.throwIfAborted();
     activeConfig = config;
     const configuration = config.current().value;
+    if (configuration.profile !== initialProfile)
+      throw new Error('Configuration profile mismatch with store profile');
     shutdownTimeoutMs = configuration.limits.shutdown_timeout_ms;
     const onMetricsSink = (sink: ApplicationMetricsSink) => {
       metricsSink = sink;
@@ -315,7 +324,10 @@ export async function startService(
       workerInstance = createAlertWorker({
         store,
         config,
-        allowPrivateWebhooks: env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS === 'true',
+        allowPrivateWebhooks:
+          env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS !== undefined
+            ? env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS === 'true'
+            : undefined,
       });
       app = workerInstance.createHealthApp();
     }

@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   canonicalize,
+  formatCsvCell,
   isValidInstant,
+  parseDsn,
   parseEnvelope,
   parseEnvelopeWithCanonicals,
+  parseProfileMutation,
   projectIdSchema,
   ProtocolError,
   readBoundedBytes,
@@ -455,6 +458,182 @@ describe('protocol property invariants and bug regressions', () => {
         );
       },
       { seed: 110, runs: 25 },
+    );
+  });
+
+  it('property: parseDsn rejects non-canonical loopback aliases, queries, fragments, and control chars while accepting canonical HTTPS/loopback', () => {
+    forAll(
+      arb.record({
+        key: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_', 4, 16),
+        env: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_-', 2, 12),
+        service: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_-', 2, 12),
+        port: arb.int(1024, 65535),
+        badLoopback: arb.constantFrom(
+          '0x7f000001',
+          '0177.0.0.1',
+          '2130706433',
+          '127.1',
+          '127.0.1',
+          '127.0.0.2',
+          '[::ffff:127.0.0.1]',
+          '[::ffff:7f00:1]',
+          '[::0:1]',
+          '[0:0:0:0:0:0:0:1]',
+          'localhost.',
+        ),
+        goodLoopback: arb.constantFrom('127.0.0.1', 'localhost', '[::1]'),
+      }),
+      ({ key, env, service, port, badLoopback, goodLoopback }) => {
+        const keyStr = `pub_${key}`;
+        expect(() => parseDsn(`http://${keyStr}@${badLoopback}:${port}/${env}/${service}`)).toThrow(
+          Error,
+        );
+        expect(() =>
+          parseDsn(`https://${keyStr}@telemetry.example/${env}/${service}?release=1`),
+        ).toThrow(Error);
+        expect(() =>
+          parseDsn(`https://${keyStr}@telemetry.example/${env}/${service}#frag`),
+        ).toThrow(Error);
+        expect(() =>
+          parseDsn(`https://${keyStr}@telemetry.example/${env}/${service}\r\nx`),
+        ).toThrow(Error);
+        const loopParsed = parseDsn(`http://${keyStr}@${goodLoopback}:${port}/${env}/${service}`);
+        expect(loopParsed.environment).toBe(env);
+        expect(loopParsed.service).toBe(service);
+        const httpsParsed = parseDsn(`https://${keyStr}@telemetry.example/${env}/${service}`);
+        expect(httpsParsed).toEqual({
+          endpoint: 'https://telemetry.example',
+          credential: keyStr,
+          environment: env,
+          service,
+        });
+      },
+      { seed: 111, runs: 60 },
+    );
+  });
+
+  it('property: parseProfileMutation validates source, guards sparse/getter unset arrays, unsafe numbers, and 32 KiB limit', () => {
+    forAll(
+      arb.record({
+        userId: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_-', 2, 16),
+        propKey: arb.string('abcdefghijklmnopqrstuvwxyz', 2, 10),
+        incDelta: arb.int(-10000, 10000),
+        badSource: arb.constantFrom('mobile', 'admin', 'BROWSER', '', 'worker'),
+      }),
+      ({ userId, propKey, incDelta, badSource }) => {
+        const base = {
+          schema_version: '1',
+          environment: 'production',
+          service: 'web',
+          user_id: userId,
+          increment: { [propKey]: incDelta },
+        };
+        const valid = parseProfileMutation(base, 'server');
+        expect(valid.user_id).toBe(userId);
+        expect(valid.increment?.[propKey]).toBe(incDelta);
+        expect(() => parseProfileMutation(base, badSource as 'browser' | 'server')).toThrow(
+          ProtocolError,
+        );
+
+        const sparse: string[] = [];
+        sparse[1] = propKey;
+        expect(() => parseProfileMutation({ ...base, unset: sparse }, 'server')).toThrow(
+          ProtocolError,
+        );
+
+        let getterTouched = false;
+        const getterUnset: unknown[] = [];
+        Object.defineProperty(getterUnset, '0', {
+          enumerable: true,
+          get() {
+            getterTouched = true;
+            return propKey;
+          },
+        });
+        expect(() => parseProfileMutation({ ...base, unset: getterUnset }, 'server')).toThrow(
+          ProtocolError,
+        );
+        expect(getterTouched).toBe(false);
+
+        expect(() =>
+          parseProfileMutation(
+            { ...base, increment: { [propKey]: Number.MAX_SAFE_INTEGER + 1 } },
+            'server',
+          ),
+        ).toThrow(ProtocolError);
+
+        const oversized: Record<string, string> = {};
+        for (let i = 0; i < 64; i += 1) oversized[`k_${i}`] = 'x'.repeat(600);
+        expect(() => parseProfileMutation({ ...base, set: oversized }, 'server')).toThrow(
+          ProtocolError,
+        );
+      },
+      { seed: 112, runs: 50 },
+    );
+  });
+
+  it('property: redactText removes credentials, queries, and fragments from non-HTTP URIs without leaking secrets', () => {
+    forAll(
+      arb.record({
+        scheme: arb.constantFrom(
+          'postgres',
+          'postgresql',
+          'mysql',
+          'redis',
+          'rediss',
+          'mongodb',
+          'mongodb+srv',
+          'amqp',
+          'amqps',
+          'kafka',
+          'ftp',
+          'sftp',
+          'ldap',
+          'ldaps',
+          'nats',
+          'smtp',
+          'clickhouse',
+          'mssql',
+          'ws',
+          'wss',
+        ),
+        user: arb.string('abcdefghijklmnopqrstuvwxyz0123456789', 4, 12),
+        pass: arb.string('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_', 8, 20),
+        host: arb.string('abcdefghijklmnopqrstuvwxyz0123456789', 3, 10),
+        secretParam: arb.string('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 8, 16),
+      }),
+      ({ scheme, user, pass, host, secretParam }) => {
+        const uri = `${scheme}://${user}:${pass}@${host}.internal:5432/appdb?token=${secretParam}#frag_${secretParam}`;
+        const out = redactText(`failed connecting to ${uri} now`);
+        expect(out.redacted).toBe(true);
+        expect(out.value).not.toContain(pass);
+        expect(out.value).not.toContain(user);
+        expect(out.value).not.toContain(secretParam);
+        expect(out.value).toContain(`${scheme}://[REDACTED]@${host}.internal:5432/appdb`);
+      },
+      { seed: 113, runs: 80 },
+    );
+  });
+
+  it('property: formatCsvCell neutralizes spreadsheet formula prefixes and quotes RFC 4180 special characters', () => {
+    forAll(
+      arb.record({
+        prefix: arb.constantFrom('=', '+', '-', '@', '\t', '\r'),
+        tail: arb.string('abc123,"()\n', 1, 12),
+        safe: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_', 1, 16),
+      }),
+      ({ prefix, tail, safe }) => {
+        const dangerous = `${prefix}${tail}`;
+        const cell = formatCsvCell(dangerous);
+        const unquoted =
+          cell.startsWith('"') && cell.endsWith('"')
+            ? cell.slice(1, -1).replaceAll('""', '"')
+            : cell;
+        expect(unquoted.startsWith("'")).toBe(true);
+        expect(unquoted.slice(1)).toBe(dangerous);
+        expect(formatCsvCell(safe)).toBe(safe);
+      },
+      { seed: 114, runs: 60 },
     );
   });
 });

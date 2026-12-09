@@ -19,7 +19,13 @@ import type {
   CanonicalSpans,
 } from '../../storage-contract/src/index.js';
 import { compileConfig, type Configuration } from './config.js';
-import { authenticateAccount, createTokenBucket, hash, sha256Hex } from './security.js';
+import {
+  authenticateAccount,
+  compiledProjectPolicy,
+  createTokenBucket,
+  hash,
+  sha256Hex,
+} from './security.js';
 import { HttpError } from './errors.js';
 import { cursorCodec, type CursorKey } from './cursor.js';
 import {
@@ -204,7 +210,7 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
     const projectBatchSpan = createSpanProjector(
       project.trace_policy,
       project.policy_mode ?? 'strict',
-      new Set((project.redact_keys ?? []).map((key) => key.toLowerCase())),
+      compiledProjectPolicy(project).redactKeys,
     );
     const resourceCanonCache = new Map<SpanData['resource'], string>();
     const scopeCanonCache = new Map<SpanData['scope'], string>();

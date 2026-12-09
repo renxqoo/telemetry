@@ -8,9 +8,9 @@ import {
   type ErrorInfo,
   type ReactNode,
 } from 'react';
-import { captureAdapted } from './adapters.js';
+import { captureAdapted, type AdaptableTelemetryClient } from './adapters.js';
 import { getDefaultBrowserClient } from './singleton.js';
-import type { BrowserClient, CaptureContext, TelemetryClient } from './types.js';
+import type { BrowserClient, CaptureContext } from './types.js';
 
 export const TelemetryReactContext = createContext<BrowserClient | null>(null);
 
@@ -20,7 +20,7 @@ export function useTelemetry(): BrowserClient | null {
 }
 
 export interface TelemetryErrorBoundaryProps {
-  client?: TelemetryClient;
+  client?: AdaptableTelemetryClient;
   children?: ReactNode;
   fallback: ReactNode;
   context?: CaptureContext;

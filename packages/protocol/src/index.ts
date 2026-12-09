@@ -1,4 +1,5 @@
 import {
+  isValidCalendarDate,
   isValidInstant,
   projectIdSchema,
   readBoundedBytes,
@@ -37,6 +38,7 @@ export {
 } from './dsn.js';
 export { parseErrorStack, sanitizeFrameFile } from './stack.js';
 export {
+  isValidCalendarDate,
   isValidInstant,
   projectIdSchema,
   readBoundedBytes,
@@ -64,20 +66,26 @@ const errorTypePattern = /^[A-Za-z][A-Za-z0-9_.-]*$/;
 const hex32Pattern = /^[a-fA-F0-9]{32}$/;
 const hex16Pattern = /^[a-fA-F0-9]{16}$/;
 const allZeroPattern = /^0+$/;
-const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
-const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
-const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
-const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
-const countryPattern = /^[A-Za-z]{2}$/;
+export const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
+export const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
+export const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
+export const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
+export const countryPattern = /^[A-Za-z]{2}$/;
 
-function hasControlChar(value: string): boolean {
+export function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const c = value.charCodeAt(i);
     if (c < 0x20 || c === 0x7f) return true;
   }
   return false;
 }
-const validDeviceTypes = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
+export const validDeviceTypes: ReadonlySet<string> = new Set([
+  'desktop',
+  'mobile',
+  'tablet',
+  'bot',
+  'unknown',
+]);
 const validMechanisms = new Set([
   'manual',
   'window_error',
@@ -87,12 +95,23 @@ const validMechanisms = new Set([
   'handled_result',
 ]);
 
-function isSafeFiniteNumber(value: unknown): value is number {
+export function isSafeFiniteNumber(value: unknown): value is number {
   return (
     typeof value === 'number' &&
     Number.isFinite(value) &&
     (!Number.isInteger(value) || Number.isSafeInteger(value))
   );
+}
+
+export function formatCsvCell(value: unknown): string {
+  const raw =
+    value === null || value === undefined
+      ? ''
+      : typeof value === 'object'
+        ? JSON.stringify(value)
+        : String(value as string | number | boolean);
+  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  return /[",\n\r]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -695,6 +714,7 @@ export function parseEnvelope(input: unknown, source: Source): Envelope {
 }
 
 export function parseProfileMutation(input: unknown, source: Source): ProfileMutationRequest {
+  if (source !== 'browser' && source !== 'server') throw new ProtocolError('invalid_request');
   if (!isPlainObject(input)) throw new ProtocolError('invalid_request');
   const keys = Object.keys(input);
   let projectKey: string | undefined;
@@ -744,8 +764,10 @@ export function parseProfileMutation(input: unknown, source: Source): ProfileMut
     } else if (key === 'unset') {
       if (!Array.isArray(val) || val.length > 32) throw new ProtocolError('invalid_request');
       const list: string[] = [];
-      for (const item of val) {
-        const k = validateText(item, 128, 1, 'invalid_request');
+      for (let j = 0; j < val.length; j += 1) {
+        const desc = Object.getOwnPropertyDescriptor(val, String(j));
+        if (!desc || !('value' in desc)) throw new ProtocolError('invalid_request');
+        const k = validateText(desc.value, 128, 1, 'invalid_request');
         if (k === '__proto__') throw new ProtocolError('invalid_request');
         list.push(k);
       }
@@ -765,7 +787,7 @@ export function parseProfileMutation(input: unknown, source: Source): ProfileMut
     Boolean(unsetKeys && unsetKeys.length);
   if (!hasOp) throw new ProtocolError('invalid_request');
 
-  return {
+  const out: ProfileMutationRequest = {
     schema_version: '1',
     ...(projectKey !== undefined ? { project_key: projectKey } : {}),
     environment,
@@ -777,4 +799,6 @@ export function parseProfileMutation(input: unknown, source: Source): ProfileMut
     ...(incrementProps !== undefined ? { increment: incrementProps } : {}),
     ...(unsetKeys !== undefined ? { unset: unsetKeys } : {}),
   };
+  if (utf8Bytes(JSON.stringify(out)) > 32768) throw new ProtocolError('payload_too_large');
+  return out;
 }

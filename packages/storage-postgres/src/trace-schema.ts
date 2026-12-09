@@ -184,18 +184,7 @@ BEGIN
    p_project_id,p_environment,v_now,v_retain,
    p_span_ids,p_services,p_names,p_status_codes,p_duration_ns
   );
-  SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
-  INTO v_sync,v_msg,v_recovery;
-  IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
-  IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
-  IF p_require_ha THEN
-   SELECT current_setting('fsync'),current_setting('full_page_writes'),
-          current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
-   INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
-   IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
-    RAISE EXCEPTION 'storage_unavailable';
-   END IF;
-  END IF;
+  PERFORM telemetry.assert_safe_session(p_require_ha);
   RETURN true;
  END IF;
  RETURN false;
@@ -205,6 +194,22 @@ GRANT EXECUTE ON FUNCTION telemetry.append_spans_tx(text,text,text[],text,intege
 REVOKE ALL ON telemetry.span_receipts,telemetry.trace_spans FROM PUBLIC;
 GRANT SELECT,INSERT ON telemetry.span_receipts,telemetry.trace_spans TO telemetry_collector;
 GRANT SELECT ON telemetry.span_receipts,telemetry.trace_spans TO telemetry_query;
+GRANT SELECT ON telemetry.trace_spans TO telemetry_sql_reader;
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.trace_spans'::regclass AND polname='span_sql_reader') THEN
+  CREATE POLICY span_sql_reader ON telemetry.trace_spans FOR SELECT TO telemetry_sql_reader
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND 'span'=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND retain_until > statement_timestamp());
+ ELSE
+  ALTER POLICY span_sql_reader ON telemetry.trace_spans
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND 'span'=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND retain_until > statement_timestamp());
+ END IF;
+END $$;
 CREATE TABLE IF NOT EXISTS telemetry.trace_query_audit(
  audit_id uuid PRIMARY KEY,project_id text NOT NULL,environment text NOT NULL,actor_key_id text NOT NULL,request_id text NOT NULL,query_kind text NOT NULL CHECK(query_kind IN ('spans','trace')),
  query_digest text NOT NULL,services_digest text NOT NULL,as_of timestamptz NOT NULL,row_count integer NOT NULL CHECK(row_count>=0),created_at timestamptz NOT NULL,retain_until timestamptz NOT NULL CHECK(retain_until>created_at)
@@ -430,18 +435,7 @@ BEGIN
   IF SQLSTATE IN ('40P01','40001','25006','57P01','57P02','57P03') OR left(SQLSTATE,2)='08' THEN RAISE; END IF;
   RAISE EXCEPTION 'audit_unavailable';
  END;
- SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
- INTO v_sync,v_msg,v_recovery;
- IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
- IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
- IF p_require_ha THEN
-  SELECT current_setting('fsync'),current_setting('full_page_writes'),
-         current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
-  INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
-  IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
-   RAISE EXCEPTION 'storage_unavailable';
-  END IF;
- END IF;
+ PERFORM telemetry.assert_safe_session(p_require_ha);
  RETURN QUERY SELECT v_items_json,v_count,(v_total_found > v_count),v_last_received_at,v_last_trace_id,v_last_span_id;
 END $$;
 REVOKE ALL ON FUNCTION telemetry.find_spans_tx(text,text,text[],timestamptz,timestamptz,integer,integer,text,text,text,text,integer,numeric,numeric,timestamptz,text,text,text,text,text,text,text,integer,boolean) FROM PUBLIC;

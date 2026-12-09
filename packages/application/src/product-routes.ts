@@ -3,12 +3,14 @@ import { gzipSync } from 'node:zlib';
 import type { Hono } from 'hono';
 import { z } from 'zod';
 import {
+  formatCsvCell,
   isValidInstant,
   projectIdSchema,
   sanitizeFrameFile,
   utf8Bytes,
   uuidSchema,
 } from '../../protocol/src/index.js';
+import type { AlertChannel, AlertRule } from '../../protocol/src/types.js';
 import { emptyTracePolicy } from '../../protocol/src/traces/types.js';
 import type {
   IssuePageKey,
@@ -58,6 +60,12 @@ const alertChannelSchema = z.strictObject({
   secret: z.string().min(1).max(256).optional(),
 });
 
+const alertChannelUpdateSchema = z.strictObject({
+  type: z.enum(['webhook', 'feishu', 'dingtalk', 'slack']),
+  url: z.string().min(1).max(2048),
+  secret: z.string().max(256).nullable().optional(),
+});
+
 const alertRuleCreateSchema = z.strictObject({
   environment: z.string().min(1).max(32),
   name: z.string().min(1).max(128),
@@ -86,7 +94,7 @@ const alertRuleUpdateSchema = z.strictObject({
   threshold_value: z.number().positive().finite().nullable().optional(),
   window_seconds: z.number().int().min(60).max(86400).optional(),
   cooldown_seconds: z.number().int().min(0).max(86400).optional(),
-  channels: z.array(alertChannelSchema).min(1).max(10).optional(),
+  channels: z.array(alertChannelUpdateSchema).min(1).max(10).optional(),
 });
 
 const issuePatchSchema = z.strictObject({
@@ -210,16 +218,72 @@ const analyticsIntervalSchema = z.strictObject({
   buckets_ms: z.array(z.number().min(0).finite()).min(2).max(50).optional(),
 });
 
-function formatCsvCell(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  const text =
-    typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-      ? String(value)
-      : JSON.stringify(value);
-  if (text.includes(',') || text.includes('"') || text.includes('\n') || text.includes('\r')) {
-    return `"${text.replaceAll('"', '""')}"`;
+const digitsPattern = /^\d+$/;
+const sha256HexPattern = /^[a-f0-9]{64}$/i;
+
+function parseStrictPositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === undefined) return fallback;
+  if (!digitsPattern.test(raw)) throw new HttpError('invalid_request');
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max)
+    throw new HttpError('invalid_request');
+  return parsed;
+}
+
+function parseTimeRange(
+  rawFrom: string | undefined,
+  rawTo: string | undefined,
+  nowMs: number,
+  defaultWindowMs: number,
+  maxWindowMs: number,
+): { from: string; to: string } {
+  const from = rawFrom ?? new Date(nowMs - defaultWindowMs).toISOString();
+  const to = rawTo ?? new Date(nowMs + 1).toISOString();
+  if (
+    !isValidInstant(from) ||
+    !isValidInstant(to) ||
+    Date.parse(from) >= Date.parse(to) ||
+    Date.parse(to) - Date.parse(from) > maxWindowMs
+  ) {
+    throw new HttpError('invalid_request');
   }
-  return text;
+  return { from, to };
+}
+
+function sanitizeAlertRuleForResponse(rule: AlertRule): AlertRule {
+  return {
+    ...rule,
+    channels: rule.channels.map(({ secret, ...rest }) => ({
+      ...rest,
+      ...(secret ? { has_secret: true } : {}),
+    })),
+  };
+}
+
+function validateAlertThreshold(
+  kind: AlertRule['kind'],
+  thresholdValue: number | null | undefined,
+): void {
+  const needsThreshold =
+    kind === 'error_threshold' ||
+    kind === 'trace_latency' ||
+    kind === 'event_threshold' ||
+    kind === 'event_drop';
+  if (needsThreshold) {
+    if (
+      typeof thresholdValue !== 'number' ||
+      !Number.isFinite(thresholdValue) ||
+      thresholdValue <= 0
+    ) {
+      throw new HttpError('invalid_request');
+    }
+    if (kind === 'event_drop' && thresholdValue > 100) throw new HttpError('invalid_request');
+  }
 }
 
 function formatAnalyticsCsv(columns: string[], rows: Record<string, unknown>[]): string {
@@ -423,25 +487,48 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return { configuration, identity };
   }
 
-  function authorizeAdmin(request: Request): {
+  function authorizeAdmin(
+    request: Request,
+    requireGlobal = false,
+  ): {
     configuration: Configuration;
     actorKeyId: string;
+    scopedProjectId?: string;
   } {
     const { configuration } = runtime.context(request);
     const authHeader = request.headers.get('authorization') ?? '';
-    if (runtime.adminTokenSha256 && authHeader.startsWith('Bearer ')) {
+    if (
+      runtime.adminTokenSha256 &&
+      sha256HexPattern.test(runtime.adminTokenSha256) &&
+      authHeader.startsWith('Bearer ')
+    ) {
       const token = authHeader.slice(7).trim();
       if (token.length >= 32) {
         const expected = Buffer.from(runtime.adminTokenSha256, 'hex');
         const actual = Buffer.from(sha256Hex(token), 'hex');
-        if (expected.length === actual.length && timingSafeEqual(expected, actual)) {
+        if (
+          expected.length === 32 &&
+          expected.length === actual.length &&
+          timingSafeEqual(expected, actual)
+        ) {
           return { configuration, actorKeyId: 'bootstrap-admin' };
         }
       }
     }
     const identity = authenticateAccount(configuration, authHeader);
     if (!identity.permissions.has('admin:control')) throw new HttpError('forbidden');
-    return { configuration, actorKeyId: identity.account.key_id };
+    if (requireGlobal) throw new HttpError('forbidden');
+    return {
+      configuration,
+      actorKeyId: identity.account.key_id,
+      scopedProjectId: identity.project.id,
+    };
+  }
+
+  function assertProjectAdminScope(scopedProjectId: string | undefined, targetProjectId: string) {
+    if (scopedProjectId !== undefined && scopedProjectId !== targetProjectId) {
+      throw new HttpError('forbidden');
+    }
   }
 
   function buildProductAccess(
@@ -450,13 +537,23 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     identity: CompiledAccount,
     environment: string,
     service?: string,
+    overrideKinds?: readonly ('event' | 'error' | 'span')[],
   ): ProductAccess {
     if (!environment || !identity.environments.has(environment)) throw new HttpError('forbidden');
     if (service && !identity.services.has(service)) throw new HttpError('forbidden');
+    const derivedKinds: ('event' | 'error' | 'span')[] = [];
+    if (identity.permissions.has('read:events')) derivedKinds.push('event');
+    if (identity.permissions.has('read:errors')) derivedKinds.push('error');
+    if (identity.permissions.has('read:traces')) derivedKinds.push('span');
+    const allowWildcardService =
+      identity.permissions.has('admin:control') ||
+      identity.project.services.every((svc) => identity.services.has(svc));
     return {
       projectId: identity.project.id,
       environment,
       allowedServices: identity.sortedServices,
+      allowedKinds: overrideKinds ? [...overrideKinds] : derivedKinds,
+      allowWildcardService,
       actorKeyId: identity.account.key_id,
       requestId: getRequestId(request),
       queryDigest: hash({ url: requestPathWithQuery(request.url), method: request.method }),
@@ -484,10 +581,10 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       throw new HttpError('invalid_request');
     if (from && !isValidInstant(from)) throw new HttpError('invalid_request');
     if (to && !isValidInstant(to)) throw new HttpError('invalid_request');
-    const limit = limitRaw ? Number(limitRaw) : 50;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200)
-      throw new HttpError('invalid_request');
-    const access = buildProductAccess(request, configuration, identity, environment, service);
+    const limit = parseStrictPositiveInt(limitRaw, 50, 1, 200);
+    const access = buildProductAccess(request, configuration, identity, environment, service, [
+      'error',
+    ]);
     const binding = hash({
       project: access.projectId,
       environment,
@@ -540,7 +637,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const symbolicate = queryParam(request.url, 'symbolicate') === 'true';
     const fingerprint = c.req.param('fingerprint');
     if (!fingerprint || utf8Bytes(fingerprint) > 256) throw new HttpError('invalid_request');
-    const access = buildProductAccess(request, configuration, identity, environment);
+    const access = buildProductAccess(request, configuration, identity, environment, undefined, [
+      'error',
+    ]);
     const detail = await runtime.operation(request, (op) =>
       store.issues!.getIssue(fingerprint, access, op),
     );
@@ -561,7 +660,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const fingerprint = c.req.param('fingerprint');
     if (!fingerprint || utf8Bytes(fingerprint) > 256) throw new HttpError('invalid_request');
     const body = parseBody(issuePatchSchema, await runtime.readJson(request));
-    const access = buildProductAccess(request, configuration, identity, environment);
+    const access = buildProductAccess(request, configuration, identity, environment, undefined, [
+      'error',
+    ]);
     const updated = await runtime.operation(
       request,
       (op) => store.issues!.updateIssue(fingerprint, body, access, op),
@@ -637,9 +738,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const release = queryParam(request.url, 'release');
     const build_id = queryParam(request.url, 'build_id');
     const limitRaw = queryParam(request.url, 'limit');
-    const limit = limitRaw ? Number(limitRaw) : 100;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200)
-      throw new HttpError('invalid_request');
+    const limit = parseStrictPositiveInt(limitRaw, 100, 1, 200);
     const access = buildProductAccess(
       request,
       configuration,
@@ -663,7 +762,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const service = queryParam(request.url, 'service') ?? '';
     const release = queryParam(request.url, 'release') ?? '';
     const build_id = queryParam(request.url, 'build_id') ?? '';
-    const file_path = queryParam(request.url, 'file_path') ?? '';
+    const rawFilePath = queryParam(request.url, 'file_path') ?? '';
+    const file_path = sanitizeFrameFile(rawFilePath);
     if (!service || !release || !build_id || !file_path) throw new HttpError('invalid_request');
     const access = buildProductAccess(
       request,
@@ -694,16 +794,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const event_name = queryParam(request.url, 'event_name');
     const granularity = (queryParam(request.url, 'granularity') ?? 'hour') as 'hour' | 'day';
     if (granularity !== 'hour' && granularity !== 'day') throw new HttpError('invalid_request');
-    const nowMs = runtime.now();
-    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 86400000).toISOString();
-    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
-    if (
-      !isValidInstant(from) ||
-      !isValidInstant(to) ||
-      Date.parse(from) >= Date.parse(to) ||
-      Date.parse(to) - Date.parse(from) > 90 * 86400000
-    )
-      throw new HttpError('invalid_request');
+    const { from, to } = parseTimeRange(
+      queryParam(request.url, 'from'),
+      queryParam(request.url, 'to'),
+      runtime.now(),
+      86400000,
+      90 * 86400000,
+    );
     const access = buildProductAccess(request, configuration, identity, environment, service);
     return jsonResponse(
       await runtime.operation(request, (op) =>
@@ -723,21 +820,18 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const kind = (queryParam(request.url, 'kind') ?? 'events') as 'events' | 'errors' | 'spans';
     if (!['events', 'errors', 'spans'].includes(kind)) throw new HttpError('invalid_request');
+    const requiredPerm =
+      kind === 'spans' ? 'read:traces' : kind === 'errors' ? 'read:errors' : 'read:events';
+    if (!identity.permissions.has(requiredPerm)) throw new HttpError('forbidden');
     const service = queryParam(request.url, 'service');
-    const limitRaw = queryParam(request.url, 'limit');
-    const limit = limitRaw ? Number(limitRaw) : 20;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
-      throw new HttpError('invalid_request');
-    const nowMs = runtime.now();
-    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 86400000).toISOString();
-    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
-    if (
-      !isValidInstant(from) ||
-      !isValidInstant(to) ||
-      Date.parse(from) >= Date.parse(to) ||
-      Date.parse(to) - Date.parse(from) > 90 * 86400000
-    )
-      throw new HttpError('invalid_request');
+    const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 20, 1, 100);
+    const { from, to } = parseTimeRange(
+      queryParam(request.url, 'from'),
+      queryParam(request.url, 'to'),
+      runtime.now(),
+      86400000,
+      90 * 86400000,
+    );
     const access = buildProductAccess(request, configuration, identity, environment, service);
     const items = await runtime.operation(request, (op) =>
       store.analytics!.top({ from, to, kind, service, limit }, access, op),
@@ -750,11 +844,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
     const body = parseBody(funnelSchema, await runtime.readJson(request));
-    const nowMs = runtime.now();
-    const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
-    const to = body.to ?? new Date(nowMs + 1).toISOString();
-    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
-      throw new HttpError('invalid_request');
+    const { from, to } = parseTimeRange(
+      body.from,
+      body.to,
+      runtime.now(),
+      7 * 86400000,
+      30 * 86400000,
+    );
     for (const step of body.steps) {
       if (step.service && !identity.services.has(step.service)) throw new HttpError('forbidden');
     }
@@ -784,13 +880,12 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
     const body = parseBody(analyticsQuerySchema, await runtime.readJson(request));
     const hasReadEvents = identity.permissions.has('read:events');
-    if (!hasReadEvents && body.kind === 'event') throw new HttpError('forbidden');
-    const effectiveKind = body.kind ?? (hasReadEvents ? undefined : 'error');
-    const nowMs = runtime.now();
-    const from = body.from ?? new Date(nowMs - 86400000).toISOString();
-    const to = body.to ?? new Date(nowMs + 1).toISOString();
-    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
-      throw new HttpError('invalid_request');
+    const hasReadErrors = identity.permissions.has('read:errors');
+    if (body.kind === 'event' && !hasReadEvents) throw new HttpError('forbidden');
+    if (body.kind === 'error' && !hasReadErrors) throw new HttpError('forbidden');
+    const effectiveKind =
+      body.kind ?? (hasReadEvents && hasReadErrors ? undefined : hasReadEvents ? 'event' : 'error');
+    const { from, to } = parseTimeRange(body.from, body.to, runtime.now(), 86400000, 30 * 86400000);
     const access = buildProductAccess(
       request,
       configuration,
@@ -844,20 +939,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const service = queryParam(request.url, 'service');
     const orderRaw = queryParam(request.url, 'order') ?? 'desc';
     if (orderRaw !== 'asc' && orderRaw !== 'desc') throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request.url, 'limit');
-    const limit = limitRaw ? Number(limitRaw) : 100;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 500)
-      throw new HttpError('invalid_request');
-    const nowMs = runtime.now();
-    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 30 * 86400000).toISOString();
-    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
-    if (
-      !isValidInstant(from) ||
-      !isValidInstant(to) ||
-      Date.parse(from) >= Date.parse(to) ||
-      Date.parse(to) - Date.parse(from) > 90 * 86400000
-    )
-      throw new HttpError('invalid_request');
+    const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 100, 1, 500);
+    const { from, to } = parseTimeRange(
+      queryParam(request.url, 'from'),
+      queryParam(request.url, 'to'),
+      runtime.now(),
+      30 * 86400000,
+      90 * 86400000,
+    );
     const access = buildProductAccess(request, configuration, identity, environment, service);
     return jsonResponse(
       await runtime.operation(request, (op) =>
@@ -892,11 +981,15 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const to = queryParam(request.url, 'to');
     if (from && !isValidInstant(from)) throw new HttpError('invalid_request');
     if (to && !isValidInstant(to)) throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request.url, 'limit');
-    const limit = limitRaw ? Number(limitRaw) : 50;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200)
-      throw new HttpError('invalid_request');
-    const access = buildProductAccess(request, configuration, identity, environment, service);
+    const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 50, 1, 200);
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      environment,
+      service,
+      identity.permissions.has('admin:control') ? ['event', 'error'] : undefined,
+    );
     return jsonResponse(
       await runtime.operation(request, (op) =>
         store.diagnostics!.listRejections({ service, code, from, to, limit }, access, op),
@@ -913,20 +1006,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const return_event = queryParam(request.url, 'return_event') ?? cohort_event;
     if (!cohort_event) throw new HttpError('invalid_request');
     const service = queryParam(request.url, 'service');
-    const periodsRaw = queryParam(request.url, 'periods');
-    const periods = periodsRaw ? Number(periodsRaw) : 7;
-    if (!Number.isInteger(periods) || periods < 1 || periods > 30)
-      throw new HttpError('invalid_request');
-    const nowMs = runtime.now();
-    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 14 * 86400000).toISOString();
-    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
-    if (
-      !isValidInstant(from) ||
-      !isValidInstant(to) ||
-      Date.parse(from) >= Date.parse(to) ||
-      Date.parse(to) - Date.parse(from) > 60 * 86400000
-    )
-      throw new HttpError('invalid_request');
+    const periods = parseStrictPositiveInt(queryParam(request.url, 'periods'), 7, 1, 30);
+    const { from, to } = parseTimeRange(
+      queryParam(request.url, 'from'),
+      queryParam(request.url, 'to'),
+      runtime.now(),
+      14 * 86400000,
+      60 * 86400000,
+    );
     const access = buildProductAccess(request, configuration, identity, environment, service);
     return jsonResponse(
       await runtime.operation(request, (op) =>
@@ -967,26 +1054,23 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (kindRaw && kindRaw !== 'event' && kindRaw !== 'error')
       throw new HttpError('invalid_request');
     const hasReadEvents = identity.permissions.has('read:events');
-    if (!hasReadEvents && kindRaw === 'event') throw new HttpError('forbidden');
-    const effectiveKind = (kindRaw ?? (hasReadEvents ? undefined : 'error')) as
+    const hasReadErrors = identity.permissions.has('read:errors');
+    if (kindRaw === 'event' && !hasReadEvents) throw new HttpError('forbidden');
+    if (kindRaw === 'error' && !hasReadErrors) throw new HttpError('forbidden');
+    const effectiveKind = (kindRaw ??
+      (hasReadEvents && hasReadErrors ? undefined : hasReadEvents ? 'event' : 'error')) as
       | 'event'
       | 'error'
       | undefined;
     const event_name = queryParam(request.url, 'event_name');
-    const limitRaw = queryParam(request.url, 'limit');
-    const limit = limitRaw ? Number(limitRaw) : 20;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
-      throw new HttpError('invalid_request');
-    const nowMs = runtime.now();
-    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 86400000).toISOString();
-    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
-    if (
-      !isValidInstant(from) ||
-      !isValidInstant(to) ||
-      Date.parse(from) >= Date.parse(to) ||
-      Date.parse(to) - Date.parse(from) > 30 * 86400000
-    )
-      throw new HttpError('invalid_request');
+    const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 20, 1, 100);
+    const { from, to } = parseTimeRange(
+      queryParam(request.url, 'from'),
+      queryParam(request.url, 'to'),
+      runtime.now(),
+      86400000,
+      30 * 86400000,
+    );
     const access = buildProductAccess(request, configuration, identity, environment, service);
     return jsonResponse(
       await runHeavyAnalytics(request, configuration, (op) =>
@@ -1050,11 +1134,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
     const body = parseBody(analyticsPathSchema, await runtime.readJson(request));
-    const nowMs = runtime.now();
-    const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
-    const to = body.to ?? new Date(nowMs + 1).toISOString();
-    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
-      throw new HttpError('invalid_request');
+    const { from, to } = parseTimeRange(
+      body.from,
+      body.to,
+      runtime.now(),
+      7 * 86400000,
+      30 * 86400000,
+    );
     const access = buildProductAccess(
       request,
       configuration,
@@ -1109,20 +1195,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       ].includes(groupByRaw)
     )
       throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request.url, 'limit');
-    const limit = limitRaw ? Number(limitRaw) : 50;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100)
-      throw new HttpError('invalid_request');
-    const nowMs = runtime.now();
-    const from = queryParam(request.url, 'from') ?? new Date(nowMs - 7 * 86400000).toISOString();
-    const to = queryParam(request.url, 'to') ?? new Date(nowMs + 1).toISOString();
-    if (
-      !isValidInstant(from) ||
-      !isValidInstant(to) ||
-      Date.parse(from) >= Date.parse(to) ||
-      Date.parse(to) - Date.parse(from) > 30 * 86400000
-    )
-      throw new HttpError('invalid_request');
+    const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 50, 1, 100);
+    const { from, to } = parseTimeRange(
+      queryParam(request.url, 'from'),
+      queryParam(request.url, 'to'),
+      runtime.now(),
+      7 * 86400000,
+      30 * 86400000,
+    );
     const access = buildProductAccess(request, configuration, identity, environment, service);
     return jsonResponse(
       await runHeavyAnalytics(request, configuration, (op) =>
@@ -1158,13 +1238,18 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const body = parseBody(analyticsDistributionSchema, await runtime.readJson(request));
     if (body.mode === 'property' && !body.property) throw new HttpError('invalid_request');
     const hasReadEvents = identity.permissions.has('read:events');
-    if (!hasReadEvents && body.kind === 'event') throw new HttpError('forbidden');
-    const effectiveKind = body.kind ?? (hasReadEvents ? undefined : 'error');
-    const nowMs = runtime.now();
-    const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
-    const to = body.to ?? new Date(nowMs + 1).toISOString();
-    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
-      throw new HttpError('invalid_request');
+    const hasReadErrors = identity.permissions.has('read:errors');
+    if (body.kind === 'event' && !hasReadEvents) throw new HttpError('forbidden');
+    if (body.kind === 'error' && !hasReadErrors) throw new HttpError('forbidden');
+    const effectiveKind =
+      body.kind ?? (hasReadEvents && hasReadErrors ? undefined : hasReadEvents ? 'event' : 'error');
+    const { from, to } = parseTimeRange(
+      body.from,
+      body.to,
+      runtime.now(),
+      7 * 86400000,
+      30 * 86400000,
+    );
     const access = buildProductAccess(
       request,
       configuration,
@@ -1198,11 +1283,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
     const body = parseBody(analyticsIntervalSchema, await runtime.readJson(request));
-    const nowMs = runtime.now();
-    const from = body.from ?? new Date(nowMs - 7 * 86400000).toISOString();
-    const to = body.to ?? new Date(nowMs + 1).toISOString();
-    if (Date.parse(from) >= Date.parse(to) || Date.parse(to) - Date.parse(from) > 30 * 86400000)
-      throw new HttpError('invalid_request');
+    const { from, to } = parseTimeRange(
+      body.from,
+      body.to,
+      runtime.now(),
+      7 * 86400000,
+      30 * 86400000,
+    );
     const access = buildProductAccess(
       request,
       configuration,
@@ -1243,7 +1330,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const access = buildProductAccess(request, configuration, identity, environment);
     const items = await runtime.operation(request, (op) => store.alerts!.listRules(access, op));
-    return jsonResponse({ items });
+    return jsonResponse({ items: items.map(sanitizeAlertRuleForResponse) });
   });
 
   app.post('/v1/alerts/rules', async (c) => {
@@ -1251,16 +1338,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
     const body = parseBody(alertRuleCreateSchema, await runtime.readJson(request));
-    if (
-      (body.kind === 'error_threshold' ||
-        body.kind === 'trace_latency' ||
-        body.kind === 'event_threshold' ||
-        body.kind === 'event_drop') &&
-      body.threshold_value === undefined
-    )
-      throw new HttpError('invalid_request');
-    if (body.kind === 'event_drop' && (body.threshold_value ?? 0) > 100)
-      throw new HttpError('invalid_request');
+    validateAlertThreshold(body.kind, body.threshold_value);
     const allowPrivate = configuration.profile === 'development';
     for (const ch of body.channels) {
       try {
@@ -1276,12 +1354,15 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
+    if (body.service === undefined && !access.allowWildcardService) {
+      throw new HttpError('forbidden');
+    }
     const created = await runtime.operation(
       request,
       (op) => store.alerts!.createRule(body, access, op),
       true,
     );
-    return jsonResponse(created, 201);
+    return jsonResponse(sanitizeAlertRuleForResponse(created), 201);
   });
 
   app.get('/v1/alerts/rules/:id', async (c) => {
@@ -1298,7 +1379,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const access = buildProductAccess(request, configuration, identity, environment);
     const rule = await runtime.operation(request, (op) => store.alerts!.getRule(id, access, op));
     if (!rule) throw new HttpError('not_found');
-    return jsonResponse(rule);
+    return jsonResponse(sanitizeAlertRuleForResponse(rule));
   });
 
   app.patch('/v1/alerts/rules/:id', async (c) => {
@@ -1326,13 +1407,55 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       environment,
       body.service ?? undefined,
     );
+    if (body.service === null && !access.allowWildcardService) {
+      throw new HttpError('forbidden');
+    }
+    const existing = await runtime.operation(request, (op) =>
+      store.alerts!.getRule(id, access, op),
+    );
+    if (!existing) throw new HttpError('not_found');
+    const nextThreshold =
+      body.threshold_value === undefined ? existing.threshold_value : body.threshold_value;
+    validateAlertThreshold(existing.kind, nextThreshold);
+    let mergedChannels: AlertChannel[] | undefined;
+    if (body.channels) {
+      const existingSecrets = new Map<string, string[]>();
+      for (const ch of existing.channels) {
+        if (!ch.secret) continue;
+        const key = `${ch.type}\0${ch.url}`;
+        const list = existingSecrets.get(key);
+        if (list) list.push(ch.secret);
+        else existingSecrets.set(key, [ch.secret]);
+      }
+      mergedChannels = body.channels.map((ch) => {
+        if (ch.secret === null || ch.secret === '') {
+          return { type: ch.type, url: ch.url };
+        }
+        if (ch.secret !== undefined) {
+          return { type: ch.type, url: ch.url, secret: ch.secret };
+        }
+        const preserved = existingSecrets.get(`${ch.type}\0${ch.url}`)?.shift();
+        return preserved
+          ? { type: ch.type, url: ch.url, secret: preserved }
+          : { type: ch.type, url: ch.url };
+      });
+    }
     const updated = await runtime.operation(
       request,
-      (op) => store.alerts!.updateRule(id, body, access, op),
+      (op) =>
+        store.alerts!.updateRule(
+          id,
+          {
+            ...body,
+            ...(mergedChannels ? { channels: mergedChannels } : { channels: undefined }),
+          },
+          access,
+          op,
+        ),
       true,
     );
     if (!updated) throw new HttpError('not_found');
-    return jsonResponse(updated);
+    return jsonResponse(sanitizeAlertRuleForResponse(updated));
   });
 
   app.delete('/v1/alerts/rules/:id', async (c) => {
@@ -1380,10 +1503,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const rule_id = queryParam(request.url, 'rule_id');
     if (rule_id && !uuidSchema.safeParse(rule_id).success) throw new HttpError('invalid_request');
-    const limitRaw = queryParam(request.url, 'limit');
-    const limit = limitRaw ? Number(limitRaw) : 50;
-    if (!Number.isInteger(limit) || limit < 1 || limit > 200)
-      throw new HttpError('invalid_request');
+    const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 50, 1, 200);
     const access = buildProductAccess(request, configuration, identity, environment);
     const items = await runtime.operation(request, (op) =>
       store.alerts!.listDeliveries(access, { rule_id, limit }, op),
@@ -1423,7 +1543,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   }
 
   app.get('/v1/admin/settings', async (c) => {
-    const { configuration } = authorizeAdmin(c.req.raw);
+    const { configuration } = authorizeAdmin(c.req.raw, true);
     return jsonResponse({
       revision: configuration.revision,
       profile: configuration.profile,
@@ -1437,7 +1557,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.patch('/v1/admin/settings', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId } = authorizeAdmin(request, true);
     const body = parseBody(settingsPatchSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     if (body.endpoints) mutable.endpoints = body.endpoints;
@@ -1461,10 +1581,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   });
 
   app.get('/v1/admin/projects', async (c) => {
-    const { configuration } = authorizeAdmin(c.req.raw);
+    const { configuration, scopedProjectId } = authorizeAdmin(c.req.raw);
+    const visibleProjects = scopedProjectId
+      ? configuration.projects.filter((p) => p.id === scopedProjectId)
+      : configuration.projects;
     return jsonResponse({
       revision: configuration.revision,
-      items: configuration.projects.map((p) => ({
+      items: visibleProjects.map((p) => ({
         id: p.id,
         name: p.name ?? p.id,
         policy_mode: p.policy_mode,
@@ -1484,7 +1607,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.post('/v1/admin/projects', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId } = authorizeAdmin(request, true);
     const body = parseBody(projectCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const id = body.id ?? randomUUID();
@@ -1520,8 +1643,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   });
 
   app.get('/v1/admin/projects/:id', async (c) => {
-    const { configuration } = authorizeAdmin(c.req.raw);
+    const { configuration, scopedProjectId } = authorizeAdmin(c.req.raw);
     const id = c.req.param('id');
+    assertProjectAdminScope(scopedProjectId, id);
     const found = configuration.projects.find((p) => p.id === id);
     if (!found) throw new HttpError('not_found');
     return jsonResponse({
@@ -1532,8 +1656,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.patch('/v1/admin/projects/:id', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
+    assertProjectAdminScope(scopedProjectId, id);
     const body = parseBody(projectPatchSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
@@ -1549,7 +1674,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.delete('/v1/admin/projects/:id', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId } = authorizeAdmin(request, true);
     const id = c.req.param('id');
     const mutable = cloneConfigMutable(configuration);
     const idx = mutable.projects.findIndex((p: { id: string }) => p.id === id);
@@ -1562,8 +1687,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.post('/v1/admin/projects/:id/browser-keys', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
+    assertProjectAdminScope(scopedProjectId, id);
     const body = parseBody(browserKeyCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
@@ -1600,8 +1726,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.delete('/v1/admin/projects/:id/browser-keys/:key', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
+    assertProjectAdminScope(scopedProjectId, id);
     const key = c.req.param('key');
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
@@ -1621,8 +1748,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.post('/v1/admin/projects/:id/service-accounts', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
+    assertProjectAdminScope(scopedProjectId, id);
     const body = parseBody(serviceAccountCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
@@ -1668,8 +1796,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
 
   app.delete('/v1/admin/projects/:id/service-accounts/:key_id', async (c) => {
     const request = c.req.raw;
-    const { configuration, actorKeyId } = authorizeAdmin(request);
+    const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
+    assertProjectAdminScope(scopedProjectId, id);
     const key_id = c.req.param('key_id');
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);

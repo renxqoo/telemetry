@@ -138,7 +138,7 @@ const projectPolicyCache = new WeakMap<
   { codes: Set<string>; safeMessages: Set<string>; redactKeys: Set<string> }
 >();
 
-function compiledProjectPolicy(project: ProjectConfiguration) {
+export function compiledProjectPolicy(project: ProjectConfiguration) {
   const frozen = Object.isFrozen(project);
   if (frozen) {
     const cached = projectPolicyCache.get(project);
@@ -267,5 +267,5 @@ export function fingerprint(
   event: TelemetryEvent,
 ): string | undefined {
   if (!event.error) return undefined;
-  return `v1:${hash({ project_id: projectId, environment: envelope.environment, service: envelope.service, source, release: envelope.release, type: event.error.type, code: event.error.code ?? null, frames: event.error.frames.slice(0, 3) })}`;
+  return `v2:${hash({ project_id: projectId, environment: envelope.environment, service: envelope.service, source, type: event.error.type, code: event.error.code ?? null, frames: event.error.frames.slice(0, 3) })}`;
 }

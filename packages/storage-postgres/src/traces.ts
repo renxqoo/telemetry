@@ -1,4 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import {
+  coalesceFallback,
+  createCoalescingDispatcher,
+  type GlobalFlusherBudget,
+} from './coalescer.js';
 import { budget, remaining, type Budget, type Connection } from './connections.js';
 import {
   StoreError,
@@ -17,7 +22,8 @@ interface TraceRuntime {
   maxConnections: number;
   poolWaitMs: number;
   statementTimeoutMs: number;
-  coalesceFallback: symbol;
+  flusherBudget: GlobalFlusherBudget;
+  hashAllowedServices(this: void, services: readonly string[]): string;
   validateAccess(this: void, access: TraceQueryAccess): void;
   transaction<T>(
     this: void,
@@ -65,7 +71,7 @@ export function createTraceStore(runtime: TraceRuntime): {
   store: TraceStore;
   rejectQueued(): void;
 } {
-  const { query, transaction, verify, coalesceFallback } = runtime;
+  const { query, transaction, verify } = runtime;
   let closing = false;
   const maxSpanFlushers = Math.min(runtime.maxConnections, 8);
 
@@ -143,9 +149,7 @@ export function createTraceStore(runtime: TraceRuntime): {
       input.pageBytes > traceBounds.maxPageBytes
     )
       throw new StoreError('invalid_request');
-    const servicesDigest = createHash('sha256')
-      .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
-      .digest('hex');
+    const servicesDigest = runtime.hashAllowedServices(access.allowedServices);
     return transaction(operation, 'trace_spans', async (connection, value) => {
       const res = await query(
         connection,
@@ -460,213 +464,80 @@ export function createTraceStore(runtime: TraceRuntime): {
     });
   }
 
-  interface SpanWaiter {
+  interface SpanCoalesceInput {
     batch: CanonicalSpans;
     candidates: SpanCandidate[];
     conflicts: number;
     inBatchDuplicates: number;
-    operation: OperationOptions;
-    resolve: (result: SpanAppendResult) => void;
-    reject: (error: unknown) => void;
-    timer: ReturnType<typeof setTimeout>;
-    onAbort: () => void;
-    settled: boolean;
-  }
-  interface SpanLane {
-    queue: SpanWaiter[];
-    active: number;
-  }
-  const spanLanes = new Map<string, SpanLane>();
-
-  function cleanupSpanWaiter(waiter: SpanWaiter) {
-    clearTimeout(waiter.timer);
-    waiter.operation.signal.removeEventListener('abort', waiter.onAbort);
   }
 
-  async function drainSpanLane(laneKey: string, lane: SpanLane) {
-    lane.active += 1;
-    try {
-      while (lane.queue.length > 0 && !closing) {
-        const group: SpanWaiter[] = [];
-        const seenKeys = new Set<string>();
-        let totalSpans = 0;
-        let idx = 0;
-        while (idx < lane.queue.length) {
-          const waiter = lane.queue[idx]!;
-          if (waiter.settled) {
-            lane.queue.splice(idx, 1);
-            continue;
-          }
-          if (waiter.operation.signal.aborted || Date.now() >= waiter.operation.deadlineAtMs) {
-            lane.queue.splice(idx, 1);
-            waiter.settled = true;
-            cleanupSpanWaiter(waiter);
-            waiter.reject(new StoreError('storage_unavailable'));
-            continue;
-          }
-          if (
-            group.length > 0 &&
-            (group.length >= 32 || totalSpans + waiter.candidates.length > maxCoalescedSpans)
-          )
-            break;
-          let collides = false;
-          for (let j = 0; j < waiter.candidates.length; j++) {
-            if (seenKeys.has(waiter.candidates[j]!.key)) {
-              collides = true;
-              break;
-            }
-          }
-          if (collides) {
-            idx += 1;
-            continue;
-          }
-          lane.queue.splice(idx, 1);
-          waiter.settled = true;
-          cleanupSpanWaiter(waiter);
-          for (let j = 0; j < waiter.candidates.length; j++) {
-            seenKeys.add(waiter.candidates[j]!.key);
-          }
-          group.push(waiter);
-          totalSpans += waiter.candidates.length;
-        }
-        if (!group.length) break;
-        if (group.length === 1) {
-          const single = group[0]!;
-          try {
-            single.resolve(
-              await appendSpansSolo(
-                single.batch,
-                single.candidates,
-                single.conflicts,
-                single.operation,
-              ),
-            );
-          } catch (error) {
-            single.reject(error);
-          }
-          continue;
-        }
-        const first = group[0]!.batch;
-        const combined: SpanCandidate[] = [];
-        let minDeadline = Infinity;
-        for (let i = 0; i < group.length; i++) {
-          const w = group[i]!;
-          if (w.operation.deadlineAtMs < minDeadline) minDeadline = w.operation.deadlineAtMs;
-          for (let j = 0; j < w.candidates.length; j++) combined.push(w.candidates[j]!);
-        }
-        combined.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-        const arrays = buildSpanArrays(combined);
-        const groupController = new AbortController();
-        let commitStarted = false;
-        const aborted = new Set<SpanWaiter>();
-        const listeners: { signal: AbortSignal; fn: () => void }[] = [];
-        for (let i = 0; i < group.length; i++) {
-          const w = group[i]!;
-          const fn = () => {
-            aborted.add(w);
-            if (!commitStarted || aborted.size === group.length) groupController.abort();
-          };
-          w.operation.signal.addEventListener('abort', fn, { once: true });
-          listeners.push({ signal: w.operation.signal, fn });
-          if (w.operation.signal.aborted) fn();
-        }
-        const detach = () => {
-          for (let i = 0; i < listeners.length; i++) {
-            const entry = listeners[i]!;
-            entry.signal.removeEventListener('abort', entry.fn);
-          }
-        };
-        try {
-          await transaction(
-            { signal: groupController.signal, deadlineAtMs: minDeadline },
-            null,
-            async (connection, value) => {
-              const fastRes = await query(
-                connection,
-                appendSpansSql,
-                [
-                  first.projectId,
-                  first.environment,
-                  first.allowedServices,
-                  first.policyVersion,
-                  first.retentionDays,
-                  first.receiptDays,
-                  randomUUID(),
-                  randomUUID(),
-                  arrays.traceIds,
-                  arrays.spanIds,
-                  arrays.services,
-                  arrays.digests,
-                  arrays.names,
-                  arrays.parentSpanIds,
-                  arrays.kinds,
-                  arrays.flags,
-                  arrays.statusMessages,
-                  arrays.startNs,
-                  arrays.endNs,
-                  arrays.statusCodes,
-                  arrays.durationNs,
-                  arrays.payloads,
-                  runtime.requireHa,
-                ],
-                value,
-                'telemetry_append_spans_tx',
-              );
-              if (!fastRes.rows[0]?.fast) throw coalesceFallback;
-              return { verified: true, result: undefined };
-            },
-            () => {
-              commitStarted = true;
-            },
-          );
-          detach();
-          for (let i = 0; i < group.length; i++) {
-            const w = group[i]!;
-            if (aborted.has(w)) {
-              w.reject(new StoreError('confirmation_unknown', 'unknown'));
-              continue;
-            }
-            w.resolve({
-              rejectedSpans: w.conflicts,
-              duplicateSpans: w.inBatchDuplicates,
-              conflictSpans: w.conflicts,
-              expiredSpans: 0,
-            });
-          }
-        } catch (error) {
-          detach();
-          if (error === coalesceFallback || (!commitStarted && aborted.size > 0)) {
-            const live: SpanWaiter[] = [];
-            for (let i = 0; i < group.length; i++) {
-              const w = group[i]!;
-              if (aborted.has(w)) {
-                w.reject(new StoreError('storage_unavailable', 'not_committed'));
-              } else {
-                live.push(w);
-              }
-            }
-            for (let i = 0; i < live.length; i++) {
-              const w = live[i]!;
-              if (w.operation.signal.aborted || Date.now() >= w.operation.deadlineAtMs) {
-                w.reject(new StoreError('storage_unavailable', 'not_committed'));
-                continue;
-              }
-              try {
-                w.resolve(await appendSpansSolo(w.batch, w.candidates, w.conflicts, w.operation));
-              } catch (soloError) {
-                w.reject(soloError);
-              }
-            }
-          } else {
-            for (let i = 0; i < group.length; i++) group[i]!.reject(error);
-          }
-        }
+  const spanDispatcher = createCoalescingDispatcher<SpanCoalesceInput, SpanAppendResult>({
+    budget: runtime.flusherBudget,
+    maxLaneFlushers: maxSpanFlushers,
+    maxQueuePerLane: runtime.maxConnections * 4,
+    maxGroupSize: 32,
+    maxGroupItems: maxCoalescedSpans,
+    poolWaitMs: runtime.poolWaitMs,
+    itemCount: (entry) => entry.candidates.length,
+    itemKeys: (entry) => entry.candidates.map((c) => c.key),
+    runSolo: (entry, op) => appendSpansSolo(entry.batch, entry.candidates, entry.conflicts, op),
+    runGroup: async (entries, ctx) => {
+      const first = entries[0]!.batch;
+      const combined: SpanCandidate[] = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const candidates = entries[i]!.candidates;
+        for (let j = 0; j < candidates.length; j += 1) combined.push(candidates[j]!);
       }
-    } finally {
-      lane.active -= 1;
-      if (lane.active === 0 && lane.queue.length === 0) spanLanes.delete(laneKey);
-    }
-  }
+      combined.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      const arrays = buildSpanArrays(combined);
+      await transaction(
+        ctx.operation,
+        null,
+        async (connection, value) => {
+          const fastRes = await query(
+            connection,
+            appendSpansSql,
+            [
+              first.projectId,
+              first.environment,
+              first.allowedServices,
+              first.policyVersion,
+              first.retentionDays,
+              first.receiptDays,
+              randomUUID(),
+              randomUUID(),
+              arrays.traceIds,
+              arrays.spanIds,
+              arrays.services,
+              arrays.digests,
+              arrays.names,
+              arrays.parentSpanIds,
+              arrays.kinds,
+              arrays.flags,
+              arrays.statusMessages,
+              arrays.startNs,
+              arrays.endNs,
+              arrays.statusCodes,
+              arrays.durationNs,
+              arrays.payloads,
+              runtime.requireHa,
+            ],
+            value,
+            'telemetry_append_spans_tx',
+          );
+          if (!fastRes.rows[0]?.fast) throw coalesceFallback;
+          return { verified: true, result: undefined };
+        },
+        ctx.markCommitStarted,
+      );
+      return entries.map((entry) => ({
+        rejectedSpans: entry.conflicts,
+        duplicateSpans: entry.inBatchDuplicates,
+        conflictSpans: entry.conflicts,
+        expiredSpans: 0,
+      }));
+    },
+  });
 
   const store: TraceStore = {
     async appendSpans(batch: CanonicalSpans, operation: OperationOptions) {
@@ -778,47 +649,11 @@ export function createTraceStore(runtime: TraceRuntime): {
         batch.receiptDays,
         ...[...new Set(batch.allowedServices)].sort(),
       ]);
-      let lane = spanLanes.get(laneKey);
-      if (!lane) {
-        lane = { queue: [], active: 0 };
-        spanLanes.set(laneKey, lane);
-      }
-      if (lane.queue.length >= runtime.maxConnections * 4) throw new StoreError('overloaded');
-      return new Promise<SpanAppendResult>((resolve, reject) => {
-        const waiter: SpanWaiter = {
-          batch,
-          candidates,
-          conflicts,
-          inBatchDuplicates,
-          operation,
-          resolve,
-          reject,
-          settled: false,
-          timer: undefined as unknown as ReturnType<typeof setTimeout>,
-          onAbort: () => {
-            if (waiter.settled) return;
-            waiter.settled = true;
-            clearTimeout(waiter.timer);
-            const pos = lane.queue.indexOf(waiter);
-            if (pos >= 0) lane.queue.splice(pos, 1);
-            reject(new StoreError('storage_unavailable'));
-          },
-        };
-        waiter.timer = setTimeout(
-          () => {
-            if (waiter.settled) return;
-            waiter.settled = true;
-            operation.signal.removeEventListener('abort', waiter.onAbort);
-            const pos = lane.queue.indexOf(waiter);
-            if (pos >= 0) lane.queue.splice(pos, 1);
-            reject(new StoreError('overloaded'));
-          },
-          Math.max(1, Math.min(runtime.poolWaitMs, leftMs)),
-        );
-        operation.signal.addEventListener('abort', waiter.onAbort, { once: true });
-        lane.queue.push(waiter);
-        if (lane.active < maxSpanFlushers) void drainSpanLane(laneKey, lane);
-      });
+      return spanDispatcher.enqueue(
+        laneKey,
+        { batch, candidates, conflicts, inBatchDuplicates },
+        operation,
+      );
     },
     findSpans,
   };
@@ -827,15 +662,7 @@ export function createTraceStore(runtime: TraceRuntime): {
     store,
     rejectQueued() {
       closing = true;
-      for (const lane of spanLanes.values()) {
-        for (const waiter of lane.queue.splice(0)) {
-          if (!waiter.settled) {
-            waiter.settled = true;
-            cleanupSpanWaiter(waiter);
-            waiter.reject(new StoreError('overloaded'));
-          }
-        }
-      }
+      spanDispatcher.rejectQueued();
     },
   };
 }

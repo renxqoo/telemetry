@@ -1,4 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { validateConfiguration } from '../packages/application/src/config.js';
 import { createPostgresStore, migrate } from '../packages/storage-postgres/src/index.js';
 import { emptyTracePolicy } from '../packages/protocol/src/traces/types.js';
 
@@ -43,6 +44,7 @@ try {
     const browserKey = `pub_${randomBytes(16).toString('hex')}`;
     const writeSecret = randomBytes(32).toString('base64url');
     const operatorSecret = randomBytes(32).toString('base64url');
+    const adminSecret = randomBytes(32).toString('base64url');
     const sha = (s: string) => createHash('sha256').update(s).digest('hex');
     const now = new Date().toISOString();
     const config = {
@@ -124,6 +126,7 @@ try {
         },
       ],
     };
+    validateConfiguration(config);
     await store.control!.seedIfEmpty(config, 'bootstrap', op());
     const ep = new URL(publicEndpoint);
     const writeToken = `writer.${writeSecret}`;
@@ -139,6 +142,8 @@ try {
           browser_key: browserKey,
           write_token: writeToken,
           operator_token: operatorToken,
+          admin_token: adminSecret,
+          admin_token_sha256: sha(adminSecret),
           collector_endpoint: publicEndpoint,
           query_endpoint: queryEndpoint,
         },

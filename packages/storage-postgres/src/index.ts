@@ -1,3 +1,8 @@
+import {
+  coalesceFallback,
+  createCoalescingDispatcher,
+  createGlobalFlusherBudget,
+} from './coalescer.js';
 import { createTraceStore } from './traces.js';
 import { createProductStores } from './product.js';
 import type {
@@ -33,8 +38,13 @@ export type {
   MigrationOptions,
 } from './options.js';
 
-const coalesceFallback = Symbol('coalesce_fallback');
 const maxCoalescedEvents = 200;
+
+function hashAllowedServices(services: readonly string[]): string {
+  return createHash('sha256')
+    .update(JSON.stringify([...new Set(services)].sort()))
+    .digest('hex');
+}
 
 const appendEventsSql =
   'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)';
@@ -550,218 +560,88 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     }
   }
 
-  interface EventWaiter {
-    batch: CanonicalBatch;
-    operation: OperationOptions;
-    resolve: (receipt: WriteReceipt) => void;
-    reject: (error: unknown) => void;
-    timer: ReturnType<typeof setTimeout>;
-    onAbort: () => void;
-    settled: boolean;
-  }
-  interface EventLane {
-    queue: EventWaiter[];
-    active: number;
-  }
-  const eventLanes = new Map<string, EventLane>();
+  const flusherBudget = createGlobalFlusherBudget(settings.maxConnections);
   const maxEventFlushers = Math.min(settings.maxConnections, 8);
   let storeClosing = false;
 
-  function cleanupEventWaiter(waiter: EventWaiter) {
-    clearTimeout(waiter.timer);
-    waiter.operation.signal.removeEventListener('abort', waiter.onAbort);
-  }
-
-  async function drainEventLane(laneKey: string, lane: EventLane) {
-    lane.active += 1;
-    try {
-      while (lane.queue.length > 0 && !storeClosing) {
-        const group: EventWaiter[] = [];
-        const seenIds = new Set<string>();
-        let totalEvents = 0;
-        let idx = 0;
-        while (idx < lane.queue.length) {
-          const waiter = lane.queue[idx]!;
-          if (waiter.settled) {
-            lane.queue.splice(idx, 1);
-            continue;
-          }
-          if (waiter.operation.signal.aborted || Date.now() >= waiter.operation.deadlineAtMs) {
-            lane.queue.splice(idx, 1);
-            waiter.settled = true;
-            cleanupEventWaiter(waiter);
-            waiter.reject(new StoreError('storage_unavailable'));
-            continue;
-          }
-          if (
-            group.length > 0 &&
-            (group.length >= 32 || totalEvents + waiter.batch.events.length > maxCoalescedEvents)
-          )
-            break;
-          let collides = false;
-          for (let j = 0; j < waiter.batch.events.length; j++) {
-            if (seenIds.has(waiter.batch.events[j]!.payload.id)) {
-              collides = true;
-              break;
-            }
-          }
-          if (collides) {
-            idx += 1;
-            continue;
-          }
-          lane.queue.splice(idx, 1);
-          waiter.settled = true;
-          cleanupEventWaiter(waiter);
-          for (let j = 0; j < waiter.batch.events.length; j++) {
-            seenIds.add(waiter.batch.events[j]!.payload.id);
-          }
-          group.push(waiter);
-          totalEvents += waiter.batch.events.length;
-        }
-        if (!group.length) break;
-        if (group.length === 1) {
-          const single = group[0]!;
-          try {
-            single.resolve(await appendBatchSolo(single.batch, single.operation));
-          } catch (error) {
-            single.reject(error);
-          }
-          continue;
-        }
-        const scope = group[0]!.batch.scope;
-        const combined: CanonicalBatch['events'] = [];
-        let minDeadline = Infinity;
-        for (let i = 0; i < group.length; i++) {
-          const w = group[i]!;
-          if (w.operation.deadlineAtMs < minDeadline) minDeadline = w.operation.deadlineAtMs;
-          for (let j = 0; j < w.batch.events.length; j++) combined.push(w.batch.events[j]!);
-        }
-        combined.sort((a, b) =>
-          a.payload.id < b.payload.id ? -1 : a.payload.id > b.payload.id ? 1 : 0,
-        );
-        const arrays = buildEventArrays(combined);
-        const groupController = new AbortController();
-        let commitStarted = false;
-        const aborted = new Set<EventWaiter>();
-        const listeners: { signal: AbortSignal; fn: () => void }[] = [];
-        for (let i = 0; i < group.length; i++) {
-          const w = group[i]!;
-          const fn = () => {
-            aborted.add(w);
-            if (!commitStarted || aborted.size === group.length) groupController.abort();
-          };
-          w.operation.signal.addEventListener('abort', fn, { once: true });
-          listeners.push({ signal: w.operation.signal, fn });
-          if (w.operation.signal.aborted) fn();
-        }
-        const detach = () => {
-          for (let i = 0; i < listeners.length; i++) {
-            const entry = listeners[i]!;
-            entry.signal.removeEventListener('abort', entry.fn);
-          }
-        };
-        try {
-          const outcome = await transaction(
-            { signal: groupController.signal, deadlineAtMs: minDeadline },
-            null,
-            async (connection, value) => {
-              const fastRes = await connections.query(
-                connection,
-                appendEventsSql,
-                [
-                  scope.projectId,
-                  scope.environment,
-                  scope.service,
-                  scope.source,
-                  scope.release,
-                  scope.buildId,
-                  scope.policyVersion,
-                  scope.retentionDays,
-                  scope.receiptDays,
-                  randomUUID(),
-                  randomUUID(),
-                  arrays.idArr,
-                  arrays.kindArr,
-                  arrays.digestArr,
-                  arrays.occurredArr,
-                  arrays.nameArr,
-                  arrays.propArr,
-                  arrays.ctxArr,
-                  arrays.errArr,
-                  arrays.fpArr,
-                  arrays.truncArr,
-                  arrays.srArr,
-                  requireHa,
-                ],
-                value,
-                'telemetry_append_events_tx',
-              );
-              const fastRow = fastRes.rows[0]!;
-              if (!fastRow.fast) throw coalesceFallback;
-              return {
-                verified: true,
-                result: {
-                  receivedAtIso: new Date(fastRow.received_at).toISOString(),
-                  retainUntilIso: new Date(fastRow.retain_until).toISOString(),
-                },
-              };
-            },
-            () => {
-              commitStarted = true;
-            },
-          );
-          detach();
-          for (let i = 0; i < group.length; i++) {
-            const w = group[i]!;
-            if (aborted.has(w)) {
-              w.reject(new StoreError('confirmation_unknown', 'unknown'));
-              continue;
-            }
-            const acks: Acknowledgement[] = [];
-            for (let j = 0; j < w.batch.events.length; j++) {
-              acks.push({
-                id: w.batch.events[j]!.payload.id,
-                status: 'stored',
-                received_at: outcome.receivedAtIso,
-                retain_until: outcome.retainUntilIso,
-              });
-            }
-            w.resolve({ acknowledged: acks });
-          }
-        } catch (error) {
-          detach();
-          if (error === coalesceFallback || (!commitStarted && aborted.size > 0)) {
-            const live: EventWaiter[] = [];
-            for (let i = 0; i < group.length; i++) {
-              const w = group[i]!;
-              if (aborted.has(w)) {
-                w.reject(new StoreError('storage_unavailable', 'not_committed'));
-              } else {
-                live.push(w);
-              }
-            }
-            for (let i = 0; i < live.length; i++) {
-              const w = live[i]!;
-              if (w.operation.signal.aborted || Date.now() >= w.operation.deadlineAtMs) {
-                w.reject(new StoreError('storage_unavailable', 'not_committed'));
-                continue;
-              }
-              try {
-                w.resolve(await appendBatchSolo(w.batch, w.operation));
-              } catch (soloError) {
-                w.reject(soloError);
-              }
-            }
-          } else {
-            for (let i = 0; i < group.length; i++) group[i]!.reject(error);
-          }
-        }
+  const eventDispatcher = createCoalescingDispatcher<CanonicalBatch, WriteReceipt>({
+    budget: flusherBudget,
+    maxLaneFlushers: maxEventFlushers,
+    maxQueuePerLane: settings.maxConnections * 4,
+    maxGroupSize: 32,
+    maxGroupItems: maxCoalescedEvents,
+    poolWaitMs: settings.poolWaitMs,
+    itemCount: (batch) => batch.events.length,
+    itemKeys: (batch) => batch.events.map((e) => e.payload.id),
+    runSolo: appendBatchSolo,
+    runGroup: async (batches, ctx) => {
+      const scope = batches[0]!.scope;
+      const combined: CanonicalBatch['events'] = [];
+      for (let i = 0; i < batches.length; i += 1) {
+        const events = batches[i]!.events;
+        for (let j = 0; j < events.length; j += 1) combined.push(events[j]!);
       }
-    } finally {
-      lane.active -= 1;
-      if (lane.active === 0 && lane.queue.length === 0) eventLanes.delete(laneKey);
-    }
-  }
+      combined.sort((a, b) =>
+        a.payload.id < b.payload.id ? -1 : a.payload.id > b.payload.id ? 1 : 0,
+      );
+      const arrays = buildEventArrays(combined);
+      const outcome = await transaction(
+        ctx.operation,
+        null,
+        async (connection, value) => {
+          const fastRes = await connections.query(
+            connection,
+            appendEventsSql,
+            [
+              scope.projectId,
+              scope.environment,
+              scope.service,
+              scope.source,
+              scope.release,
+              scope.buildId,
+              scope.policyVersion,
+              scope.retentionDays,
+              scope.receiptDays,
+              randomUUID(),
+              randomUUID(),
+              arrays.idArr,
+              arrays.kindArr,
+              arrays.digestArr,
+              arrays.occurredArr,
+              arrays.nameArr,
+              arrays.propArr,
+              arrays.ctxArr,
+              arrays.errArr,
+              arrays.fpArr,
+              arrays.truncArr,
+              arrays.srArr,
+              requireHa,
+            ],
+            value,
+            'telemetry_append_events_tx',
+          );
+          const fastRow = fastRes.rows[0]!;
+          if (!fastRow.fast) throw coalesceFallback;
+          return {
+            verified: true,
+            result: {
+              receivedAtIso: new Date(fastRow.received_at).toISOString(),
+              retainUntilIso: new Date(fastRow.retain_until).toISOString(),
+            },
+          };
+        },
+        ctx.markCommitStarted,
+      );
+      return batches.map((batch) => ({
+        acknowledged: batch.events.map((event) => ({
+          id: event.payload.id,
+          status: 'stored',
+          received_at: outcome.receivedAtIso,
+          retain_until: outcome.retainUntilIso,
+        })),
+      }));
+    },
+  });
 
   async function appendBatch(
     batch: CanonicalBatch,
@@ -810,44 +690,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       current.retentionDays,
       current.receiptDays,
     ]);
-    let lane = eventLanes.get(laneKey);
-    if (!lane) {
-      lane = { queue: [], active: 0 };
-      eventLanes.set(laneKey, lane);
-    }
-    if (lane.queue.length >= settings.maxConnections * 4) throw new StoreError('overloaded');
-    return new Promise<WriteReceipt>((resolve, reject) => {
-      const waiter: EventWaiter = {
-        batch,
-        operation,
-        resolve,
-        reject,
-        settled: false,
-        timer: undefined as unknown as ReturnType<typeof setTimeout>,
-        onAbort: () => {
-          if (waiter.settled) return;
-          waiter.settled = true;
-          clearTimeout(waiter.timer);
-          const pos = lane.queue.indexOf(waiter);
-          if (pos >= 0) lane.queue.splice(pos, 1);
-          reject(new StoreError('storage_unavailable'));
-        },
-      };
-      waiter.timer = setTimeout(
-        () => {
-          if (waiter.settled) return;
-          waiter.settled = true;
-          operation.signal.removeEventListener('abort', waiter.onAbort);
-          const pos = lane.queue.indexOf(waiter);
-          if (pos >= 0) lane.queue.splice(pos, 1);
-          reject(new StoreError('overloaded'));
-        },
-        Math.max(1, Math.min(settings.poolWaitMs, leftMs)),
-      );
-      operation.signal.addEventListener('abort', waiter.onAbort, { once: true });
-      lane.queue.push(waiter);
-      if (lane.active < maxEventFlushers) void drainEventLane(laneKey, lane);
-    });
+    return eventDispatcher.enqueue(laneKey, batch, operation);
   }
 
   async function findInternal(
@@ -876,9 +719,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       Date.parse(query.to) - Date.parse(query.from) > 7 * 86400000
     )
       throw new StoreError('invalid_request');
-    const servicesDigest = createHash('sha256')
-      .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
-      .digest('hex');
+    const servicesDigest = hashAllowedServices(access.allowedServices);
     return transaction<SerializedEventPage>(
       operation,
       'telemetry_events',
@@ -961,9 +802,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     validateAccess(access);
     if (access.queryKind !== 'event' && access.queryKind !== 'error')
       throw new StoreError('forbidden');
-    const servicesDigest = createHash('sha256')
-      .update(JSON.stringify([...new Set(access.allowedServices)].sort()))
-      .digest('hex');
+    const servicesDigest = hashAllowedServices(access.allowedServices);
     return transaction<SerializedEventLookup>(
       operation,
       'telemetry_events',
@@ -1006,7 +845,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     maxConnections: settings.maxConnections,
     poolWaitMs: settings.poolWaitMs,
     statementTimeoutMs: settings.statementTimeoutMs,
-    coalesceFallback,
+    flusherBudget,
+    hashAllowedServices,
     validateAccess,
     transaction,
     query: connections.query,
@@ -1113,9 +953,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
    AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[])','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean)','EXECUTE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
    AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text)','EXECUTE')
-   AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE') END AS privileges_ready
+   AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE')
+   AND pg_has_role(current_user,'telemetry_sql_reader','SET') END AS privileges_ready
  FROM telemetry.schema_version CROSS JOIN today WHERE version=2`,
             [options.role],
             value,
@@ -1152,15 +994,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     },
     close: async (operation) => {
       storeClosing = true;
-      for (const lane of eventLanes.values()) {
-        for (const waiter of lane.queue.splice(0)) {
-          if (!waiter.settled) {
-            waiter.settled = true;
-            cleanupEventWaiter(waiter);
-            waiter.reject(new StoreError('overloaded'));
-          }
-        }
-      }
+      eventDispatcher.rejectQueued();
       traceStore.rejectQueued();
       await connections.close(operation);
     },

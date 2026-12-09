@@ -1,4 +1,9 @@
-import { utf8Bytes, validateEndpointUrl, type EndpointValidationOptions } from './schema.js';
+import {
+  hasDisallowedUrlChars,
+  utf8Bytes,
+  validateEndpointUrl,
+  type EndpointValidationOptions,
+} from './schema.js';
 
 export interface ParsedDsn {
   endpoint: string;
@@ -8,20 +13,28 @@ export interface ParsedDsn {
 }
 
 export function parseDsn(raw: string, options: { allowLoopbackHttp?: boolean } = {}): ParsedDsn {
-  if (typeof raw !== 'string' || utf8Bytes(raw) > 2048 || raw.includes('?') || raw.includes('#'))
-    throw new Error('Invalid DSN');
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code <= 32 || code === 92 || code === 127 || (code >= 0x80 && /\s/.test(raw[i]!)))
-      throw new Error('Invalid DSN');
-  }
+  if (typeof raw !== 'string' || hasDisallowedUrlChars(raw)) throw new Error('Invalid DSN');
+  if (!/^https?:\/\//.test(raw)) throw new Error('Invalid DSN');
+  const afterScheme = raw.slice(raw.indexOf('://') + 3);
+  const slash = afterScheme.indexOf('/');
+  const authority = slash >= 0 ? afterScheme.slice(0, slash) : afterScheme;
+  const at = authority.indexOf('@');
+  if (at <= 0 || authority.indexOf('@', at + 1) >= 0) throw new Error('Invalid DSN');
+  const rawHostPort = authority.slice(at + 1);
+  if (!rawHostPort) throw new Error('Invalid DSN');
   let parsed: URL;
   try {
     parsed = new URL(raw);
   } catch {
     throw new Error('Invalid DSN');
   }
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.password || !parsed.username)
+  if (
+    !['http:', 'https:'].includes(parsed.protocol) ||
+    parsed.password ||
+    !parsed.username ||
+    parsed.search ||
+    parsed.hash
+  )
     throw new Error('Invalid DSN');
   let credential: string;
   try {
@@ -36,11 +49,11 @@ export function parseDsn(raw: string, options: { allowLoopbackHttp?: boolean } =
     utf8Bytes(credential) > 512
   )
     throw new Error('Invalid DSN');
-  const origin = `${parsed.protocol}//${parsed.host}`;
-  validateEndpointUrl(origin, {
+  validateEndpointUrl(`${parsed.protocol}//${rawHostPort}`, {
     allowLoopbackHttp: options.allowLoopbackHttp ?? true,
     requireRootPath: true,
   });
+  const origin = `${parsed.protocol}//${parsed.host}`;
   const segments = parsed.pathname.split('/').filter((segment) => segment.length > 0);
   if (segments.length !== 2) throw new Error('Invalid DSN');
   let environment: string;

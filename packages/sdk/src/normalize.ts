@@ -1,8 +1,17 @@
 import {
+  clipUtf8,
+  countryPattern,
+  hasControlChar,
+  isSafeFiniteNumber,
+  localePattern,
   parseErrorStack,
+  platformPattern,
   redactProperties,
   redactText,
+  referrerHostPattern,
   utf8Bytes,
+  validDeviceTypes,
+  viewportPattern,
 } from '../../protocol/src/index.js';
 import type {
   ErrorData,
@@ -17,16 +26,50 @@ import type { CaptureContext, PropertyDefinitions } from './types.js';
 
 export { read };
 
-function clip(value: string, maximum: number): string {
-  let result = '';
-  let length = 0;
-  for (const character of value) {
-    const bytes = utf8Bytes(character);
-    if (length + bytes > maximum) break;
-    result += character;
-    length += bytes;
+export function sanitizeProfileIncrement(
+  deltas: Readonly<Record<string, number>>,
+): Record<string, number> | null {
+  const valid: Record<string, number> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(deltas)) {
+    if (
+      k &&
+      k !== '__proto__' &&
+      !k.includes('\0') &&
+      utf8Bytes(k) <= 128 &&
+      isSafeFiniteNumber(v)
+    ) {
+      if (count >= 32) return null;
+      Object.defineProperty(valid, k, {
+        value: v,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+      count += 1;
+    }
   }
-  return result;
+  return count > 0 ? valid : null;
+}
+
+export function sanitizeProfileUnset(keys: readonly string[]): string[] | null {
+  const valid: string[] = [];
+  const seen = new Set<string>();
+  for (const k of keys) {
+    if (
+      typeof k === 'string' &&
+      k &&
+      k !== '__proto__' &&
+      !k.includes('\0') &&
+      utf8Bytes(k) <= 128 &&
+      !seen.has(k)
+    ) {
+      if (valid.length >= 32) return null;
+      seen.add(k);
+      valid.push(k);
+    }
+  }
+  return valid.length > 0 ? valid : null;
 }
 
 export function safeProperties(
@@ -106,21 +149,6 @@ export function safeProperties(
   }
 }
 
-const deviceTypeSet = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
-const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
-const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
-const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
-const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
-const countryPattern = /^[A-Za-z]{2}$/;
-
-function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
-
 export function normalizeContext(
   input: CaptureContext | undefined,
   userId?: string,
@@ -173,7 +201,7 @@ export function normalizeContext(
     if (key === 'spanId') rawSpan = value;
     if (key === 'traceId') rawTrace = value;
     if (key === 'deviceType') {
-      if (!deviceTypeSet.has(value)) throw new Error('Invalid capture context');
+      if (!validDeviceTypes.has(value)) throw new Error('Invalid capture context');
       result.device_type = value as EventContext['device_type'];
       continue;
     }
@@ -208,15 +236,17 @@ export function normalizeContext(
     if (key === 'region' || key === 'city') {
       const trimmed = value.trim();
       if (!trimmed || hasControlChar(trimmed)) throw new Error('Invalid capture context');
-      result[wireKey] = clip(trimmed, maximum);
-      truncated ||= result[wireKey] !== value;
+      const clipped = clipUtf8(trimmed, maximum);
+      result[wireKey] = clipped.value;
+      truncated ||= clipped.clipped || result[wireKey] !== value;
       continue;
     }
     if (key === 'deviceId' && !value) continue;
     if ((key === 'os' || key === 'browser') && !value) continue;
-    const clean = key === 'route' ? value.split(/[?#]/, 1)[0] : value;
-    result[wireKey] = clip(clean, maximum);
-    truncated ||= result[wireKey] !== value;
+    const clean = key === 'route' ? value.split(/[?#]/, 1)[0]! : value;
+    const clipped = clipUtf8(clean, maximum);
+    result[wireKey] = clipped.value;
+    truncated ||= clipped.clipped || result[wireKey] !== value;
   }
   if (rawSpan !== undefined) {
     if (

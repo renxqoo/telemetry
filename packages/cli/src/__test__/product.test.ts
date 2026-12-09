@@ -576,8 +576,17 @@ describe('CLI product commands', () => {
         }
         return new Response(
           JSON.stringify({
-            accepted_ids: events.map((e) => e.id),
-            duplicate_ids: [],
+            request_id: 'req-import',
+            project_id: '00000000-0000-4000-8000-000000000001',
+            environment: body?.environment ?? 'production',
+            source: 'server',
+            service: body?.service ?? 'api',
+            acknowledged: events.map((e) => ({
+              id: e.id,
+              status: 'stored',
+              received_at: '2026-12-09T00:00:00.000Z',
+              retain_until: '2027-01-08T00:00:00.000Z',
+            })),
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );

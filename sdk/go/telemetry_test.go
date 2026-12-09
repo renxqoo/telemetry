@@ -164,7 +164,7 @@ func TestStructuredClientContextFields(t *testing.T) {
 	if err != nil || ctx == nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !truncated || ctx.Platform != "web" || ctx.ReferrerHost != "example.com" || ctx.DeviceID != "dev-go-1" || ctx.OS != "macOS 15" || ctx.Browser != "Chrome 134" || ctx.Country != "CN" || ctx.Region != "GD" || ctx.City != "Shenzhen" {
+	if truncated || ctx.Platform != "web" || ctx.ReferrerHost != "example.com" || ctx.DeviceID != "dev-go-1" || ctx.OS != "macOS 15" || ctx.Browser != "Chrome 134" || ctx.Country != "CN" || ctx.Region != "GD" || ctx.City != "Shenzhen" {
 		t.Fatalf("unexpected built context: %+v truncated=%v", ctx, truncated)
 	}
 	if _, _, badErr := buildEventContext(context.Background(), &CaptureContext{DeviceType: "fridge"}); badErr == nil {

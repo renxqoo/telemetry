@@ -2,7 +2,6 @@ package telemetry
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -1675,13 +1674,9 @@ func (t *Tracer) sendTraceBatch(ctx context.Context, endpoint string, body []byt
 	wireBody := body
 	contentEncoding := ""
 	if t.useGzip {
-		var compressed bytes.Buffer
-		gz := gzip.NewWriter(&compressed)
-		if _, err := gz.Write(body); err == nil {
-			if err := gz.Close(); err == nil && compressed.Len() <= t.limits.BatchBytes {
-				wireBody = compressed.Bytes()
-				contentEncoding = "gzip"
-			}
+		if compressed, ok := gzipBytes(body); ok && len(compressed) <= t.limits.BatchBytes {
+			wireBody = compressed
+			contentEncoding = "gzip"
 		}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wireBody))

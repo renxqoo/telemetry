@@ -26,11 +26,9 @@ import type {
   ErrorIssue,
   ErrorItem,
   EventKind,
-  IngestRejection,
   IngestRejectionsResponse,
   IssueDetail,
   IssueStatus,
-  PolicyMode,
   Properties,
   Source,
   SourceMapMeta,
@@ -250,6 +248,8 @@ export interface ProductAccess {
   projectId: string;
   environment: string;
   allowedServices: string[];
+  allowedKinds?: readonly ('event' | 'error' | 'span')[];
+  allowWildcardService?: boolean;
   actorKeyId: string;
   requestId: string;
   queryDigest: string;
@@ -410,6 +410,7 @@ export interface AlertStore {
     kind: AlertRuleKind,
     options: OperationOptions,
   ): Promise<AlertRule[]>;
+  getRuleByIdForWorker(ruleId: string, options: OperationOptions): Promise<AlertRule | null>;
   listEnabledThresholdRules(options: OperationOptions): Promise<AlertRule[]>;
   evaluateThresholdRule(
     rule: AlertRule,
@@ -670,8 +671,6 @@ export interface DiagnosticsStore {
   ): Promise<IngestRejectionsResponse>;
 }
 
-export type StoredIngestRejection = IngestRejection;
-
 export interface SourceMapUploadInput {
   service: string;
   release: string;
@@ -707,40 +706,6 @@ export interface SourceMapStore {
     access: ProductAccess,
     options: OperationOptions,
   ): Promise<boolean>;
-}
-
-export interface ControlProjectRecord {
-  id: string;
-  name: string;
-  policy_mode: PolicyMode;
-  environments: string[];
-  services: string[];
-  events: Record<string, unknown>;
-  error_policy: Record<string, unknown>;
-  trace_policy: Record<string, unknown>;
-  redact_keys: string[];
-  allow_browser_profiles?: boolean;
-  browser_ip_quota?: { events_per_second: number; burst: number };
-  quota: { events_per_second: number; burst: number };
-  trace_quota: { spans_per_second: number; burst: number };
-  query_quota: { requests_per_second: number; burst: number };
-}
-
-export interface ControlBrowserKeyRecord {
-  key: string;
-  project_id: string;
-  environment: string;
-  service: string;
-  origins: string[];
-}
-
-export interface ControlServiceAccountRecord {
-  key_id: string;
-  project_id: string;
-  secret_sha256: string;
-  environments: string[];
-  services: string[];
-  permissions: string[];
 }
 
 export interface ControlSnapshot {

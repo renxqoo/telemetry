@@ -162,13 +162,6 @@ export interface ErrorIssue {
   last_release: string;
   last_source: Source;
 }
-export interface IssuePage {
-  items: ErrorIssue[];
-  next_cursor: string | null;
-  query_id: string;
-  consistency: 'primary_committed';
-  pagination: 'live-pagination';
-}
 export interface IssueDetail {
   issue: ErrorIssue;
   recent_events: StoredEvent[];
@@ -177,6 +170,7 @@ export interface AlertChannel {
   type: AlertChannelType;
   url: string;
   secret?: string;
+  has_secret?: boolean;
 }
 export interface AlertRule {
   id: string;

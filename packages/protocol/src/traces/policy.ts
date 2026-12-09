@@ -138,9 +138,15 @@ function projectResource(
   compiled: CompiledTracePolicy,
   mode: PolicyMode,
   extraRedactKeys?: ReadonlySet<string>,
-): { value: SafeSpan['resource']; droppedAttributes: number; droppedStrings: number } {
+): {
+  value: SafeSpan['resource'];
+  droppedAttributes: number;
+  droppedStrings: number;
+  redacted: number;
+} {
   const resAttrs: Attributes = [];
   let droppedAttributes = 0;
+  let redacted = 0;
   for (let i = 0; i < resource.attributes.length; i++) {
     const item = resource.attributes[i]!;
     if (item.key === 'service.name' || item.key === 'deployment.environment.name') {
@@ -150,13 +156,13 @@ function projectResource(
         item.value.type === 'string' &&
         (mode === 'standard' || compiled.serviceVersions.has(item.value.value))
       ) {
-        resAttrs.push({
-          key: item.key,
-          value:
-            mode === 'standard'
-              ? { type: 'string', value: redactText(item.value.value, 128).value }
-              : cloneAttributeValue(item.value),
-        });
+        if (mode === 'standard') {
+          const cleaned = redactText(item.value.value, 128);
+          if (cleaned.redacted) redacted += 1;
+          resAttrs.push({ key: item.key, value: { type: 'string', value: cleaned.value } });
+        } else {
+          resAttrs.push({ key: item.key, value: cloneAttributeValue(item.value) });
+        }
       } else {
         droppedAttributes += 1;
       }
@@ -167,6 +173,7 @@ function projectResource(
           droppedAttributes += 1;
         } else {
           const cleaned = redactTraceAttributes([item], extraRedactKeys);
+          if (cleaned.redacted) redacted += 1;
           resAttrs.push(cleaned.attributes[0]!);
         }
       } else if (rule && ruleAllows(item.value, rule)) {
@@ -182,7 +189,9 @@ function projectResource(
     schemaUrl = '';
     droppedStrings += 1;
   } else if (schemaUrl && mode === 'standard') {
-    schemaUrl = redactText(schemaUrl, 256).value;
+    const cleaned = redactText(schemaUrl, 256);
+    if (cleaned.redacted) redacted += 1;
+    schemaUrl = cleaned.value;
   }
   return {
     value: {
@@ -192,6 +201,7 @@ function projectResource(
     },
     droppedAttributes,
     droppedStrings,
+    redacted,
   };
 }
 
@@ -201,12 +211,22 @@ function projectScope(
   compiled: CompiledTracePolicy,
   mode: PolicyMode,
   extraRedactKeys?: ReadonlySet<string>,
-): { value: SafeSpan['scope']; droppedAttributes: number; droppedStrings: number } {
+): {
+  value: SafeSpan['scope'];
+  droppedAttributes: number;
+  droppedStrings: number;
+  redacted: number;
+} {
   let droppedAttributes = 0;
   let droppedStrings = 0;
+  let redacted = 0;
   const checkStr = (value: string, set: Set<string>, maxBytes = 128): string => {
     if (!value) return '';
-    if (mode === 'standard') return redactText(value, maxBytes).value;
+    if (mode === 'standard') {
+      const cleaned = redactText(value, maxBytes);
+      if (cleaned.redacted) redacted += 1;
+      return cleaned.value;
+    }
     if (set.has(value)) return value;
     droppedStrings += 1;
     return '';
@@ -215,8 +235,9 @@ function projectScope(
     scope.attributes,
     policy.scope,
     'scope',
-    (_k, n = 1) => {
-      droppedAttributes += n;
+    (k, n = 1) => {
+      if (k === 'redacted') redacted += n;
+      else droppedAttributes += n;
     },
     mode,
     extraRedactKeys,
@@ -231,6 +252,7 @@ function projectScope(
     },
     droppedAttributes,
     droppedStrings,
+    redacted,
   };
 }
 
@@ -254,6 +276,7 @@ export function createSpanProjector(
       json: string;
       droppedAttributes: number;
       droppedStrings: number;
+      redacted: number;
     }
   >();
   const scopeCache = new Map<
@@ -263,6 +286,7 @@ export function createSpanProjector(
       json: string;
       droppedAttributes: number;
       droppedStrings: number;
+      redacted: number;
     }
   >();
 
@@ -290,8 +314,10 @@ export function createSpanProjector(
     }
     count('resource_attributes', resEntry.droppedAttributes);
     count('strings', resEntry.droppedStrings);
+    count('redacted', resEntry.redacted);
     count('scope_attributes', scopeEntry.droppedAttributes);
     count('strings', scopeEntry.droppedStrings);
+    count('redacted', scopeEntry.redacted);
 
     function allowed(value: string, set: Set<string>, fallback = '', maxBytes = 128): string {
       if (!value) return '';

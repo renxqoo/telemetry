@@ -16,28 +16,28 @@ groups:
         annotations:
           summary: Telemetry authorization configuration expires within one hour
       - alert: TelemetryErrorBudgetBurn
-        expr: sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?)",status=~"5.."}[5m])) / clamp_min(sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?)",status=~"2..|404|410|5.."}[5m])), 0.001) > 0.00144
+        expr: sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|profiles/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?|issues(/:fingerprint)?|alerts/.*|analytics/.*|sourcemaps|users/.*|diagnostics/.*|admin/.*)",status=~"5.."}[5m])) / clamp_min(sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|profiles/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?|issues(/:fingerprint)?|alerts/.*|analytics/.*|sourcemaps|users/.*|diagnostics/.*|admin/.*)",status=~"2..|404|410|5.."}[5m])), 0.001) > 0.00144
         for: 2m
         labels:
           severity: critical
         annotations:
           summary: Telemetry five minute failures exceed 14.4 times the 99.99 percent error budget
       - alert: TelemetryLongErrorBudgetBurn
-        expr: sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?)",status=~"5.."}[1h])) / clamp_min(sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?)",status=~"2..|404|410|5.."}[1h])), 0.001) > 0.0006
+        expr: sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|profiles/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?|issues(/:fingerprint)?|alerts/.*|analytics/.*|sourcemaps|users/.*|diagnostics/.*|admin/.*)",status=~"5.."}[1h])) / clamp_min(sum by (job) (rate(telemetry_requests_total{route=~"/v1/(ingest/(browser|server)|profiles/(browser|server)|traces|spans|traces/:trace_id|(events|errors)(/:source/:id)?|issues(/:fingerprint)?|alerts/.*|analytics/.*|sourcemaps|users/.*|diagnostics/.*|admin/.*)",status=~"2..|404|410|5.."}[1h])), 0.001) > 0.0006
         for: 15m
         labels:
           severity: critical
         annotations:
           summary: Telemetry one hour failures exceed six times the error budget
       - alert: TelemetryIngestLatency
-        expr: histogram_quantile(0.99, sum by (le) (rate(telemetry_request_duration_seconds_bucket{route=~"/v1/(ingest/(browser|server)|traces)"}[5m]))) > 1
+        expr: histogram_quantile(0.99, sum by (le) (rate(telemetry_request_duration_seconds_bucket{route=~"/v1/(ingest/(browser|server)|profiles/(browser|server)|traces)"}[5m]))) > 1
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: Telemetry ingest p99 exceeds one second
       - alert: TelemetryQueryLatency
-        expr: histogram_quantile(0.99, sum by (le) (rate(telemetry_request_duration_seconds_bucket{route=~"/v1/(events|errors|spans|traces/:trace_id|(events|errors)/:source/:id)"}[5m]))) > 2
+        expr: histogram_quantile(0.99, sum by (le) (rate(telemetry_request_duration_seconds_bucket{route=~"/v1/(events|errors|spans|traces/:trace_id|(events|errors)/:source/:id|issues(/:fingerprint)?|alerts/.*|analytics/.*|users/.*|diagnostics/.*)"}[5m]))) > 2
         for: 5m
         labels:
           severity: warning
@@ -79,7 +79,7 @@ groups:
         annotations:
           summary: Telemetry hot configuration reload failed and retained previous configuration
       - alert: TelemetryEndpointDown
-        expr: up{job=~"telemetry-collector|telemetry-query"} == 0
+        expr: up{job=~"telemetry-collector|telemetry-query|telemetry-worker"} == 0
         for: 30s
         labels:
           severity: critical

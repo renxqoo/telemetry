@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { parseDsn } from '../../protocol/src/index.js';
+import { registerClientResolver } from './adapters.js';
 import { createServerClient } from './server-client.js';
 import {
   createTracer,
@@ -130,6 +131,22 @@ function toRootOrigin(raw: string): string {
   return parsed.origin;
 }
 
+const disabledSpanContext: SpanContext = Object.freeze({
+  traceId: '00000000000000000000000000000000',
+  spanId: '0000000000000000',
+  traceFlags: 0,
+  traceState: '',
+  isRemote: false,
+});
+
+const disabledSpanHandle: SpanHandle = Object.freeze({
+  context: disabledSpanContext,
+  setAttribute() {},
+  addEvent() {},
+  setStatus() {},
+  end() {},
+});
+
 export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTelemetry {
   const parsedDsn = options.dsn !== undefined ? parseDsn(options.dsn) : undefined;
   const eventClient = createServerClient({
@@ -172,7 +189,7 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
     };
   }
 
-  return {
+  const unified: UnifiedTelemetry = {
     client: eventClient,
     tracer,
     extractTraceContext,
@@ -198,13 +215,16 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
     profileUnset: eventClient.profileUnset,
     startSpan(spanOptions) {
       if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
+      if (!eventClient.isEnabled()) return disabledSpanHandle;
       return tracer.startSpan(spanOptions);
     },
     withSpan(spanOptions, callback) {
       if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
+      if (!eventClient.isEnabled()) return callback(disabledSpanHandle);
       return tracer.withSpan(spanOptions, callback);
     },
     currentContext() {
+      if (!eventClient.isEnabled()) return undefined;
       return tracer?.currentContext();
     },
     setEnabled(enabled) {
@@ -233,4 +253,6 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
         : { events: eventClient.getDiagnostics() };
     },
   };
+  registerClientResolver(unified, () => eventClient);
+  return unified;
 }

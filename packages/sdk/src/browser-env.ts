@@ -1,3 +1,4 @@
+import { localePattern, platformPattern, referrerHostPattern } from '../../protocol/src/index.js';
 import type { DeviceType, Properties, TelemetryEvent } from '../../protocol/src/types.js';
 import type { BrowserPersistence, CaptureContext, QueuePersistenceAdapter } from './types.js';
 
@@ -7,9 +8,6 @@ const utmStorageKey = '__oa_telemetry_utm';
 const firstTouchStorageKey = '__oa_telemetry_first_touch';
 const queueStoragePrefix = '__oa_telemetry_q_';
 const defaultSessionTimeoutMs = 30 * 60 * 1000;
-const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
-const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
-const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
 const utmKeys = [
   ['utm_source', 'utmSource'],
   ['utm_medium', 'utmMedium'],
@@ -501,20 +499,26 @@ export function watchBrowserRoutes(
       window.history,
       'replaceState',
     ) as History['replaceState'];
-    window.history.pushState = function pushState(data, unused, url) {
+    const wrappedPushState: History['pushState'] = function pushState(data, unused, url) {
       Reflect.apply(originalPushState, window.history, [data, unused, url]);
       notify();
     };
-    window.history.replaceState = function replaceState(data, unused, url) {
+    const wrappedReplaceState: History['replaceState'] = function replaceState(data, unused, url) {
       Reflect.apply(originalReplaceState, window.history, [data, unused, url]);
       notify();
     };
+    window.history.pushState = wrappedPushState;
+    window.history.replaceState = wrappedReplaceState;
     window.addEventListener('popstate', notify);
     registry = {
       watchers,
       restore() {
-        window.history.pushState = originalPushState;
-        window.history.replaceState = originalReplaceState;
+        if (window.history.pushState === wrappedPushState) {
+          window.history.pushState = originalPushState;
+        }
+        if (window.history.replaceState === wrappedReplaceState) {
+          window.history.replaceState = originalReplaceState;
+        }
         window.removeEventListener('popstate', notify);
         delete target[historyRegistryKey];
       },

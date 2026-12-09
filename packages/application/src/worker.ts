@@ -1,21 +1,25 @@
 import { createHash, createHmac } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Hono } from 'hono';
 import { createBunHttpServer, withOperationDeadline, type HttpApplication } from './http.js';
 import type { AlertChannel, AlertRule } from '../../protocol/src/types.js';
-import type {
-  AlertDeliveryRecordInput,
-  ClaimedAlertOutboxItem,
-  OperationOptions,
-  TelemetryStore,
+import {
+  requireCapabilities,
+  type AlertDeliveryRecordInput,
+  type ClaimedAlertOutboxItem,
+  type OperationOptions,
+  type TelemetryStore,
 } from '../../storage-contract/src/index.js';
 import type { ConfigManager } from './config.js';
+import { isPrivateOrReservedIp, isPrivateTargetHost } from './ip.js';
 
 export interface AlertWorkerOptions {
   store: TelemetryStore;
   config: ConfigManager;
   fetch?: typeof fetch;
+  resolveHost?: (hostname: string) => Promise<readonly string[]>;
   allowPrivateWebhooks?: boolean;
   pollIntervalMs?: number;
   thresholdIntervalMs?: number;
@@ -40,42 +44,6 @@ function createRunSummary(): AlertWorkerRunSummary {
   return { outboxClaimed: 0, thresholdEvaluated: 0, sent: 0, suppressed: 0, failed: 0 };
 }
 
-function isPrivateIp(host: string): boolean {
-  const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  const lower = bare.toLowerCase();
-  if (lower === 'localhost' || lower.endsWith('.local') || lower.endsWith('.internal')) return true;
-  const ver = isIP(bare);
-  if (ver === 4) {
-    const parts = bare.split('.').map(Number);
-    const a = parts[0]!;
-    const b = parts[1]!;
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-  if (ver === 6) {
-    if (
-      lower === '::1' ||
-      lower === '::' ||
-      lower.startsWith('fc') ||
-      lower.startsWith('fd') ||
-      lower.startsWith('fe8') ||
-      lower.startsWith('fe9') ||
-      lower.startsWith('fea') ||
-      lower.startsWith('feb') ||
-      lower.startsWith('::ffff:127.') ||
-      lower.startsWith('::ffff:10.') ||
-      lower.startsWith('::ffff:169.254.') ||
-      lower.startsWith('::ffff:192.168.')
-    )
-      return true;
-  }
-  return false;
-}
-
 export function validateAlertChannelUrl(raw: string, allowPrivate = false): string {
   let parsed: URL;
   try {
@@ -89,7 +57,7 @@ export function validateAlertChannelUrl(raw: string, allowPrivate = false): stri
     if (!allowPrivate || parsed.protocol !== 'http:')
       throw new Error('Alert channel URL requires HTTPS');
   }
-  if (!allowPrivate && isPrivateIp(parsed.hostname))
+  if (!allowPrivate && isPrivateTargetHost(parsed.hostname))
     throw new Error('Private alert webhook targets are forbidden');
   return parsed.href;
 }
@@ -185,7 +153,14 @@ export function formatAlertPayload(
 }
 
 export function createAlertWorker(options: AlertWorkerOptions) {
+  requireCapabilities(options.store.capabilities, options.config.current().value.profile);
   const fetcher = options.fetch ?? fetch;
+  const resolveHost =
+    options.resolveHost ??
+    (options.fetch === undefined
+      ? async (hostname: string) =>
+          (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address)
+      : undefined);
   const now = options.now ?? Date.now;
   const allowPrivate =
     options.allowPrivateWebhooks ?? options.config.current().value.profile === 'development';
@@ -277,7 +252,20 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       let lastError: string | undefined;
       if (!cooling) {
         try {
-          validateAlertChannelUrl(channel.url, allowPrivate);
+          const validatedHref = validateAlertChannelUrl(channel.url, allowPrivate);
+          if (!allowPrivate && resolveHost) {
+            const parsedTarget = new URL(validatedHref);
+            let bareHost = parsedTarget.hostname;
+            if (bareHost.startsWith('[') && bareHost.endsWith(']'))
+              bareHost = bareHost.slice(1, -1);
+            bareHost = bareHost.replace(/\.+$/, '');
+            if (isIP(bareHost) === 0) {
+              const addresses = await resolveHost(bareHost);
+              if (addresses.length === 0 || addresses.some((addr) => isPrivateOrReservedIp(addr))) {
+                throw new Error('Private alert webhook targets are forbidden');
+              }
+            }
+          }
           const formatted = formatAlertPayload(channel, rule, title, summary, details, now());
           for (let attempt = 1; attempt <= 3; attempt++) {
             attempts = attempt;
@@ -341,26 +329,14 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     const { op } = lease;
     if (item.kind === 'test') {
       if (!item.rule_id) return;
-      const rules = await alerts.listEnabledThresholdRules(op());
-      const allKindRules = [
-        ...rules,
-        ...(await alerts.listMatchingRulesForWorker(
-          item.project_id,
-          item.environment,
-          item.service,
-          'new_issue',
-          op(),
-        )),
-        ...(await alerts.listMatchingRulesForWorker(
-          item.project_id,
-          item.environment,
-          item.service,
-          'issue_regression',
-          op(),
-        )),
-      ];
-      const matched = allKindRules.find((r) => r.id === item.rule_id);
-      if (!matched) return;
+      const matched = await alerts.getRuleByIdForWorker(item.rule_id, op());
+      if (
+        !matched ||
+        matched.project_id !== item.project_id ||
+        matched.environment !== item.environment
+      ) {
+        return;
+      }
       await dispatchToRule(
         matched,
         `test:${item.id}`,

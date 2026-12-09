@@ -123,7 +123,7 @@ describe('ops probe and render property invariants', () => {
     );
   });
 
-  it('property: ops/render guarantees collector 4m body limit, query 32k limit, Patroni <=30s recovery, and safe watchdog margins', async () => {
+  it('property: ops/render guarantees collector 4m body limit, query 16m limit, worker StatefulSets, Patroni <=30s recovery, and safe watchdog margins', async () => {
     await forAllAsync(
       arb.record({
         cluster: arb.string('abcdefghijklmnopqrstuvwxyz', 3, 10),
@@ -179,11 +179,24 @@ describe('ops probe and render property invariants', () => {
         const ingresses = apps.items.filter((item) => item.kind === 'Ingress');
         expect(ingresses).toHaveLength(6);
         for (const ingress of ingresses) {
-          const expectedSize = ingress.metadata.name.startsWith('collector-') ? '4m' : '32k';
+          const isCollector = ingress.metadata.name.startsWith('collector-');
+          const expectedSize = isCollector ? '4m' : '16m';
+          const expectedTimeout = isCollector ? '4' : '10';
           expect(
             ingress.metadata.annotations?.['nginx.ingress.kubernetes.io/proxy-body-size'],
           ).toBe(expectedSize);
+          expect(
+            ingress.metadata.annotations?.['nginx.ingress.kubernetes.io/proxy-read-timeout'],
+          ).toBe(expectedTimeout);
+          expect(
+            ingress.metadata.annotations?.['nginx.ingress.kubernetes.io/proxy-send-timeout'],
+          ).toBe(expectedTimeout);
         }
+        expect(
+          apps.items.filter(
+            (item) => item.kind === 'StatefulSet' && item.metadata.name.startsWith('worker-'),
+          ),
+        ).toHaveLength(3);
         for (const workload of apps.items.filter((item) => item.kind === 'StatefulSet')) {
           expect(workload.spec?.template?.spec?.containers?.[0]?.command?.[0]).toBe('bun');
         }

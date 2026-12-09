@@ -3,6 +3,7 @@ import { open } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { clipUtf8 } from '../../protocol/src/index.js';
 import type { Configuration } from './config.js';
+import { ipToBigInt, ipv4ToBytes, ipv6ToBytes, matchesCidr, normalizeIp } from './ip.js';
 
 export type HeaderSource = Headers | Record<string, string | string[] | undefined>;
 
@@ -85,7 +86,10 @@ function readHeader(headers: HeaderSource, names: readonly string[]): string | u
   for (const name of names) {
     const raw = headers[name];
     if (typeof raw === 'string' && raw.trim()) return raw;
-    if (Array.isArray(raw) && typeof raw[0] === 'string' && raw[0].trim()) return raw[0];
+    if (Array.isArray(raw)) {
+      const joined = raw.filter((v) => typeof v === 'string' && v.trim()).join(', ');
+      if (joined) return joined;
+    }
   }
   return undefined;
 }
@@ -111,90 +115,6 @@ export function extractGeoFromHeaders(headers: HeaderSource): GeoInfo | undefine
     'x-geo-city',
   ]);
   return sanitizeGeoInfo({ country, region, city });
-}
-
-function normalizeIp(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  let text = raw.trim();
-  if (text.startsWith('[') && text.endsWith(']')) text = text.slice(1, -1);
-  const zoneIdx = text.indexOf('%');
-  if (zoneIdx >= 0) text = text.slice(0, zoneIdx);
-  if (/^::ffff:\d+\.\d+\.\d+\.\d+$/i.test(text)) text = text.slice(7);
-  return isIP(text) !== 0 ? text : undefined;
-}
-
-function ipv4ToBytes(ip: string): Uint8Array | null {
-  const parts = ip.split('.');
-  if (parts.length !== 4) return null;
-  const out = new Uint8Array(4);
-  for (let i = 0; i < 4; i += 1) {
-    const n = Number(parts[i]);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
-    out[i] = n;
-  }
-  return out;
-}
-
-function ipv6ToBytes(ip: string): Uint8Array | null {
-  let working = ip.toLowerCase();
-  const lastColon = working.lastIndexOf(':');
-  if (lastColon >= 0 && working.slice(lastColon + 1).includes('.')) {
-    const v4 = ipv4ToBytes(working.slice(lastColon + 1));
-    if (!v4) return null;
-    const hi = ((v4[0]! << 8) | v4[1]!).toString(16);
-    const lo = ((v4[2]! << 8) | v4[3]!).toString(16);
-    working = `${working.slice(0, lastColon)}:${hi}:${lo}`;
-  }
-  const halves = working.split('::');
-  if (halves.length > 2) return null;
-  const left = halves[0] ? halves[0].split(':') : [];
-  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  const missing = 8 - (left.length + right.length);
-  if (halves.length === 1 && missing !== 0) return null;
-  if (halves.length === 2 && missing < 0) return null;
-  const groups = [...left, ...Array.from({ length: missing }, () => '0'), ...right];
-  if (groups.length !== 8) return null;
-  const out = new Uint8Array(16);
-  for (let i = 0; i < 8; i += 1) {
-    const n = Number.parseInt(groups[i]!, 16);
-    if (!Number.isInteger(n) || n < 0 || n > 0xffff) return null;
-    out[i * 2] = (n >> 8) & 0xff;
-    out[i * 2 + 1] = n & 0xff;
-  }
-  return out;
-}
-
-function ipToBigInt(ip: string): { version: 4 | 6; value: bigint } | null {
-  const version = isIP(ip);
-  if (version === 4) {
-    const bytes = ipv4ToBytes(ip);
-    if (!bytes) return null;
-    let v = 0n;
-    for (let i = 0; i < 4; i += 1) v = (v << 8n) | BigInt(bytes[i]!);
-    return { version: 4, value: v };
-  }
-  if (version === 6) {
-    const bytes = ipv6ToBytes(ip);
-    if (!bytes) return null;
-    let v = 0n;
-    for (let i = 0; i < 16; i += 1) v = (v << 8n) | BigInt(bytes[i]!);
-    return { version: 6, value: v };
-  }
-  return null;
-}
-
-function matchesCidr(
-  peer: { version: 4 | 6; value: bigint },
-  networkIp: string,
-  prefix: number,
-): boolean {
-  const net = ipToBigInt(networkIp);
-  if (!net || net.version !== peer.version) return false;
-  const bits = peer.version === 4 ? 32 : 128;
-  if (prefix < 0 || prefix > bits) return false;
-  if (prefix === 0) return true;
-  const shift = BigInt(bits - prefix);
-  return peer.value >> shift === net.value >> shift;
 }
 
 export function isTrustedProxyPeer(
@@ -256,13 +176,19 @@ function findLastMarker(buf: Buffer, marker: Buffer): number {
   return -1;
 }
 
+const maxMmdbDecodeNodes = 4096;
+
 function decodeMmdbValue(
   buf: Buffer,
   offset: number,
   baseOffset: number,
+  endOffset: number,
   depth: number,
+  budget: { nodes: number },
 ): { value: unknown; next: number } {
-  if (depth > 32 || offset < 0 || offset >= buf.length) throw new Error('Invalid MMDB offset');
+  budget.nodes += 1;
+  if (budget.nodes > maxMmdbDecodeNodes || depth > 32 || offset < 0 || offset >= endOffset)
+    throw new Error('Invalid MMDB offset');
   const ctrl = buf[offset]!;
   let type = ctrl >> 5;
   if (type === 1) {
@@ -271,56 +197,68 @@ function decodeMmdbValue(
     let ptr = 0;
     let next = offset + 1;
     if (size === 0) {
+      if (offset + 2 > endOffset) throw new Error('Invalid MMDB pointer');
       ptr = (v << 8) | buf[offset + 1]!;
       next = offset + 2;
     } else if (size === 1) {
+      if (offset + 3 > endOffset) throw new Error('Invalid MMDB pointer');
       ptr = ((v << 16) | (buf[offset + 1]! << 8) | buf[offset + 2]!) + 2048;
       next = offset + 3;
     } else if (size === 2) {
+      if (offset + 4 > endOffset) throw new Error('Invalid MMDB pointer');
       ptr =
         (((v << 24) | (buf[offset + 1]! << 16) | (buf[offset + 2]! << 8) | buf[offset + 3]!) >>>
           0) +
         526336;
       next = offset + 4;
     } else {
+      if (offset + 5 > endOffset) throw new Error('Invalid MMDB pointer');
       ptr = buf.readUInt32BE(offset + 1);
       next = offset + 5;
     }
-    const target = decodeMmdbValue(buf, baseOffset + ptr, baseOffset, depth + 1);
+    const target = decodeMmdbValue(buf, baseOffset + ptr, baseOffset, endOffset, depth + 1, budget);
     return { value: target.value, next };
   }
 
   let cursor = offset + 1;
   if (type === 0) {
+    if (cursor >= endOffset) throw new Error('Invalid MMDB extended type');
     type = buf[cursor]! + 7;
     cursor += 1;
   }
 
   let size = ctrl & 0x1f;
   if (size === 29) {
+    if (cursor >= endOffset) throw new Error('Invalid MMDB size');
     size = 29 + buf[cursor]!;
     cursor += 1;
   } else if (size === 30) {
+    if (cursor + 2 > endOffset) throw new Error('Invalid MMDB size');
     size = 285 + ((buf[cursor]! << 8) | buf[cursor + 1]!);
     cursor += 2;
   } else if (size === 31) {
+    if (cursor + 3 > endOffset) throw new Error('Invalid MMDB size');
     size = 65821 + ((buf[cursor]! << 16) | (buf[cursor + 1]! << 8) | buf[cursor + 2]!);
     cursor += 3;
   }
 
   if (type === 2) {
+    if (cursor + size > endOffset) throw new Error('Truncated MMDB string');
     return {
       value: buf.subarray(cursor, cursor + size).toString('utf8'),
       next: cursor + size,
     };
   }
   if (type === 3) {
+    if (size !== 8 || cursor + 8 > endOffset) throw new Error('Truncated MMDB double');
     return { value: buf.readDoubleBE(cursor), next: cursor + size };
   }
   if (type === 4) {
+    if (cursor + size > endOffset) throw new Error('Truncated MMDB bytes');
     return { value: buf.subarray(cursor, cursor + size), next: cursor + size };
   }
   if (type === 5 || type === 6 || type === 9 || type === 10) {
+    if (size > 16 || cursor + size > endOffset) throw new Error('Truncated MMDB uint');
     let val = 0n;
     for (let i = 0; i < size; i += 1) val = (val << 8n) | BigInt(buf[cursor + i]!);
     return {
@@ -329,18 +267,19 @@ function decodeMmdbValue(
     };
   }
   if (type === 8) {
+    if (size > 4 || cursor + size > endOffset) throw new Error('Truncated MMDB int32');
     if (size === 0) return { value: 0, next: cursor };
     let val = 0;
     for (let i = 0; i < size; i += 1) val = (val << 8) | buf[cursor + i]!;
     return { value: val | 0, next: cursor + size };
   }
   if (type === 7) {
-    const obj: Record<string, unknown> = {};
+    const obj: Record<string, unknown> = Object.create(null);
     let pos = cursor;
     for (let i = 0; i < size; i += 1) {
-      const k = decodeMmdbValue(buf, pos, baseOffset, depth + 1);
+      const k = decodeMmdbValue(buf, pos, baseOffset, endOffset, depth + 1, budget);
       pos = k.next;
-      const v = decodeMmdbValue(buf, pos, baseOffset, depth + 1);
+      const v = decodeMmdbValue(buf, pos, baseOffset, endOffset, depth + 1, budget);
       pos = v.next;
       if (typeof k.value === 'string') obj[k.value] = v.value;
     }
@@ -350,7 +289,7 @@ function decodeMmdbValue(
     const arr: unknown[] = [];
     let pos = cursor;
     for (let i = 0; i < size; i += 1) {
-      const item = decodeMmdbValue(buf, pos, baseOffset, depth + 1);
+      const item = decodeMmdbValue(buf, pos, baseOffset, endOffset, depth + 1, budget);
       arr.push(item.value);
       pos = item.next;
     }
@@ -360,6 +299,7 @@ function decodeMmdbValue(
     return { value: size !== 0, next: cursor };
   }
   if (type === 15) {
+    if (size !== 4 || cursor + 4 > endOffset) throw new Error('Truncated MMDB float');
     return { value: buf.readFloatBE(cursor), next: cursor + size };
   }
   throw new Error(`Unsupported MMDB data type ${type}`);
@@ -401,7 +341,7 @@ export function createMmdbGeoResolver(input: Uint8Array): GeoResolver {
   const markerIndex = findLastMarker(buf, mmdbMetadataMarker);
   if (markerIndex < 0) throw new Error('Invalid MMDB file: missing metadata marker');
   const metaStart = markerIndex + mmdbMetadataMarker.length;
-  const metaRaw = decodeMmdbValue(buf, metaStart, metaStart, 0).value;
+  const metaRaw = decodeMmdbValue(buf, metaStart, metaStart, buf.length, 0, { nodes: 0 }).value;
   if (!metaRaw || typeof metaRaw !== 'object') throw new Error('Invalid MMDB metadata');
   const meta = metaRaw as Record<string, unknown>;
   const nodeCount = Number(meta.node_count);
@@ -483,7 +423,9 @@ export function createMmdbGeoResolver(input: Uint8Array): GeoResolver {
         buf,
         dataSectionStart + dataOffset,
         dataSectionStart,
+        markerIndex,
         0,
+        { nodes: 0 },
       ).value;
       return extractMmdbGeo(decoded);
     } catch {

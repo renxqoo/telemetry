@@ -239,6 +239,15 @@ test('regression: rendered production manifests include pgBackRest config, local
     rule.from.map((src) => src.namespaceSelector.matchLabels['kubernetes.io/metadata.name']),
   );
   expect(allowedNamespaces).toContain('monitoring');
+  const monitoringPorts = netpol.spec.ingress
+    .filter((rule) =>
+      rule.from.some(
+        (src) => src.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] === 'monitoring',
+      ),
+    )
+    .flatMap((rule) => rule.ports.map((p) => p.port));
+  expect(monitoringPorts).toEqual(expect.arrayContaining([4320, 4321, 4322]));
+  expect(workloads.filter((w) => w.metadata.name.startsWith('worker-'))).toHaveLength(3);
 
   const probeSh = await readFile(resolve('ops/production/probe.sh'), 'utf8');
   expect(probeSh).toContain('TELEMETRY_BUN_BIN');

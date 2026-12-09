@@ -20,6 +20,7 @@ const roles = [
   'telemetry_owner',
   'telemetry_collector',
   'telemetry_query',
+  'telemetry_sql_reader',
   'telemetry_worker',
   'telemetry_maintainer',
   'telemetry_cleanup',
@@ -28,7 +29,7 @@ const roles = [
 const schema = `
 CREATE SCHEMA IF NOT EXISTS telemetry AUTHORIZATION telemetry_owner;
 REVOKE ALL ON SCHEMA telemetry FROM PUBLIC;
-GRANT USAGE ON SCHEMA telemetry TO telemetry_collector, telemetry_query, telemetry_maintainer;
+GRANT USAGE ON SCHEMA telemetry TO telemetry_collector, telemetry_query, telemetry_sql_reader, telemetry_maintainer;
 SET LOCAL ROLE telemetry_owner;
 CREATE OR REPLACE FUNCTION telemetry.sync_replica_available() RETURNS boolean
  LANGUAGE sql SECURITY DEFINER SET search_path=pg_catalog AS $$
@@ -36,6 +37,32 @@ CREATE OR REPLACE FUNCTION telemetry.sync_replica_available() RETURNS boolean
  $$;
 REVOKE ALL ON FUNCTION telemetry.sync_replica_available() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.sync_replica_available() TO telemetry_collector,telemetry_query;
+CREATE OR REPLACE FUNCTION telemetry.assert_safe_session(p_require_ha boolean) RETURNS void
+ LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+ v_sync text;
+ v_msg text;
+ v_fsync text;
+ v_fpw text;
+ v_standbys text;
+ v_recovery boolean;
+ v_sync_avail boolean;
+BEGIN
+ SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
+ INTO v_sync,v_msg,v_recovery;
+ IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
+ IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
+ IF p_require_ha THEN
+  SELECT current_setting('fsync'),current_setting('full_page_writes'),
+         current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
+  INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
+  IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
+   RAISE EXCEPTION 'storage_unavailable';
+  END IF;
+ END IF;
+END $$;
+REVOKE ALL ON FUNCTION telemetry.assert_safe_session(boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.assert_safe_session(boolean) TO telemetry_collector,telemetry_query;
 CREATE TABLE IF NOT EXISTS telemetry.schema_version (version integer PRIMARY KEY CHECK (version = 2));
 INSERT INTO telemetry.schema_version VALUES (2) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS telemetry.ingest_receipts (
@@ -178,6 +205,19 @@ DO $$ DECLARE relation text; BEGIN
    AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
    AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[]));
  END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.telemetry_events'::regclass AND polname='event_sql_reader') THEN
+  CREATE POLICY event_sql_reader ON telemetry.telemetry_events FOR SELECT TO telemetry_sql_reader
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND retain_until > statement_timestamp());
+ ELSE
+  ALTER POLICY event_sql_reader ON telemetry.telemetry_events
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
+   AND retain_until > statement_timestamp());
+ END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.query_audit'::regclass AND polname='audit_query') THEN
   CREATE POLICY audit_query ON telemetry.query_audit FOR INSERT TO telemetry_query
    WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
@@ -274,18 +314,7 @@ BEGIN
    p_project_id,p_environment,p_service,p_source,p_release,v_now,v_retain,
    p_ids,p_kinds,p_names,p_contexts,p_errors,p_fingerprints
   );
-  SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
-  INTO v_sync,v_msg,v_recovery;
-  IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
-  IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
-  IF p_require_ha THEN
-   SELECT current_setting('fsync'),current_setting('full_page_writes'),
-          current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
-   INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
-   IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
-    RAISE EXCEPTION 'storage_unavailable';
-   END IF;
-  END IF;
+  PERFORM telemetry.assert_safe_session(p_require_ha);
   RETURN QUERY SELECT true,v_now,v_retain;
   RETURN;
  END IF;
@@ -567,18 +596,7 @@ BEGIN
   IF SQLSTATE IN ('40P01','40001','25006','57P01','57P02','57P03') OR left(SQLSTATE,2)='08' THEN RAISE; END IF;
   RAISE EXCEPTION 'audit_unavailable';
  END;
- SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
- INTO v_sync,v_msg,v_recovery;
- IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
- IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
- IF p_require_ha THEN
-  SELECT current_setting('fsync'),current_setting('full_page_writes'),
-         current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
-  INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
-  IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
-   RAISE EXCEPTION 'storage_unavailable';
-  END IF;
- END IF;
+ PERFORM telemetry.assert_safe_session(p_require_ha);
  RETURN QUERY SELECT v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid;
 END $$;
 REVOKE ALL ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text) FROM PUBLIC;
@@ -669,18 +687,7 @@ BEGIN
   IF SQLSTATE IN ('40P01','40001','25006','57P01','57P02','57P03') OR left(SQLSTATE,2)='08' THEN RAISE; END IF;
   RAISE EXCEPTION 'audit_unavailable';
  END;
- SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
- INTO v_sync,v_msg,v_recovery;
- IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
- IF v_msg <> 'warning' OR v_sync <> 'on' THEN RAISE EXCEPTION 'storage_unsafe_session'; END IF;
- IF p_require_ha THEN
-  SELECT current_setting('fsync'),current_setting('full_page_writes'),
-         current_setting('synchronous_standby_names'),telemetry.sync_replica_available()
-  INTO v_fsync,v_fpw,v_standbys,v_sync_avail;
-  IF v_fsync <> 'on' OR v_fpw <> 'on' OR v_standbys = '' OR NOT v_sync_avail THEN
-   RAISE EXCEPTION 'storage_unavailable';
-  END IF;
- END IF;
+ PERFORM telemetry.assert_safe_session(p_require_ha);
  RETURN QUERY SELECT v_status,v_event;
 END $$;
 REVOKE ALL ON FUNCTION telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean) FROM PUBLIC;
@@ -691,10 +698,12 @@ GRANT SELECT,INSERT ON telemetry.ingest_receipts TO telemetry_collector;
 GRANT UPDATE (confirmation_nonce) ON telemetry.ingest_receipts TO telemetry_collector;
 GRANT SELECT,INSERT ON telemetry.telemetry_events TO telemetry_collector;
 GRANT SELECT ON telemetry.ingest_receipts, telemetry.telemetry_events TO telemetry_query;
+GRANT SELECT ON telemetry.telemetry_events TO telemetry_sql_reader;
 GRANT INSERT ON telemetry.query_audit TO telemetry_query;
 ${traceSchema}
 ${productSchema}
 RESET ROLE;
+GRANT telemetry_sql_reader TO telemetry_query WITH INHERIT FALSE, SET TRUE;
 GRANT telemetry_owner, telemetry_cleanup TO telemetry_maintainer;
 GRANT pg_read_all_stats TO telemetry_owner;
 GRANT pg_read_all_stats, pg_signal_backend TO telemetry_cleanup;
@@ -1022,7 +1031,7 @@ export async function maintain(
           [now, batchSize],
         );
         const removedOutbox = await client.query(
-          "WITH doomed AS (SELECT ctid FROM telemetry.alert_outbox WHERE processed_at IS NOT NULL AND processed_at<=$1::timestamptz - interval '7 days' LIMIT $2) DELETE FROM telemetry.alert_outbox o USING doomed d WHERE o.ctid=d.ctid",
+          "WITH doomed AS (SELECT ctid FROM telemetry.alert_outbox WHERE processed_at IS NOT NULL AND processed_at<=$1::timestamptz - interval '168 hours' LIMIT $2) DELETE FROM telemetry.alert_outbox o USING doomed d WHERE o.ctid=d.ctid",
           [now, batchSize],
         );
         const deliveriesCount = (removedDeliveries.rowCount ?? 0) + (removedOutbox.rowCount ?? 0);
@@ -1048,7 +1057,7 @@ export async function maintain(
           `WITH closed AS (
  SELECT project_id,environment,bucket_hour,service,source,kind,name
  FROM telemetry.event_rollups_hourly
- WHERE bucket_hour < date_trunc('hour',$1::timestamptz) - interval '2 hours' AND shard_id > 0
+ WHERE bucket_hour < (date_trunc('hour',$1::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '2 hours' AND shard_id > 0
  GROUP BY 1,2,3,4,5,6,7
  LIMIT 200
 ),
@@ -1069,7 +1078,58 @@ DO UPDATE SET event_count=telemetry.event_rollups_hourly.event_count + EXCLUDED.
               retain_until=GREATEST(telemetry.event_rollups_hourly.retain_until, EXCLUDED.retain_until)`,
           [now],
         );
-        const compactedCount = compactedEvents.rowCount ?? 0;
+        const compactedTraces = await client.query(
+          `WITH closed AS (
+ SELECT project_id,environment,bucket_hour,service,name,status_code
+ FROM telemetry.trace_rollups_hourly
+ WHERE bucket_hour < (date_trunc('hour',$1::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') - interval '2 hours' AND shard_id > 0
+ GROUP BY 1,2,3,4,5,6
+ LIMIT 200
+),
+removed AS (
+ DELETE FROM telemetry.trace_rollups_hourly r
+ USING closed c
+ WHERE r.project_id=c.project_id AND r.environment=c.environment AND r.bucket_hour=c.bucket_hour
+   AND r.service=c.service AND r.name=c.name AND r.status_code=c.status_code AND r.shard_id > 0
+ RETURNING r.project_id,r.environment,r.bucket_hour,r.service,r.name,r.status_code,
+           r.span_count,r.error_count,r.duration_sum_ns,r.duration_max_ns,r.hist_buckets,r.retain_until
+)
+INSERT INTO telemetry.trace_rollups_hourly
+ (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until)
+SELECT project_id,environment,bucket_hour,service,name,status_code,0,
+       sum(span_count)::bigint,sum(error_count)::bigint,sum(duration_sum_ns)::numeric(30,0),max(duration_max_ns)::numeric(20,0),
+       ARRAY[
+        COALESCE(sum(hist_buckets[1]),0)::bigint,COALESCE(sum(hist_buckets[2]),0)::bigint,COALESCE(sum(hist_buckets[3]),0)::bigint,
+        COALESCE(sum(hist_buckets[4]),0)::bigint,COALESCE(sum(hist_buckets[5]),0)::bigint,COALESCE(sum(hist_buckets[6]),0)::bigint,
+        COALESCE(sum(hist_buckets[7]),0)::bigint,COALESCE(sum(hist_buckets[8]),0)::bigint,COALESCE(sum(hist_buckets[9]),0)::bigint,
+        COALESCE(sum(hist_buckets[10]),0)::bigint,COALESCE(sum(hist_buckets[11]),0)::bigint,COALESCE(sum(hist_buckets[12]),0)::bigint
+       ],
+       max(retain_until)
+FROM removed
+GROUP BY 1,2,3,4,5,6
+ON CONFLICT (project_id,environment,bucket_hour,service,name,status_code,shard_id)
+DO UPDATE SET span_count=telemetry.trace_rollups_hourly.span_count + EXCLUDED.span_count,
+              error_count=telemetry.trace_rollups_hourly.error_count + EXCLUDED.error_count,
+              duration_sum_ns=telemetry.trace_rollups_hourly.duration_sum_ns + EXCLUDED.duration_sum_ns,
+              duration_max_ns=GREATEST(telemetry.trace_rollups_hourly.duration_max_ns, EXCLUDED.duration_max_ns),
+              hist_buckets=ARRAY[
+               telemetry.trace_rollups_hourly.hist_buckets[1]+EXCLUDED.hist_buckets[1],
+               telemetry.trace_rollups_hourly.hist_buckets[2]+EXCLUDED.hist_buckets[2],
+               telemetry.trace_rollups_hourly.hist_buckets[3]+EXCLUDED.hist_buckets[3],
+               telemetry.trace_rollups_hourly.hist_buckets[4]+EXCLUDED.hist_buckets[4],
+               telemetry.trace_rollups_hourly.hist_buckets[5]+EXCLUDED.hist_buckets[5],
+               telemetry.trace_rollups_hourly.hist_buckets[6]+EXCLUDED.hist_buckets[6],
+               telemetry.trace_rollups_hourly.hist_buckets[7]+EXCLUDED.hist_buckets[7],
+               telemetry.trace_rollups_hourly.hist_buckets[8]+EXCLUDED.hist_buckets[8],
+               telemetry.trace_rollups_hourly.hist_buckets[9]+EXCLUDED.hist_buckets[9],
+               telemetry.trace_rollups_hourly.hist_buckets[10]+EXCLUDED.hist_buckets[10],
+               telemetry.trace_rollups_hourly.hist_buckets[11]+EXCLUDED.hist_buckets[11],
+               telemetry.trace_rollups_hourly.hist_buckets[12]+EXCLUDED.hist_buckets[12]
+              ],
+              retain_until=GREATEST(telemetry.trace_rollups_hourly.retain_until, EXCLUDED.retain_until)`,
+          [now],
+        );
+        const compactedCount = (compactedEvents.rowCount ?? 0) + (compactedTraces.rowCount ?? 0);
         result.rollupsCompacted = (result.rollupsCompacted ?? 0) + compactedCount;
         return compactedCount > 0;
       });

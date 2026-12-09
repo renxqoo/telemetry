@@ -522,3 +522,208 @@ func TestPropertyGoMiddlewareUnwrapHijackNullMethodInjectAndParity(t *testing.T)
 		t.Fatal("expected CaptureErrorWithMechanism to accept error")
 	}
 }
+
+func TestPropertyUnifiedTelemetryNormalizesIngestEndpointForTracing(t *testing.T) {
+	var eventPath, tracePath atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/ingest/server":
+			eventPath.Store(r.URL.Path)
+			makeAckHandler(t, newUUIDv4(), nil).ServeHTTP(w, r)
+		case "/v1/traces":
+			tracePath.Store(r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{}"))
+		default:
+			t.Errorf("unexpected request path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	for _, ep := range []string{srv.URL, srv.URL + "/v1/ingest/server"} {
+		rate := 1.0
+		tel, err := New(Options{
+			Endpoint:        ep,
+			WriteToken:      "writer.01234567890123456789012345678901",
+			Environment:     "production",
+			Service:         "api",
+			Release:         "1.0.0",
+			BuildID:         "b1",
+			TraceSampleRate: &rate,
+		})
+		if err != nil {
+			t.Fatalf("New(%s) failed: %v", ep, err)
+		}
+		tel.Track(context.Background(), "order_created", map[string]any{"ok": true}, nil)
+		_, sp := tel.StartSpan(context.Background(), StartSpanOptions{Name: "op"})
+		sp.End()
+		res := tel.Flush(context.Background())
+		if len(res.Events.AcknowledgedIDs) != 1 || res.Traces == nil || res.Traces.ConfirmedSpans != 1 {
+			t.Fatalf("unexpected flush result for %s: %+v", ep, res)
+		}
+		tel.Close(context.Background())
+	}
+	if eventPath.Load() != "/v1/ingest/server" || tracePath.Load() != "/v1/traces" {
+		t.Fatalf("unexpected endpoints hit: event=%v trace=%v", eventPath.Load(), tracePath.Load())
+	}
+}
+
+func TestPropertyContextValidationAndNoFalseTruncation(t *testing.T) {
+	badCases := []CaptureContext{
+		{Platform: "123bad"},
+		{Platform: "bad platform"},
+		{ReferrerHost: "https://example.com"},
+		{ReferrerHost: "bad host!"},
+		{Locale: "not_a_locale"},
+		{Viewport: "0x800"},
+		{Viewport: "1440X900"},
+		{Region: "   "},
+		{City: "\t\n"},
+	}
+	for _, tc := range badCases {
+		if _, _, err := buildEventContext(context.Background(), &tc); err == nil {
+			t.Fatalf("expected invalid context %+v to fail", tc)
+		}
+	}
+	ctx, truncated, err := buildEventContext(context.Background(), &CaptureContext{
+		Platform:     "IOS",
+		ReferrerHost: "Sub.Example.ORG",
+		Locale:       "en-US",
+		Viewport:     "1920x1080",
+		Country:      "us",
+		Region:       "CA",
+		City:         "SF",
+	})
+	if err != nil || truncated {
+		t.Fatalf("valid normalized context must not fail or report truncated: ctx=%+v truncated=%v err=%v", ctx, truncated, err)
+	}
+	if ctx.Platform != "ios" || ctx.ReferrerHost != "sub.example.org" || ctx.Country != "US" {
+		t.Fatalf("unexpected normalized fields: %+v", ctx)
+	}
+	_, overTruncated, err := buildEventContext(context.Background(), &CaptureContext{
+		OS: strings.Repeat("a", 80),
+	})
+	if err != nil || !overTruncated {
+		t.Fatalf("oversized OS should report truncated=true: truncated=%v err=%v", overTruncated, err)
+	}
+}
+
+func TestPropertySuperPropertiesReentrancyAndPanicNoDeadlock(t *testing.T) {
+	srv := httptest.NewServer(makeAckHandler(t, newUUIDv4(), nil))
+	defer srv.Close()
+	opts := baseClientOpts(srv.URL)
+	opts.Mode = PolicyStandard
+	client, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+
+	client.RegisterProperties(map[string]any{
+		"reentrant": func() any {
+			client.RegisterProperties(map[string]any{"nested": "ok"})
+			return "safe"
+		},
+		"boom": func() any {
+			panic("callback exploded")
+		},
+	})
+	done := make(chan string, 1)
+	go func() {
+		done <- client.Track(context.Background(), "ev", map[string]any{"x": 1}, nil)
+	}()
+	select {
+	case id := <-done:
+		if id == "" {
+			t.Fatal("expected event to be tracked despite panicking/reentrant super-property")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlock in mergeSuperProperties")
+	}
+}
+
+func TestPropertyConcurrentProfileMutationsAndCloseRaceFree(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/profiles/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		makeAckHandler(t, newUUIDv4(), nil).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	for run := range 6 {
+		opts := baseClientOpts(srv.URL)
+	opts.Mode = PolicyStandard
+	client, err := NewClient(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.ProfileIncrement(context.Background(), "u1", map[string]float64{"big": float64(int64(1)<<53 + 2)}); err == nil {
+			t.Fatal("expected unsafe integer in ProfileIncrement to fail")
+		}
+		var wg sync.WaitGroup
+		for g := range 6 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				uid := fmt.Sprintf("u_%d_%d", run, idx)
+				_ = client.ProfileSet(context.Background(), uid, map[string]any{"tier": "pro"})
+				_ = client.ProfileIncrement(context.Background(), uid, map[string]float64{"runs": 1})
+				_ = client.ProfileUnset(context.Background(), uid, []string{"old"})
+			}(g)
+		}
+		client.Close(context.Background())
+		wg.Wait()
+	}
+}
+
+func TestPropertyRedactTextNonHTTPCredentialURIs(t *testing.T) {
+	schemes := []string{"postgres", "postgresql", "mysql", "redis", "rediss", "mongodb", "mongodb+srv", "amqp", "amqps", "kafka", "ftp", "sftp", "ldap", "ldaps", "nats", "smtp", "clickhouse", "mssql", "ws", "wss"}
+	for i, scheme := range schemes {
+		secretPass := fmt.Sprintf("Sup3rS3cretPass_%02d", i)
+		secretToken := fmt.Sprintf("Tok3nVal_%02d", i)
+		uri := fmt.Sprintf("%s://dbuser:%s@db-%d.internal:5432/prod?token=%s#hash_%s", scheme, secretPass, i, secretToken, secretToken)
+		out, redacted, _ := RedactText("connect error "+uri+" end", 512)
+		if !redacted {
+			t.Fatalf("expected %s URI to be redacted: %s", scheme, out)
+		}
+		if strings.Contains(out, secretPass) || strings.Contains(out, secretToken) || strings.Contains(out, "dbuser") {
+			t.Fatalf("secret leaked in redacted %s URI: %s", scheme, out)
+		}
+		wantPrefix := fmt.Sprintf("%s://[REDACTED]@db-%d.internal:5432/prod", scheme, i)
+		if !strings.Contains(out, wantPrefix) {
+			t.Fatalf("expected %q in %q", wantPrefix, out)
+		}
+	}
+}
+
+func TestPropertyNonJSONErrorsAndCloseSliceIsolation(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusRequestEntityTooLarge} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte("plain text error gateway"))
+		}))
+		opts := baseClientOpts(srv.URL)
+		opts.Mode = PolicyStandard
+		opts.Limits.MaxAttempts = 1
+		client, err := NewClient(opts)
+		if err != nil {
+			srv.Close()
+			t.Fatal(err)
+		}
+		client.Track(context.Background(), "ev", map[string]any{"k": "v"}, nil)
+		res := client.Flush(context.Background())
+		if len(res.AcknowledgedIDs) != 0 {
+			t.Fatalf("status %d must not acknowledge events: %+v", status, res)
+		}
+		closeRes := client.Close(context.Background())
+		if len(closeRes.PendingIDs) > 0 {
+			closeRes.PendingIDs[0] = "mutated"
+		}
+		srv.Close()
+	}
+}

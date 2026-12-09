@@ -1,5 +1,6 @@
 import {
   canonicalize,
+  isValidCalendarDate,
   isValidInstant,
   utf8Bytes,
   validateEvent,
@@ -77,6 +78,15 @@ function resolveEventMeta(
     if (isValidInstant(rawOccurredAt)) {
       occurredAt = rawOccurredAt;
     } else if (isoDateTimePattern.test(rawOccurredAt)) {
+      const year = Number(rawOccurredAt.slice(0, 4));
+      const month = Number(rawOccurredAt.slice(5, 7));
+      const day = Number(rawOccurredAt.slice(8, 10));
+      const hour = Number(rawOccurredAt.slice(11, 13));
+      const minute = Number(rawOccurredAt.slice(14, 16));
+      const second = Number(rawOccurredAt.slice(17, 19));
+      if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+        return null;
+      }
       const ms = Date.parse(rawOccurredAt);
       if (!Number.isFinite(ms)) return null;
       occurredAt = new Date(ms).toISOString();
@@ -151,14 +161,29 @@ export function createClient(
     debugLog('warn', `dropped: ${reason}`);
   }
 
-  function remove(entry: Entry, reason?: string): void {
+  function removeQuiet(entry: Entry, reason?: string): boolean {
     const index = queue.indexOf(entry);
-    if (index < 0) return;
+    if (index < 0) return false;
     queue.splice(index, 1);
     queuedBytes -= entry.bytes;
     if (reason) count(reason);
+    return true;
+  }
+
+  function remove(entry: Entry, reason?: string): void {
+    if (!removeQuiet(entry, reason)) return;
     persistQueue();
     notify();
+  }
+
+  function freezeEvent(event: TelemetryEvent): TelemetryEvent {
+    if (event.error) {
+      for (const frame of event.error.frames) Object.freeze(frame);
+      Object.freeze(event.error.frames);
+    }
+    for (const value of Object.values(event))
+      if (value && typeof value === 'object') Object.freeze(value);
+    return Object.freeze(event);
   }
 
   function schedule(delay?: number): void {
@@ -188,9 +213,15 @@ export function createClient(
 
   function select(forBeacon = false): Entry[] {
     const now = performance.now();
+    let removedAny = false;
     for (const entry of queue.slice()) {
-      if (entry.firstSent !== undefined && now - entry.firstSent >= config.limits.retryBudgetMs)
-        remove(entry, 'retry_budget');
+      if (entry.firstSent !== undefined && now - entry.firstSent >= config.limits.retryBudgetMs) {
+        if (removeQuiet(entry, 'retry_budget')) removedAny = true;
+      }
+    }
+    if (removedAny) {
+      persistQueue();
+      notify();
     }
     if (now < cooldownUntil) return [];
     const due = queue.filter(
@@ -281,7 +312,7 @@ export function createClient(
     }
   }
 
-  function retry(entry: Entry, retryAfterMs = 0): number {
+  function retry(entry: Entry, retryAfterMs = 0, deferPersist = false): number {
     const now = performance.now();
     const delay = Math.max(
       retryAfterMs,
@@ -289,26 +320,38 @@ export function createClient(
         (0.5 + Math.random() * 0.5),
     );
     const readyAt = now + Math.ceil(delay);
-    if (entry.attempts >= config.limits.maxAttempts) remove(entry, 'retry_attempts');
+    const removeFn = deferPersist ? removeQuiet : remove;
+    if (entry.attempts >= config.limits.maxAttempts) removeFn(entry, 'retry_attempts');
     else if (readyAt - (entry.firstSent ?? now) >= config.limits.retryBudgetMs)
-      remove(entry, 'retry_budget');
+      removeFn(entry, 'retry_budget');
     else entry.readyAt = readyAt;
     return readyAt;
   }
 
   function handle(entries: Entry[], result: AttemptResult): void {
     if (state === 'closed') return;
+    let mutated = false;
+    const dropEntry = (entry: Entry, reason?: string) => {
+      if (removeQuiet(entry, reason)) mutated = true;
+    };
+    const finish = () => {
+      if (mutated) {
+        persistQueue();
+        notify();
+      }
+    };
     if (result.dryRun) {
       if (result.dryRun.valid) {
         debugLog('debug', `dry_run accepted ${result.dryRun.acceptedCount} event(s)`);
         for (const entry of entries) {
           for (const observer of observers) observer.acknowledged.add(entry.event.id);
-          remove(entry);
+          dropEntry(entry);
         }
       } else {
         debugLog('warn', 'dry_run rejected batch', result.dryRun.errors);
-        for (const entry of entries) remove(entry, 'dry_run_rejected');
+        for (const entry of entries) dropEntry(entry, 'dry_run_rejected');
       }
+      finish();
       return;
     }
     if (result.acknowledgement) {
@@ -316,30 +359,34 @@ export function createClient(
       debugLog('debug', `acknowledged ${entries.length} event(s)`);
       for (const entry of entries) {
         for (const observer of observers) observer.acknowledged.add(entry.event.id);
-        remove(entry);
+        dropEntry(entry);
       }
+      finish();
       return;
     }
     if (result.status === 401 || result.status === 403) {
       authorizationFailed = true;
-      for (const entry of queue.slice()) remove(entry, 'authorization');
+      for (const entry of queue.slice()) dropEntry(entry, 'authorization');
+      finish();
       return;
     }
     if (result.status === 400 || result.status === 404 || result.status === 415) {
-      for (const entry of entries) remove(entry, 'invalid_request');
+      for (const entry of entries) dropEntry(entry, 'invalid_request');
+      finish();
       return;
     }
     if ([409, 410, 422].includes(result.status)) {
       const items = result.error?.error.items;
       if (!items?.length) {
         for (const entry of entries)
-          remove(entry, result.status === 410 ? 'event_expired' : 'invalid_response_items');
+          dropEntry(entry, result.status === 410 ? 'event_expired' : 'invalid_response_items');
+        finish();
         return;
       }
       const invalid = new Set(items.map((item) => item.index));
       for (const [index, entry] of entries.entries()) {
         if (invalid.has(index))
-          remove(
+          dropEntry(
             entry,
             result.status === 409
               ? 'event_conflict'
@@ -347,12 +394,15 @@ export function createClient(
                 ? 'event_expired'
                 : 'invalid_event',
           );
-        else if (entry.regrouped) remove(entry, 'regroup_limit');
+        else if (entry.regrouped) dropEntry(entry, 'regroup_limit');
         else {
           entry.regrouped = true;
-          retry(entry);
+          const prevLen = queue.length;
+          retry(entry, 0, true);
+          if (queue.length !== prevLen) mutated = true;
         }
       }
+      finish();
       return;
     }
     if (result.status === 413) {
@@ -360,30 +410,39 @@ export function createClient(
       if (items?.length) {
         const invalid = new Set(items.map((item) => item.index));
         for (const [index, entry] of entries.entries()) {
-          if (invalid.has(index)) remove(entry, 'payload_too_large');
-          else if (entry.regrouped) remove(entry, 'regroup_limit');
+          if (invalid.has(index)) dropEntry(entry, 'payload_too_large');
+          else if (entry.regrouped) dropEntry(entry, 'regroup_limit');
           else {
             entry.regrouped = true;
-            retry(entry);
+            const prevLen = queue.length;
+            retry(entry, 0, true);
+            if (queue.length !== prevLen) mutated = true;
           }
         }
+        finish();
         return;
       }
       for (const entry of entries) {
-        if (entries.length === 1 || entry.split) remove(entry, 'payload_too_large');
+        if (entries.length === 1 || entry.split) dropEntry(entry, 'payload_too_large');
         else {
           entry.split = true;
           entry.batchLimit = Math.ceil(entries.length / 2);
-          retry(entry);
+          const prevLen = queue.length;
+          retry(entry, 0, true);
+          if (queue.length !== prevLen) mutated = true;
         }
       }
+      finish();
       return;
     }
     if (result.status !== 429) endpoint = (endpoint + 1) % config.endpoints.length;
     for (const entry of entries) {
-      const readyAt = retry(entry, result.status === 429 ? result.retryAfterMs : 0);
+      const prevLen = queue.length;
+      const readyAt = retry(entry, result.status === 429 ? result.retryAfterMs : 0, true);
+      if (queue.length !== prevLen) mutated = true;
       if (result.status === 429) cooldownUntil = Math.max(cooldownUntil, readyAt);
     }
+    finish();
   }
 
   async function drain(): Promise<void> {
@@ -407,14 +466,7 @@ export function createClient(
 
   function enqueue(event: TelemetryEvent): string | null {
     const serialized = canonicalize(event);
-    const snapshot = validateEvent(JSON.parse(serialized));
-    if (snapshot.error) {
-      for (const frame of snapshot.error.frames) Object.freeze(frame);
-      Object.freeze(snapshot.error.frames);
-    }
-    for (const value of Object.values(snapshot))
-      if (value && typeof value === 'object') Object.freeze(value);
-    Object.freeze(snapshot);
+    const snapshot = freezeEvent(validateEvent(JSON.parse(serialized)));
     const eventFilter = config.eventFilter;
     if (eventFilter) {
       let decision: unknown;
@@ -474,7 +526,7 @@ export function createClient(
         count('queue_capacity');
         return null;
       }
-      for (const entry of evictables) remove(entry, 'evicted_event');
+      for (const entry of evictables) removeQuiet(entry, 'evicted_event');
     }
     const enqueuedAt = performance.now();
     queue.push({
@@ -517,15 +569,29 @@ export function createClient(
 
   if (queuePersistence) {
     const restored = queuePersistence.load();
+    const seenIds = new Set<string>();
+    const ordinaryLimit = config.limits.queueCapacity - config.limits.errorReserve;
+    let ordinaryCount = 0;
+    let pruned = false;
     for (const rawEvent of restored) {
       try {
-        const validated = validateEvent(rawEvent);
+        const validated = freezeEvent(validateEvent(rawEvent));
+        if (seenIds.has(validated.id)) {
+          pruned = true;
+          continue;
+        }
+        if (validated.kind === 'event' && ordinaryCount >= ordinaryLimit) {
+          pruned = true;
+          continue;
+        }
         const serialized = canonicalize(validated);
         const bytes = utf8Bytes(serialized);
         if (
           queue.length < config.limits.queueCapacity &&
           queuedBytes + bytes <= config.limits.queueBytes
         ) {
+          seenIds.add(validated.id);
+          if (validated.kind === 'event') ordinaryCount += 1;
           queue.push({
             event: validated,
             bytes,
@@ -538,9 +604,14 @@ export function createClient(
             batchLimit: config.limits.batchSize,
           });
           queuedBytes += bytes;
+        } else {
+          pruned = true;
         }
-      } catch {}
+      } catch {
+        pruned = true;
+      }
     }
+    if (pruned) persistQueue();
     if (queue.length > 0) schedule(0);
   }
 

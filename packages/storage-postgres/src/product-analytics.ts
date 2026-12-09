@@ -36,6 +36,12 @@ const promotedContextColumns = new Set([
   'country',
 ]);
 
+export const safeNumericRegex = '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]{1,2})?$';
+
+export function safeNumericSqlExpr(expr: string): string {
+  return `CASE WHEN ${expr} IS NOT NULL AND char_length(${expr}) <= 64 AND ${expr} ~ '${safeNumericRegex}' THEN (${expr})::double precision ELSE NULL END`;
+}
+
 export interface ResolvedField {
   expr: string;
   needsProfile: boolean;
@@ -106,8 +112,30 @@ export function buildFilterClauses(
     } else if (filter.op === 'in') {
       if (!Array.isArray(filter.value) || filter.value.length === 0 || filter.value.length > 64)
         throw new StoreError('invalid_request');
-      params.push(filter.value.map((v) => String(v)));
-      clauses.push(`(${expr} = ANY($${params.length}::text[]))`);
+      const nonNull: string[] = [];
+      let hasNull = false;
+      for (const item of filter.value) {
+        if (item === null) {
+          hasNull = true;
+        } else if (
+          typeof item === 'string' ||
+          typeof item === 'number' ||
+          typeof item === 'boolean'
+        ) {
+          nonNull.push(String(item));
+        } else {
+          throw new StoreError('invalid_request');
+        }
+      }
+      if (nonNull.length > 0 && hasNull) {
+        params.push(nonNull);
+        clauses.push(`(${expr} IS NULL OR ${expr} = ANY($${params.length}::text[]))`);
+      } else if (nonNull.length > 0) {
+        params.push(nonNull);
+        clauses.push(`(${expr} = ANY($${params.length}::text[]))`);
+      } else {
+        clauses.push(`(${expr} IS NULL)`);
+      }
     } else if (filter.op === 'contains') {
       if (typeof filter.value !== 'string' || !filter.value)
         throw new StoreError('invalid_request');
@@ -125,13 +153,19 @@ export function buildFilterClauses(
         filter.op === 'gt' ? '>' : filter.op === 'gte' ? '>=' : filter.op === 'lt' ? '<' : '<=';
       params.push(filter.value);
       clauses.push(
-        `(${expr} ~ '^-?[0-9]+(\\.[0-9]+)?$' AND (${expr})::double precision ${opSql} $${params.length}::double precision)`,
+        `(${expr} IS NOT NULL AND char_length(${expr}) <= 64 AND ${expr} ~ '${safeNumericRegex}' AND (${expr})::double precision ${opSql} $${params.length}::double precision)`,
       );
     } else {
       throw new StoreError('invalid_request');
     }
   }
   return { clauses, needsProfile };
+}
+
+type SqlTokenKind = 'word' | 'string' | 'number' | 'punct';
+interface SqlToken {
+  kind: SqlTokenKind;
+  value: string;
 }
 
 const forbiddenSqlKeywords = new Set([
@@ -153,136 +187,571 @@ const forbiddenSqlKeywords = new Set([
   'show',
   'vacuum',
   'analyze',
+  'cluster',
+  'reindex',
+  'discard',
+  'explain',
   'lock',
   'listen',
   'notify',
   'prepare',
   'deallocate',
   'into',
-  'pg_read_file',
-  'pg_read_binary_file',
-  'pg_ls_dir',
-  'pg_stat_activity',
-  'pg_terminate_backend',
-  'pg_cancel_backend',
-  'pg_sleep',
-  'dblink',
-  'lo_import',
-  'lo_export',
-  'set_config',
-  'current_setting',
+  'table',
+  'fetch',
+  'move',
+  'declare',
+  'cursor',
+  'xmltable',
   'pg_catalog',
   'information_schema',
 ]);
 
-const forbiddenSqlRelations = new Set([
-  'control_settings',
-  'control_audit',
-  'source_maps',
-  'alert_rules',
-  'alert_outbox',
-  'alert_deliveries',
-  'query_audit',
-  'trace_query_audit',
-  'ingest_receipts',
-  'span_receipts',
-  'schema_version',
-  'issue_shards',
-  'issue_affected_users',
+const baseAllowedSqlRelations = new Set([
+  'telemetry_events',
+  'event_rollups_hourly',
+  'daily_active_users',
+  'hourly_active_users',
+  'user_profiles',
+  'identity_links',
 ]);
 
-function stripSqlStringLiterals(sql: string): string {
-  let out = '';
-  let inSingle = false;
-  let escapeSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < sql.length; i += 1) {
+const errorSqlRelations = new Set(['error_issues', 'issue_shards']);
+const traceSqlRelations = new Set(['trace_spans', 'trace_rollups_hourly']);
+
+const sqlNonFunctionKeywords = new Set([
+  'select',
+  'from',
+  'where',
+  'join',
+  'inner',
+  'left',
+  'right',
+  'full',
+  'cross',
+  'natural',
+  'on',
+  'using',
+  'group',
+  'order',
+  'by',
+  'having',
+  'limit',
+  'offset',
+  'union',
+  'intersect',
+  'except',
+  'all',
+  'distinct',
+  'as',
+  'and',
+  'or',
+  'not',
+  'in',
+  'is',
+  'null',
+  'true',
+  'false',
+  'case',
+  'when',
+  'then',
+  'else',
+  'end',
+  'exists',
+  'any',
+  'some',
+  'over',
+  'partition',
+  'filter',
+  'within',
+  'values',
+  'lateral',
+  'with',
+  'recursive',
+  'materialized',
+  'cast',
+  'extract',
+  'substring',
+  'trim',
+  'position',
+  'overlay',
+  'array',
+  'row',
+  'interval',
+  'between',
+  'like',
+  'ilike',
+  'similar',
+  'to',
+  'preceding',
+  'following',
+  'unbounded',
+  'current',
+  'rows',
+  'range',
+  'groups',
+  'first',
+  'last',
+  'nulls',
+  'asc',
+  'desc',
+  'time',
+  'timestamp',
+  'timestamptz',
+  'numeric',
+  'decimal',
+  'varchar',
+  'char',
+  'character',
+  'varying',
+  'bit',
+  'double',
+  'precision',
+  'integer',
+  'bigint',
+  'smallint',
+  'text',
+  'boolean',
+  'json',
+  'jsonb',
+  'date',
+  'uuid',
+]);
+
+const allowedSqlFunctions = new Set([
+  'count',
+  'sum',
+  'avg',
+  'min',
+  'max',
+  'percentile_cont',
+  'percentile_disc',
+  'stddev',
+  'stddev_pop',
+  'stddev_samp',
+  'variance',
+  'var_pop',
+  'var_samp',
+  'bool_and',
+  'bool_or',
+  'string_agg',
+  'array_agg',
+  'json_agg',
+  'jsonb_agg',
+  'round',
+  'floor',
+  'ceil',
+  'ceiling',
+  'abs',
+  'sqrt',
+  'power',
+  'ln',
+  'log',
+  'exp',
+  'mod',
+  'trunc',
+  'sign',
+  'width_bucket',
+  'date_trunc',
+  'date_part',
+  'extract',
+  'to_char',
+  'age',
+  'now',
+  'lower',
+  'upper',
+  'trim',
+  'btrim',
+  'ltrim',
+  'rtrim',
+  'left',
+  'right',
+  'length',
+  'char_length',
+  'character_length',
+  'octet_length',
+  'substring',
+  'substr',
+  'strpos',
+  'split_part',
+  'replace',
+  'concat',
+  'concat_ws',
+  'regexp_match',
+  'regexp_replace',
+  'coalesce',
+  'nullif',
+  'greatest',
+  'least',
+  'jsonb_typeof',
+  'jsonb_array_length',
+  'jsonb_each',
+  'jsonb_each_text',
+  'jsonb_object_keys',
+  'jsonb_array_elements',
+  'jsonb_array_elements_text',
+  'jsonb_extract_path',
+  'jsonb_extract_path_text',
+  'json_typeof',
+  'json_array_length',
+  'row_number',
+  'rank',
+  'dense_rank',
+  'lag',
+  'lead',
+  'first_value',
+  'last_value',
+  'nth_value',
+  'ntile',
+  'percent_rank',
+  'cume_dist',
+  'generate_series',
+  'unnest',
+  'cardinality',
+  'array_length',
+  'array_position',
+  'to_timestamp',
+  'make_interval',
+]);
+
+function tokenizeReadOnlySql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  let i = 0;
+  while (i < sql.length) {
     const ch = sql[i]!;
-    if (inSingle) {
-      if (escapeSingle && ch === '\\') {
-        i += 1;
-        continue;
-      }
-      if (ch === "'" && sql[i + 1] === "'") {
-        i += 1;
-      } else if (ch === "'") {
-        inSingle = false;
-        escapeSingle = false;
-        out += ' ';
-      }
+    if (ch <= ' ') {
+      i += 1;
       continue;
     }
-    if (inDouble) {
-      if (ch === '\\') throw new StoreError('invalid_request');
-      if (ch === '"' && sql[i + 1] === '"') throw new StoreError('invalid_request');
-      if (ch === '"') {
-        inDouble = false;
-        out += ' ';
-      } else {
-        out += ch;
-      }
-      continue;
-    }
+    if (ch === '-' && sql[i + 1] === '-') throw new StoreError('invalid_request');
+    if (ch === '/' && sql[i + 1] === '*') throw new StoreError('invalid_request');
+    if (ch === '*' && sql[i + 1] === '/') throw new StoreError('invalid_request');
+    if (ch === ';' || ch === '$' || ch === '\\') throw new StoreError('invalid_request');
     if (
-      (ch === 'u' || ch === 'U') &&
-      sql[i + 1] === '&' &&
-      (sql[i + 2] === '"' || sql[i + 2] === "'")
+      (ch === 'e' || ch === 'E' || ch === 'b' || ch === 'B' || ch === 'x' || ch === 'X') &&
+      sql[i + 1] === "'"
     ) {
       throw new StoreError('invalid_request');
     }
+    if ((ch === 'u' || ch === 'U') && sql[i + 1] === '&') {
+      throw new StoreError('invalid_request');
+    }
     if (ch === "'") {
-      const prev = i > 0 ? sql[i - 1] : '';
-      const beforePrev = i > 1 ? sql[i - 2] : '';
-      escapeSingle =
-        (prev === 'e' || prev === 'E') && (!beforePrev || !/[A-Za-z0-9_$]/.test(beforePrev));
-      inSingle = true;
-      out += ' ';
+      i += 1;
+      let closed = false;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i += 1;
+          closed = true;
+          break;
+        }
+        i += 1;
+      }
+      if (!closed) throw new StoreError('invalid_request');
+      tokens.push({ kind: 'string', value: '' });
       continue;
     }
     if (ch === '"') {
-      inDouble = true;
-      out += ' ';
+      i += 1;
+      let ident = '';
+      let closed = false;
+      while (i < sql.length) {
+        if (sql[i] === '\\') throw new StoreError('invalid_request');
+        if (sql[i] === '"' && sql[i + 1] === '"') throw new StoreError('invalid_request');
+        if (sql[i] === '"') {
+          i += 1;
+          closed = true;
+          break;
+        }
+        ident += sql[i]!;
+        i += 1;
+      }
+      if (!closed || !ident || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident))
+        throw new StoreError('invalid_request');
+      tokens.push({ kind: 'word', value: ident.toLowerCase() });
       continue;
     }
-    out += ch;
+    if (/[A-Za-z_]/.test(ch)) {
+      let end = i + 1;
+      while (end < sql.length && /[A-Za-z0-9_]/.test(sql[end]!)) end += 1;
+      if (sql[end] === '$') throw new StoreError('invalid_request');
+      tokens.push({ kind: 'word', value: sql.slice(i, end).toLowerCase() });
+      i = end;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let end = i + 1;
+      while (end < sql.length && /[0-9._eE+-]/.test(sql[end]!)) {
+        if ((sql[end] === '+' || sql[end] === '-') && sql[end - 1] !== 'e' && sql[end - 1] !== 'E')
+          break;
+        end += 1;
+      }
+      tokens.push({ kind: 'number', value: sql.slice(i, end) });
+      i = end;
+      continue;
+    }
+    if (ch === ':' && sql[i + 1] === ':') {
+      tokens.push({ kind: 'punct', value: '::' });
+      i += 2;
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '>' && sql[i + 2] === '>') {
+      tokens.push({ kind: 'punct', value: '->>' });
+      i += 3;
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '>') {
+      tokens.push({ kind: 'punct', value: '->' });
+      i += 2;
+      continue;
+    }
+    tokens.push({ kind: 'punct', value: ch });
+    i += 1;
   }
-  if (inSingle || inDouble) throw new StoreError('invalid_request');
-  return out;
+  return tokens;
+}
+
+function collectCteNames(tokens: readonly SqlToken[]): Set<string> {
+  const ctes = new Set<string>();
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.kind === 'word' && tok.value === 'with') {
+      let j = i + 1;
+      if (tokens[j]?.kind === 'word' && tokens[j]!.value === 'recursive') j += 1;
+      while (j < tokens.length) {
+        const nameTok = tokens[j];
+        if (!nameTok || nameTok.kind !== 'word') break;
+        ctes.add(nameTok.value);
+        j += 1;
+        if (tokens[j]?.kind === 'punct' && tokens[j]!.value === '(') {
+          let colDepth = 1;
+          j += 1;
+          while (j < tokens.length && colDepth > 0) {
+            if (tokens[j]!.kind === 'punct' && tokens[j]!.value === '(') colDepth += 1;
+            else if (tokens[j]!.kind === 'punct' && tokens[j]!.value === ')') colDepth -= 1;
+            j += 1;
+          }
+        }
+        if (tokens[j]?.kind !== 'word' || tokens[j]!.value !== 'as') break;
+        j += 1;
+        if (tokens[j]?.kind === 'word' && tokens[j]!.value === 'not') j += 1;
+        if (tokens[j]?.kind === 'word' && tokens[j]!.value === 'materialized') j += 1;
+        if (tokens[j]?.kind !== 'punct' || tokens[j]!.value !== '(') break;
+        let bodyDepth = 1;
+        j += 1;
+        while (j < tokens.length && bodyDepth > 0) {
+          if (tokens[j]!.kind === 'punct' && tokens[j]!.value === '(') bodyDepth += 1;
+          else if (tokens[j]!.kind === 'punct' && tokens[j]!.value === ')') bodyDepth -= 1;
+          j += 1;
+        }
+        if (tokens[j]?.kind === 'punct' && tokens[j]!.value === ',') {
+          j += 1;
+          continue;
+        }
+        break;
+      }
+    }
+  }
+  return ctes;
 }
 
 export function validateReadOnlySelectSql(
   rawSql: string,
   allowTraces: boolean,
   allowErrors = true,
+  allowEvents = true,
 ): string {
   if (typeof rawSql !== 'string' || rawSql.includes('\0') || rawSql.length > 8192)
     throw new StoreError('invalid_request');
   const trimmed = rawSql.trim().replace(/;\s*$/, '').trim();
   if (!trimmed) throw new StoreError('invalid_request');
-  const masked = stripSqlStringLiterals(trimmed);
+  const tokens = tokenizeReadOnlySql(trimmed);
   if (
-    masked.includes(';') ||
-    masked.includes('--') ||
-    masked.includes('/*') ||
-    masked.includes('*/')
-  )
+    !tokens.length ||
+    tokens[0]!.kind !== 'word' ||
+    (tokens[0]!.value !== 'select' && tokens[0]!.value !== 'with')
+  ) {
     throw new StoreError('invalid_request');
-  if (masked.includes('$$')) throw new StoreError('invalid_request');
-  const tokens = masked.toLowerCase().match(/[a-z_][a-z0-9_$]*/g) ?? [];
-  if (!tokens.length || (tokens[0] !== 'select' && tokens[0] !== 'with'))
+  }
+  let parenDepth = 0;
+  for (const tok of tokens) {
+    if (tok.kind === 'punct' && tok.value === '(') parenDepth += 1;
+    else if (tok.kind === 'punct' && tok.value === ')') {
+      parenDepth -= 1;
+      if (parenDepth < 0) throw new StoreError('invalid_request');
+    }
+  }
+  if (parenDepth !== 0) throw new StoreError('invalid_request');
+
+  const cteNames = collectCteNames(tokens);
+
+  function checkRelationAllowed(schema: string | undefined, name: string): void {
+    if (schema !== undefined && schema !== 'telemetry') throw new StoreError('invalid_request');
+    if (schema === undefined && cteNames.has(name)) return;
+    if (traceSqlRelations.has(name)) {
+      if (!allowTraces) throw new StoreError('forbidden');
+      return;
+    }
+    if (errorSqlRelations.has(name)) {
+      if (!allowErrors) throw new StoreError('forbidden');
+      return;
+    }
+    if (baseAllowedSqlRelations.has(name)) {
+      if (!allowEvents && name !== 'telemetry_events' && name !== 'event_rollups_hourly') {
+        throw new StoreError('forbidden');
+      }
+      return;
+    }
     throw new StoreError('invalid_request');
+  }
+
+  const clauseStopKeywords = new Set([
+    'where',
+    'group',
+    'order',
+    'having',
+    'limit',
+    'offset',
+    'union',
+    'intersect',
+    'except',
+    'window',
+    'fetch',
+    'for',
+    'on',
+    'using',
+    'inner',
+    'left',
+    'right',
+    'full',
+    'cross',
+    'natural',
+    'join',
+  ]);
+  const exprFromFunctions = new Set(['extract', 'trim', 'substring', 'overlay']);
+  const parenContextStack: string[] = [];
+
+  function validateFromItem(startIndex: number): number {
+    let idx = startIndex;
+    if (tokens[idx]?.kind === 'word' && tokens[idx]!.value === 'lateral') idx += 1;
+    if (tokens[idx]?.kind === 'word' && tokens[idx]!.value === 'only') idx += 1;
+    const item = tokens[idx];
+    if (!item) throw new StoreError('invalid_request');
+    if (item.kind === 'punct' && item.value === '(') {
+      let depth = 1;
+      idx += 1;
+      while (idx < tokens.length && depth > 0) {
+        if (tokens[idx]!.kind === 'punct' && tokens[idx]!.value === '(') depth += 1;
+        else if (tokens[idx]!.kind === 'punct' && tokens[idx]!.value === ')') depth -= 1;
+        idx += 1;
+      }
+      return idx;
+    }
+    if (item.kind !== 'word') throw new StoreError('invalid_request');
+    const afterItem = tokens[idx + 1];
+    if (afterItem?.kind === 'punct' && afterItem.value === '(') {
+      let depth = 1;
+      idx += 2;
+      while (idx < tokens.length && depth > 0) {
+        if (tokens[idx]!.kind === 'punct' && tokens[idx]!.value === '(') depth += 1;
+        else if (tokens[idx]!.kind === 'punct' && tokens[idx]!.value === ')') depth -= 1;
+        idx += 1;
+      }
+      return idx;
+    }
+    if (afterItem?.kind === 'punct' && afterItem.value === '.') {
+      const tableTok = tokens[idx + 2];
+      if (!tableTok || tableTok.kind !== 'word') throw new StoreError('invalid_request');
+      if (tokens[idx + 3]?.kind === 'punct' && tokens[idx + 3]!.value === '(') {
+        throw new StoreError('invalid_request');
+      }
+      checkRelationAllowed(item.value, tableTok.value);
+      return idx + 3;
+    }
+    checkRelationAllowed(undefined, item.value);
+    return idx + 1;
+  }
+
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
-    if (tok.startsWith('pg_') || forbiddenSqlKeywords.has(tok) || forbiddenSqlRelations.has(tok))
+    if (tok.kind === 'punct' && tok.value === '(') {
+      const prevTok = i > 0 ? tokens[i - 1] : undefined;
+      parenContextStack.push(prevTok?.kind === 'word' ? prevTok.value : '');
+      continue;
+    }
+    if (tok.kind === 'punct' && tok.value === ')') {
+      parenContextStack.pop();
+      continue;
+    }
+    if (tok.kind !== 'word') continue;
+    const val = tok.value;
+    const prev = i > 0 ? tokens[i - 1] : undefined;
+    const next = i + 1 < tokens.length ? tokens[i + 1] : undefined;
+
+    if (val.startsWith('pg_') || forbiddenSqlKeywords.has(val)) {
       throw new StoreError('invalid_request');
+    }
     if (
-      tok === 'for' &&
-      (tokens[i + 1] === 'update' || tokens[i + 1] === 'share' || tokens[i + 1] === 'no')
-    )
+      val === 'for' &&
+      next?.kind === 'word' &&
+      (next.value === 'update' ||
+        next.value === 'share' ||
+        next.value === 'no' ||
+        next.value === 'key')
+    ) {
       throw new StoreError('invalid_request');
-    if (!allowTraces && (tok === 'trace_spans' || tok === 'trace_rollups_hourly'))
-      throw new StoreError('forbidden');
-    if (!allowErrors && tok === 'error_issues') throw new StoreError('forbidden');
+    }
+
+    if (next?.kind === 'punct' && next.value === '(') {
+      const isCastType = prev?.kind === 'punct' && prev.value === '::';
+      const isCteDecl =
+        cteNames.has(val) &&
+        ((prev?.kind === 'word' && (prev.value === 'with' || prev.value === 'recursive')) ||
+          (prev?.kind === 'punct' && prev.value === ','));
+      const isQualified = prev?.kind === 'punct' && prev.value === '.';
+      if (isQualified) throw new StoreError('invalid_request');
+      if (
+        !isCastType &&
+        !isCteDecl &&
+        !sqlNonFunctionKeywords.has(val) &&
+        !allowedSqlFunctions.has(val)
+      ) {
+        throw new StoreError('invalid_request');
+      }
+    }
+
+    if (val === 'from') {
+      const enclosingFn = parenContextStack[parenContextStack.length - 1];
+      if (enclosingFn && exprFromFunctions.has(enclosingFn)) continue;
+      let cursor = validateFromItem(i + 1);
+      while (cursor < tokens.length) {
+        const t = tokens[cursor]!;
+        if (t.kind === 'punct' && t.value === ')') break;
+        if (t.kind === 'word' && clauseStopKeywords.has(t.value)) break;
+        if (t.kind === 'punct' && t.value === ',') {
+          cursor = validateFromItem(cursor + 1);
+          continue;
+        }
+        if (t.kind === 'punct' && t.value === '(') {
+          let depth = 1;
+          cursor += 1;
+          while (cursor < tokens.length && depth > 0) {
+            if (tokens[cursor]!.kind === 'punct' && tokens[cursor]!.value === '(') depth += 1;
+            else if (tokens[cursor]!.kind === 'punct' && tokens[cursor]!.value === ')') depth -= 1;
+            cursor += 1;
+          }
+          continue;
+        }
+        cursor += 1;
+      }
+    } else if (val === 'join') {
+      validateFromItem(i + 1);
+    }
   }
+
   return trimmed;
 }

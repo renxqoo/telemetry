@@ -431,4 +431,228 @@ describe('CLI property invariants and bug regressions', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('property: requestRawText stops immediately on HTTP 429 without rotating endpoints', async () => {
+    await forAllAsync(
+      arb.record({
+        endpointCount: arb.int(2, 5),
+        retryAfter: arb.int(1, 30),
+      }),
+      async ({ endpointCount, retryAfter }) => {
+        const endpoints = Array.from({ length: endpointCount }, (_, i) => `https://q${i}.example`);
+        let attempts = 0;
+        const code = await runCli(
+          [
+            'analytics',
+            'sql',
+            '--environment',
+            'production',
+            '--sql',
+            'SELECT name FROM telemetry_events',
+            '--format',
+            'csv',
+          ],
+          {
+            env: {
+              TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+              TELEMETRY_ENDPOINTS: endpoints.join(','),
+            },
+            stdout: () => undefined,
+            stderr: () => undefined,
+            fetch: async () => {
+              attempts += 1;
+              return new Response('rate_limited', {
+                status: 429,
+                headers: { 'retry-after': String(retryAfter) },
+              });
+            },
+          },
+        );
+        expect(code).toBe(1);
+        expect(attempts).toBe(1);
+      },
+      { seed: 608, runs: 25 },
+    );
+  });
+
+  it('property: import computes exact envelope bytes, splits duplicate IDs across batches, and reports real acknowledged counts', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cli-import-prop-'));
+    try {
+      await forAllAsync(
+        arb.record({
+          uniqueCount: arb.int(2, 10),
+          dupCount: arb.int(1, 4),
+          batchSize: arb.int(2, 6),
+        }),
+        async ({ uniqueCount, dupCount, batchSize }) => {
+          const lines: string[] = [];
+          const uniqueIds = Array.from({ length: uniqueCount }, () => crypto.randomUUID());
+          for (const id of uniqueIds) {
+            lines.push(
+              JSON.stringify({
+                id,
+                occurred_at: '2026-11-01T00:00:00.000Z',
+                kind: 'event',
+                name: 'checkout_done',
+                properties: { pad: 'x'.repeat(200) },
+              }),
+            );
+          }
+          for (let i = 0; i < dupCount; i += 1) {
+            lines.push(
+              JSON.stringify({
+                id: uniqueIds[i % uniqueIds.length]!,
+                occurred_at: '2026-11-01T00:00:00.000Z',
+                kind: 'event',
+                name: 'checkout_done',
+                properties: { pad: 'x'.repeat(200) },
+              }),
+            );
+          }
+          const filePath = join(dir, `events-${crypto.randomUUID()}.ndjson`);
+          await writeFile(filePath, `${lines.join('\n')}\n`);
+          const seenStored = new Set<string>();
+          let stdout = '';
+          const code = await runCli(
+            [
+              'import',
+              '--file',
+              filePath,
+              '--environment',
+              'production',
+              '--service',
+              'api',
+              '--batch_size',
+              String(batchSize),
+            ],
+            {
+              env: {
+                TELEMETRY_TOKEN: `writer.${'w'.repeat(32)}`,
+                TELEMETRY_ENDPOINTS: 'https://collector.example',
+              },
+              stdout: (text) => {
+                stdout += text;
+              },
+              stderr: () => undefined,
+              fetch: async (_url, init) => {
+                const raw = typeof init?.body === 'string' ? init.body : '';
+                expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(32 * 1024);
+                const body = JSON.parse(raw) as { events: { id: string }[] };
+                const idsInBatch = body.events.map((e) => e.id);
+                expect(new Set(idsInBatch).size).toBe(idsInBatch.length);
+                const acknowledged = idsInBatch.map((id) => {
+                  const already = seenStored.has(id);
+                  seenStored.add(id);
+                  return {
+                    id,
+                    status: already ? 'already_present' : 'stored',
+                    received_at: '2026-11-01T00:00:00.000Z',
+                    retain_until: '2026-12-01T00:00:00.000Z',
+                  };
+                });
+                return Response.json({
+                  request_id: '00000000-0000-4000-8000-000000000001',
+                  project_id: '11111111-1111-4111-8111-111111111111',
+                  environment: 'production',
+                  source: 'server',
+                  service: 'api',
+                  acknowledged,
+                });
+              },
+            },
+          );
+          expect(code).toBe(0);
+          const summary = JSON.parse(stdout) as {
+            total_events: number;
+            accepted: number;
+            duplicate: number;
+            rejected: number;
+          };
+          expect(summary.total_events).toBe(uniqueCount + dupCount);
+          expect(summary.accepted).toBe(uniqueCount);
+          expect(summary.duplicate).toBe(dupCount);
+          expect(summary.rejected).toBe(0);
+        },
+        { seed: 609, runs: 20 },
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('property: export detects cyclic cursors and terminates with exit code 3 instead of looping', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cli-cycle-prop-'));
+    try {
+      await forAllAsync(
+        arb.int(1, 4),
+        async (cycleLen) => {
+          const outPath = join(dir, `cycle-${crypto.randomUUID()}.ndjson`);
+          const cursors = Array.from({ length: cycleLen }, (_, i) => `cursor_ring_${i}`);
+          let calls = 0;
+          const code = await runCli(
+            [
+              'export',
+              '--environment',
+              'production',
+              '--from',
+              '2026-11-01T00:00:00.000Z',
+              '--to',
+              '2026-11-02T00:00:00.000Z',
+              '--out',
+              outPath,
+            ],
+            {
+              env: {
+                TELEMETRY_TOKEN: `reader.${'r'.repeat(32)}`,
+                TELEMETRY_ENDPOINTS: 'https://query.example',
+              },
+              stdout: () => undefined,
+              stderr: () => undefined,
+              fetch: async () => {
+                const nextCursor = cursors[calls % cycleLen]!;
+                calls += 1;
+                if (calls > cycleLen + 5) throw new Error('infinite cursor loop');
+                return Response.json({
+                  items: [
+                    {
+                      id: crypto.randomUUID(),
+                      occurred_at: '2026-11-01T00:00:00.000Z',
+                      kind: 'event',
+                      name: 'e',
+                      properties: {},
+                      clock_skew_ms: 0,
+                      project_id: '11111111-1111-4111-8111-111111111111',
+                      environment: 'production',
+                      service: 'web',
+                      source: 'server',
+                      release: '1',
+                      build_id: 'b1',
+                      received_at: '2026-11-01T00:00:00.000Z',
+                      retain_until: '2026-12-01T00:00:00.000Z',
+                      policy_version: '1',
+                    },
+                  ],
+                  next_cursor: nextCursor,
+                  scope: 'authorized_services',
+                  consistency: 'primary_committed',
+                  pagination: 'live-pagination',
+                  range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
+                  query_id: 'q1',
+                });
+              },
+            },
+          );
+          expect(code).toBe(3);
+          expect(calls).toBe(cycleLen + 1);
+          const manifest = JSON.parse(await readFile(`${outPath}.manifest.json`, 'utf8')) as {
+            complete: boolean;
+          };
+          expect(manifest.complete).toBe(false);
+        },
+        { seed: 610, runs: 8 },
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

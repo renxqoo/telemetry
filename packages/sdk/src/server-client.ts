@@ -3,7 +3,7 @@ import type { ProfileMutationRequest } from '../../protocol/src/types.js';
 import { configuration } from './config.js';
 import { createClient } from './core.js';
 import { registerClient } from './adapters.js';
-import { safeProperties } from './normalize.js';
+import { safeProperties, sanitizeProfileIncrement, sanitizeProfileUnset } from './normalize.js';
 import { sendProfileMutation } from './transport.js';
 import type { ServerClient, ServerOptions, TrackProperties } from './types.js';
 
@@ -71,32 +71,13 @@ export function createServerClient(options: ServerOptions): ServerClient {
       userId: string,
       deltas: Readonly<Record<string, number>>,
     ): Promise<boolean> {
-      const valid: Record<string, number> = {};
-      for (const [k, v] of Object.entries(deltas)) {
-        if (
-          k &&
-          k !== '__proto__' &&
-          !k.includes('\0') &&
-          utf8Bytes(k) <= 128 &&
-          typeof v === 'number' &&
-          Number.isFinite(v)
-        ) {
-          valid[k] = v;
-        }
-      }
-      if (!Object.keys(valid).length) return false;
+      const valid = sanitizeProfileIncrement(deltas);
+      if (!valid) return false;
       return mutateProfile(userId, { increment: valid });
     },
     async profileUnset(userId: string, keys: readonly string[]): Promise<boolean> {
-      const valid = keys.filter(
-        (k) =>
-          typeof k === 'string' &&
-          k &&
-          k !== '__proto__' &&
-          !k.includes('\0') &&
-          utf8Bytes(k) <= 128,
-      );
-      if (!valid.length) return false;
+      const valid = sanitizeProfileUnset(keys);
+      if (!valid) return false;
       return mutateProfile(userId, { unset: valid });
     },
   };

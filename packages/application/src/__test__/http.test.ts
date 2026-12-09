@@ -472,7 +472,7 @@ describe('collector authentication and ingestion', () => {
     expect(first.payload.error!.frames[0]!.file).toBe('/app.js');
     expect(second.payload.error!.safe_message).toBe('private message');
     expect(first.digest).toBe(second.digest);
-    expect(first.fingerprint).toMatch(/^v1:[a-f0-9]{64}$/);
+    expect(first.fingerprint).toMatch(/^v2:[a-f0-9]{64}$/);
   });
   it('does not persist dangerous frame URLs while digest still identifies the original wire payload', async () => {
     const { app, store } = setup();

@@ -1,6 +1,6 @@
 import type { Instrumentation } from 'next';
-import { captureAdapted } from '../adapters.js';
-import type { CaptureContext, FlushOptions, TelemetryClient } from '../types.js';
+import { captureAdapted, type AdaptableTelemetryClient } from '../adapters.js';
+import type { CaptureContext, FlushOptions } from '../types.js';
 
 export { createServerClient } from '../server-client.js';
 export type {
@@ -11,8 +11,12 @@ export type {
   CaptureEvent,
 } from '../types.js';
 
+export type FlushableTelemetryClient = AdaptableTelemetryClient & {
+  flush(this: void, options?: FlushOptions): Promise<unknown>;
+};
+
 export function createOnRequestError(
-  client: TelemetryClient,
+  client: FlushableTelemetryClient,
   options: FlushOptions = {},
 ): Instrumentation.onRequestError {
   return async (error, _request, context) => {
@@ -26,7 +30,7 @@ export function createOnRequestError(
 }
 
 export function captureHandledResult(
-  client: TelemetryClient,
+  client: AdaptableTelemetryClient,
   error: unknown,
   context?: CaptureContext,
 ): string | null {

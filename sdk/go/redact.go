@@ -34,9 +34,10 @@ var (
 	reAuthHeader = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
 	reJWT        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
 	reSecretKey  = regexp.MustCompile(`\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|AKIA|ASIA)[A-Za-z0-9_-]{12,}\b`)
-	reEmail      = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
-	reURL        = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
-	reCard       = regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`)
+	reEmail         = regexp.MustCompile(`\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b`)
+	reURL           = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>]+`)
+	reCredentialURI = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>/@]+@[^\s"'<>]+`)
+	reCard          = regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`)
 )
 
 func luhnCheck(digits string) bool {
@@ -181,6 +182,17 @@ func RedactText(input string, maxBytes int) (string, bool, bool) {
 			return raw
 		}
 		return parsed.Scheme + "://" + parsed.Host + parsed.Path
+	})
+	if next != text {
+		redacted = true
+		text = next
+	}
+	next = reCredentialURI.ReplaceAllStringFunc(text, func(raw string) string {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Host == "" {
+			return "[REDACTED_URI]"
+		}
+		return parsed.Scheme + "://[REDACTED]@" + parsed.Host + parsed.Path
 	})
 	if next != text {
 		redacted = true

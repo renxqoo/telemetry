@@ -70,6 +70,5 @@ export function captureHandledResult(
   error: unknown,
   context?: CaptureContext,
 ): string | null {
-  const target = client === telemetry ? telemetry.getClient() : client;
-  return target ? captureAdapted(target, error, context, 'handled_result', true) : null;
+  return captureAdapted(client, error, context, 'handled_result', true);
 }

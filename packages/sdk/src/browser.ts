@@ -1,6 +1,6 @@
 import { configuration } from './config.js';
 import { createClient } from './core.js';
-import { captureAdapted, registerClient } from './adapters.js';
+import { captureAdapted, registerClient, registerClientResolver } from './adapters.js';
 import {
   createBrowserIdentityManager,
   createLocalQueueStorage,
@@ -11,7 +11,7 @@ import {
   watchBrowserRoutes,
   watchPageLeave,
 } from './browser-env.js';
-import { safeProperties } from './normalize.js';
+import { safeProperties, sanitizeProfileIncrement, sanitizeProfileUnset } from './normalize.js';
 import {
   getDefaultBrowserClient,
   setDefaultBrowserClient,
@@ -297,32 +297,13 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
       return mutateProfile({ set_once: sanitized.properties });
     },
     async profileIncrement(deltas: Readonly<Record<string, number>>): Promise<boolean> {
-      const valid: Record<string, number> = {};
-      for (const [k, v] of Object.entries(deltas)) {
-        if (
-          k &&
-          k !== '__proto__' &&
-          !k.includes('\0') &&
-          utf8Bytes(k) <= 128 &&
-          typeof v === 'number' &&
-          Number.isFinite(v)
-        ) {
-          valid[k] = v;
-        }
-      }
-      if (!Object.keys(valid).length) return false;
+      const valid = sanitizeProfileIncrement(deltas);
+      if (!valid) return false;
       return mutateProfile({ increment: valid });
     },
     async profileUnset(keys: readonly string[]): Promise<boolean> {
-      const valid = keys.filter(
-        (k) =>
-          typeof k === 'string' &&
-          k &&
-          k !== '__proto__' &&
-          !k.includes('\0') &&
-          utf8Bytes(k) <= 128,
-      );
-      if (!valid.length) return false;
+      const valid = sanitizeProfileUnset(keys);
+      if (!valid) return false;
       return mutateProfile({ unset: valid });
     },
   };
@@ -435,7 +416,7 @@ export const telemetry: DefaultTelemetry = {
     }
     if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
       throw new Error('Invalid telemetry user ID');
-    setPendingDefaultUser(id);
+    setPendingDefaultUser(id, traits);
   },
   reset(resetOptions) {
     setPendingDefaultUser(null);
@@ -480,3 +461,5 @@ export const telemetry: DefaultTelemetry = {
     return getDefaultBrowserClient()?.getDiagnostics() ?? { ...emptyDiagnostics };
   },
 };
+
+registerClientResolver(telemetry, () => getDefaultBrowserClient() ?? undefined);

@@ -5,6 +5,7 @@ import { lstat, open, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
 import {
+  formatCsvCell,
   isValidInstant,
   projectIdSchema,
   readBoundedBytes,
@@ -230,10 +231,9 @@ async function requestRawText(
 ): Promise<string> {
   const method = opts.method ?? 'GET';
   const retryable = opts.retry ?? method === 'GET';
-  const start = auth.activeIndex % auth.endpoints.length;
+  let index = auth.activeIndex % auth.endpoints.length;
   const maxAttempts = retryable ? Math.max(auth.endpoints.length, opts.retry ? 3 : 1) : 1;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const index = (start + attempt) % auth.endpoints.length;
     const signal = AbortSignal.timeout(10000);
     const headers: Record<string, string> = { Authorization: `Bearer ${auth.token}` };
     let body: string | undefined;
@@ -251,7 +251,10 @@ async function requestRawText(
         redirect: 'error',
       });
     } catch {
-      if (attempt + 1 < maxAttempts) continue;
+      if (attempt + 1 < maxAttempts) {
+        index = (index + 1) % auth.endpoints.length;
+        continue;
+      }
       throw new CliError('Endpoint connection failed.');
     }
     if (!response.ok) {
@@ -260,8 +263,10 @@ async function requestRawText(
         retryable &&
         (response.status >= 500 || (opts.retry === true && response.status === 429)) &&
         attempt + 1 < maxAttempts
-      )
+      ) {
+        if (response.status !== 429) index = (index + 1) % auth.endpoints.length;
         continue;
+      }
       throw new CliError(`Request failed with HTTP ${response.status}.`);
     }
     if (!response.body) throw new CliError('Endpoint returned invalid JSON.');
@@ -271,7 +276,10 @@ async function requestRawText(
     } catch (error) {
       if (error instanceof Error && error.message === 'Oversized response')
         throw new CliError('Response exceeded maximum size.');
-      if (attempt + 1 < maxAttempts) continue;
+      if (attempt + 1 < maxAttempts) {
+        index = (index + 1) % auth.endpoints.length;
+        continue;
+      }
       throw new CliError('Endpoint connection failed while reading the response.');
     }
     try {
@@ -352,17 +360,6 @@ function eventPage(value: unknown): EventPage {
     throw new CliError('Endpoint returned an invalid page.');
   return page;
 }
-function csvCell(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  const text =
-    typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-      ? String(value)
-      : JSON.stringify(value);
-  if (text.includes(',') || text.includes('"') || text.includes('\n') || text.includes('\r')) {
-    return `"${text.replaceAll('"', '""')}"`;
-  }
-  return text;
-}
 const exportCsvColumns = [
   'id',
   'kind',
@@ -421,7 +418,7 @@ function storedEventToCsvLine(event: StoredEvent): string {
     event.fingerprint ?? '',
     JSON.stringify(event.properties),
   ];
-  return `${values.map(csvCell).join(',')}\n`;
+  return `${values.map(formatCsvCell).join(',')}\n`;
 }
 async function exportEvents(
   options: Record<string, string>,
@@ -561,18 +558,40 @@ async function importEvents(
     }
   }
 
+  const envelopeOverhead = utf8Bytes(
+    JSON.stringify({
+      schema_version: '1',
+      environment: options.environment,
+      service: options.service,
+      release,
+      build_id: buildId,
+      events: [],
+    }),
+  );
+  const maxBatchBytes = 32 * 1024;
   const batches: ReturnType<typeof validateEvent>[][] = [];
   let current: ReturnType<typeof validateEvent>[] = [];
-  let currentBytes = 256;
+  let seenInBatch = new Set<string>();
+  let currentBytes = envelopeOverhead;
   for (const ev of events) {
-    const evBytes = utf8Bytes(JSON.stringify(ev)) + 2;
-    if (current.length >= batchSize || (current.length > 0 && currentBytes + evBytes > 30000)) {
+    const evBytes = utf8Bytes(JSON.stringify(ev));
+    if (envelopeOverhead + evBytes > maxBatchBytes) {
+      throw new CliError(`Event ${ev.id} exceeds maximum 32 KiB ingest envelope size.`, 2);
+    }
+    const separatorBytes = current.length > 0 ? 1 : 0;
+    if (
+      current.length >= batchSize ||
+      seenInBatch.has(ev.id) ||
+      (current.length > 0 && currentBytes + separatorBytes + evBytes > maxBatchBytes)
+    ) {
       batches.push(current);
       current = [];
-      currentBytes = 256;
+      seenInBatch = new Set<string>();
+      currentBytes = envelopeOverhead;
     }
     current.push(ev);
-    currentBytes += evBytes;
+    seenInBatch.add(ev.id);
+    currentBytes += (current.length > 1 ? 1 : 0) + evBytes;
   }
   if (current.length) batches.push(current);
 
@@ -597,8 +616,15 @@ async function importEvents(
       accepted += Number(res.accepted_count ?? 0);
       rejected += Number(res.rejected_count ?? 0);
     } else {
-      accepted += Array.isArray(res.accepted_ids) ? res.accepted_ids.length : 0;
-      duplicate += Array.isArray(res.duplicate_ids) ? res.duplicate_ids.length : 0;
+      const acks = Array.isArray(res.acknowledged)
+        ? (res.acknowledged as Array<{ status?: unknown }>)
+        : null;
+      if (!acks) throw new CliError('Endpoint returned an invalid ingest response.');
+      for (const ack of acks) {
+        if (ack?.status === 'already_present') duplicate += 1;
+        else if (ack?.status === 'stored') accepted += 1;
+        else throw new CliError('Endpoint returned an invalid ingest response.');
+      }
     }
   }
   await io.stdout(

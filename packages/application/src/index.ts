@@ -7,6 +7,7 @@ import {
   ProtocolError,
   redactProperties,
   uuidSchema,
+  validDeviceTypes,
 } from '../../protocol/src/index.js';
 import type { Source, TelemetryEvent } from '../../protocol/src/types.js';
 import { traceId } from '../../protocol/src/traces/context.js';
@@ -57,6 +58,7 @@ import {
 import { registerProductRoutes } from './product-routes.js';
 import {
   authenticateAccount,
+  compiledProjectPolicy,
   createTokenBucket,
   fingerprint,
   hash,
@@ -127,11 +129,14 @@ interface Context {
   pending: number;
   responded: boolean;
   released: boolean;
-  committing: boolean;
+  committingCount: number;
   readingBody: boolean;
   trace: boolean;
   corsOrigin?: string;
   bodyTimedOut: boolean;
+  route: string;
+  method: string;
+  startedAt: number;
 }
 
 interface Runtime {
@@ -174,7 +179,6 @@ const sharedFilters = [
   'city',
 ];
 const countryFilterPattern = /^[A-Za-z]{2}$/;
-const validDeviceTypes = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
 const eventsFilterSet = new Set([...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id']);
 const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint']);
 const detailFilterSet = new Set(['environment', 'service', 'symbolicate']);
@@ -473,22 +477,26 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       pending: 0,
       responded: false,
       released: false,
-      committing: false,
+      committingCount: 0,
       readingBody: false,
       trace,
       corsOrigin,
       bodyTimedOut: false,
+      route,
+      method: request.method,
+      startedAt,
     };
 
     function interrupt() {
       request.signal.removeEventListener('abort', interrupt);
       if (!context.responded) {
         context.responded = true;
+        const committing = context.committingCount > 0;
         const response = buildErrorResponse(
           request,
           new HttpError(
-            context.committing ? 'confirmation_unknown' : 'storage_unavailable',
-            context.committing ? 'unknown' : 'not_committed',
+            committing ? 'confirmation_unknown' : 'storage_unavailable',
+            committing ? 'unknown' : 'not_committed',
           ),
           context.corsOrigin,
           context.trace,
@@ -615,10 +623,11 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     const context = contexts.get(request)!;
     if (context.operation.signal.aborted) throw new HttpError('storage_unavailable');
     context.pending += 1;
-    context.committing = write;
+    if (write) context.committingCount += 1;
     try {
       return await work(context.operation);
     } finally {
+      if (write) context.committingCount -= 1;
       context.pending -= 1;
       release(context);
     }
@@ -629,6 +638,13 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       context.bodyTimedOut = true;
       if (!context.responded) {
         context.responded = true;
+        recordRequestMetrics(
+          context.route,
+          context.method,
+          408,
+          context.startedAt,
+          context.configuration,
+        );
         const abortedBody = new ReadableStream<Uint8Array>({
           start(streamController) {
             streamController.error(undefined);
@@ -848,16 +864,24 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
             });
           }
           if (options.store.diagnostics && error.items?.length) {
-            const redactSet = new Set((project.redact_keys ?? []).map((k) => k.toLowerCase()));
+            const policy = compiledProjectPolicy(project);
+            const strictMode = project.policy_mode === 'strict';
             const toRecord = error.items.slice(0, 3);
             for (const item of toRecord) {
               const rawEvent = envelope.events[item.index];
               const safeSample = rawEvent
-                ? {
-                    kind: rawEvent.kind,
-                    name: rawEvent.name,
-                    properties: redactProperties(rawEvent.properties, redactSet).properties,
-                  }
+                ? strictMode
+                  ? {
+                      kind: rawEvent.kind,
+                      name: rawEvent.name,
+                      property_keys: Object.keys(rawEvent.properties).slice(0, 32),
+                    }
+                  : {
+                      kind: rawEvent.kind,
+                      name: rawEvent.name,
+                      properties: redactProperties(rawEvent.properties, policy.redactKeys)
+                        .properties,
+                    }
                 : undefined;
               await instance
                 .operation(
@@ -999,7 +1023,11 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         !project ||
         !compiledProject ||
         !compiledProject.environments.has(mutation.environment) ||
-        (identity && !identity.environments.has(mutation.environment))
+        (identity && !identity.environments.has(mutation.environment)) ||
+        (identity &&
+          mutation.service !== undefined &&
+          (!compiledProject.services.has(mutation.service) ||
+            !identity.services.has(mutation.service)))
       )
         throw new HttpError('forbidden');
       if (source === 'browser' && !project.allow_browser_profiles) throw new HttpError('forbidden');
@@ -1025,7 +1053,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         project.quota.events_per_second,
         project.quota.burst,
       );
-      const redactSet = new Set((project.redact_keys ?? []).map((k) => k.toLowerCase()));
+      const redactSet = compiledProjectPolicy(project).redactKeys;
       const safeSet = mutation.set
         ? redactProperties(mutation.set, redactSet).properties
         : undefined;
@@ -1153,7 +1181,11 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
       projectId: identity.project.id,
       environment: parameters.environment,
       allowedServices: identity.sortedServices,
-      allowedKinds: kind.startsWith('error') ? ['error'] : ['error', 'event'],
+      allowedKinds: kind.startsWith('error')
+        ? ['error']
+        : identity.permissions.has('read:errors')
+          ? ['error', 'event']
+          : ['event'],
       actorKeyId: identity.account.key_id,
       requestId: getRequestId(request),
       queryKind: kind,

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { inject } from './inject.js';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
@@ -5,13 +6,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import type { AlertRule, Envelope, TelemetryEvent } from '../../../protocol/src/types.js';
 import type { TelemetryStore } from '../../../storage-contract/src/index.js';
 import { StoreError } from '../../../storage-contract/src/index.js';
 import { createConfigManager } from '../config.js';
 import { cursorCodec } from '../cursor.js';
+import { createMmdbGeoResolver, resolveClientIp } from '../geo.js';
 import { createCollector, createQueryApi } from '../index.js';
+import { isPrivateOrReservedIp, isPrivateTargetHost, normalizeIp } from '../ip.js';
 import { startService } from '../runtime.js';
-import { createTokenBucket } from '../security.js';
+import { createTokenBucket, fingerprint } from '../security.js';
+import { createAlertWorker, validateAlertChannelUrl } from '../worker.js';
 import { createTestConfiguration } from '../../../../tests/support/config.js';
 import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
 
@@ -30,6 +35,13 @@ function mockStore() {
     range: { from: query.from, to: query.to },
   }));
   const getEvent = vi.fn<TelemetryStore['reader']['getEvent']>(async () => ({ status: 'absent' }));
+  const findEvents = vi.fn<TelemetryStore['reader']['findEvents']>(async (query) => ({
+    itemsJson: '[]',
+    nextCursor: null,
+    queryId: 'q',
+    consistency: 'primary_committed',
+    range: { from: query.from, to: query.to },
+  }));
   const store: TelemetryStore = {
     capabilities: {
       driver: 'postgresql',
@@ -51,13 +63,7 @@ function mockStore() {
       })),
     },
     reader: {
-      findEvents: vi.fn<TelemetryStore['reader']['findEvents']>(async (query) => ({
-        itemsJson: '[]',
-        nextCursor: null,
-        queryId: 'q',
-        consistency: 'primary_committed',
-        range: { from: query.from, to: query.to },
-      })),
+      findEvents,
       findErrors: vi.fn<TelemetryStore['reader']['findErrors']>(async (query) => ({
         itemsJson: '[]',
         nextCursor: null,
@@ -67,10 +73,15 @@ function mockStore() {
       })),
       getEvent,
     },
+    issues: {
+      findIssues: vi.fn(async () => ({ items: [], nextCursor: null, queryId: 'q' })),
+      getIssue: vi.fn(async () => null),
+      updateIssue: vi.fn(async () => null),
+    },
     readiness: vi.fn(async () => ({ ready: true })),
     close: vi.fn(async () => undefined),
   };
-  return { store, appendSpans, findSpans, getEvent };
+  return { store, appendSpans, findSpans, findEvents, getEvent };
 }
 
 describe('application property invariants and bug regressions', () => {
@@ -633,6 +644,11 @@ describe('application property invariants and bug regressions', () => {
           `POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer ${fixture.writeToken}\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{`,
         );
         expect(await closed).toBe(true);
+        const metricsRes = await inject(collector, { url: '/metrics' });
+        expect(metricsRes.statusCode).toBe(200);
+        expect(metricsRes.body).toMatch(
+          /telemetry_requests_total\{[^}]*status="408"[^}]*\}\s+[1-9]/,
+        );
         const ready = await inject(collector, { url: '/ready' });
         expect(ready.statusCode).toBe(200);
         expect(ready.json().active_revision).toBe(2);
@@ -766,5 +782,849 @@ describe('application property invariants and bug regressions', () => {
     } finally {
       await api.close();
     }
+  });
+
+  it('property: SSRF checks block all IPv4/IPv6 private, mapped-hex, NAT64, 6to4, Teredo, trailing-dot, and DNS-rebound targets', async () => {
+    forAll(
+      arb.record({
+        privateAddr: arb.constantFrom(
+          '127.0.0.1',
+          '127.255.255.254',
+          '10.0.0.1',
+          '172.16.0.1',
+          '172.31.255.254',
+          '192.168.1.1',
+          '169.254.169.254',
+          '100.64.0.1',
+          '100.127.255.254',
+          '0.0.0.0',
+          '198.18.0.1',
+          '224.0.0.1',
+          '255.255.255.255',
+          '::1',
+          '::',
+          'fc00::1',
+          'fd12:3456::1',
+          'fe80::1',
+          'ff02::1',
+          '::ffff:127.0.0.1',
+          '::ffff:7f00:1',
+          '::ffff:a9fe:a9fe',
+          '::ffff:0a00:0001',
+          '::ffff:0:127.0.0.1',
+          '64:ff9b::127.0.0.1',
+          '64:ff9b::7f00:1',
+          '64:ff9b:1::10.0.0.1',
+          '2002:7f00:0001::1',
+          '2002:0a00:0001::1',
+          '2001:0000:4136:e378:8000:63bf:3fff:fdd2',
+        ),
+        publicAddr: arb.constantFrom('8.8.8.8', '1.1.1.1', '93.184.216.34', '2606:4700:4700::1111'),
+        privateHost: arb.constantFrom(
+          'localhost',
+          'localhost.',
+          'LOCALHOST.',
+          'metadata.google.internal',
+          'metadata.google.internal.',
+          'api.internal.',
+          'svc.local.',
+        ),
+      }),
+      ({ privateAddr, publicAddr, privateHost }) => {
+        expect(isPrivateOrReservedIp(privateAddr)).toBe(true);
+        expect(isPrivateOrReservedIp(publicAddr)).toBe(false);
+        expect(isPrivateTargetHost(privateHost)).toBe(true);
+        const urlHost = privateAddr.includes(':') ? `[${privateAddr}]` : privateAddr;
+        const pubHost = publicAddr.includes(':') ? `[${publicAddr}]` : publicAddr;
+        expect(() => validateAlertChannelUrl(`https://${urlHost}/hook`)).toThrow();
+        expect(() => validateAlertChannelUrl(`https://${privateHost}/hook`)).toThrow();
+        expect(validateAlertChannelUrl(`https://${pubHost}/hook`)).toBe(`https://${pubHost}/hook`);
+      },
+      { seed: 514, runs: 80 },
+    );
+
+    const fixture = createTestConfiguration();
+    const haCfg = structuredClone(fixture.configuration);
+    haCfg.profile = 'ha';
+    haCfg.endpoints = ['https://collector.example'];
+    const { store } = mockStore();
+    expect(() => createAlertWorker({ store, config: createConfigManager(haCfg) })).toThrow();
+
+    await forAllAsync(
+      arb.record({
+        reboundIp: arb.constantFrom(
+          '127.0.0.1',
+          '169.254.169.254',
+          '::ffff:7f00:1',
+          '64:ff9b::a9fe:a9fe',
+          'fc00::1',
+        ),
+        ruleId: arb.uuidV4(false),
+        otherProject: arb.uuidV4(false),
+      }),
+      async ({ reboundIp, ruleId, otherProject }) => {
+        const disabledRule: AlertRule = {
+          id: ruleId,
+          project_id: fixture.projectId,
+          environment: 'test',
+          name: 'Disabled Rule',
+          enabled: false,
+          kind: 'new_issue',
+          window_seconds: 300,
+          cooldown_seconds: 600,
+          channels: [
+            { type: 'webhook', url: 'https://hooks.public.example/alert', secret: 'topsecret' },
+          ],
+          created_at: '2026-11-01T00:00:00.000Z',
+          updated_at: '2026-11-01T00:00:00.000Z',
+        };
+        const deliveries: { status: string; error?: string }[] = [];
+        let fetchCalls = 0;
+        let claimedOnce = false;
+        const workerStore: TelemetryStore = {
+          ...mockStore().store,
+          alerts: {
+            listRules: vi.fn(async () => []),
+            getRule: vi.fn(async () => null),
+            createRule: vi.fn(),
+            updateRule: vi.fn(),
+            deleteRule: vi.fn(),
+            enqueueTest: vi.fn(),
+            listDeliveries: vi.fn(async () => []),
+            claimOutbox: vi.fn(async () => {
+              if (claimedOnce) return [];
+              claimedOnce = true;
+              return [
+                {
+                  id: crypto.randomUUID(),
+                  project_id: fixture.projectId,
+                  environment: 'test',
+                  service: 'api',
+                  kind: 'test' as const,
+                  rule_id: ruleId,
+                  payload: {},
+                  created_at: '2026-11-01T00:00:00.000Z',
+                  claim_token: 'tok-1',
+                  claim_until: '2026-11-01T00:05:00.000Z',
+                },
+                {
+                  id: crypto.randomUUID(),
+                  project_id: otherProject,
+                  environment: 'test',
+                  service: 'api',
+                  kind: 'test' as const,
+                  rule_id: ruleId,
+                  payload: {},
+                  created_at: '2026-11-01T00:00:00.000Z',
+                  claim_token: 'tok-2',
+                  claim_until: '2026-11-01T00:05:00.000Z',
+                },
+              ];
+            }),
+            renewOutbox: vi.fn(async () => true),
+            completeOutbox: vi.fn(async () => true),
+            listMatchingRulesForWorker: vi.fn(async () => []),
+            getRuleByIdForWorker: vi.fn(async () => disabledRule),
+            listEnabledThresholdRules: vi.fn(async () => []),
+            evaluateThresholdRule: vi.fn(),
+            getDeliveryState: vi.fn(async () => ({ cooling: false, completedChannels: [] })),
+            withLeaderLease: vi.fn(async (_lockName, work) => {
+              const result = await work(async () => true);
+              return { acquired: true, result };
+            }),
+            recordDelivery: vi.fn(async (input) => {
+              deliveries.push({ status: input.status, error: input.last_error });
+              return {
+                id: crypto.randomUUID(),
+                rule_id: input.rule_id,
+                project_id: input.project_id,
+                environment: input.environment,
+                channel_type: input.channel_type,
+                status: input.status,
+                attempts: input.attempts,
+                last_http_status: input.last_http_status,
+                last_error: input.last_error,
+                payload: input.payload,
+                dedupe_key: input.dedupe_key,
+                created_at: '2026-11-01T00:00:00.000Z',
+                sent_at: '2026-11-01T00:00:00.000Z',
+              };
+            }),
+          },
+        };
+        const worker = createAlertWorker({
+          store: workerStore,
+          config: createConfigManager(fixture.configuration),
+          allowPrivateWebhooks: false,
+          resolveHost: async () => ['93.184.216.34', reboundIp],
+          fetch: async () => {
+            fetchCalls += 1;
+            return new Response('ok', { status: 200 });
+          },
+        });
+        const summary = await worker.runOnce();
+        expect(fetchCalls).toBe(0);
+        expect(summary.failed).toBe(1);
+        expect(deliveries).toHaveLength(1);
+        expect(deliveries[0]!.status).toBe('failed');
+
+        claimedOnce = false;
+        let allowedCalls = 0;
+        const workerOk = createAlertWorker({
+          store: workerStore,
+          config: createConfigManager(fixture.configuration),
+          allowPrivateWebhooks: false,
+          resolveHost: async () => ['93.184.216.34'],
+          fetch: async () => {
+            allowedCalls += 1;
+            return new Response('ok', { status: 200 });
+          },
+        });
+        const okSummary = await workerOk.runOnce();
+        expect(allowedCalls).toBe(1);
+        expect(okSummary.sent).toBe(1);
+      },
+      { seed: 515, runs: 15 },
+    );
+  });
+
+  it('property: cross-signal permissions, alert secret masking, admin tenant boundaries, and server profile service scoping hold across roles', async () => {
+    const fixture = createTestConfiguration();
+    const cfg = structuredClone(fixture.configuration);
+    const secondProjectId = '22222222-2222-4222-8222-222222222222';
+    const makeSecret = (label: string) => {
+      const secret = `${label}_${'x'.repeat(32)}`;
+      return {
+        token: `${label}.${secret}`,
+        sha256: createHash('sha256').update(secret).digest('hex'),
+      };
+    };
+    const errOnly = makeSecret('err_only');
+    const evOnly = makeSecret('ev_only');
+    const traceOnly = makeSecret('trace_only');
+    const projAdmin = makeSecret('proj_admin');
+    const apiAlerts = makeSecret('api_alerts');
+    const srvWriter = makeSecret('srv_api_only');
+    const bootstrapSecret = `bootstrap_${'b'.repeat(32)}`;
+    const bootstrapHash = createHash('sha256').update(bootstrapSecret).digest('hex');
+
+    cfg.projects[0]!.services = ['api', 'web'];
+    cfg.projects[0]!.service_accounts.push(
+      {
+        key_id: 'err_only',
+        secret_sha256: errOnly.sha256,
+        environments: ['test'],
+        services: ['api'],
+        permissions: ['read:errors'],
+      },
+      {
+        key_id: 'ev_only',
+        secret_sha256: evOnly.sha256,
+        environments: ['test'],
+        services: ['api'],
+        permissions: ['read:events'],
+      },
+      {
+        key_id: 'trace_only',
+        secret_sha256: traceOnly.sha256,
+        environments: ['test'],
+        services: ['api'],
+        permissions: ['read:traces'],
+      },
+      {
+        key_id: 'proj_admin',
+        secret_sha256: projAdmin.sha256,
+        environments: ['test'],
+        services: ['api'],
+        permissions: ['admin:control', 'read:events', 'read:errors', 'read:traces'],
+      },
+      {
+        key_id: 'api_alerts',
+        secret_sha256: apiAlerts.sha256,
+        environments: ['test'],
+        services: ['api'],
+        permissions: ['manage:alerts'],
+      },
+      {
+        key_id: 'srv_api_only',
+        secret_sha256: srvWriter.sha256,
+        environments: ['test'],
+        services: ['api'],
+        permissions: ['write:server'],
+      },
+    );
+    cfg.projects.push({
+      ...structuredClone(cfg.projects[0]!),
+      id: secondProjectId,
+      browser_keys: [],
+      service_accounts: [],
+    });
+
+    const savedRules = new Map<string, AlertRule>();
+    const seenAccesses: Array<{ route: string; allowedKinds?: readonly string[] }> = [];
+    const recordedRejections: Array<Record<string, unknown>> = [];
+    const { store, findEvents } = mockStore();
+    store.profiles = {
+      mutate: vi.fn(async () => ({
+        project_id: fixture.projectId,
+        environment: 'test',
+        user_id: 'u1',
+        properties: {},
+        linked_device_ids: [],
+        first_seen_at: '2026-11-01T00:00:00.000Z',
+        last_seen_at: '2026-11-01T00:00:00.000Z',
+        updated_at: '2026-11-01T00:00:00.000Z',
+      })),
+      get: vi.fn(async () => null),
+      timeline: vi.fn(async (q, acc) => {
+        seenAccesses.push({ route: 'timeline', allowedKinds: acc.allowedKinds });
+        return {
+          actor_id: q.actorId,
+          linked_device_ids: [],
+          profile: null,
+          sessions: [],
+          events: [],
+          range: { from: q.from, to: q.to },
+        };
+      }),
+    };
+    store.diagnostics = {
+      recordRejection: vi.fn(async (input) => {
+        recordedRejections.push(input as unknown as Record<string, unknown>);
+      }),
+      listRejections: vi.fn(async () => ({ items: [], summary: [] })),
+    };
+    const emptyRange = { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' };
+    store.analytics = {
+      timeseries: vi.fn(async (_q, acc) => {
+        seenAccesses.push({ route: 'timeseries', allowedKinds: acc.allowedKinds });
+        return { granularity: 'hour' as const, range: emptyRange, points: [] };
+      }),
+      top: vi.fn(async (_q, acc) => {
+        seenAccesses.push({ route: 'top', allowedKinds: acc.allowedKinds });
+        return [];
+      }),
+      funnel: vi.fn(async () => ({ range: emptyRange, window_seconds: 3600, steps: [] })),
+      retention: vi.fn(async () => ({
+        cohort_event: 'a',
+        return_event: 'b',
+        periods: 7,
+        cohorts: [],
+      })),
+      breakdown: vi.fn(async () => ({
+        dimension: 'platform' as const,
+        range: emptyRange,
+        items: [],
+      })),
+      query: vi.fn(async () => ({ metric: 'count' as const, range: emptyRange, rows: [] })),
+      sql: vi.fn(async () => ({
+        columns: [],
+        rows: [],
+        row_count: 0,
+        truncated: false,
+        duration_ms: 0,
+      })),
+      path: vi.fn(async () => ({
+        direction: 'forward' as const,
+        mode: 'event' as const,
+        anchor_event: 'e',
+        range: emptyRange,
+        total_actors: 0,
+        edges: [],
+        top_paths: [],
+      })),
+      sessions: vi.fn(async () => ({
+        range: emptyRange,
+        summary: {
+          total_sessions: 0,
+          unique_users: 0,
+          sessions_per_user: 0,
+          avg_duration_ms: 0,
+          p50_duration_ms: 0,
+          p95_duration_ms: 0,
+          avg_events_per_session: 0,
+          avg_page_views_per_session: 0,
+          bounce_rate: 0,
+          error_session_rate: 0,
+        },
+      })),
+      distribution: vi.fn(async () => ({
+        mode: 'frequency' as const,
+        event_name: 'e',
+        range: emptyRange,
+        total_samples: 0,
+        min: null,
+        max: null,
+        avg: null,
+        p50: null,
+        p95: null,
+        p99: null,
+        buckets: [],
+      })),
+      interval: vi.fn(async () => ({
+        start_event: 'a',
+        end_event: 'b',
+        range: emptyRange,
+        matched_pairs: 0,
+        unique_users: 0,
+        min_ms: null,
+        avg_ms: null,
+        p50_ms: null,
+        p75_ms: null,
+        p90_ms: null,
+        p95_ms: null,
+        p99_ms: null,
+        max_ms: null,
+        histogram: [],
+      })),
+    };
+    store.alerts = {
+      listRules: vi.fn(async () => [...savedRules.values()]),
+      getRule: vi.fn(async (id) => savedRules.get(id) ?? null),
+      createRule: vi.fn(async (input, acc) => {
+        const rule: AlertRule = {
+          id: crypto.randomUUID(),
+          project_id: acc.projectId,
+          environment: acc.environment,
+          name: input.name,
+          enabled: input.enabled,
+          kind: input.kind,
+          service: input.service,
+          event_name: input.event_name,
+          threshold_value: input.threshold_value,
+          window_seconds: input.window_seconds,
+          cooldown_seconds: input.cooldown_seconds,
+          channels: input.channels,
+          created_at: '2026-11-01T00:00:00.000Z',
+          updated_at: '2026-11-01T00:00:00.000Z',
+        };
+        savedRules.set(rule.id, rule);
+        return rule;
+      }),
+      updateRule: vi.fn(async (id, patch) => {
+        const cur = savedRules.get(id);
+        if (!cur) return null;
+        const next: AlertRule = {
+          ...cur,
+          ...(patch.name !== undefined ? { name: patch.name } : {}),
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.service !== undefined ? { service: patch.service } : {}),
+          ...(patch.event_name !== undefined ? { event_name: patch.event_name } : {}),
+          ...(patch.threshold_value !== undefined
+            ? { threshold_value: patch.threshold_value }
+            : {}),
+          ...(patch.window_seconds !== undefined ? { window_seconds: patch.window_seconds } : {}),
+          ...(patch.cooldown_seconds !== undefined
+            ? { cooldown_seconds: patch.cooldown_seconds }
+            : {}),
+          ...(patch.channels !== undefined ? { channels: patch.channels } : {}),
+        };
+        savedRules.set(id, next);
+        return next;
+      }),
+      deleteRule: vi.fn(async (id) => savedRules.delete(id)),
+      enqueueTest: vi.fn(async () => null),
+      listDeliveries: vi.fn(async () => []),
+      claimOutbox: vi.fn(async () => []),
+      renewOutbox: vi.fn(async () => true),
+      completeOutbox: vi.fn(async () => true),
+      listMatchingRulesForWorker: vi.fn(async () => []),
+      getRuleByIdForWorker: vi.fn(async () => null),
+      listEnabledThresholdRules: vi.fn(async () => []),
+      evaluateThresholdRule: vi.fn(),
+      getDeliveryState: vi.fn(async () => ({ cooling: false, completedChannels: [] })),
+      withLeaderLease: vi.fn(async () => ({ acquired: true })),
+      recordDelivery: vi.fn(),
+    };
+    store.control = {
+      loadSnapshot: vi.fn(async () => ({
+        revision: cfg.revision,
+        config: cfg as unknown as Record<string, unknown>,
+      })),
+      seedIfEmpty: vi.fn(),
+      saveConfig: vi.fn(async (nextCfg) => ({ revision: cfg.revision + 1, config: nextCfg })),
+    };
+
+    const config = createConfigManager(cfg);
+    const collector = createCollector({ store, config });
+    const api = createQueryApi({
+      store,
+      config,
+      cursorKeys: [{ id: 'k1', secret: fixture.cursorSecret }],
+      adminTokenSha256: bootstrapHash,
+    });
+    try {
+      const errEventsRes = await inject(api, {
+        method: 'GET',
+        url: '/v1/events?environment=test',
+        headers: { authorization: `Bearer ${errOnly.token}` },
+      });
+      expect(errEventsRes.statusCode).toBe(403);
+
+      const evOnlyRes = await inject(api, {
+        method: 'GET',
+        url: '/v1/events?environment=test',
+        headers: { authorization: `Bearer ${evOnly.token}` },
+      });
+      expect(evOnlyRes.statusCode).toBe(200);
+      expect(findEvents.mock.calls.at(-1)![1].allowedKinds).toEqual(['event']);
+
+      const bothEventsRes = await inject(api, {
+        method: 'GET',
+        url: '/v1/events?environment=test',
+        headers: { authorization: `Bearer ${projAdmin.token}` },
+      });
+      expect(bothEventsRes.statusCode).toBe(200);
+      expect([...findEvents.mock.calls.at(-1)![1].allowedKinds].sort()).toEqual(['error', 'event']);
+
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/analytics/top?environment=test&kind=events',
+            headers: { authorization: `Bearer ${errOnly.token}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/analytics/top?environment=test&kind=errors',
+            headers: { authorization: `Bearer ${evOnly.token}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/analytics/top?environment=test&kind=spans',
+            headers: { authorization: `Bearer ${traceOnly.token}` },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/users/u1/timeline?environment=test',
+            headers: { authorization: `Bearer ${errOnly.token}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/users/u1/timeline?environment=test',
+            headers: { authorization: `Bearer ${evOnly.token}` },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(seenAccesses.find((a) => a.route === 'timeline')?.allowedKinds).toEqual(['event']);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/analytics/timeseries?environment=test',
+            headers: { authorization: `Bearer ${errOnly.token}` },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(seenAccesses.find((a) => a.route === 'timeseries')?.allowedKinds).toEqual(['error']);
+
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/admin/settings',
+            headers: { authorization: `Bearer ${projAdmin.token}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: `/v1/admin/projects/${secondProjectId}`,
+            headers: { authorization: `Bearer ${projAdmin.token}` },
+          })
+        ).statusCode,
+      ).toBe(403);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: `/v1/admin/projects/${fixture.projectId}`,
+            headers: { authorization: `Bearer ${projAdmin.token}` },
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect(
+        (
+          await inject(api, {
+            method: 'GET',
+            url: '/v1/admin/settings',
+            headers: { authorization: `Bearer ${bootstrapSecret}` },
+          })
+        ).statusCode,
+      ).toBe(200);
+
+      const badProf = await inject(collector, {
+        method: 'POST',
+        url: '/v1/profiles/server',
+        headers: {
+          authorization: `Bearer ${srvWriter.token}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          schema_version: '1',
+          environment: 'test',
+          service: 'web',
+          user_id: 'u1',
+          set: { plan: 'pro' },
+        },
+      });
+      expect(badProf.statusCode).toBe(403);
+
+      const secretValue = 'webhook_secret_plaintext_12345';
+      const createRuleRes = await inject(api, {
+        method: 'POST',
+        url: '/v1/alerts/rules',
+        headers: {
+          authorization: `Bearer ${projAdmin.token}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          environment: 'test',
+          name: 'Err Spike',
+          enabled: true,
+          kind: 'error_threshold',
+          service: 'api',
+          threshold_value: 5,
+          window_seconds: 300,
+          cooldown_seconds: 600,
+          channels: [
+            { type: 'webhook', url: 'https://hooks.public.example/a', secret: secretValue },
+          ],
+        },
+      });
+      expect(createRuleRes.statusCode).toBe(201);
+      const createdBody = createRuleRes.json() as {
+        id: string;
+        channels: Array<{ secret?: string; has_secret?: boolean }>;
+      };
+      expect(createdBody.channels[0]!.secret).toBeUndefined();
+      expect(createdBody.channels[0]!.has_secret).toBe(true);
+      expect(JSON.stringify(createdBody)).not.toContain(secretValue);
+
+      const patchPreserve = await inject(api, {
+        method: 'PATCH',
+        url: `/v1/alerts/rules/${createdBody.id}?environment=test`,
+        headers: {
+          authorization: `Bearer ${projAdmin.token}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          channels: [{ type: 'webhook', url: 'https://hooks.public.example/a' }],
+        },
+      });
+      expect(patchPreserve.statusCode).toBe(200);
+      expect(savedRules.get(createdBody.id)!.channels[0]!.secret).toBe(secretValue);
+
+      const patchBadThreshold = await inject(api, {
+        method: 'PATCH',
+        url: `/v1/alerts/rules/${createdBody.id}?environment=test`,
+        headers: {
+          authorization: `Bearer ${projAdmin.token}`,
+          'content-type': 'application/json',
+        },
+        payload: { threshold_value: 0 },
+      });
+      expect(patchBadThreshold.statusCode).toBe(400);
+
+      const patchClear = await inject(api, {
+        method: 'PATCH',
+        url: `/v1/alerts/rules/${createdBody.id}?environment=test`,
+        headers: {
+          authorization: `Bearer ${projAdmin.token}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          channels: [{ type: 'webhook', url: 'https://hooks.public.example/a', secret: '' }],
+        },
+      });
+      expect(patchClear.statusCode).toBe(200);
+      expect(savedRules.get(createdBody.id)!.channels[0]!.secret).toBeUndefined();
+
+      const wildcardForbidden = await inject(api, {
+        method: 'POST',
+        url: '/v1/alerts/rules',
+        headers: {
+          authorization: `Bearer ${apiAlerts.token}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          environment: 'test',
+          name: 'Wildcard Rule',
+          enabled: true,
+          kind: 'new_issue',
+          window_seconds: 300,
+          cooldown_seconds: 600,
+          channels: [{ type: 'webhook', url: 'https://hooks.public.example/w' }],
+        },
+      });
+      expect(wildcardForbidden.statusCode).toBe(403);
+
+      const otherSvcForbidden = await inject(api, {
+        method: 'POST',
+        url: '/v1/alerts/rules',
+        headers: {
+          authorization: `Bearer ${apiAlerts.token}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          environment: 'test',
+          name: 'Other Svc Rule',
+          enabled: true,
+          kind: 'new_issue',
+          service: 'web',
+          window_seconds: 300,
+          cooldown_seconds: 600,
+          channels: [{ type: 'webhook', url: 'https://hooks.public.example/w' }],
+        },
+      });
+      expect(otherSvcForbidden.statusCode).toBe(403);
+
+      const nulRes = await inject(api, {
+        method: 'GET',
+        url: '/v1/issues?environment=test&code=bad%00code',
+        headers: { authorization: `Bearer ${projAdmin.token}` },
+      });
+      expect(nulRes.statusCode).toBe(400);
+
+      const secretVal = 'PRIVATE_STRICT_SECRET_VALUE_999';
+      const strictRejRes = await inject(collector, {
+        method: 'POST',
+        url: '/v1/ingest/server',
+        headers: {
+          authorization: `Bearer ${srvWriter.token}`,
+          'content-type': 'application/json',
+        },
+        payload: {
+          schema_version: '1',
+          environment: 'test',
+          service: 'api',
+          release: '1.0.0',
+          build_id: 'b1',
+          events: [
+            {
+              id: crypto.randomUUID(),
+              occurred_at: '2026-11-01T00:00:00.000Z',
+              kind: 'event',
+              name: 'unregistered_ev',
+              properties: { secret_field: secretVal },
+            },
+          ],
+        },
+      });
+      expect(strictRejRes.statusCode).toBe(422);
+      expect(recordedRejections.length).toBeGreaterThanOrEqual(1);
+      expect(JSON.stringify(recordedRejections)).not.toContain(secretVal);
+    } finally {
+      await collector.close();
+      await api.close();
+    }
+  });
+
+  it('property: geo resolves array X-Forwarded-For and hex IPv4-mapped proxies, and MMDB reader safely rejects malformed/cyclic/proto-polluting buffers', () => {
+    const geoFixture = createTestConfiguration();
+    const geoConfig = {
+      ...geoFixture.configuration,
+      trusted_proxies: ['loopback', '10.0.0.0/8'],
+    };
+    forAll(
+      arb.record({
+        clientIp: arb.constantFrom('8.8.8.8', '1.1.1.1', '203.0.113.42'),
+        hexMappedProxy: arb.constantFrom('::ffff:7f00:1', '::ffff:127.0.0.1', '::ffff:0a00:0001'),
+        bytes: arb.array(arb.int(0, 255), 0, 96),
+      }),
+      ({ clientIp, hexMappedProxy, bytes }) => {
+        expect(normalizeIp('::ffff:7f00:1')).toBe('127.0.0.1');
+        const resolved = resolveClientIp(
+          {
+            remoteAddress: hexMappedProxy,
+            headers: { 'x-forwarded-for': [clientIp, '10.0.0.2'] },
+          },
+          geoConfig,
+        );
+        expect(resolved).toBe(clientIp);
+        const marker = Buffer.from([
+          0xab, 0xcd, 0xef, 0x4d, 0x61, 0x78, 0x4d, 0x69, 0x6e, 0x64, 0x2e, 0x63, 0x6f, 0x6d,
+        ]);
+        const malformed = Buffer.concat([
+          Buffer.from(bytes),
+          marker,
+          Buffer.from(bytes.slice(0, 16)),
+        ]);
+        try {
+          const lookup = createMmdbGeoResolver(malformed);
+          lookup(clientIp);
+        } catch {
+          void 0;
+        }
+        expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      },
+      { seed: 516, runs: 50 },
+    );
+
+    forAll(
+      arb.record({
+        r1: arb.string('0123456789.', 3, 10),
+        r2: arb.string('0123456789.', 3, 10),
+        errType: arb.constantFrom('TypeError', 'RangeError', 'PaymentError'),
+        code: arb.constantFrom('checkout_failed', 'timeout'),
+      }),
+      ({ r1, r2, errType, code }) => {
+        const event: TelemetryEvent = {
+          id: '11111111-1111-4111-8111-111111111111',
+          occurred_at: '2026-11-01T00:00:00.000Z',
+          kind: 'error',
+          name: 'runtime.error',
+          properties: {},
+          error: {
+            type: errType,
+            code,
+            mechanism: 'manual',
+            handled: false,
+            frames: [{ file: '/app.js', line: 10, column: 2 }],
+          },
+        };
+        const makeEnvelope = (release: string): Envelope => ({
+          schema_version: '1',
+          environment: 'production',
+          service: 'web',
+          release,
+          build_id: 'b1',
+          events: [event],
+        });
+        const fp1 = fingerprint(
+          '11111111-1111-4111-8111-111111111111',
+          makeEnvelope(r1),
+          'browser',
+          event,
+        );
+        const fp2 = fingerprint(
+          '11111111-1111-4111-8111-111111111111',
+          makeEnvelope(r2),
+          'browser',
+          event,
+        );
+        expect(fp1).toMatch(/^v2:[a-f0-9]{64}$/);
+        expect(fp2).toBe(fp1);
+      },
+      { seed: 517, runs: 50 },
+    );
   });
 });

@@ -175,7 +175,7 @@ describe('Go SDK to Collector PostgreSQL Query API closed loop', () => {
       },
     });
     expect(checkoutErr?.error?.frames.length).toBeGreaterThan(0);
-    expect(checkoutErr?.fingerprint).toMatch(/^v1:[a-f0-9]{64}$/);
+    expect(checkoutErr?.fingerprint).toMatch(/^v2:[a-f0-9]{64}$/);
     expect(panicErr).toMatchObject({
       name: 'runtime.error',
       error: {

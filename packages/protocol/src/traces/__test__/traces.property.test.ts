@@ -915,4 +915,62 @@ describe('OTLP trace codec, digest, and privacy policy properties', () => {
     expect(parsed[0]).toBe(0);
     expect(parsed[9999]).toBe(9999);
   });
+
+  it('property: projectSpan accurately accounts collector_dropped.redacted across resource, scope, and span attributes', () => {
+    forAll(
+      arb.record({
+        resSecrets: arb.int(0, 3),
+        scopeSecrets: arb.int(0, 3),
+        spanSecrets: arb.int(0, 3),
+        token: arb.string('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', 10, 18),
+      }),
+      ({ resSecrets, scopeSecrets, spanSecrets, token }) => {
+        const secretEmail = `leak_${token}@example.com`;
+        const makeAttrs = (prefix: string, count: number) =>
+          Array.from({ length: count }, (_, i) => ({
+            key: `${prefix}_note_${i}`,
+            value: { type: 'string' as const, value: `contact ${secretEmail}` },
+          }));
+        const span: SpanData = {
+          trace_id: '11'.repeat(16),
+          span_id: '22'.repeat(8),
+          parent_span_id: null,
+          trace_state: '',
+          name: 'http.request',
+          kind: 2,
+          flags: 1,
+          start_time_unix_nano: '1000',
+          end_time_unix_nano: '2000',
+          duration_ns: '1000',
+          status: { code: 1, message: '' },
+          resource: {
+            attributes: [
+              { key: 'service.name', value: { type: 'string', value: 'api' } },
+              ...makeAttrs('res', resSecrets),
+            ],
+            dropped_attributes_count: 0,
+            schema_url: '',
+          },
+          scope: {
+            name: 'app',
+            version: '1',
+            attributes: makeAttrs('scope', scopeSecrets),
+            dropped_attributes_count: 0,
+            schema_url: '',
+          },
+          attributes: makeAttrs('span', spanSecrets),
+          events: [],
+          links: [],
+          dropped_attributes_count: 0,
+          dropped_events_count: 0,
+          dropped_links_count: 0,
+        };
+        const projected = projectSpan(span, emptyTracePolicy, 'standard');
+        const expected = resSecrets + scopeSecrets + spanSecrets;
+        expect(projected.collector_dropped.redacted ?? 0).toBe(expected);
+        expect(JSON.stringify(projected)).not.toContain(secretEmail);
+      },
+      { seed: 214, runs: 60 },
+    );
+  });
 });

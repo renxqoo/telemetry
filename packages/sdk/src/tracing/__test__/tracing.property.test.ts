@@ -606,4 +606,41 @@ describe('tracing SDK property invariants and bug regressions', () => {
       { seed: 407, runs: 8 },
     );
   });
+
+  it('property: lone UTF-16 surrogates in span names and attributes never produce invalid UTF-8 JSON payloads', async () => {
+    await forAllAsync(
+      arb.record({
+        prefix: arb.string('abcdef0123456789_', 1, 10),
+        surrogate: arb.constantFrom('\ud800', '\udbff', '\udc00', '\udfff'),
+        suffix: arb.string('abcdef0123456789_', 0, 10),
+      }),
+      async ({ prefix, surrogate, suffix }) => {
+        const sent: string[] = [];
+        const tracer = createTracer({
+          endpoints: ['http://127.0.0.1:4320'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          service: 'web',
+          environment: 'production',
+          sampleRate: 1,
+          limits: { flushIntervalMs: 60000 },
+          transport: async (_url, init) => {
+            sent.push((init?.body as string | undefined) ?? '');
+            return Response.json({});
+          },
+        });
+        try {
+          const span = tracer.startSpan({ name: `${prefix}${surrogate}${suffix}` });
+          span.setAttribute('raw', { type: 'string', value: `${prefix}${surrogate}${suffix}` });
+          span.end();
+          await tracer.flush({ timeoutMs: 1000 });
+          for (const body of sent) {
+            expect(decodeTraces(new TextEncoder().encode(body), false).rejected).toBe(0);
+          }
+        } finally {
+          await tracer.close({ timeoutMs: 100 });
+        }
+      },
+      { seed: 408, runs: 30 },
+    );
+  });
 });

@@ -12,13 +12,40 @@ export function read(value: unknown, key: PropertyKey): unknown {
 }
 
 const clientsKey = Symbol.for('oneaster.telemetry.adapters.v1');
+const resolversKey = Symbol.for('oneaster.telemetry.adapter-resolvers.v1');
 const adapterGlobal = globalThis as typeof globalThis & {
   [clientsKey]?: WeakMap<TelemetryClient, InternalClient>;
+  [resolversKey]?: WeakMap<object, () => TelemetryClient | undefined>;
 };
 const clients = (adapterGlobal[clientsKey] ??= new WeakMap<TelemetryClient, InternalClient>());
+const resolvers = (adapterGlobal[resolversKey] ??= new WeakMap<
+  object,
+  () => TelemetryClient | undefined
+>());
 
 export function registerClient(client: TelemetryClient, internal: InternalClient): void {
   clients.set(client, internal);
+}
+
+export function registerClientResolver(
+  wrapper: object,
+  resolve: () => TelemetryClient | undefined,
+): void {
+  resolvers.set(wrapper, resolve);
+}
+
+export type AdaptableTelemetryClient = Pick<TelemetryClient, 'track' | 'captureError'>;
+
+function resolveInternalClient(client: AdaptableTelemetryClient): InternalClient | undefined {
+  let current: unknown = client;
+  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
+    const internal = clients.get(current as TelemetryClient);
+    if (internal) return internal;
+    const resolver = resolvers.get(current);
+    if (!resolver) return undefined;
+    current = resolver();
+  }
+  return undefined;
 }
 
 function expectedControlFlow(error: unknown): boolean {
@@ -35,12 +62,14 @@ function expectedControlFlow(error: unknown): boolean {
 }
 
 export function captureAdapted(
-  client: TelemetryClient,
+  client: AdaptableTelemetryClient,
   error: unknown,
   context: CaptureContext | undefined,
   mechanism: Mechanism,
   handled: boolean,
 ): string | null {
   if (expectedControlFlow(error)) return null;
-  return clients.get(client)?.captureWithMechanism(error, context, mechanism, handled) ?? null;
+  return (
+    resolveInternalClient(client)?.captureWithMechanism(error, context, mechanism, handled) ?? null
+  );
 }

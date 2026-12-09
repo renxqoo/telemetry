@@ -21,6 +21,7 @@ const inventorySchema = z
           etcd_host: host,
           collector_secret: z.string().min(1),
           query_secret: z.string().min(1),
+          worker_secret: z.string().min(1).optional(),
           collector_host: host,
           query_host: host,
           ingress_class: z.string().min(1),
@@ -53,6 +54,9 @@ const inventorySchema = z
         context.addIssue({ code: 'custom', message: `Three distinct ${property} values required` });
     if (new Set(value.nodes.flatMap((node) => [node.collector_host, node.query_host])).size !== 6)
       context.addIssue({ code: 'custom', message: 'Six distinct ingress hostnames required' });
+    const workerSecrets = value.nodes.map((node) => node.worker_secret ?? `worker-${node.name}`);
+    if (new Set(workerSecrets).size !== 3)
+      context.addIssue({ code: 'custom', message: 'Three distinct worker_secret values required' });
   });
 const input = process.argv[2],
   output = process.argv[3];
@@ -179,9 +183,15 @@ for (const node of inventory.nodes) {
 const resources: unknown[] = [
   { apiVersion: 'v1', kind: 'Namespace', metadata: { name: inventory.namespace } },
 ];
-for (const role of ['collector', 'query'] as const) {
+for (const role of ['collector', 'query', 'worker'] as const) {
   const labels = { app: `telemetry-${role}` };
-  const port = role === 'collector' ? 4320 : 4321;
+  const port = role === 'collector' ? 4320 : role === 'query' ? 4321 : 4322;
+  const entrypoint =
+    role === 'collector'
+      ? 'dist/apps/collector/src/main.js'
+      : role === 'query'
+        ? 'dist/apps/query-api/src/main.js'
+        : 'dist/apps/worker/src/main.js';
   resources.push({
     apiVersion: 'v1',
     kind: 'Service',
@@ -195,53 +205,61 @@ for (const role of ['collector', 'query'] as const) {
   for (const [slot, node] of inventory.nodes.entries()) {
     const slotName = `${role}-${['a', 'b', 'c'][slot]}`;
     const podLabels = { ...labels, 'telemetry-slot': slotName };
-    resources.push({
-      apiVersion: 'v1',
-      kind: 'Service',
-      metadata: { name: slotName, namespace: inventory.namespace },
-      spec: {
-        selector: podLabels,
-        ports: [{ name: 'http', port, targetPort: port }],
-      },
-    });
-    resources.push({
-      apiVersion: 'networking.k8s.io/v1',
-      kind: 'Ingress',
-      metadata: {
-        name: slotName,
-        namespace: inventory.namespace,
-        annotations: {
-          'nginx.ingress.kubernetes.io/proxy-body-size': role === 'collector' ? '4m' : '32k',
-          'nginx.ingress.kubernetes.io/proxy-connect-timeout': '1',
-          'nginx.ingress.kubernetes.io/proxy-read-timeout': '4',
-          'nginx.ingress.kubernetes.io/proxy-send-timeout': '4',
-          'nginx.ingress.kubernetes.io/ssl-redirect': 'true',
+    if (role !== 'worker') {
+      resources.push({
+        apiVersion: 'v1',
+        kind: 'Service',
+        metadata: { name: slotName, namespace: inventory.namespace },
+        spec: {
+          selector: podLabels,
+          ports: [{ name: 'http', port, targetPort: port }],
         },
-      },
-      spec: {
-        ingressClassName: node.ingress_class,
-        tls: [
-          {
-            hosts: [role === 'collector' ? node.collector_host : node.query_host],
-            secretName: node.ingress_tls_secret,
+      });
+      resources.push({
+        apiVersion: 'networking.k8s.io/v1',
+        kind: 'Ingress',
+        metadata: {
+          name: slotName,
+          namespace: inventory.namespace,
+          annotations: {
+            'nginx.ingress.kubernetes.io/proxy-body-size': role === 'collector' ? '4m' : '16m',
+            'nginx.ingress.kubernetes.io/proxy-connect-timeout': '1',
+            'nginx.ingress.kubernetes.io/proxy-read-timeout': role === 'collector' ? '4' : '10',
+            'nginx.ingress.kubernetes.io/proxy-send-timeout': role === 'collector' ? '4' : '10',
+            'nginx.ingress.kubernetes.io/ssl-redirect': 'true',
           },
-        ],
-        rules: [
-          {
-            host: role === 'collector' ? node.collector_host : node.query_host,
-            http: {
-              paths: [
-                {
-                  path: '/v1',
-                  pathType: 'Prefix',
-                  backend: { service: { name: slotName, port: { number: port } } },
-                },
-              ],
+        },
+        spec: {
+          ingressClassName: node.ingress_class,
+          tls: [
+            {
+              hosts: [role === 'collector' ? node.collector_host : node.query_host],
+              secretName: node.ingress_tls_secret,
             },
-          },
-        ],
-      },
-    });
+          ],
+          rules: [
+            {
+              host: role === 'collector' ? node.collector_host : node.query_host,
+              http: {
+                paths: [
+                  {
+                    path: '/v1',
+                    pathType: 'Prefix',
+                    backend: { service: { name: slotName, port: { number: port } } },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      });
+    }
+    const secretName =
+      role === 'collector'
+        ? node.collector_secret
+        : role === 'query'
+          ? node.query_secret
+          : (node.worker_secret ?? `worker-${node.name}`);
     resources.push({
       apiVersion: 'apps/v1',
       kind: 'StatefulSet',
@@ -292,15 +310,12 @@ for (const role of ['collector', 'query'] as const) {
               {
                 name: role,
                 image: inventory.app_image,
-                command: [
-                  'bun',
-                  `dist/apps/${role === 'collector' ? 'collector' : 'query-api'}/src/main.js`,
-                ],
+                command: ['bun', entrypoint],
                 ports: [{ name: 'http', containerPort: port }],
                 envFrom: [
                   {
                     secretRef: {
-                      name: role === 'collector' ? node.collector_secret : node.query_secret,
+                      name: secretName,
                     },
                   },
                 ],
@@ -313,10 +328,16 @@ for (const role of ['collector', 'query'] as const) {
                     valueFrom: { fieldRef: { fieldPath: 'metadata.name' } },
                   },
                 ],
-                resources: {
-                  requests: { cpu: '2', memory: '2Gi' },
-                  limits: { cpu: '2', memory: '2Gi' },
-                },
+                resources:
+                  role === 'worker'
+                    ? {
+                        requests: { cpu: '500m', memory: '512Mi' },
+                        limits: { cpu: '1', memory: '1Gi' },
+                      }
+                    : {
+                        requests: { cpu: '2', memory: '2Gi' },
+                        limits: { cpu: '2', memory: '2Gi' },
+                      },
                 lifecycle: {
                   preStop: {
                     exec: {
@@ -365,7 +386,7 @@ for (const role of ['collector', 'query'] as const) {
     apiVersion: 'policy/v1',
     kind: 'PodDisruptionBudget',
     metadata: { name: role, namespace: inventory.namespace },
-    spec: { minAvailable: 2, selector: { matchLabels: labels } },
+    spec: { minAvailable: role === 'worker' ? 1 : 2, selector: { matchLabels: labels } },
   });
 }
 resources.push({
@@ -394,6 +415,7 @@ resources.push({
               ports: [
                 { protocol: 'TCP', port: 4320 },
                 { protocol: 'TCP', port: 4321 },
+                { protocol: 'TCP', port: 4322 },
               ],
             },
           ]

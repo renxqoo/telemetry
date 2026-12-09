@@ -32,6 +32,8 @@ const secretKeyPattern =
   /\b(?:sk|pk|rk|ak|ghp|gho|ghu|ghs|ghr|glpat|xox[baprs]|AKIA|ASIA)[A-Za-z0-9_-]{12,}\b/g;
 const emailPattern = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const urlPattern = /\bhttps?:\/\/[^\s"'<>]+/gi;
+const credentialUriPattern =
+  /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s/@:?#]*:[^\s/@?#]+)@([^\s"'<>]+)/gi;
 const cardCandidatePattern = /\b(?:\d[ -]?){13,19}\b/g;
 
 function luhnValid(digits: string): boolean {
@@ -200,6 +202,19 @@ export function redactText(
     if (afterUrls !== text) {
       redacted = true;
       text = afterUrls;
+    }
+    if (text.includes('@')) {
+      const afterCredUris = text.replace(
+        credentialUriPattern,
+        (_m, scheme: string, _creds: string, rest: string) => {
+          const cut = rest.search(/[?#]/);
+          return `${scheme}[REDACTED]@${cut >= 0 ? rest.slice(0, cut) : rest}`;
+        },
+      );
+      if (afterCredUris !== text) {
+        redacted = true;
+        text = afterCredUris;
+      }
     }
   }
 

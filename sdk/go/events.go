@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -1192,6 +1193,13 @@ func validateProperties(input map[string]any, definitions PropertyDefinitions) (
 	return result, true
 }
 
+var (
+	reContextPlatform     = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+	reContextReferrerHost = regexp.MustCompile(`^[A-Za-z0-9.-]{1,128}$`)
+	reContextLocale       = regexp.MustCompile(`^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$`)
+	reContextViewport     = regexp.MustCompile(`^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$`)
+)
+
 func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventContext, bool, error) {
 	merged := CaptureContext{}
 	if ctx != nil {
@@ -1350,9 +1358,11 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		hasAny = true
 	}
 	if merged.Platform != "" {
-		clipped := clipUTF8(strings.ToLower(merged.Platform), 32)
-		truncated = truncated || clipped != merged.Platform
-		out.Platform = clipped
+		lowered := strings.ToLower(merged.Platform)
+		if !reContextPlatform.MatchString(lowered) {
+			return nil, false, errInvalidConfig
+		}
+		out.Platform = lowered
 		hasAny = true
 	}
 	if merged.DeviceType != "" {
@@ -1377,21 +1387,25 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		hasAny = true
 	}
 	if merged.ReferrerHost != "" {
-		clipped := clipUTF8(strings.ToLower(merged.ReferrerHost), 128)
-		truncated = truncated || clipped != merged.ReferrerHost
-		out.ReferrerHost = clipped
+		lowered := strings.ToLower(merged.ReferrerHost)
+		if !reContextReferrerHost.MatchString(lowered) {
+			return nil, false, errInvalidConfig
+		}
+		out.ReferrerHost = lowered
 		hasAny = true
 	}
 	if merged.Locale != "" {
-		clipped := clipUTF8(merged.Locale, 32)
-		truncated = truncated || clipped != merged.Locale
-		out.Locale = clipped
+		if len(merged.Locale) > 32 || !reContextLocale.MatchString(merged.Locale) {
+			return nil, false, errInvalidConfig
+		}
+		out.Locale = merged.Locale
 		hasAny = true
 	}
 	if merged.Viewport != "" {
-		clipped := clipUTF8(merged.Viewport, 32)
-		truncated = truncated || clipped != merged.Viewport
-		out.Viewport = clipped
+		if len(merged.Viewport) > 32 || !reContextViewport.MatchString(merged.Viewport) {
+			return nil, false, errInvalidConfig
+		}
+		out.Viewport = merged.Viewport
 		hasAny = true
 	}
 	if merged.UTMSource != "" {
@@ -1434,25 +1448,31 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 	}
 	if merged.Region != "" {
 		trimmed := strings.TrimSpace(merged.Region)
+		if trimmed == "" {
+			return nil, false, errInvalidConfig
+		}
 		for i := 0; i < len(trimmed); i++ {
 			if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
 				return nil, false, errInvalidConfig
 			}
 		}
 		clipped := clipUTF8(trimmed, 64)
-		truncated = truncated || clipped != merged.Region
+		truncated = truncated || clipped != trimmed
 		out.Region = clipped
 		hasAny = true
 	}
 	if merged.City != "" {
 		trimmed := strings.TrimSpace(merged.City)
+		if trimmed == "" {
+			return nil, false, errInvalidConfig
+		}
 		for i := 0; i < len(trimmed); i++ {
 			if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
 				return nil, false, errInvalidConfig
 			}
 		}
 		clipped := clipUTF8(trimmed, 64)
-		truncated = truncated || clipped != merged.City
+		truncated = truncated || clipped != trimmed
 		out.City = clipped
 		hasAny = true
 	}
@@ -2125,22 +2145,27 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 
 const ingestGzipMinBytes = 512
 
+func gzipBytes(body []byte) ([]byte, bool) {
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err := gz.Write(body); err != nil {
+		return nil, false
+	}
+	if err := gz.Close(); err != nil {
+		return nil, false
+	}
+	return compressed.Bytes(), true
+}
+
 func maybeGzipPayload(body []byte) ([]byte, string) {
 	if len(body) < ingestGzipMinBytes {
 		return body, ""
 	}
-	var compressed bytes.Buffer
-	gz := gzip.NewWriter(&compressed)
-	if _, err := gz.Write(body); err != nil {
+	compressed, ok := gzipBytes(body)
+	if !ok || len(compressed) >= len(body) {
 		return body, ""
 	}
-	if err := gz.Close(); err != nil {
-		return body, ""
-	}
-	if compressed.Len() >= len(body) {
-		return body, ""
-	}
-	return compressed.Bytes(), "gzip"
+	return compressed, "gzip"
 }
 
 func (c *Client) sendBatch(ctx context.Context, endpoint string, batch []*eventEntry, expectedProj string) attemptResult {
@@ -2485,23 +2510,38 @@ func (c *Client) UnregisterProperty(key string) {
 	delete(c.superProps, key)
 }
 
+func evalSuperPropFunc(fn func() any) (val any, ok bool) {
+	defer func() {
+		if recover() != nil {
+			val = nil
+			ok = false
+		}
+	}()
+	val = fn()
+	return val, val != nil
+}
+
 func (c *Client) mergeSuperProperties(properties map[string]any) map[string]any {
 	c.mu.Lock()
 	if len(c.superProps) == 0 {
 		c.mu.Unlock()
 		return properties
 	}
-	merged := make(map[string]any, len(c.superProps)+len(properties))
+	snapshot := make(map[string]any, len(c.superProps))
 	for k, v := range c.superProps {
+		snapshot[k] = v
+	}
+	c.mu.Unlock()
+	merged := make(map[string]any, len(snapshot)+len(properties))
+	for k, v := range snapshot {
 		if fn, ok := v.(func() any); ok {
-			if val := fn(); val != nil {
+			if val, valid := evalSuperPropFunc(fn); valid {
 				merged[k] = val
 			}
 		} else {
 			merged[k] = v
 		}
 	}
-	c.mu.Unlock()
 	for k, v := range properties {
 		merged[k] = v
 	}
@@ -2606,7 +2646,7 @@ func (c *Client) ProfileIncrement(ctx context.Context, userID string, deltas map
 	}
 	valid := make(map[string]float64, len(deltas))
 	for k, v := range deltas {
-		if k == "" || k == "__proto__" || strings.ContainsRune(k, 0) || len(k) > 128 || math.IsNaN(v) || math.IsInf(v, 0) {
+		if k == "" || k == "__proto__" || strings.ContainsRune(k, 0) || len(k) > 128 || math.IsNaN(v) || math.IsInf(v, 0) || (math.Trunc(v) == v && math.Abs(v) > maxSafeInteger) {
 			return errInvalidConfig
 		}
 		valid[k] = v
@@ -2642,6 +2682,13 @@ func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) 
 	if mutation.UserID == "" || strings.ContainsRune(mutation.UserID, 0) || len(mutation.UserID) > 128 {
 		return errInvalidConfig
 	}
+	c.mu.Lock()
+	if c.state == "closing" || c.state == "closed" || c.authFailed || c.writeToken == "" {
+		c.mu.Unlock()
+		return errors.New("telemetry client closed or unauthorized")
+	}
+	writeToken := c.writeToken
+	c.mu.Unlock()
 	body, err := marshalCompact(mutation)
 	if err != nil {
 		return err
@@ -2670,7 +2717,7 @@ func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) 
 		if encoding != "" {
 			req.Header.Set("Content-Encoding", encoding)
 		}
-		req.Header.Set("Authorization", "Bearer "+c.writeToken)
+		req.Header.Set("Authorization", "Bearer "+writeToken)
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
 			cancel()

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readBoundedBytes } from '../../../protocol/src/index.js';
 import type { IngestResponse } from '../../../protocol/src/types.js';
-import { createBrowserClient } from '../browser.js';
+import { captureAdapted } from '../adapters.js';
+import { createBrowserClient, telemetry } from '../browser.js';
+import { installExposurePlugin } from '../browser/plugins.js';
 import { maximumTimerDelayMs } from '../config.js';
-import { createServerClient } from '../server.js';
+import { createServerClient, createTelemetry } from '../server.js';
 import { parseRetryAfterMs } from '../transport.js';
 import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
 import { decodeWireBody } from '../../../../tests/support/wire.js';
@@ -616,6 +618,381 @@ describe('event SDK property invariants and bug regressions', () => {
         }
       },
       { seed: 308, runs: 10 },
+    );
+  });
+
+  it('property: occurredAt rejects non-existent calendar dates that Date.parse rolls over and accepts valid leap days', async () => {
+    await forAllAsync(
+      arb.record({
+        badDate: arb.constantFrom(
+          '2026-02-29T12:00:00Z',
+          '2026-02-30T00:00:00Z',
+          '2026-02-31T08:15:30+08:00',
+          '2025-04-31T10:00:00Z',
+          '2026-06-31T00:00:00.000Z',
+          '2026-09-31T23:59:59Z',
+          '2026-11-31T01:02:03Z',
+          '2026-01-32T00:00:00Z',
+          '2026-13-01T00:00:00Z',
+          '2026-01-10T24:00:00Z',
+          '2026-01-10T12:60:00Z',
+        ),
+        goodLeap: arb.constantFrom(
+          '2024-02-29T12:00:00Z',
+          '2024-02-29T23:30:00+02:00',
+          '2000-02-29T00:00:00.123Z',
+        ),
+      }),
+      async ({ badDate, goodLeap }) => {
+        const sent: { occurred_at: string }[] = [];
+        const client = createServerClient({
+          endpoints: ['https://collector.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: {} },
+          transport: async (_url, init) => {
+            const body = decodeWireBody(init);
+            const parsed = JSON.parse(body) as { events: { occurred_at: string }[] };
+            sent.push(...parsed.events);
+            return ackResponse(body);
+          },
+        });
+        try {
+          expect(client.track('e', {}, { occurredAt: badDate })).toBeNull();
+          const id = client.track('e', {}, { occurredAt: goodLeap });
+          expect(typeof id).toBe('string');
+          await client.flush({ timeoutMs: 1000 });
+          expect(sent).toHaveLength(1);
+          expect(sent[0]!.occurred_at).toBe(new Date(Date.parse(goodLeap)).toISOString());
+        } finally {
+          await client.close({ timeoutMs: 100 });
+        }
+      },
+      { seed: 310, runs: 30 },
+    );
+  });
+
+  it('property: captureAdapted resolves both telemetry singleton and createTelemetry unified instances, and setEnabled(false) suppresses spans', async () => {
+    await forAllAsync(
+      arb.record({
+        userId: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_', 3, 12),
+        tier: arb.constantFrom('free', 'pro', 'enterprise'),
+        delta: arb.int(-50, 50),
+      }),
+      async ({ userId, tier, delta }) => {
+        const unifiedEvents: string[] = [];
+        const unifiedTraces: string[] = [];
+        const unified = createTelemetry({
+          endpoints: ['https://collector.example'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'api',
+          release: '1.0.0',
+          buildId: 'b1',
+          sampleRate: { event: 1, error: 1 },
+          traceSampleRate: 1,
+          transport: async (url, init) => {
+            const href = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+            const body = decodeWireBody(init);
+            if (href.includes('/v1/traces')) {
+              unifiedTraces.push(body);
+              return Response.json({});
+            }
+            if (href.includes('/v1/profiles/')) {
+              return Response.json({ ok: true });
+            }
+            unifiedEvents.push(body);
+            return ackResponse(body);
+          },
+        });
+        try {
+          const capturedId = captureAdapted(
+            unified,
+            new Error('boom'),
+            { route: '/orders' },
+            'manual',
+            true,
+          );
+          expect(typeof capturedId).toBe('string');
+          await unified.flush({ timeoutMs: 1000 });
+          expect(unifiedEvents.length).toBe(1);
+
+          unified.setEnabled(false);
+          const disabledSpan = unified.startSpan({ name: 'suppressed.op' });
+          disabledSpan.setAttribute('k', { type: 'string', value: 'v' });
+          disabledSpan.end();
+          await unified.flush({ timeoutMs: 1000 });
+          expect(unifiedTraces.length).toBe(0);
+
+          unified.setEnabled(true);
+          const badInc: Record<string, number> = {};
+          for (let i = 0; i < 33; i += 1) badInc[`k_${i}`] = 1;
+          expect(await unified.profileIncrement(userId, badInc)).toBe(false);
+          expect(await unified.profileIncrement(userId, { c: Number.MAX_SAFE_INTEGER + 1 })).toBe(
+            false,
+          );
+          expect(
+            await unified.profileUnset(
+              userId,
+              Array.from({ length: 33 }, (_, i) => `u_${i}`),
+            ),
+          ).toBe(false);
+          expect(await unified.profileIncrement(userId, { score: delta })).toBe(true);
+        } finally {
+          await unified.close({ timeoutMs: 100 });
+        }
+
+        const profileBodies: Record<string, unknown>[] = [];
+        const browserEventBodies: string[] = [];
+        telemetry.identify(userId, { tier });
+        const browser = telemetry.init({
+          endpoints: ['https://collector.example'],
+          projectKey: 'pub_singleton',
+          environment: 'production',
+          service: 'web',
+          release: '1.0.0',
+          buildId: 'b1',
+          transport: async (url, init) => {
+            const href = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
+            const body = decodeWireBody(init);
+            if (href.includes('/v1/profiles/browser')) {
+              profileBodies.push(JSON.parse(body) as Record<string, unknown>);
+              return Response.json({ ok: true });
+            }
+            browserEventBodies.push(body);
+            return ackResponse(body);
+          },
+        });
+        try {
+          const adaptedId = captureAdapted(
+            telemetry,
+            new Error('ui_crash'),
+            { route: '/home' },
+            'react_boundary',
+            true,
+          );
+          expect(typeof adaptedId).toBe('string');
+          await browser.flush({ timeoutMs: 1000 });
+          expect(browserEventBodies.length).toBe(1);
+          expect(
+            profileBodies.some(
+              (p) => p.user_id === userId && (p.set as Record<string, unknown>)?.tier === tier,
+            ),
+          ).toBe(true);
+        } finally {
+          await browser.close({ timeoutMs: 100 });
+        }
+      },
+      { seed: 311, runs: 15 },
+    );
+  });
+
+  it('property: offline queue restore enforces errorReserve, dedupes IDs, freezes entries, and prunes corrupt items', async () => {
+    await forAllAsync(
+      arb.record({
+        queueCapacity: arb.int(4, 12),
+        errorReserve: arb.int(1, 3),
+        validEvents: arb.int(2, 10),
+        validErrors: arb.int(1, 5),
+      }),
+      async ({ queueCapacity, errorReserve, validEvents, validErrors }) => {
+        const storageMap = new Map<string, string>();
+        const fakeStorage = {
+          getItem: (k: string) => storageMap.get(k) ?? null,
+          setItem: (k: string, v: string) => {
+            storageMap.set(k, v);
+          },
+          removeItem: (k: string) => {
+            storageMap.delete(k);
+          },
+        };
+        vi.stubGlobal('window', {
+          localStorage: fakeStorage,
+          addEventListener: () => undefined,
+          removeEventListener: () => undefined,
+        });
+        vi.stubGlobal('localStorage', fakeStorage);
+        const seedClient = createBrowserClient({
+          endpoints: ['https://collector.example/v1/ingest/browser'],
+          projectKey: 'pub_offline',
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: {} },
+          persistence: 'localStorage',
+          offlineQueue: true,
+          limits: { queueCapacity: 50, errorReserve: 1, flushIntervalMs: 60000 },
+          transport: async () => new Response('down', { status: 503 }),
+        });
+        seedClient.track('e', {});
+        const queueKey = [...storageMap.keys()].find((k) => k.startsWith('__oa_telemetry_q_'))!;
+        expect(typeof queueKey).toBe('string');
+        await seedClient.close({ timeoutMs: 1 });
+
+        const dupId = '11111111-1111-4111-8111-111111111111';
+        const seeded: unknown[] = [
+          { broken: true },
+          'not-an-object',
+          {
+            id: dupId,
+            occurred_at: '2026-11-01T00:00:00.000Z',
+            kind: 'event',
+            name: 'e',
+            properties: {},
+          },
+          {
+            id: dupId,
+            occurred_at: '2026-11-01T00:00:00.000Z',
+            kind: 'event',
+            name: 'e',
+            properties: {},
+          },
+        ];
+        for (let i = 0; i < validEvents; i += 1) {
+          seeded.push({
+            id: crypto.randomUUID(),
+            occurred_at: '2026-11-01T00:00:00.000Z',
+            kind: 'event',
+            name: 'e',
+            properties: { i },
+          });
+        }
+        for (let i = 0; i < validErrors; i += 1) {
+          seeded.push({
+            id: crypto.randomUUID(),
+            occurred_at: '2026-11-01T00:00:00.000Z',
+            kind: 'error',
+            name: 'runtime.error',
+            properties: {},
+            error: { type: 'Error', mechanism: 'manual', handled: true, frames: [] },
+          });
+        }
+        storageMap.set(queueKey, JSON.stringify(seeded));
+
+        const deliveredIds: string[] = [];
+        const deliveredKinds: string[] = [];
+        const client = createBrowserClient({
+          endpoints: ['https://collector.example/v1/ingest/browser'],
+          projectKey: 'pub_offline',
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { e: {} },
+          persistence: 'localStorage',
+          offlineQueue: true,
+          limits: { queueCapacity, errorReserve, flushIntervalMs: 60000 },
+          transport: async (_url, init) => {
+            const body = decodeWireBody(init);
+            const parsed = JSON.parse(body) as { events: { id: string; kind: string }[] };
+            for (const ev of parsed.events) {
+              deliveredIds.push(ev.id);
+              deliveredKinds.push(ev.kind);
+            }
+            return ackResponse(body);
+          },
+        });
+        try {
+          const diag = client.getDiagnostics();
+          expect(diag.queuedEvents).toBeGreaterThan(0);
+          expect(diag.queuedEvents).toBeLessThanOrEqual(queueCapacity);
+          await client.flush({ timeoutMs: 1000 });
+          expect(new Set(deliveredIds).size).toBe(deliveredIds.length);
+          const deliveredEventCount = deliveredKinds.filter((k) => k === 'event').length;
+          expect(deliveredEventCount).toBeLessThanOrEqual(
+            Math.max(0, queueCapacity - errorReserve),
+          );
+        } finally {
+          await client.close({ timeoutMs: 100 });
+          vi.unstubAllGlobals();
+        }
+      },
+      { seed: 312, runs: 25 },
+    );
+  });
+
+  it('property: exposure plugin cancels pending dwell timers when elements unmount before minDurationMs', () => {
+    forAll(
+      arb.record({
+        minDurationMs: arb.int(50, 500),
+        unmountRatio: arb.int(1, 9),
+      }),
+      ({ minDurationMs, unmountRatio }) => {
+        vi.useFakeTimers();
+        let ioCb:
+          | ((
+              entries: Array<{
+                target: Element;
+                isIntersecting: boolean;
+                intersectionRatio: number;
+              }>,
+            ) => void)
+          | undefined;
+        let moCb:
+          | ((mutations: Array<{ removedNodes: unknown[]; addedNodes: unknown[] }>) => void)
+          | undefined;
+        const el = {
+          nodeType: 1,
+          tagName: 'DIV',
+          isConnected: true,
+          getAttribute: (name: string) => (name === 'data-telemetry-expose' ? 'card_1' : null),
+          matches: () => true,
+          closest: () => null,
+          querySelectorAll: () => [],
+        };
+        class FakeIO {
+          constructor(cb: typeof ioCb) {
+            ioCb = cb;
+          }
+          observe() {}
+          unobserve() {}
+          disconnect() {}
+        }
+        class FakeMO {
+          constructor(cb: typeof moCb) {
+            moCb = cb;
+          }
+          observe() {}
+          disconnect() {}
+        }
+        vi.stubGlobal('window', {});
+        vi.stubGlobal('document', {
+          documentElement: { querySelectorAll: () => [el] },
+          querySelectorAll: () => [el],
+        });
+        vi.stubGlobal('IntersectionObserver', FakeIO);
+        vi.stubGlobal('MutationObserver', FakeMO);
+        const emitted: string[] = [];
+        const cleanup = installExposurePlugin(
+          {
+            track: (name) => {
+              emitted.push(name);
+              return 'id';
+            },
+          },
+          { threshold: 0.5, minDurationMs },
+        );
+        try {
+          ioCb?.([
+            { target: el as unknown as Element, isIntersecting: true, intersectionRatio: 0.9 },
+          ]);
+          const waitBeforeUnmount = Math.max(1, Math.floor((minDurationMs * unmountRatio) / 10));
+          vi.advanceTimersByTime(Math.min(minDurationMs - 1, waitBeforeUnmount));
+          el.isConnected = false;
+          moCb?.([{ removedNodes: [el], addedNodes: [] }]);
+          vi.advanceTimersByTime(minDurationMs + 100);
+          expect(emitted).toEqual([]);
+        } finally {
+          cleanup();
+          vi.useRealTimers();
+          vi.unstubAllGlobals();
+        }
+      },
+      { seed: 313, runs: 25 },
     );
   });
 });

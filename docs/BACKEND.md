@@ -103,7 +103,7 @@ interface TelemetryStore {
 
 CanonicalBatch 包含已认证 scope、不可变规范载荷摘要、安全投影和策略版本；不能接受浏览器自行声明的可信 scope。WriteReceipt 为逐事件确认信息。读取接口采用单一序列化通道（`SerializedEventPage` / `SerializedEventLookup` / `SerializedSpanPage`），在数据库单事务内产出规范 JSON 负载供 Query API 直接透传；`SerializedEventLookup` 明确区分 found（含 `eventJson`）、expired 与 absent；权限和依赖错误使用分类异常，不能用 null 代替。
 
-QueryAccess 包含当前已授权项目、环境、非空 allowedServices 与 allowedKinds 集合、权限类别、服务帐号、请求 ID 和审计描述。allowedKinds 由当前权限与端点共同确定：events 端点要求 read:events，允许 event/error；errors 端点要求 read:errors，固定只允许 error，调用方不能自行扩大。列表筛选与授权集合求交，省略 service 不扩大授权；详情和过期收据查找也应用相同服务与类别限制。
+QueryAccess 包含当前已授权项目、环境、非空 allowedServices 与 allowedKinds 集合、权限类别、服务帐号、请求 ID 和审计描述。allowedKinds 由当前权限与端点共同确定：events 端点要求 read:events，仅当调用方同时具备 read:errors 时允许返回 error，否则固定为 event；errors 端点要求 read:errors，固定只允许 error，调用方不能自行扩大。列表筛选与授权集合求交，省略 service 不扩大授权；详情、小时汇总、受控 SQL 和过期收据查找也应用相同服务与类别限制。
 
 reader 的一次调用必须在一个数据库连接的 REPEATABLE READ 事务中完成读取、审计和同步确认屏障后返回，并固定本次到期判定时刻 as_of，详见第 7 节；不能在旧主读完，再在新主补审计并返回旧结果。
 
@@ -121,7 +121,7 @@ reader 的一次调用必须在一个数据库连接的 REPEATABLE READ 事务�
 
 摘要基于固定 v1 客户端规范载荷，安全投影是另外的派生结果。因此项目安全投影规则变更不会让同一原事件因接收时间或策略版本变化产生不同摘要；重复事件保留原投影，不重新覆盖历史。当前权限撤销始终优先于幂等重放。
 
-fingerprint v1 使用项目、环境、服务、来源、release、错误类型、已注册 code、前三个规范位置帧生成，避免浏览器事件混入可信服务端分组。默认 message 不参与分组。分组算法版本单独保存；跨发布智能归并和错误解决状态不在 v1 范围。
+fingerprint v2 使用项目、环境、服务、来源、错误类型、已注册 code 与前三个规范位置帧生成，不包含 `release` 以支持跨发布自动归并，并避免浏览器事件混入可信服务端分组。默认 message 不参与分组。Issue 状态支持 `open`、`resolved`、`ignored`；设置 `resolved_in_release` 后，旧版本滞后错误不触发误回归，仅在修复版本或新版本再次出现时自动重开并写入唯一 `issue_regression` Outbox。
 
 ## 5. PostgreSQL 逻辑数据模型
 
@@ -149,12 +149,12 @@ source、kind 设检查约束；事件与收据的 kind 均非空且不可变。
 
 不默认对所有 JSON 属性建立 GIN，也不以原始消息全文检索作为首期能力。trace_id、user_id 等索引按验证负载补充；所有收益要用真实查询计划与写入成本核对。
 
-应用角色不拥有表、无 BYPASSRLS。事件与收据强制项目/环境/allowedServices 行级策略，读取策略另外限制 allowedKinds；审计按项目与环境隔离并保存本次有效服务集合摘要及允许类别。事务在业务读取前用参数化 set_config 设置完整 scope，缺失或空授权集合默认拒绝，结束后不泄漏到池中下一请求。写入只设置已经授权的本批 service；读角色仅可 SELECT 授权事件/收据和 INSERT 审计；接收角色仅可按驱动规则读取幂等核对字段、写事件与更新收据确认信息；维护角色独立，不暴露给公网服务。
+应用角色不拥有表、无 BYPASSRLS。事件、收据、小时汇总与画像强制项目/环境/allowedServices 行级策略，读取策略另外限制 allowedKinds；受控只读 SQL 在事务内通过 `SET LOCAL ROLE telemetry_sql_reader` 降权（仅对 8 张分析表具备 `SELECT` 且 RLS 强制未到期与信号权限），执行完毕后 `RESET ROLE` 再写入同步审计；审计按项目与环境隔离并保存本次有效服务集合摘要及允许类别。事务在业务读取前用参数化 set_config 设置完整 scope，缺失或空授权集合默认拒绝，结束后不泄漏到池中下一请求。写入只设置已经授权的本批 service；读角色仅可 SELECT 授权数据与 INSERT 审计；接收角色仅可按驱动规则读取幂等核对字段、写事件/画像与更新收据确认信息，且事件/链路/画像写入统一调用 `assert_safe_session` 校验主库与同步配置；维护角色独立，不暴露给公网服务。
 
 ## 6. 批量写入事务与提交确认
 
 1. 认证并规范化整批事件；重复的批内身份提前拒绝。生成本次 operation_id 与确认 nonce。
-2. 高并发同 scope（同项目、环境、服务、来源、release、build_id、策略版本和保留天数）且批间无重复事件 ID 的写入可通过有界同步 group commit 合并器在单次同步事务中批量提交（每批最多 32 个等待者且不超过 200 条事件），低并发零人为等待；遇到重复、冲突或提交前取消时回滚合并事务并在同一 flusher 槽位内逐个隔离重放存活请求，不放大连接池占用，不株连无辜兄弟批次。
+2. 高并发同 scope（同项目、环境、服务、来源、release、build_id、策略版本和保留天数）且批间无重复事件 ID 的写入通过共享全局 flusher 预算的有界同步 group commit 合并器（事件与链路共享同一总并发上限）在单次同步事务中批量提交（每批最多 32 个等待者且不超过 200 条事件），低并发零人为等待；遇到重复、冲突、提交前取消或短截止时间等待者触发非提交超时时回滚合并事务并在同一 flusher 槽位内逐个隔离重放存活请求，不放大连接池占用，不株连更长截止时间的兄弟批次；若等待者在进入 COMMIT 之后取消，保守返回 `confirmation_unknown`。
 3. 借出一个专用数据库连接，先执行 `BEGIN` 与本地参数配置，再调用单入口 `append_events_tx` 完成 RLS scope 设置、收据写入和事件写入（按 `event_id` 升序排列减少并发死锁）。全量新事件快路直接一次插入收据与事件，不对 `ingest_receipts` 做额外 UPDATE，零死元组放大；若存在重复或冲突（`fast = false`），转慢路对既有收据按 `COLLATE "C"` 顺序加锁更新 `confirmation_nonce`、核对摘要与到期、补充插入新事件并核对重复事件存在性。HA 模式下遇到 409/410 冲突或过期时，回滚混合批次后通过独立同步事务更新冲突收据 `confirmation_nonce` 以过同步复制屏障。
 4. 新收据写入 `first_operation_id`、`kind`，并创建相同 `kind` 的安全事件。以返回的 `first_operation_id` 区分本次新建与既有收据，不依赖 `xmax` 等内部 MVCC 字段。重复收据核对原事件存在且类别一致，不覆盖原数据。
 5. 任一冲突或失败回滚整批。死锁、序列化失败等已确定回滚的错误可在总预算内重试事务一次；其他驱动错误不盲目重试。所有事务语句使用同一连接。[node-postgres 事务规则](https://node-postgres.com/features/transactions)
