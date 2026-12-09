@@ -6,6 +6,7 @@ import {
   createAlertWorker,
   createCollector,
   createQueryApi,
+  loadMmdbGeoResolver,
   type ApplicationMetricsSink,
   type StorageIncidentRecord,
 } from './index.js';
@@ -292,7 +293,10 @@ export async function startService(
       for (const incident of bufferedIncidents.splice(0)) sink.recordIncident(incident);
     };
     if (role === 'collector') {
-      app = createCollector({ store, config, onMetricsSink });
+      const geoResolver = env.TELEMETRY_GEOIP_DB_PATH
+        ? await loadMmdbGeoResolver(env.TELEMETRY_GEOIP_DB_PATH)
+        : undefined;
+      app = createCollector({ store, config, onMetricsSink, geoResolver });
     } else if (role === 'query') {
       app = createQueryApi({
         store,

@@ -533,11 +533,23 @@ describe('unified ergonomic SDKs', () => {
     });
     srv.registerProperties({ region: 'us-east' });
     srv.trackTimerStart('db_job');
-    const srvEvId = srv.trackTimerEnd('db_job', { rows: 12 });
+    const srvEvId = srv.trackTimerEnd(
+      'db_job',
+      { rows: 12 },
+      { country: 'cn', region: 'GD', city: 'Shenzhen' },
+    );
     expect(srvEvId).toBeTruthy();
+    expect(srv.track('bad_geo', {}, { country: 'CHINA' })).toBeNull();
     expect(await srv.profileSet('u-srv-1', { role: 'admin' })).toBe(true);
     expect(await srv.profileIncrement('u-srv-1', { jobs: 1 })).toBe(true);
     await srv.flush({ timeoutMs: 2000 });
+    const srvIngest = srvAck.requests.find((r) => r.url.endsWith('/v1/ingest/server'));
+    const srvBody = srvIngest?.body as { events?: Array<{ context?: Record<string, string> }> };
+    expect(srvBody.events?.[0]?.context).toMatchObject({
+      country: 'CN',
+      region: 'GD',
+      city: 'Shenzhen',
+    });
     expect(srvAck.requests.some((r) => r.url.endsWith('/v1/profiles/server'))).toBe(true);
     await srv.close({ timeoutMs: 2000 });
   });

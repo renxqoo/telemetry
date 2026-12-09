@@ -34,6 +34,9 @@ const allowedContextKeys = new Set([
   'utm_campaign',
   'utm_term',
   'utm_content',
+  'country',
+  'region',
+  'city',
 ]);
 
 export interface ResolvedField {

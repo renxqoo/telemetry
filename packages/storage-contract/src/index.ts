@@ -102,6 +102,9 @@ export interface EventQuery {
   device_type?: string;
   os?: string;
   browser?: string;
+  country?: string;
+  region?: string;
+  city?: string;
   code?: string;
   fingerprint?: string;
   after?: PageKey;
@@ -497,7 +500,15 @@ export interface AnalyticsSessionsQuery {
   to: string;
   service?: string;
   source?: Source;
-  group_by?: 'platform' | 'device_type' | 'os' | 'browser' | 'utm_source' | 'release';
+  group_by?:
+    | 'platform'
+    | 'device_type'
+    | 'os'
+    | 'browser'
+    | 'utm_source'
+    | 'release'
+    | 'country'
+    | 'region';
   limit: number;
 }
 

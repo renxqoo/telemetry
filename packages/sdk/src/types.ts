@@ -60,6 +60,9 @@ export interface CaptureContext {
   utmCampaign?: string;
   utmTerm?: string;
   utmContent?: string;
+  country?: string;
+  region?: string;
+  city?: string;
   operation?: string;
   handled?: boolean;
 }

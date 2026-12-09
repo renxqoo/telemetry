@@ -4,6 +4,23 @@ import { traceId } from '../../protocol/src/traces/context.js';
 import { registerTraceCollector, registerTraceQueries, sendTraceFailure } from './traces.js';
 import { registerProductRoutes } from './product-routes.js';
 import { symbolicateStoredEvents } from './symbolicate.js';
+import {
+  createMmdbGeoResolver,
+  extractGeoFromHeaders,
+  isTrustedProxyPeer,
+  loadMmdbGeoResolver,
+  resolveRequestGeo,
+  type GeoInfo,
+  type GeoResolver,
+} from './geo.js';
+export {
+  createMmdbGeoResolver,
+  extractGeoFromHeaders,
+  isTrustedProxyPeer,
+  loadMmdbGeoResolver,
+  type GeoInfo,
+  type GeoResolver,
+};
 export { createAlertWorker, formatAlertPayload, validateAlertChannelUrl } from './worker.js';
 export type { AlertWorkerOptions, AlertWorkerRunSummary } from './worker.js';
 import { randomUUID } from 'node:crypto';
@@ -67,6 +84,7 @@ export interface ApplicationOptions {
   now?: () => number;
   keepAliveTimeoutMs?: number;
   onMetricsSink?: (sink: ApplicationMetricsSink) => void;
+  geoResolver?: GeoResolver;
 }
 export interface QueryApiOptions extends ApplicationOptions {
   cursorKeys: CursorKey[];
@@ -120,7 +138,11 @@ const sharedFilters = [
   'device_type',
   'os',
   'browser',
+  'country',
+  'region',
+  'city',
 ];
+const countryFilterPattern = /^[A-Za-z]{2}$/;
 const validDeviceTypes = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
 const eventsFilterSet = new Set([...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id']);
 const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint']);
@@ -719,6 +741,18 @@ export function createCollector(options: ApplicationOptions): FastifyInstance {
         project.quota.events_per_second,
         project.quota.burst,
       );
+      if (source === 'browser') {
+        const edgeGeo = resolveRequestGeo(request, configuration, options.geoResolver);
+        if (edgeGeo) {
+          for (const item of projected) {
+            const nextContext = { ...item.context };
+            if (!nextContext.country && edgeGeo.country) nextContext.country = edgeGeo.country;
+            if (!nextContext.region && edgeGeo.region) nextContext.region = edgeGeo.region;
+            if (!nextContext.city && edgeGeo.city) nextContext.city = edgeGeo.city;
+            item.context = nextContext;
+          }
+        }
+      }
       if (dryRun) {
         return {
           dry_run: true,
@@ -1021,9 +1055,11 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
         (parameters.source !== undefined &&
           parameters.source !== 'browser' &&
           parameters.source !== 'server') ||
-        (parameters.device_type !== undefined && !validDeviceTypes.has(parameters.device_type))
+        (parameters.device_type !== undefined && !validDeviceTypes.has(parameters.device_type)) ||
+        (parameters.country !== undefined && !countryFilterPattern.test(parameters.country))
       )
         throw new HttpError('invalid_request');
+      if (parameters.country !== undefined) parameters.country = parameters.country.toUpperCase();
       const query: EventQuery = { from, to, limit };
       for (const key in parameters)
         if (!metaFilterKeys.has(key)) Object.assign(query, { [key]: parameters[key] });

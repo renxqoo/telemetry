@@ -68,6 +68,15 @@ const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
 const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
 const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
+const countryPattern = /^[A-Za-z]{2}$/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return true;
+  }
+  return false;
+}
 const validDeviceTypes = new Set(['desktop', 'mobile', 'tablet', 'bot', 'unknown']);
 const validMechanisms = new Set([
   'manual',
@@ -291,6 +300,18 @@ function parseContext(raw: unknown, code: string): { context: EventContext; cano
       context.utm_term = validateText(val, 128, 1, code);
     } else if (key === 'utm_content') {
       context.utm_content = validateText(val, 128, 1, code);
+    } else if (key === 'country') {
+      const country = validateText(val, 2, 2, code);
+      if (!countryPattern.test(country)) throw new ProtocolError(code);
+      context.country = country.toUpperCase();
+    } else if (key === 'region') {
+      const region = validateText(val, 64, 1, code);
+      if (hasControlChar(region)) throw new ProtocolError(code);
+      context.region = region;
+    } else if (key === 'city') {
+      const city = validateText(val, 64, 1, code);
+      if (hasControlChar(city)) throw new ProtocolError(code);
+      context.city = city;
     } else {
       throw new ProtocolError(code);
     }

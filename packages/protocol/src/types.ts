@@ -19,7 +19,10 @@ export type AnalyticsBreakdownDimension =
   | 'os'
   | 'browser'
   | 'route'
-  | 'release';
+  | 'release'
+  | 'country'
+  | 'region'
+  | 'city';
 export type PropertyValue = string | number | boolean | null;
 export type Properties = Record<string, PropertyValue>;
 export type Mechanism =
@@ -63,6 +66,9 @@ export interface EventContext {
   utm_campaign?: string;
   utm_term?: string;
   utm_content?: string;
+  country?: string;
+  region?: string;
+  city?: string;
 }
 export interface TelemetryEvent {
   id: string;

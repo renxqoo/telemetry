@@ -885,7 +885,19 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
     const environment = queryParam(request, 'environment') ?? '';
     const dimension = queryParam(request, 'dimension') ?? '';
-    if (!['platform', 'device_type', 'os', 'browser', 'route', 'release'].includes(dimension))
+    if (
+      ![
+        'platform',
+        'device_type',
+        'os',
+        'browser',
+        'route',
+        'release',
+        'country',
+        'region',
+        'city',
+      ].includes(dimension)
+    )
       throw new HttpError('invalid_request');
     const service = queryParam(request, 'service');
     const sourceRaw = queryParam(request, 'source');
@@ -927,7 +939,10 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
             | 'os'
             | 'browser'
             | 'route'
-            | 'release',
+            | 'release'
+            | 'country'
+            | 'region'
+            | 'city',
           service,
           source: sourceRaw as 'browser' | 'server' | undefined,
           kind: effectiveKind,
@@ -1012,7 +1027,16 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const groupByRaw = queryParam(request, 'group_by');
     if (
       groupByRaw &&
-      !['platform', 'device_type', 'os', 'browser', 'utm_source', 'release'].includes(groupByRaw)
+      ![
+        'platform',
+        'device_type',
+        'os',
+        'browser',
+        'utm_source',
+        'release',
+        'country',
+        'region',
+      ].includes(groupByRaw)
     )
       throw new HttpError('invalid_request');
     const limitRaw = queryParam(request, 'limit');
@@ -1044,6 +1068,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
             | 'browser'
             | 'utm_source'
             | 'release'
+            | 'country'
+            | 'region'
             | undefined,
           limit,
         },

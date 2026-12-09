@@ -1201,5 +1201,103 @@ describe('PostgreSQL 18 product storage capabilities', () => {
     const dropEval = await worker.alerts!.evaluateThresholdRule(dropRule, operation());
     expect(dropEval.observed_value).toBe(80);
     expect(dropEval.breached).toBe(true);
+
+    const geoProject = randomUUID();
+    const geoNow = Date.now();
+    await collector.writer.appendBatch(
+      {
+        scope: { ...scope, projectId: geoProject },
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(geoNow - 5000).toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: {
+                user_id: 'u-geo-1',
+                session_id: 'sess-geo-1',
+                country: 'CN',
+                region: 'GD',
+                city: 'Shenzhen',
+              },
+            },
+            digest: '7'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(geoNow - 3000).toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: {
+                user_id: 'u-geo-2',
+                session_id: 'sess-geo-2',
+                country: 'US',
+                region: 'CA',
+                city: 'San Francisco',
+              },
+            },
+            digest: '8'.repeat(64),
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const geoFrom = new Date(geoNow - 60000).toISOString();
+    const geoTo = new Date(geoNow + 60000).toISOString();
+    const geoAccess = access(geoProject, ['web']);
+
+    const filteredGeo = await query.reader.findEvents(
+      { from: geoFrom, to: geoTo, limit: 20, country: 'CN', region: 'GD', city: 'Shenzhen' },
+      { ...geoAccess, allowedKinds: ['event', 'error'], queryKind: 'events' },
+      operation(),
+    );
+    const geoItems = JSON.parse(filteredGeo.itemsJson) as Array<{
+      context?: { country?: string; region?: string; city?: string };
+    }>;
+    expect(geoItems.length).toBe(1);
+    expect(geoItems[0]?.context).toMatchObject({ country: 'CN', region: 'GD', city: 'Shenzhen' });
+
+    const countryBreakdown = await query.analytics!.breakdown(
+      { from: geoFrom, to: geoTo, dimension: 'country', limit: 10 },
+      geoAccess,
+      operation(),
+    );
+    expect(countryBreakdown.items.map((i) => i.value)).toEqual(['CN', 'US']);
+
+    const cityBreakdown = await query.analytics!.breakdown(
+      { from: geoFrom, to: geoTo, dimension: 'city', limit: 10 },
+      geoAccess,
+      operation(),
+    );
+    expect(cityBreakdown.items.map((i) => i.value)).toEqual(['San Francisco', 'Shenzhen']);
+
+    const geoSessions = await query.analytics!.sessions(
+      { from: geoFrom, to: geoTo, group_by: 'country', limit: 10 },
+      geoAccess,
+      operation(),
+    );
+    expect(geoSessions.groups?.map((g) => g.value)).toEqual(['CN', 'US']);
+
+    const geoQuery = await query.analytics!.query(
+      {
+        from: geoFrom,
+        to: geoTo,
+        event_name: 'page_view',
+        metric: 'unique_users',
+        group_by: ['ctx.country'],
+        filters: [{ field: 'ctx.city', op: 'eq', value: 'Shenzhen' }],
+        limit: 10,
+      },
+      geoAccess,
+      operation(),
+    );
+    expect(geoQuery.rows).toEqual([
+      { group: { 'ctx.country': 'CN' }, value: 1, event_count: 1, unique_users: 1 },
+    ]);
   });
 });

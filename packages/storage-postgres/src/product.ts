@@ -1530,6 +1530,9 @@ ORDER BY 1 ASC, 2 ASC`,
         os: "NULLIF(e.context->>'os','')",
         browser: "NULLIF(e.context->>'browser','')",
         route: "NULLIF(e.context->>'route','')",
+        country: "NULLIF(e.context->>'country','')",
+        region: "NULLIF(e.context->>'region','')",
+        city: "NULLIF(e.context->>'city','')",
       };
       const dimExpr = exprMap[input.dimension];
       if (!dimExpr) throw new StoreError('invalid_request');
@@ -1925,6 +1928,8 @@ ORDER BY 1 ASC, 2 ASC`,
         browser: "NULLIF(e.context->>'browser','')",
         utm_source: "NULLIF(e.context->>'utm_source','')",
         release: "NULLIF(e.release,'')",
+        country: "NULLIF(e.context->>'country','')",
+        region: "NULLIF(e.context->>'region','')",
       };
       const dimExpr = input.group_by ? groupExprMap[input.group_by] : undefined;
       if (input.group_by && !dimExpr) throw new StoreError('invalid_request');

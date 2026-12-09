@@ -524,7 +524,7 @@ describe('CLI product commands', () => {
       kind: 'event',
       name: 'order_paid',
       properties: { amount: 99, note: 'hello, "world"' },
-      context: { user_id: 'u-1', platform: 'web' },
+      context: { user_id: 'u-1', platform: 'web', country: 'CN', region: 'GD', city: 'Shenzhen' },
       release: '1.0.0',
       build_id: 'b-1',
       received_at: '2026-12-09T00:10:01.000Z',
@@ -740,6 +740,8 @@ describe('CLI product commands', () => {
       expect(expRes.code).toBe(0);
       const csvText = await readFile(csvOut, 'utf8');
       expect(csvText.split('\n')[0]).toContain('id,kind,name,service');
+      expect(csvText.split('\n')[0]).toContain('country,region,city');
+      expect(csvText).toContain('CN,GD,Shenzhen');
       expect(csvText).toContain('order_paid');
       expect(csvText).toContain('"{""amount"":99,""note"":""hello, \\""world\\""""}"');
       const manifest = JSON.parse(await readFile(`${csvOut}.manifest.json`, 'utf8')) as {
@@ -827,5 +829,31 @@ describe('CLI product commands', () => {
       events: { order_paid: { amount: { type: 'number', minimum: 0 } } },
       error_policy: { codes: ['E_PAY'] },
     });
+
+    expect(
+      (
+        await run([
+          'events',
+          'list',
+          '--environment',
+          'production',
+          '--country',
+          'CN',
+          '--region',
+          'GD',
+          '--city',
+          'Shenzhen',
+        ])
+      ).code,
+    ).toBe(0);
+    expect(
+      calls.some(
+        (c) =>
+          c.path.startsWith('/v1/events?') &&
+          c.path.includes('country=CN') &&
+          c.path.includes('region=GD') &&
+          c.path.includes('city=Shenzhen'),
+      ),
+    ).toBe(true);
   });
 });

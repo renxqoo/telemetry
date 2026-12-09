@@ -58,6 +58,7 @@ services:
       TELEMETRY_CONFIG_SOURCE: database
       DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
       TELEMETRY_STORE_OPTIONS_JSON: '{"instanceId":"col1","nodeId":"pg1","maxConnections":20}'
+      TELEMETRY_GEOIP_DB_PATH: ${TELEMETRY_GEOIP_DB_PATH:-}
     command: ['bun', 'dist/apps/collector/src/main.js']
     healthcheck:
       test:

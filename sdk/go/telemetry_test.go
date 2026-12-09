@@ -152,15 +152,21 @@ func TestStructuredClientContextFields(t *testing.T) {
 		ReferrerHost: "Example.COM",
 		Locale:       "zh-CN",
 		Viewport:     "1440x900",
+		Country:      "cn",
+		Region:       "GD",
+		City:         "Shenzhen",
 	})
 	if err != nil || ctx == nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !truncated || ctx.Platform != "web" || ctx.ReferrerHost != "example.com" || ctx.DeviceID != "dev-go-1" || ctx.OS != "macOS 15" || ctx.Browser != "Chrome 134" {
+	if !truncated || ctx.Platform != "web" || ctx.ReferrerHost != "example.com" || ctx.DeviceID != "dev-go-1" || ctx.OS != "macOS 15" || ctx.Browser != "Chrome 134" || ctx.Country != "CN" || ctx.Region != "GD" || ctx.City != "Shenzhen" {
 		t.Fatalf("unexpected built context: %+v truncated=%v", ctx, truncated)
 	}
 	if _, _, badErr := buildEventContext(context.Background(), &CaptureContext{DeviceType: "fridge"}); badErr == nil {
 		t.Fatalf("expected invalid device type to fail")
+	}
+	if _, _, badCountry := buildEventContext(context.Background(), &CaptureContext{Country: "CHINA"}); badCountry == nil {
+		t.Fatalf("expected invalid country code to fail")
 	}
 }
 

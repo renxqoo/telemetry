@@ -63,6 +63,9 @@ type CaptureContext struct {
 	UTMCampaign  string
 	UTMTerm      string
 	UTMContent   string
+	Country      string
+	Region       string
+	City         string
 }
 
 type EventContext struct {
@@ -85,6 +88,9 @@ type EventContext struct {
 	UTMCampaign  string `json:"utm_campaign,omitempty"`
 	UTMTerm      string `json:"utm_term,omitempty"`
 	UTMContent   string `json:"utm_content,omitempty"`
+	Country      string `json:"country,omitempty"`
+	Region       string `json:"region,omitempty"`
+	City         string `json:"city,omitempty"`
 }
 
 type ErrorFrame struct {
@@ -1197,6 +1203,15 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		if capture.UTMContent != "" {
 			merged.UTMContent = capture.UTMContent
 		}
+		if capture.Country != "" {
+			merged.Country = capture.Country
+		}
+		if capture.Region != "" {
+			merged.Region = capture.Region
+		}
+		if capture.City != "" {
+			merged.City = capture.City
+		}
 	}
 	fields := []string{
 		merged.RequestID,
@@ -1218,6 +1233,9 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		merged.UTMCampaign,
 		merged.UTMTerm,
 		merged.UTMContent,
+		merged.Country,
+		merged.Region,
+		merged.City,
 	}
 	for _, f := range fields {
 		if strings.ContainsRune(f, 0) {
@@ -1340,6 +1358,38 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		clipped := clipUTF8(merged.UTMContent, 128)
 		truncated = truncated || clipped != merged.UTMContent
 		out.UTMContent = clipped
+		hasAny = true
+	}
+	if merged.Country != "" {
+		upper := strings.ToUpper(strings.TrimSpace(merged.Country))
+		if len(upper) != 2 || upper[0] < 'A' || upper[0] > 'Z' || upper[1] < 'A' || upper[1] > 'Z' {
+			return nil, false, errInvalidConfig
+		}
+		out.Country = upper
+		hasAny = true
+	}
+	if merged.Region != "" {
+		trimmed := strings.TrimSpace(merged.Region)
+		for i := 0; i < len(trimmed); i++ {
+			if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+				return nil, false, errInvalidConfig
+			}
+		}
+		clipped := clipUTF8(trimmed, 64)
+		truncated = truncated || clipped != merged.Region
+		out.Region = clipped
+		hasAny = true
+	}
+	if merged.City != "" {
+		trimmed := strings.TrimSpace(merged.City)
+		for i := 0; i < len(trimmed); i++ {
+			if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+				return nil, false, errInvalidConfig
+			}
+		}
+		clipped := clipUTF8(trimmed, 64)
+		truncated = truncated || clipped != merged.City
+		out.City = clipped
 		hasAny = true
 	}
 	if merged.Route != "" {

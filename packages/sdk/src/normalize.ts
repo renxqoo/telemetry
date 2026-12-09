@@ -107,6 +107,15 @@ const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
 const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
 const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
+const countryPattern = /^[A-Za-z]{2}$/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
 
 export function normalizeContext(
   input: CaptureContext | undefined,
@@ -137,6 +146,9 @@ export function normalizeContext(
     ['utmCampaign', 'utm_campaign', 128],
     ['utmTerm', 'utm_term', 128],
     ['utmContent', 'utm_content', 128],
+    ['country', 'country', 2],
+    ['region', 'region', 64],
+    ['city', 'city', 64],
   ] as const;
   let rawSpan: string | undefined;
   let rawTrace: string | undefined;
@@ -181,6 +193,19 @@ export function normalizeContext(
     if (key === 'viewport') {
       if (!viewportPattern.test(value)) throw new Error('Invalid capture context');
       result.viewport = value;
+      continue;
+    }
+    if (key === 'country') {
+      const upper = value.trim().toUpperCase();
+      if (!countryPattern.test(upper)) throw new Error('Invalid capture context');
+      result.country = upper;
+      continue;
+    }
+    if (key === 'region' || key === 'city') {
+      const trimmed = value.trim();
+      if (!trimmed || hasControlChar(trimmed)) throw new Error('Invalid capture context');
+      result[wireKey] = clip(trimmed, maximum);
+      truncated ||= result[wireKey] !== value;
       continue;
     }
     if (key === 'deviceId' && !value) continue;

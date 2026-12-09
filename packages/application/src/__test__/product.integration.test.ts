@@ -1081,5 +1081,211 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     const spikeMsg = bizSent.find((m) => m.url === 'https://alerts.example.com/biz');
     expect(spikeMsg?.body.title).toBe('[Event Spike] Order Paid Spike');
     expect((spikeMsg?.body.details as Record<string, unknown>)?.event_name).toBe('order_paid');
+
+    const geoConfig = createConfigManager({
+      ...config.current().value,
+      revision: config.current().value.revision + 10,
+      trusted_proxies: ['loopback'],
+    });
+    const geoCollector = createCollector({
+      store: collectorStore,
+      config: geoConfig,
+      geoResolver: () => ({ country: 'SG', region: '01', city: 'Singapore' }),
+    });
+    apps.push(geoCollector);
+
+    const geoDryRun = await geoCollector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser?dry_run=true',
+      headers: {
+        origin: 'https://app.example.com',
+        'content-type': 'application/json',
+        'cf-ipcountry': 'cn',
+        'cf-region-code': 'GD',
+        'cf-ipcity': 'Shenzhen',
+      },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.3.0',
+        build_id: 'web-build-5',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'geo_dry_probe',
+            properties: {},
+          },
+        ],
+      },
+    });
+    expect(geoDryRun.statusCode).toBe(200);
+    expect(geoDryRun.json().projected_events[0].context).toEqual({
+      country: 'CN',
+      region: 'GD',
+      city: 'Shenzhen',
+    });
+
+    const geoEventId = randomUUID();
+    const geoIngest = await geoCollector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: {
+        origin: 'https://app.example.com',
+        'content-type': 'application/json',
+        'cf-ipcountry': 'cn',
+        'cf-region-code': 'GD',
+        'cf-ipcity': 'Shenzhen',
+      },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.3.0',
+        build_id: 'web-build-5',
+        events: [
+          {
+            id: geoEventId,
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'geo_landing',
+            properties: {},
+            context: { session_id: 'sess-geo-http-1', user_id: 'u-geo-http' },
+          },
+        ],
+      },
+    });
+    expect(geoIngest.statusCode).toBe(200);
+
+    const untrustedConfig = createConfigManager({
+      ...config.current().value,
+      revision: config.current().value.revision + 11,
+      trusted_proxies: [],
+    });
+    const untrustedCollector = createCollector({
+      store: collectorStore,
+      config: untrustedConfig,
+    });
+    apps.push(untrustedCollector);
+
+    const spoofBlockedDryRun = await untrustedCollector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser?dry_run=true',
+      headers: {
+        origin: 'https://app.example.com',
+        'content-type': 'application/json',
+        'cf-ipcountry': 'US',
+        'cf-ipcity': 'SpoofCity',
+      },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.3.0',
+        build_id: 'web-build-5',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'spoof_probe',
+            properties: {},
+          },
+        ],
+      },
+    });
+    expect(spoofBlockedDryRun.statusCode).toBe(200);
+    expect(spoofBlockedDryRun.json().projected_events[0].context).toBeUndefined();
+
+    const resolverDryRun = await geoCollector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser?dry_run=true',
+      headers: {
+        origin: 'https://app.example.com',
+        'content-type': 'application/json',
+      },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.3.0',
+        build_id: 'web-build-5',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'resolver_probe',
+            properties: {},
+          },
+        ],
+      },
+    });
+    expect(resolverDryRun.statusCode).toBe(200);
+    expect(resolverDryRun.json().projected_events[0].context).toEqual({
+      country: 'SG',
+      region: '01',
+      city: 'Singapore',
+    });
+
+    const serverNoAutoGeo = await geoCollector.inject({
+      method: 'POST',
+      url: '/v1/ingest/server?dry_run=true',
+      headers: {
+        authorization: writerAuth,
+        'content-type': 'application/json',
+        'cf-ipcountry': 'CN',
+      },
+      payload: {
+        schema_version: '1',
+        environment: 'production',
+        service: 'web',
+        release: '2.3.0',
+        build_id: 'web-build-5',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'server_probe',
+            properties: {},
+          },
+        ],
+      },
+    });
+    expect(serverNoAutoGeo.statusCode).toBe(200);
+    expect(serverNoAutoGeo.json().projected_events[0].context).toBeUndefined();
+
+    const geoQueryList = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/events?environment=production&country=cn&region=GD&city=Shenzhen',
+      headers: { authorization: operatorAuth },
+    });
+    expect(geoQueryList.statusCode).toBe(200);
+    expect(geoQueryList.json().items.map((i: { id: string }) => i.id)).toEqual([geoEventId]);
+
+    const geoBreakdownRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/analytics/breakdown?environment=production&dimension=country&event_name=geo_landing',
+      headers: { authorization: operatorAuth },
+    });
+    expect(geoBreakdownRes.statusCode).toBe(200);
+    expect(geoBreakdownRes.json().items[0]).toMatchObject({ value: 'CN', event_count: 1 });
+
+    const geoSessionsRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/analytics/sessions?environment=production&group_by=country',
+      headers: { authorization: operatorAuth },
+    });
+    expect(geoSessionsRes.statusCode).toBe(200);
+    expect(geoSessionsRes.json().groups.some((g: { value: string }) => g.value === 'CN')).toBe(
+      true,
+    );
   });
 });
