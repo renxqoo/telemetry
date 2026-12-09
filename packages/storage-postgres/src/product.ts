@@ -42,6 +42,7 @@ import {
   StoreError,
   type AlertDeliveryRecordInput,
   type AlertOutboxItem,
+  type ClaimedAlertOutboxItem,
   type AlertRuleCreateInput,
   type AlertRuleUpdateInput,
   type AlertStore,
@@ -764,23 +765,28 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
       });
     },
 
-    async claimOutbox(limit: number, operation: OperationOptions): Promise<AlertOutboxItem[]> {
+    async claimOutbox(
+      limit: number,
+      operation: OperationOptions,
+    ): Promise<ClaimedAlertOutboxItem[]> {
       if (runtime.role !== 'worker') throw new StoreError('forbidden');
       const cap = Math.min(100, Math.max(1, limit));
+      const leaseMs = operation.deadlineAtMs - Date.now();
       return transaction(operation, null, async (connection, value) => {
         const res = await query(
           connection,
           `WITH claimed AS (
  SELECT id FROM telemetry.alert_outbox
- WHERE processed_at IS NULL
- ORDER BY created_at ASC
+ WHERE processed_at IS NULL AND (claim_until IS NULL OR claim_until <= statement_timestamp())
+ ORDER BY created_at ASC, id ASC
  LIMIT $1
  FOR UPDATE SKIP LOCKED
 )
-UPDATE telemetry.alert_outbox o SET processed_at = clock_timestamp()
+UPDATE telemetry.alert_outbox o SET claim_token=gen_random_uuid(),
+ claim_until=statement_timestamp() + $2::double precision * interval '1 millisecond'
 FROM claimed c WHERE o.id = c.id
 RETURNING o.*`,
-          [cap],
+          [cap, leaseMs],
           value,
         );
         return {
@@ -795,21 +801,47 @@ RETURNING o.*`,
             ...(row.rule_id ? { rule_id: String(row.rule_id) } : {}),
             payload: (row.payload ?? {}) as Record<string, unknown>,
             created_at: new Date(row.created_at).toISOString(),
+            claim_token: String(row.claim_token),
           })),
         };
       });
     },
 
-    async completeOutbox(ids: string[], operation: OperationOptions): Promise<void> {
-      if (runtime.role !== 'worker' || !ids.length) return;
-      await transaction(operation, null, async (connection, value) => {
-        await query(
+    async renewOutbox(
+      item: Pick<ClaimedAlertOutboxItem, 'id' | 'claim_token'>,
+      nextDeadlineAtMs: number,
+      operation: OperationOptions,
+    ): Promise<boolean> {
+      if (runtime.role !== 'worker') throw new StoreError('forbidden');
+      const leaseMs = nextDeadlineAtMs - Date.now();
+      if (leaseMs <= 0) return false;
+      return transaction(operation, null, async (connection, value) => {
+        const renewed = await query(
           connection,
-          'UPDATE telemetry.alert_outbox SET processed_at=COALESCE(processed_at,clock_timestamp()) WHERE id=ANY($1::uuid[])',
-          [ids],
+          `UPDATE telemetry.alert_outbox
+ SET claim_until=statement_timestamp() + $3::double precision * interval '1 millisecond'
+ WHERE id=$1::uuid AND claim_token=$2::uuid AND claim_until > statement_timestamp() AND processed_at IS NULL`,
+          [item.id, item.claim_token, leaseMs],
           value,
         );
-        return { verified: false, result: undefined };
+        return { verified: false, result: renewed.rowCount === 1 };
+      });
+    },
+
+    async completeOutbox(
+      item: Pick<ClaimedAlertOutboxItem, 'id' | 'claim_token'>,
+      operation: OperationOptions,
+    ): Promise<boolean> {
+      if (runtime.role !== 'worker') throw new StoreError('forbidden');
+      return transaction(operation, null, async (connection, value) => {
+        const completed = await query(
+          connection,
+          `UPDATE telemetry.alert_outbox SET processed_at=statement_timestamp(), claim_token=NULL, claim_until=NULL
+ WHERE id=$1::uuid AND claim_token=$2::uuid AND claim_until > statement_timestamp() AND processed_at IS NULL`,
+          [item.id, item.claim_token],
+          value,
+        );
+        return { verified: false, result: completed.rowCount === 1 };
       });
     },
 
@@ -990,22 +1022,30 @@ RETURNING o.*`,
       });
     },
 
-    async isInCooldown(
+    async getDeliveryState(
       ruleId: string,
       dedupeKey: string,
+      outboxId: string | undefined,
       operation: OperationOptions,
-    ): Promise<boolean> {
+    ): Promise<{ cooling: boolean; completedChannels: string[] }> {
       if (runtime.role !== 'worker') throw new StoreError('forbidden');
       return transaction(operation, null, async (connection, value) => {
         const res = await query(
           connection,
-          `SELECT 1 FROM telemetry.alert_deliveries
- WHERE rule_id=$1::uuid AND dedupe_key=$2 AND status='sent' AND cooldown_until > clock_timestamp()
- LIMIT 1`,
-          [ruleId, dedupeKey],
+          `SELECT
+ EXISTS (SELECT 1 FROM telemetry.alert_deliveries
+  WHERE rule_id=$1::uuid AND dedupe_key=$2 AND status='sent' AND cooldown_until > statement_timestamp()
+  AND ($3::uuid IS NULL OR outbox_id IS DISTINCT FROM $3::uuid)) AS cooling,
+ ARRAY(SELECT outbox_channel FROM telemetry.alert_deliveries
+  WHERE rule_id=$1::uuid AND outbox_id=$3::uuid) AS completed_channels`,
+          [ruleId, dedupeKey, outboxId ?? null],
           value,
         );
-        return { verified: false, result: res.rows.length > 0 };
+        const state = res.rows[0]!;
+        return {
+          verified: false,
+          result: { cooling: Boolean(state.cooling), completedChannels: state.completed_channels },
+        };
       });
     },
 
@@ -1019,14 +1059,20 @@ RETURNING o.*`,
         const res = await query(
           connection,
           `INSERT INTO telemetry.alert_deliveries
- (id,rule_id,project_id,environment,dedupe_key,channel_type,status,attempts,last_http_status,last_error,payload,cooldown_until,created_at,sent_at,retain_until)
- VALUES (
+ (id,rule_id,project_id,environment,dedupe_key,channel_type,status,attempts,last_http_status,last_error,payload,cooldown_until,created_at,sent_at,retain_until,outbox_id,outbox_channel)
+ SELECT
   $1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,
   clock_timestamp() + make_interval(secs => $12),
   clock_timestamp(),
   CASE WHEN $7='sent' THEN clock_timestamp() ELSE NULL END,
-  clock_timestamp() + make_interval(days => $13)
+  clock_timestamp() + make_interval(days => $13), $14::uuid, $15
+ WHERE $14::uuid IS NULL OR EXISTS (
+  SELECT 1 FROM telemetry.alert_outbox
+  WHERE id=$14::uuid AND claim_token=$16::uuid AND claim_until > statement_timestamp() AND processed_at IS NULL
+  FOR UPDATE
  )
+ ON CONFLICT (rule_id,outbox_id,outbox_channel) WHERE outbox_id IS NOT NULL
+ DO UPDATE SET outbox_channel=EXCLUDED.outbox_channel
  RETURNING *`,
           [
             id,
@@ -1042,30 +1088,76 @@ RETURNING o.*`,
             JSON.stringify(input.payload),
             input.cooldown_seconds,
             Math.max(1, input.retention_days),
+            input.outbox?.id ?? null,
+            input.outbox?.channel ?? null,
+            input.outbox?.token ?? null,
           ],
           value,
         );
+        if (!res.rows[0]) throw new StoreError('storage_unavailable');
         return { verified: false, result: mapDeliveryRow(res.rows[0]!) };
       });
     },
 
-    async withLeaderLock<T>(
+    async withLeaderLease<T>(
       lockName: string,
-      work: () => Promise<T>,
+      work: (
+        renew: (next: OperationOptions, active: OperationOptions) => Promise<boolean>,
+      ) => Promise<T>,
       operation: OperationOptions,
     ): Promise<{ acquired: boolean; result?: T }> {
       if (runtime.role !== 'worker') throw new StoreError('forbidden');
+      const token = randomUUID();
+      const leaseMs = operation.deadlineAtMs - Date.now();
       const acquired = await transaction(operation, null, async (connection, value) => {
         const lock = await query(
           connection,
-          'SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok',
-          [lockName],
+          `INSERT INTO telemetry.worker_leases (name, token, expires_at)
+ VALUES ($1, $2::uuid, statement_timestamp() + $3::double precision * interval '1 millisecond')
+ ON CONFLICT (name) DO UPDATE SET token=EXCLUDED.token, expires_at=EXCLUDED.expires_at
+ WHERE telemetry.worker_leases.expires_at <= statement_timestamp()
+ RETURNING name`,
+          [lockName, token, leaseMs],
           value,
         );
-        return { verified: false, result: Boolean(lock.rows[0]?.ok) };
+        return { verified: false, result: lock.rowCount === 1 };
       });
       if (!acquired) return { acquired: false };
-      return { acquired: true, result: await work() };
+      let current = operation;
+      async function renew(next: OperationOptions, active: OperationOptions): Promise<boolean> {
+        const leaseMs = next.deadlineAtMs - Date.now();
+        if (leaseMs <= 0) return false;
+        const success = await transaction(active, null, async (connection, value) => {
+          const renewed = await query(
+            connection,
+            `UPDATE telemetry.worker_leases
+ SET expires_at=statement_timestamp() + $3::double precision * interval '1 millisecond'
+ WHERE name=$1 AND token=$2::uuid AND expires_at > statement_timestamp()`,
+            [lockName, token, leaseMs],
+            value,
+          );
+          return { verified: false, result: renewed.rowCount === 1 };
+        });
+        if (success) current = next;
+        return success;
+      }
+      try {
+        operation.signal.throwIfAborted();
+        if (Date.now() >= operation.deadlineAtMs) throw new StoreError('storage_unavailable');
+        return { acquired: true, result: await work(renew) };
+      } finally {
+        if (!current.signal.aborted && Date.now() < current.deadlineAtMs) {
+          await transaction(current, null, async (connection, value) => {
+            await query(
+              connection,
+              'DELETE FROM telemetry.worker_leases WHERE name=$1 AND token=$2::uuid',
+              [lockName, token],
+              value,
+            );
+            return { verified: false, result: undefined };
+          });
+        }
+      }
     },
   };
 
@@ -2190,142 +2282,92 @@ SELECT
     ): Promise<AnalyticsSessionsResponse> {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
       const limit = Math.min(100, Math.max(1, input.limit));
-      const groupColMap: Record<NonNullable<AnalyticsSessionsQuery['group_by']>, string> = {
-        platform: 's.platform',
-        device_type: 's.device_type',
-        os: 's.os',
-        browser: 's.browser',
-        utm_source: 's.utm_source',
-        release: 's.release',
-        country: 's.country',
-        region: 's.region',
+      const groupExpressions: Record<NonNullable<AnalyticsSessionsQuery['group_by']>, string> = {
+        platform: "NULLIF(e.context->>'platform','')",
+        device_type: "NULLIF(e.context->>'device_type','')",
+        os: "NULLIF(e.context->>'os','')",
+        browser: "NULLIF(e.context->>'browser','')",
+        utm_source: "NULLIF(e.context->>'utm_source','')",
+        release: "NULLIF(e.release,'')",
+        country: "NULLIF(e.ctx_country,'')",
+        region: "NULLIF(e.context->>'region','')",
       };
-      const dimCol = input.group_by ? groupColMap[input.group_by] : undefined;
-      if (input.group_by && !dimCol) throw new StoreError('invalid_request');
-      return transaction<AnalyticsSessionsResponse>(operation, null, async (connection, value) => {
+      const dimension = input.group_by ? groupExpressions[input.group_by] : undefined;
+      if (input.group_by && !dimension) throw new StoreError('invalid_request');
+      return transaction(operation, 'telemetry_events', async (connection, value) => {
         const scope = setScopeSql(access, ['event', 'error']);
         await query(connection, scope.sql, scope.params, value);
-        const dimSelect = dimCol
-          ? `, COALESCE((array_agg(${dimCol} ORDER BY s.min_occurred_at ASC) FILTER (WHERE ${dimCol} IS NOT NULL))[1], 'unknown') AS dim_val`
-          : '';
-        const cteSql = `WITH sess AS ${input.group_by ? 'MATERIALIZED ' : ''}(
- SELECT
-  COALESCE(NULLIF(s.user_id,''), il.user_id, NULLIF(s.device_id,''), s.actor_key, s.session_id) AS actor,
-  s.session_id,
-  sum(s.event_count)::bigint AS events,
-  sum(s.page_view_count)::bigint AS page_views,
-  bool_or(s.has_error) AS has_error,
-  (sum(s.non_leave_event_count) <= 1) AS is_bounce,
-  GREATEST(
-   GREATEST(0, EXTRACT(EPOCH FROM (max(s.max_occurred_at) - min(s.min_occurred_at))) * 1000),
-   sum(s.page_leave_duration_ms)
-  )::double precision AS duration_ms${dimSelect}
- FROM telemetry.session_summaries s
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=s.project_id AND il.environment=s.environment
-  AND NULLIF(s.user_id,'') IS NULL
-  AND s.device_id IS NOT NULL
-  AND il.device_id=NULLIF(s.device_id,'')
- WHERE s.project_id=$1 AND s.environment=$2 AND s.service=ANY($3::text[])
-   AND s.bucket_hour >= date_trunc('hour', $4::timestamptz)
-   AND s.bucket_hour <= date_trunc('hour', $5::timestamptz)
-   AND s.last_received_at >= $4::timestamptz
-   AND s.first_received_at < $5::timestamptz
-   AND s.retain_until > statement_timestamp()
-   AND ($6::text IS NULL OR s.service=$6)
-   AND ($7::text IS NULL OR s.source=$7)
- GROUP BY 1, 2
-)`;
-        const baseParams = [
-          access.projectId,
-          access.environment,
-          access.allowedServices,
-          input.from,
-          input.to,
-          input.service ?? null,
-          input.source ?? null,
-        ];
-        if (!input.group_by) {
-          const summaryRes = await query(
-            connection,
-            `${cteSql}
- SELECT
-  count(*)::bigint AS total_sessions,
-  count(DISTINCT actor)::bigint AS unique_users,
-  COALESCE(avg(duration_ms), 0)::double precision AS avg_duration_ms,
-  percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p50_duration_ms,
-  percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p95_duration_ms,
-  COALESCE(avg(events), 0)::double precision AS avg_events,
-  COALESCE(avg(page_views), 0)::double precision AS avg_page_views,
-  COALESCE(avg(CASE WHEN is_bounce THEN 1.0 ELSE 0.0 END), 0)::double precision AS bounce_rate,
-  COALESCE(avg(CASE WHEN has_error THEN 1.0 ELSE 0.0 END), 0)::double precision AS error_session_rate
- FROM sess`,
-            baseParams,
-            value,
-          );
-          return {
-            verified: false,
-            result: {
-              range: { from: input.from, to: input.to },
-              summary: mapSessionSummaryRow(summaryRes.rows[0]),
-            },
-          };
-        }
-        const combinedRes = await query(
+        const dimensionSql = dimension
+          ? `COALESCE((array_agg(${dimension} ORDER BY e.occurred_at, e.received_at, e.service, e.source, e.event_id)
+              FILTER (WHERE ${dimension} IS NOT NULL))[1], 'unknown')`
+          : 'NULL::text';
+        const groupSql = dimension ? 'GROUP BY GROUPING SETS ((), (dim_val))' : '';
+        const result = await query(
           connection,
-          `${cteSql},
-overall AS (
+          `WITH sessions AS (
  SELECT
-  true AS is_summary,
-  NULL::text AS dim_val,
-  count(*)::bigint AS total_sessions,
-  count(DISTINCT actor)::bigint AS unique_users,
-  COALESCE(avg(duration_ms), 0)::double precision AS avg_duration_ms,
-  percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p50_duration_ms,
-  percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p95_duration_ms,
-  COALESCE(avg(events), 0)::double precision AS avg_events,
-  COALESCE(avg(page_views), 0)::double precision AS avg_page_views,
-  COALESCE(avg(CASE WHEN is_bounce THEN 1.0 ELSE 0.0 END), 0)::double precision AS bounce_rate,
-  COALESCE(avg(CASE WHEN has_error THEN 1.0 ELSE 0.0 END), 0)::double precision AS error_session_rate
- FROM sess
-),
-grouped AS (
- SELECT
-  false AS is_summary,
-  dim_val,
-  count(*)::bigint AS total_sessions,
-  count(DISTINCT actor)::bigint AS unique_users,
-  COALESCE(avg(duration_ms), 0)::double precision AS avg_duration_ms,
-  percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p50_duration_ms,
-  percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p95_duration_ms,
-  COALESCE(avg(events), 0)::double precision AS avg_events,
-  COALESCE(avg(page_views), 0)::double precision AS avg_page_views,
-  COALESCE(avg(CASE WHEN is_bounce THEN 1.0 ELSE 0.0 END), 0)::double precision AS bounce_rate,
-  COALESCE(avg(CASE WHEN has_error THEN 1.0 ELSE 0.0 END), 0)::double precision AS error_session_rate
- FROM sess
- GROUP BY dim_val
- ORDER BY total_sessions DESC, dim_val ASC
- LIMIT $8
+  ${actorExprSql} AS actor,
+  e.ctx_session_id,
+  count(*)::bigint AS events,
+  count(*) FILTER (WHERE e.name IN ('$pageview','page_view')) AS page_views,
+  bool_or(e.kind = 'error') AS has_error,
+  count(*) FILTER (WHERE e.kind = 'event' AND e.name <> 'page_leave') <= 1 AS is_bounce,
+  GREATEST(
+   GREATEST(0, EXTRACT(EPOCH FROM (max(e.occurred_at) - min(e.occurred_at))) * 1000),
+   COALESCE(sum(CASE WHEN e.name = 'page_leave' AND (e.properties->>'duration_ms') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (e.properties->>'duration_ms')::double precision ELSE 0 END), 0)
+  )::double precision AS duration_ms,
+  ${dimensionSql} AS dim_val
+ FROM telemetry.telemetry_events e
+ ${identityJoinSql}
+ WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
+   AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
+   AND e.retain_until > statement_timestamp()
+   AND e.ctx_session_id <> ''
+   AND ($6::text IS NULL OR e.service=$6)
+   AND ($7::text IS NULL OR e.source=$7)
+ GROUP BY 1, 2
 )
-SELECT * FROM overall
-UNION ALL
-SELECT * FROM grouped`,
-          [...baseParams, limit],
+SELECT
+  ${dimension ? 'GROUPING(dim_val) = 1' : 'true'} AS is_summary,
+  ${dimension ? 'dim_val' : 'NULL::text AS dim_val'},
+  count(*)::bigint AS total_sessions,
+  count(DISTINCT actor)::bigint AS unique_users,
+  COALESCE(avg(duration_ms), 0)::double precision AS avg_duration_ms,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p50_duration_ms,
+  percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p95_duration_ms,
+  COALESCE(avg(events), 0)::double precision AS avg_events,
+  COALESCE(avg(page_views), 0)::double precision AS avg_page_views,
+  COALESCE(avg(CASE WHEN is_bounce THEN 1.0 ELSE 0.0 END), 0)::double precision AS bounce_rate,
+  COALESCE(avg(CASE WHEN has_error THEN 1.0 ELSE 0.0 END), 0)::double precision AS error_session_rate
+FROM sessions
+${groupSql}
+ORDER BY is_summary DESC, total_sessions DESC, dim_val ASC
+LIMIT $8`,
+          [
+            access.projectId,
+            access.environment,
+            access.allowedServices,
+            input.from,
+            input.to,
+            input.service ?? null,
+            input.source ?? null,
+            limit + 1,
+          ],
           value,
         );
-        const summaryRow = combinedRes.rows.find((r) => Boolean(r.is_summary));
-        const groups: AnalyticsSessionGroup[] = combinedRes.rows
-          .filter((r) => !r.is_summary)
-          .map((r) => ({
-            value: String(r.dim_val ?? 'unknown'),
-            ...mapSessionSummaryRow(r),
-          }));
         return {
           verified: false,
           result: {
             range: { from: input.from, to: input.to },
-            summary: mapSessionSummaryRow(summaryRow),
-            groups,
+            summary: mapSessionSummaryRow(result.rows[0]),
+            ...(dimension
+              ? {
+                  groups: result.rows.slice(1).map((row): AnalyticsSessionGroup => ({
+                    value: String(row.dim_val),
+                    ...mapSessionSummaryRow(row),
+                  })),
+                }
+              : {}),
           },
         };
       });
@@ -2897,6 +2939,7 @@ FROM summary s`,
 
     async saveConfig(
       config: Record<string, unknown>,
+      expectedRevision: number,
       actorKeyId: string,
       action: string,
       target: string,
@@ -2910,29 +2953,26 @@ FROM summary s`,
           undefined,
           value,
         );
-        const existing = await query(
-          connection,
-          'SELECT revision FROM telemetry.control_settings WHERE singleton=true FOR UPDATE',
-          undefined,
-          value,
-        );
-        const prevRev = existing.rows.length ? Number(existing.rows[0]!.revision) : 0;
-        const nextRev = Math.max(prevRev + 1, Number(config.revision ?? prevRev + 1));
+        const nextRev = expectedRevision + 1;
+        const nowIso = new Date().toISOString();
         const normalized = {
           ...config,
           revision: nextRev,
-          created_at: new Date().toISOString(),
-          not_before: new Date().toISOString(),
+          created_at: nowIso,
+          not_before: nowIso,
         };
-        await query(
+        const saved = await query(
           connection,
           `INSERT INTO telemetry.control_settings (singleton, revision, config_json, updated_at)
  VALUES (true, $1, $2::jsonb, clock_timestamp())
  ON CONFLICT (singleton)
- DO UPDATE SET revision=EXCLUDED.revision, config_json=EXCLUDED.config_json, updated_at=EXCLUDED.updated_at`,
-          [nextRev, JSON.stringify(normalized)],
+ DO UPDATE SET revision=EXCLUDED.revision, config_json=EXCLUDED.config_json, updated_at=EXCLUDED.updated_at
+ WHERE telemetry.control_settings.revision=$3
+ RETURNING revision`,
+          [nextRev, JSON.stringify(normalized), expectedRevision],
           value,
         );
+        if (saved.rowCount !== 1) throw new StoreError('config_conflict');
         await query(
           connection,
           `INSERT INTO telemetry.control_audit (id, actor_key_id, action, target, revision, created_at)

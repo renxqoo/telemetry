@@ -7,6 +7,7 @@ import {
   projectIdSchema,
   ProtocolError,
   readBoundedBytes,
+  redactText,
   utf8Bytes,
   uuidSchema,
   validateEndpointUrl,
@@ -19,6 +20,24 @@ import {
   type Arbitrary,
   type Rng,
 } from '../../../../tests/support/property.js';
+
+it('property: authorization redaction recognizes the configured whitespace classes', () => {
+  forAll(
+    arb.record({
+      scheme: arb.constantFrom('Basic', 'Bearer', 'bearer'),
+      separator: arb.string([' ', '\t', '\n', '\u00a0', '\u2003', '\u2028', '\u202f'], 1, 4),
+      syntheticValue: arb.string('abcdefg01234567', 8, 40),
+    }),
+    ({ scheme, separator, syntheticValue }) => {
+      expect(redactText(`${scheme}${separator}${syntheticValue}`)).toEqual({
+        value: `${scheme} [REDACTED]`,
+        redacted: true,
+        truncated: false,
+      });
+    },
+    { seed: 391, runs: 60 },
+  );
+});
 
 function jsonValue(depth = 0): Arbitrary<unknown> {
   const leaf = arb.oneOf<unknown>(

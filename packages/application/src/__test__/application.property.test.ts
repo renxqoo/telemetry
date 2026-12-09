@@ -577,7 +577,7 @@ describe('application property invariants and bug regressions', () => {
     }
   });
 
-  it('property: runtime rejects instanceId exceeding 16 bytes or invalid chars and hot-reload updates headersTimeout', async () => {
+  it('property: runtime rejects invalid instance IDs and applies the reloaded body deadline on TCP', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'app-runtime-prop-'));
     try {
       const fixture = createTestConfiguration();

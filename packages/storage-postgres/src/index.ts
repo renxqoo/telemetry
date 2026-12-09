@@ -397,7 +397,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           const freshFirst = receiptById.get(freshSorted[0]!.payload.id)!;
           await connections.query(
             connection,
-            `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::timestamptz[],$12::jsonb[],$13::jsonb[],$14::jsonb[],$15::text[])`,
+            `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::jsonb[],$13::text[])`,
             [
               current.projectId,
               current.environment,
@@ -409,8 +409,6 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               freshSorted.map((e) => e.payload.id),
               freshSorted.map((e) => e.payload.kind),
               freshSorted.map((e) => e.payload.name),
-              freshSorted.map((e) => e.payload.occurred_at),
-              freshSorted.map((e) => JSON.stringify(e.payload.properties)),
               freshSorted.map((e) =>
                 e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
               ),
@@ -1057,7 +1055,16 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  has_table_privilege(current_user,'telemetry.alert_rules','SELECT')
  AND has_table_privilege(current_user,'telemetry.alert_outbox','SELECT')
  AND has_table_privilege(current_user,'telemetry.alert_outbox','UPDATE')
- AND has_table_privilege(current_user,'telemetry.alert_deliveries','INSERT') AS worker_ready
+ AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_token','UPDATE')
+ AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_until','UPDATE')
+ AND has_table_privilege(current_user,'telemetry.alert_deliveries','INSERT')
+ AND has_table_privilege(current_user,'telemetry.alert_deliveries','UPDATE')
+ AND has_column_privilege(current_user,'telemetry.alert_deliveries','outbox_id','SELECT')
+ AND has_column_privilege(current_user,'telemetry.alert_deliveries','outbox_channel','SELECT')
+ AND has_table_privilege(current_user,'telemetry.worker_leases','SELECT')
+ AND has_table_privilege(current_user,'telemetry.worker_leases','INSERT')
+ AND has_table_privilege(current_user,'telemetry.worker_leases','UPDATE')
+ AND has_table_privilege(current_user,'telemetry.worker_leases','DELETE') AS worker_ready
  FROM telemetry.schema_version WHERE version=2`,
               undefined,
               value,
@@ -1097,6 +1104,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','INSERT')
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
    AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[])','EXECUTE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
    AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE') END AS privileges_ready

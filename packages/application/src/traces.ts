@@ -1,5 +1,3 @@
-import { gunzip } from 'node:zlib';
-import { promisify } from 'node:util';
 import type { Hono } from 'hono';
 import { canonicalTrace, canonicalTraceSpan } from '../../protocol/src/traces/canonical.js';
 import { isValidInstant, utf8Bytes } from '../../protocol/src/index.js';
@@ -24,9 +22,13 @@ import { compileConfig, type Configuration } from './config.js';
 import { authenticateAccount, createTokenBucket, hash, sha256Hex } from './security.js';
 import { HttpError } from './errors.js';
 import { cursorCodec, type CursorKey } from './cursor.js';
-import { getRequestId, jsonResponse, parseQueryStrings } from './http.js';
-
-const unzip = promisify(gunzip);
+import {
+  getRequestId,
+  inflateGzip,
+  jsonResponse,
+  parseContentEncoding,
+  parseQueryStrings,
+} from './http.js';
 const protobufContentTypePattern = /^application\/x-protobuf(?:\s*;\s*charset=utf-8)?$/i;
 const traceContentTypePattern = /^application\/(?:json|x-protobuf)(?:\s*;\s*charset=utf-8)?$/i;
 const digitsPattern = /^\d+$/;
@@ -108,10 +110,6 @@ export function buildTraceFailureResponse(
               : 14;
   const headers: Record<string, string> = {
     'x-request-id': getRequestId(request),
-    'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
-    connection: 'close',
     'content-type': binary ? 'application/x-protobuf' : 'application/json',
   };
   if (status === 429 || status === 503)
@@ -142,10 +140,7 @@ function traceAuthorization(runtime: TraceRuntime, request: Request) {
     throw new HttpError('forbidden');
   if (!traceContentTypePattern.test(request.headers.get('content-type') ?? ''))
     throw new HttpError('unsupported_media');
-  const rawEncoding = request.headers.get('content-encoding');
-  const encoding = rawEncoding === null ? undefined : rawEncoding.trim().toLowerCase();
-  if (encoding !== undefined && encoding !== 'identity' && encoding !== 'gzip')
-    throw new HttpError('unsupported_media');
+  const encoding = parseContentEncoding(request);
   return { configuration, identity, compiledProject, environment, encoding };
 }
 
@@ -162,13 +157,12 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
     const body = await runtime.readBody(request, limits.body_bytes);
     runtime.traceMetric('compressed_bytes', body.length);
     const decodingStarted = performance.now();
-    if (body.length > limits.body_bytes) throw new HttpError('payload_too_large');
     const binary = binaryRequest(request);
     let decoded;
     try {
       decoded = await runtime.operation(request, async (operation) => {
         const uncompressed =
-          encoding === 'gzip' ? await unzip(body, { maxOutputLength: limits.body_bytes }) : body;
+          encoding === 'gzip' ? await inflateGzip(body, limits.body_bytes, operation.signal) : body;
         if (operation.signal.aborted) throw new HttpError('storage_unavailable');
         runtime.traceMetric('decoded_bytes', uncompressed.length);
         return decodeTraces(uncompressed, binary, limits);
@@ -177,8 +171,6 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
       if (error instanceof HttpError) throw error;
       if (error instanceof TraceDecodeError)
         throw new HttpError(error.status === 413 ? 'payload_too_large' : 'invalid_request');
-      if ((error as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE')
-        throw new HttpError('payload_too_large');
       throw new HttpError('invalid_request');
     }
     runtime.traceMetric('decode_seconds', (performance.now() - decodingStarted) / 1000);

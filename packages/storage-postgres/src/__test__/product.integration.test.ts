@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { Client } from 'pg';
 import { createPostgresStore, maintain, migrate } from '../index.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
 import type {
   CanonicalBatch,
   ProductAccess,
@@ -55,6 +56,180 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL 18 product storage capabilities', () => {
+  it('property: readiness rejects missing migration dependencies for collectors and workers', async () => {
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    const cases = [
+      {
+        role: 'collector',
+        remove:
+          'ALTER FUNCTION telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]) RENAME TO test_aggregate_unavailable',
+        restore:
+          'ALTER FUNCTION telemetry.test_aggregate_unavailable(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]) RENAME TO record_event_aggregates',
+      },
+      {
+        role: 'worker',
+        remove: 'ALTER TABLE telemetry.worker_leases RENAME TO test_worker_leases_unavailable',
+        restore: 'ALTER TABLE telemetry.test_worker_leases_unavailable RENAME TO worker_leases',
+      },
+      {
+        role: 'worker',
+        remove:
+          'ALTER TABLE telemetry.alert_outbox RENAME COLUMN claim_until TO test_claim_until_unavailable',
+        restore:
+          'ALTER TABLE telemetry.alert_outbox RENAME COLUMN test_claim_until_unavailable TO claim_until',
+      },
+      {
+        role: 'worker',
+        remove:
+          'ALTER TABLE telemetry.alert_deliveries RENAME COLUMN outbox_channel TO test_outbox_channel_unavailable',
+        restore:
+          'ALTER TABLE telemetry.alert_deliveries RENAME COLUMN test_outbox_channel_unavailable TO outbox_channel',
+      },
+    ] as const;
+    try {
+      for (const { role, remove, restore } of cases) {
+        const store = makeStore(role);
+        expect(await store.readiness(operation())).toMatchObject({ ready: true });
+        await admin.query(remove);
+        try {
+          expect(await store.readiness(operation())).toMatchObject({ ready: false });
+        } finally {
+          await admin.query(restore);
+        }
+        expect(await store.readiness(operation())).toMatchObject({ ready: true });
+      }
+    } finally {
+      await admin.end();
+    }
+  });
+
+  it('property: a second worker cannot evaluate thresholds while the leader is working', async () => {
+    const a = makeStore('worker').alerts!;
+    const b = makeStore('worker').alerts!;
+    await forAllAsync(
+      arb.string('abcdef0123456789', 4, 12),
+      async (suffix) => {
+        let enter!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          enter = resolve;
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const lock = `threshold-run-${suffix}`;
+        const first = a.withLeaderLease(
+          lock,
+          async () => {
+            enter();
+            await gate;
+            return 'first';
+          },
+          operation(),
+        );
+        try {
+          await Promise.race([entered, first]);
+          const second = await b.withLeaderLease(
+            lock,
+            () => Promise.resolve('second'),
+            operation(),
+          );
+          expect(second).toEqual({ acquired: false });
+        } finally {
+          release();
+          await first;
+        }
+        const next = await b.withLeaderLease(lock, () => Promise.resolve('next'), operation());
+        expect(next).toEqual({ acquired: true, result: 'next' });
+      },
+      { seed: 925, runs: 6 },
+    );
+  });
+
+  it('property: claimed outbox work stays pending until the current owner completes it', async () => {
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    const a = makeStore('worker').alerts!;
+    const b = makeStore('worker').alerts!;
+    try {
+      await forAllAsync(
+        arb.constantFrom('new_issue', 'issue_regression', 'test'),
+        async (kind) => {
+          const id = randomUUID();
+          await admin.query(
+            `INSERT INTO telemetry.alert_outbox (id, project_id, environment, service, kind, payload, created_at)
+           VALUES ($1, $2, 'production', 'web', $3, '{}', to_timestamp(1))`,
+            [id, project, kind],
+          );
+          const [first] = await a.claimOutbox(1, operation());
+          expect(first?.id).toBe(id);
+          const pending = await admin.query(
+            'SELECT processed_at FROM telemetry.alert_outbox WHERE id=$1',
+            [id],
+          );
+          expect(pending.rows[0]?.processed_at).toBeNull();
+          const busy = await b.claimOutbox(1, operation());
+          expect(busy.some((entry) => entry.id === id)).toBe(false);
+          expect(await a.renewOutbox(first!, operation(10000).deadlineAtMs, operation())).toBe(
+            true,
+          );
+          const delivery = {
+            rule_id: randomUUID(),
+            project_id: project,
+            environment: 'production',
+            dedupe_key: 'test delivery',
+            channel_type: 'webhook' as const,
+            status: 'sent' as const,
+            attempts: 1,
+            payload: {},
+            cooldown_seconds: 120,
+            retention_days: 30,
+            outbox: { id, channel: 'first recipient', token: first!.claim_token },
+          };
+          const recorded = await a.recordDelivery(delivery, operation());
+          expect((await a.recordDelivery(delivery, operation())).id).toBe(recorded.id);
+          await admin.query(
+            'UPDATE telemetry.alert_outbox SET claim_until=clock_timestamp() WHERE id=$1',
+            [id],
+          );
+          const [recovered] = await b.claimOutbox(1, operation());
+          expect(recovered?.id).toBe(id);
+          expect(
+            await b.getDeliveryState(delivery.rule_id, delivery.dedupe_key, id, operation()),
+          ).toEqual({ cooling: false, completedChannels: ['first recipient'] });
+          expect(
+            await b.getDeliveryState(
+              delivery.rule_id,
+              delivery.dedupe_key,
+              randomUUID(),
+              operation(),
+            ),
+          ).toEqual({ cooling: true, completedChannels: [] });
+          expect(await a.renewOutbox(first!, operation(10000).deadlineAtMs, operation())).toBe(
+            false,
+          );
+          await expect(a.recordDelivery(delivery, operation())).rejects.toMatchObject({
+            code: 'storage_unavailable',
+          });
+          expect(await a.completeOutbox(first!, operation())).toBe(false);
+          expect(await b.completeOutbox(recovered!, operation())).toBe(true);
+          const complete = await admin.query(
+            'SELECT processed_at FROM telemetry.alert_outbox WHERE id=$1',
+            [id],
+          );
+          expect(complete.rows[0]?.processed_at).toBeInstanceOf(Date);
+          expect((await a.claimOutbox(1, operation())).some((entry) => entry.id === id)).toBe(
+            false,
+          );
+        },
+        { seed: 771, runs: 6 },
+      );
+    } finally {
+      await admin.end();
+    }
+  });
+
   it('aggregates issues with sharded counts, affected users, regressions, and transactional alert outbox', async () => {
     const collector = makeStore('collector');
     const query = makeStore('query');
@@ -352,7 +527,9 @@ describe('PostgreSQL 18 product storage capabilities', () => {
     );
     const evalResult = await worker.alerts!.evaluateThresholdRule(rule, operation());
     expect(evalResult.breached).toBe(true);
-    expect(await worker.alerts!.isInCooldown(rule.id, 'k1', operation())).toBe(false);
+    expect(
+      (await worker.alerts!.getDeliveryState(rule.id, 'k1', undefined, operation())).cooling,
+    ).toBe(false);
     await worker.alerts!.recordDelivery(
       {
         rule_id: rule.id,
@@ -369,7 +546,9 @@ describe('PostgreSQL 18 product storage capabilities', () => {
       },
       operation(),
     );
-    expect(await worker.alerts!.isInCooldown(rule.id, 'k1', operation())).toBe(true);
+    expect(
+      (await worker.alerts!.getDeliveryState(rule.id, 'k1', undefined, operation())).cooling,
+    ).toBe(true);
 
     const mapBody = Buffer.from(
       JSON.stringify({ version: 3, sources: ['src/app.ts'], names: [], mappings: 'AAAA' }),
@@ -409,6 +588,7 @@ describe('PostgreSQL 18 product storage capabilities', () => {
     expect(seeded.revision).toBeGreaterThanOrEqual(1);
     const saved = await query.control!.saveConfig(
       { revision: seeded.revision, test: 'updated' },
+      seeded.revision,
       'admin',
       'update',
       'settings',

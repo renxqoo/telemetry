@@ -272,7 +272,7 @@ BEGIN
   IF v_ev <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
   PERFORM telemetry.record_event_aggregates(
    p_project_id,p_environment,p_service,p_source,p_release,v_now,v_retain,
-   p_ids,p_kinds,p_names,p_occurred_ats,p_properties,p_contexts,p_errors,p_fingerprints
+   p_ids,p_kinds,p_names,p_contexts,p_errors,p_fingerprints
   );
   SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
   INTO v_sync,v_msg,v_recovery;
@@ -1000,10 +1000,6 @@ export async function maintain(
           'WITH doomed AS (SELECT ctid FROM telemetry.hourly_active_users WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.hourly_active_users u USING doomed d WHERE u.ctid=d.ctid',
           [now, batchSize],
         );
-        const removedSessions = await client.query(
-          'WITH doomed AS (SELECT ctid FROM telemetry.session_summaries WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.session_summaries s USING doomed d WHERE s.ctid=d.ctid',
-          [now, batchSize],
-        );
         const removedRejections = await client.query(
           'WITH doomed AS (SELECT ctid FROM telemetry.ingest_rejections WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.ingest_rejections r USING doomed d WHERE r.ctid=d.ctid',
           [now, batchSize],
@@ -1013,7 +1009,6 @@ export async function maintain(
           (removedTraceRollups.rowCount ?? 0) +
           (removedDau.rowCount ?? 0) +
           (removedHau.rowCount ?? 0) +
-          (removedSessions.rowCount ?? 0) +
           (removedRejections.rowCount ?? 0);
         result.rollupsDeleted = (result.rollupsDeleted ?? 0) + rollupsCount;
         const removedMaps = await client.query(

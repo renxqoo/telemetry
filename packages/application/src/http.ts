@@ -1,5 +1,9 @@
+import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import { gunzip } from 'node:zlib';
 import type { Hono } from 'hono';
 import { utf8Bytes } from '../../protocol/src/index.js';
+import type { OperationOptions } from '../../storage-contract/src/index.js';
 import { HttpError } from './errors.js';
 
 export interface ListenOptions {
@@ -32,6 +36,7 @@ export interface BunServerInstance {
   stop(closeActiveConnections?: boolean): Promise<void>;
   closeIdleConnections(): void;
   requestIP(request: Request): BunSocketAddress | null;
+  timeout(request: Request, seconds: number): void;
 }
 
 interface BunGlobal {
@@ -45,28 +50,26 @@ interface BunGlobal {
   }): BunServerInstance;
 }
 
-export const jsonContentTypePattern = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
+const unzip = promisify(gunzip);
+const jsonContentTypePattern = /^application\/json(?:\s*;\s*charset=utf-8)?$/i;
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
-const peerIpMap = new WeakMap<Request, string>();
-const requestIdMap = new WeakMap<Request, string>();
+const requestMetadata = new WeakMap<Request, { id: string; address?: string }>();
 
-export function setRequestRemoteAddress(request: Request, address: string | undefined): void {
-  if (address) peerIpMap.set(request, address);
+export function prepareRequest(input: Request, env: unknown): Request {
+  const request = requestMetadata.has(input) ? new Request(input) : input;
+  requestMetadata.set(request, { id: randomUUID(), address: extractRemoteAddress(input, env) });
+  return request;
 }
 
 export function getRequestRemoteAddress(request: Request): string | undefined {
-  return peerIpMap.get(request);
-}
-
-export function setRequestId(request: Request, id: string): void {
-  requestIdMap.set(request, id);
+  return requestMetadata.get(request)?.address;
 }
 
 export function getRequestId(request: Request): string {
-  return requestIdMap.get(request) ?? '';
+  return requestMetadata.get(request)!.id;
 }
 
-export function extractRemoteAddress(request: Request, env: unknown): string | undefined {
+function extractRemoteAddress(request: Request, env: unknown): string | undefined {
   if (env && typeof env === 'object') {
     if ('requestIP' in env && typeof (env as { requestIP?: unknown }).requestIP === 'function') {
       return (env as BunServerInstance).requestIP(request)?.address;
@@ -161,11 +164,6 @@ export async function readBoundedBody(
   let cancelled = false;
   let failed: HttpError | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let rejectRace!: (error: Error) => void;
-  const abortRace = new Promise<never>((_resolve, reject) => {
-    rejectRace = reject;
-  });
-  abortRace.catch(() => undefined);
   const cancelReader = () => {
     if (cancelled || finished) return;
     cancelled = true;
@@ -173,7 +171,6 @@ export async function readBoundedBody(
   };
   const onAbort = () => {
     if (!failed) failed = new HttpError('storage_unavailable');
-    rejectRace(failed);
     cancelReader();
   };
   signal.addEventListener('abort', onAbort, { once: true });
@@ -181,13 +178,12 @@ export async function readBoundedBody(
     timer = setTimeout(() => {
       if (!failed) failed = new HttpError('storage_unavailable');
       onBodyTimeout?.();
-      rejectRace(failed);
       cancelReader();
     }, bodyTimeoutMs);
   }
   try {
     for (;;) {
-      const part = await Promise.race([reader.read(), abortRace]);
+      const part = await reader.read();
       if (failed) throw failed;
       if (signal.aborted) throw new HttpError('storage_unavailable');
       if (part.done) {
@@ -219,16 +215,38 @@ export async function readBoundedBody(
   return Buffer.concat(chunks, total);
 }
 
-export async function readJsonBody(
-  request: Request,
-  maxBytes: number,
-  bodyTimeoutMs: number,
-  signal: AbortSignal,
-  onBodyTimeout?: () => void,
-): Promise<unknown> {
+export function requireJsonContentType(request: Request): void {
   if (!jsonContentTypePattern.test(request.headers.get('content-type') ?? ''))
     throw new HttpError('invalid_request');
-  const raw = await readBoundedBody(request, maxBytes, bodyTimeoutMs, signal, onBodyTimeout);
+}
+
+export function parseContentEncoding(request: Request): 'gzip' | undefined {
+  const encoding = request.headers.get('content-encoding')?.trim().toLowerCase();
+  if (encoding === undefined || encoding === 'identity') return undefined;
+  if (encoding === 'gzip') return encoding;
+  throw new HttpError('unsupported_media');
+}
+
+export async function inflateGzip(
+  body: Buffer,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  let inflated: Buffer;
+  try {
+    inflated = await unzip(body, { maxOutputLength: maxBytes });
+  } catch (error) {
+    throw new HttpError(
+      (error as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE'
+        ? 'payload_too_large'
+        : 'invalid_request',
+    );
+  }
+  if (signal.aborted) throw new HttpError('storage_unavailable');
+  return inflated;
+}
+
+export function parseJsonBody(raw: Buffer): unknown {
   try {
     return JSON.parse(utf8Decoder.decode(raw));
   } catch {
@@ -236,9 +254,40 @@ export async function readJsonBody(
   }
 }
 
+export async function withOperationDeadline<T>(
+  timeoutMs: number,
+  work: (operation: OperationOptions) => Promise<T>,
+  parent?: AbortSignal,
+): Promise<T> {
+  parent?.throwIfAborted();
+  const controller = new AbortController();
+  const { signal } = controller;
+  const abort = () => controller.abort();
+  const deadlineAtMs = Date.now() + timeoutMs;
+  const timer = setTimeout(abort, timeoutMs);
+  let onAbort!: () => void;
+  const expired = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new HttpError('storage_unavailable'));
+  });
+  signal.addEventListener('abort', onAbort, { once: true });
+  parent?.addEventListener('abort', abort, { once: true });
+  try {
+    return await Promise.race([
+      expired,
+      Promise.resolve().then(() => {
+        signal.throwIfAborted();
+        return work({ signal, deadlineAtMs });
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
+    parent?.removeEventListener('abort', abort);
+  }
+}
+
 export function createBunHttpServer(
   app: Hono,
-  fetchHandler: (request: Request, env?: unknown) => Response | Promise<Response>,
   options: {
     maxRequestBodySize: number;
     keepAliveMs: number;
@@ -254,10 +303,11 @@ export function createBunHttpServer(
   let server: BunServerInstance | undefined;
   let idleSweepTimer: ReturnType<typeof setTimeout> | undefined;
   let closed = false;
+  let closePromise: Promise<void> | undefined;
   let closeHookPromise: Promise<void> | undefined;
 
   function runOnClose(): Promise<void> {
-    closeHookPromise ??= Promise.resolve(options.onClose?.());
+    closeHookPromise ??= Promise.resolve().then(options.onClose);
     return closeHookPromise;
   }
 
@@ -287,51 +337,45 @@ export function createBunHttpServer(
 
   const httpApp: HttpApplication = {
     app,
-    fetch: fetchHandler,
-    request(input, requestInit, env) {
-      const req =
-        input instanceof Request
-          ? requestInit
-            ? new Request(input, requestInit)
-            : input
-          : new Request(
-              typeof input === 'string' && input.startsWith('/')
-                ? `http://localhost${input}`
-                : input,
-              requestInit,
-            );
-      return fetchHandler(req, env);
-    },
+    fetch: app.fetch,
+    request: app.request,
     async listen(listenOptions) {
+      if (closed) throw new Error('HTTP application is closed');
+      if (server) throw new Error('HTTP application is already listening');
       const bun = (globalThis as { Bun?: BunGlobal }).Bun;
       if (!bun?.serve) throw new Error('Bun.serve runtime is required');
-      closed = false;
-      closeHookPromise = undefined;
       const hostname = listenOptions.host ?? '127.0.0.1';
+      const idleTimeout = Math.max(1, Math.min(255, Math.ceil(options.keepAliveMs / 1000)));
       server = bun.serve({
         hostname,
         port: listenOptions.port,
         development: false,
         maxRequestBodySize: options.maxRequestBodySize,
-        idleTimeout: Math.max(1, Math.min(255, Math.ceil(options.keepAliveMs / 1000))),
-        fetch: (request, srv) => fetchHandler(request, srv),
+        idleTimeout,
+        async fetch(request, srv) {
+          srv.timeout(request, 0);
+          try {
+            return await app.fetch(request, srv);
+          } finally {
+            if (!request.signal.aborted) srv.timeout(request, idleTimeout);
+          }
+        },
       });
       const host = hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname;
       return `http://${host}:${server.port}`;
     },
-    async close() {
+    close() {
       closed = true;
       cancelIdleSweep();
-      const activeServer = server;
-      if (activeServer) {
-        activeServer.closeIdleConnections();
+      closePromise ??= (async () => {
         try {
-          await activeServer.stop(false);
+          await server?.stop();
         } finally {
-          if (server === activeServer) server = undefined;
+          server = undefined;
+          await runOnClose();
         }
-      }
-      await runOnClose();
+      })();
+      return closePromise;
     },
     forceClose() {
       closed = true;

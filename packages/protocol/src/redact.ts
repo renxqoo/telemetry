@@ -141,14 +141,6 @@ export function isSensitiveKey(key: string, extraKeys?: ReadonlySet<string>): bo
   return isDefaultSensitiveLowerKey(lower);
 }
 
-function hasWhitespace(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code === 32 || (code >= 9 && code <= 13)) return true;
-  }
-  return false;
-}
-
 function hasAtLeastDigits(text: string, needed: number): boolean {
   let digits = 0;
   for (let i = 0; i < text.length; i++) {
@@ -169,7 +161,7 @@ export function redactText(
   let redacted = text !== input;
   const initialLen = text.length;
 
-  if (initialLen >= 14 && hasWhitespace(text)) {
+  if (initialLen >= 14) {
     const afterAuth = text.replace(
       authHeaderPattern,
       (_m, scheme: string) => `${scheme} [REDACTED]`,

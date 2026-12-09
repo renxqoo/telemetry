@@ -1399,11 +1399,11 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     target: string,
   ): Promise<Configuration> {
     if (!store.control) throw new HttpError('storage_unavailable');
-    const current = config.current().value;
+    const expectedRevision = runtime.context(request).configuration.revision;
     const nowIso = new Date(runtime.now()).toISOString();
     const candidate = {
       ...nextConfig,
-      revision: current.revision + 1,
+      revision: expectedRevision + 1,
       created_at: nowIso,
       not_before: nowIso,
     };
@@ -1414,10 +1414,12 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     }
     const saved = await runtime.operation(
       request,
-      (op) => store.control!.saveConfig(candidate, actorKeyId, action, target, op),
+      (op) =>
+        store.control!.saveConfig(candidate, expectedRevision, actorKeyId, action, target, op),
       true,
     );
-    return config.update(saved.config).value;
+    if (saved.revision > config.status().active_revision) return config.update(saved.config).value;
+    return validateConfiguration(saved.config);
   }
 
   app.get('/v1/admin/settings', async (c) => {

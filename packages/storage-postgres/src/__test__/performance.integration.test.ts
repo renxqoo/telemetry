@@ -136,7 +136,7 @@ function planNodeTypes(node: Record<string, unknown>, out: string[] = []): strin
   return out;
 }
 
-it('regression: batch writes touch at most one rollup shard per event or span name to prevent multi-shard lock convoy', async () => {
+it('property: generated batches touch at most one rollup shard per event or span name to prevent multi-shard lock convoy', async () => {
   const database = await startPostgres();
   const admin = new Client({ connectionString: database.url });
   const writer = createPostgresStore({
@@ -147,7 +147,6 @@ it('regression: batch writes touch at most one rollup shard per event or span na
     nodeId: 'local',
     maxConnections: 1,
   });
-  const projectId = randomUUID();
   const operation = () => ({
     signal: new AbortController().signal,
     deadlineAtMs: Date.now() + 5000,
@@ -155,189 +154,200 @@ it('regression: batch writes touch at most one rollup shard per event or span na
   try {
     await migrate(database.url);
     await admin.connect();
-    const events = Array.from({ length: 20 }, (_, i) => ({
-      digest: 'b'.repeat(64),
-      fingerprint: i < 5 ? 'fp-convoy-test' : undefined,
-      payload: {
-        id: randomUUID(),
-        occurred_at: new Date().toISOString(),
-        kind: (i < 5 ? 'error' : 'event') as 'error' | 'event',
-        name: i < 5 ? 'convoy.error' : 'convoy_event',
-        properties: { idx: i },
-        context: { user_id: 'u_same', device_id: 'd_same' },
-        ...(i < 5
-          ? {
-              error: {
-                type: 'Error',
-                mechanism: 'manual' as const,
-                handled: true,
-                frames: [],
-              },
-            }
-          : {}),
-      },
-    }));
-    await writer.writer.appendBatch(
-      {
-        scope: {
-          projectId,
-          environment: 'test',
-          service: 'api',
-          source: 'server',
-          release: 'v1',
-          buildId: 'b1',
-          policyVersion: '1',
-          retentionDays: 30,
-          receiptDays: 7,
-        },
-        events,
-      },
-      operation(),
-    );
-
-    const traceId = '11'.repeat(16);
-    const nowNs = BigInt(Date.now()) * 1_000_000n;
-    await writer.traces.appendSpans(
-      {
-        projectId,
-        environment: 'test',
-        allowedServices: ['api'],
-        policyVersion: '1',
-        retentionDays: 30,
-        receiptDays: 7,
-        spans: Array.from({ length: 50 }, (_, i) => ({
-          service: 'api',
-          digest: 'c'.repeat(64),
+    await forAllAsync(
+      arb.record({
+        eventCount: arb.int(2, 20),
+        spanCount: arb.int(1, 60),
+      }),
+      async ({ eventCount, spanCount }, rng) => {
+        const projectId = randomUUID();
+        const errorCount = rng.int(1, eventCount - 1);
+        const events = Array.from({ length: eventCount }, (_, i) => ({
+          digest: 'b'.repeat(64),
+          fingerprint: i < errorCount ? 'fp-convoy-test' : undefined,
           payload: {
-            trace_id: traceId,
-            span_id: (i + 1).toString(16).padStart(16, '0'),
-            parent_span_id: null,
-            trace_state: '',
-            name: 'convoy.span',
-            kind: 2,
-            flags: 1,
-            start_time_unix_nano: (nowNs - 5_000_000n).toString(),
-            end_time_unix_nano: nowNs.toString(),
-            duration_ns: '5000000',
-            status: { code: 1, message: '' },
-            resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: (i < errorCount ? 'error' : 'event') as 'error' | 'event',
+            name: i < errorCount ? 'convoy.error' : 'convoy_event',
+            properties: { idx: i },
+            context: { user_id: 'u_same', device_id: 'd_same' },
+            ...(i < errorCount
+              ? {
+                  error: {
+                    type: 'Error',
+                    mechanism: 'manual' as const,
+                    handled: true,
+                    frames: [],
+                  },
+                }
+              : {}),
+          },
+        }));
+        await writer.writer.appendBatch(
+          {
             scope: {
-              name: 'test',
-              version: '1',
-              attributes: [],
-              dropped_attributes_count: 0,
-              schema_url: '',
+              projectId,
+              environment: 'test',
+              service: 'api',
+              source: 'server',
+              release: 'v1',
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
             },
-            attributes: [],
-            events: [],
-            links: [],
-            dropped_attributes_count: 0,
-            dropped_events_count: 0,
-            dropped_links_count: 0,
-            collector_dropped: {},
+            events,
           },
-        })),
-      },
-      operation(),
-    );
+          operation(),
+        );
 
-    const evShards = await admin.query(
-      "SELECT count(*)::int AS shards, sum(event_count)::int AS total FROM telemetry.event_rollups_hourly WHERE project_id=$1 AND name='convoy_event'",
-      [projectId],
-    );
-    expect(evShards.rows[0]).toEqual({ shards: 1, total: 15 });
-
-    const issueShards = await admin.query(
-      "SELECT count(*)::int AS shards, sum(event_count)::int AS total FROM telemetry.issue_shards WHERE project_id=$1 AND fingerprint='fp-convoy-test'",
-      [projectId],
-    );
-    expect(issueShards.rows[0]).toEqual({ shards: 1, total: 5 });
-
-    const traceShards = await admin.query(
-      "SELECT count(*)::int AS shards, sum(span_count)::int AS total FROM telemetry.trace_rollups_hourly WHERE project_id=$1 AND name='convoy.span'",
-      [projectId],
-    );
-    expect(traceShards.rows[0]).toEqual({ shards: 1, total: 50 });
-
-    const beforeCtid = (
-      await admin.query(
-        "SELECT ctid::text AS ctid, user_id FROM telemetry.identity_links WHERE project_id=$1 AND device_id='d_same'",
-        [projectId],
-      )
-    ).rows[0];
-    await writer.writer.appendBatch(
-      {
-        scope: {
-          projectId,
-          environment: 'test',
-          service: 'api',
-          source: 'server',
-          release: 'v1',
-          buildId: 'b1',
-          policyVersion: '1',
-          retentionDays: 30,
-          receiptDays: 7,
-        },
-        events: [
+        const traceId = '11'.repeat(16);
+        const nowNs = BigInt(Date.now()) * 1_000_000n;
+        await writer.traces.appendSpans(
           {
-            digest: 'd'.repeat(64),
-            payload: {
-              id: randomUUID(),
-              occurred_at: new Date().toISOString(),
-              kind: 'event',
-              name: 'convoy_event',
-              properties: {},
-              context: { user_id: 'u_same', device_id: 'd_same' },
-            },
+            projectId,
+            environment: 'test',
+            allowedServices: ['api'],
+            policyVersion: '1',
+            retentionDays: 30,
+            receiptDays: 7,
+            spans: Array.from({ length: spanCount }, (_, i) => ({
+              service: 'api',
+              digest: 'c'.repeat(64),
+              payload: {
+                trace_id: traceId,
+                span_id: (i + 1).toString(16).padStart(16, '0'),
+                parent_span_id: null,
+                trace_state: '',
+                name: 'convoy.span',
+                kind: 2,
+                flags: 1,
+                start_time_unix_nano: (nowNs - 5_000_000n).toString(),
+                end_time_unix_nano: nowNs.toString(),
+                duration_ns: '5000000',
+                status: { code: 1, message: '' },
+                resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
+                scope: {
+                  name: 'test',
+                  version: '1',
+                  attributes: [],
+                  dropped_attributes_count: 0,
+                  schema_url: '',
+                },
+                attributes: [],
+                events: [],
+                links: [],
+                dropped_attributes_count: 0,
+                dropped_events_count: 0,
+                dropped_links_count: 0,
+                collector_dropped: {},
+              },
+            })),
           },
-        ],
-      },
-      operation(),
-    );
-    const afterSameCtid = (
-      await admin.query(
-        "SELECT ctid::text AS ctid, user_id FROM telemetry.identity_links WHERE project_id=$1 AND device_id='d_same'",
-        [projectId],
-      )
-    ).rows[0];
-    expect(afterSameCtid).toEqual(beforeCtid);
+          operation(),
+        );
 
-    await writer.writer.appendBatch(
-      {
-        scope: {
-          projectId,
-          environment: 'test',
-          service: 'api',
-          source: 'server',
-          release: 'v1',
-          buildId: 'b1',
-          policyVersion: '1',
-          retentionDays: 30,
-          receiptDays: 7,
-        },
-        events: [
+        const evShards = await admin.query(
+          "SELECT count(*)::int AS shards, sum(event_count)::int AS total FROM telemetry.event_rollups_hourly WHERE project_id=$1 AND name='convoy_event'",
+          [projectId],
+        );
+        expect(evShards.rows[0]).toEqual({ shards: 1, total: eventCount - errorCount });
+
+        const issueShards = await admin.query(
+          "SELECT count(*)::int AS shards, sum(event_count)::int AS total FROM telemetry.issue_shards WHERE project_id=$1 AND fingerprint='fp-convoy-test'",
+          [projectId],
+        );
+        expect(issueShards.rows[0]).toEqual({ shards: 1, total: errorCount });
+
+        const traceShards = await admin.query(
+          "SELECT count(*)::int AS shards, sum(span_count)::int AS total FROM telemetry.trace_rollups_hourly WHERE project_id=$1 AND name='convoy.span'",
+          [projectId],
+        );
+        expect(traceShards.rows[0]).toEqual({ shards: 1, total: spanCount });
+
+        const beforeCtid = (
+          await admin.query(
+            "SELECT ctid::text AS ctid, user_id FROM telemetry.identity_links WHERE project_id=$1 AND device_id='d_same'",
+            [projectId],
+          )
+        ).rows[0];
+        await writer.writer.appendBatch(
           {
-            digest: 'e'.repeat(64),
-            payload: {
-              id: randomUUID(),
-              occurred_at: new Date().toISOString(),
-              kind: 'event',
-              name: 'convoy_event',
-              properties: {},
-              context: { user_id: 'u_changed', device_id: 'd_same' },
+            scope: {
+              projectId,
+              environment: 'test',
+              service: 'api',
+              source: 'server',
+              release: 'v1',
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
             },
+            events: [
+              {
+                digest: 'd'.repeat(64),
+                payload: {
+                  id: randomUUID(),
+                  occurred_at: new Date().toISOString(),
+                  kind: 'event',
+                  name: 'convoy_event',
+                  properties: {},
+                  context: { user_id: 'u_same', device_id: 'd_same' },
+                },
+              },
+            ],
           },
-        ],
+          operation(),
+        );
+        const afterSameCtid = (
+          await admin.query(
+            "SELECT ctid::text AS ctid, user_id FROM telemetry.identity_links WHERE project_id=$1 AND device_id='d_same'",
+            [projectId],
+          )
+        ).rows[0];
+        expect(afterSameCtid).toEqual(beforeCtid);
+
+        await writer.writer.appendBatch(
+          {
+            scope: {
+              projectId,
+              environment: 'test',
+              service: 'api',
+              source: 'server',
+              release: 'v1',
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
+            },
+            events: [
+              {
+                digest: 'e'.repeat(64),
+                payload: {
+                  id: randomUUID(),
+                  occurred_at: new Date().toISOString(),
+                  kind: 'event',
+                  name: 'convoy_event',
+                  properties: {},
+                  context: { user_id: 'u_changed', device_id: 'd_same' },
+                },
+              },
+            ],
+          },
+          operation(),
+        );
+        const afterChanged = (
+          await admin.query(
+            "SELECT user_id FROM telemetry.identity_links WHERE project_id=$1 AND device_id='d_same'",
+            [projectId],
+          )
+        ).rows[0];
+        expect(afterChanged.user_id).toBe('u_changed');
       },
-      operation(),
+      { seed: 808, runs: 8 },
     );
-    const afterChanged = (
-      await admin.query(
-        "SELECT user_id FROM telemetry.identity_links WHERE project_id=$1 AND device_id='d_same'",
-        [projectId],
-      )
-    ).rows[0];
-    expect(afterChanged.user_id).toBe('u_changed');
   } finally {
     await writer.close(operation());
     await admin.end();
@@ -439,7 +449,7 @@ it('regression: context filter indexes remain usable under telemetry_query RLS i
   }
 });
 
-it('regression: hot write tables avoid redundant FK and duplicate receipt unique indexes while maintaining name index, session_summaries, and in-DB funnel/interval evaluators', async () => {
+it('regression: hot write tables avoid redundant FK and duplicate receipt unique indexes while preserving exact session windows, the name index, and SQL funnel and interval evaluators', async () => {
   const database = await startPostgres();
   const admin = new Client({ connectionString: database.url });
   const writer = createPostgresStore({
@@ -556,12 +566,6 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
       operation(),
     );
 
-    const sessRows = await admin.query(
-      'SELECT count(*)::int AS cnt, sum(event_count)::int AS evs FROM telemetry.session_summaries WHERE project_id=$1',
-      [projectId],
-    );
-    expect(sessRows.rows[0]).toEqual({ cnt: 1, evs: 2 });
-
     const access = {
       projectId,
       environment: 'test',
@@ -582,6 +586,71 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
     expect(sessions.summary.total_sessions).toBe(1);
     expect(sessions.summary.avg_duration_ms).toBe(4000);
     expect(sessions.groups?.[0]?.value).toBe('US');
+
+    await forAllAsync(
+      arb.record({ gap: arb.int(10, 4000), country: arb.constantFrom('DE', 'SG', 'BR') }),
+      async ({ gap, country }) => {
+        const projectId = randomUUID();
+        const sessionId = randomUUID();
+        const append = (occurredAt: number, country: string, retentionDays: number) =>
+          writer.writer.appendBatch(
+            {
+              scope: {
+                projectId,
+                environment: 'test',
+                service: 'web',
+                source: 'browser',
+                release: 'r',
+                buildId: 'b',
+                policyVersion: '1',
+                retentionDays,
+                receiptDays: 7,
+              },
+              events: [
+                {
+                  digest: 'a'.repeat(64),
+                  payload: {
+                    id: randomUUID(),
+                    kind: 'event',
+                    name: 'page_view',
+                    properties: {},
+                    occurred_at: new Date(occurredAt).toISOString(),
+                    context: { session_id: sessionId, country },
+                  },
+                },
+              ],
+            },
+            operation(),
+          );
+        const [outside] = (await append(t0, 'US', 1)).acknowledged;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const [inside] = (await append(t0 + gap, country, 30)).acknowledged;
+        const expected = {
+          total_sessions: 1,
+          avg_events_per_session: 1,
+          avg_duration_ms: 0,
+          avg_page_views_per_session: 1,
+        };
+        const querySessions = (rangeFrom: string, rangeTo = to) =>
+          reader.analytics!.sessions(
+            { from: rangeFrom, to: rangeTo, group_by: 'country', limit: 10 },
+            { ...access, projectId },
+            operation(),
+          );
+        const narrowed = await querySessions(inside!.received_at);
+        expect(narrowed.summary).toMatchObject(expected);
+        expect(narrowed.groups).toMatchObject([{ value: country, ...expected }]);
+        const upper = await querySessions(from, inside!.received_at);
+        expect(upper.groups).toMatchObject([{ value: 'US', ...expected }]);
+        await admin.query(
+          'UPDATE telemetry.telemetry_events SET retain_until=statement_timestamp() WHERE project_id=$1 AND event_id=$2',
+          [projectId, outside!.id],
+        );
+        const retained = await querySessions(from);
+        expect(retained.groups).toMatchObject([{ value: country, ...expected }]);
+      },
+      { seed: 601, runs: 6 },
+    );
 
     const funnel = await reader.analytics!.funnel(
       {

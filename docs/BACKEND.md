@@ -223,7 +223,7 @@ as_of 在取得父表锁和读取快照后生成，固定后不随第二条 SQL 
 
 初始验证策略为事件保留 30 天、审计 90 天、过期收据额外保留 7 天，均为待业务确认的设计默认。事件、span 和收据按首次接收时刻、审计按创建时刻计算绝对时长，每天 24 小时。重复上报沿用原收据的接收及到期时间。
 
-查询层按本次 as_of 与 retain_until 判断到期，不依赖清理任务准时运行；as_of 已到期的新查询立即隐藏数据，已经开始的查询遵守第 7 节的快照语义。物理删除异步执行。完整到期的日分区才允许移除，部分到期范围批量 DELETE，活跃读取由 MVCC 保留旧版本。清理按事件 → 收据顺序并以 `NOT EXISTS` 守卫收据删除，收据及其 kind 保留到 tombstone_until；聚合表与 `session_summaries` 同步按 `retain_until` 清理，并发写入与清理一致性须在集成测试验证。
+查询层按本次 as_of 与 retain_until 判断到期。会话统计以 `[from, to)` 内、当前快照中尚未到期的事件为输入。物理删除异步执行。完整到期的日分区才允许移除，部分到期范围批量 DELETE，活跃读取由 MVCC 保留旧版本。清理按事件 → 收据顺序并以 `NOT EXISTS` 守卫收据删除，收据及其 kind 保留到 tombstone_until。聚合表按 `retain_until` 清理。
 
 首期移除分区只使用需要父表 ACCESS EXCLUSIVE 锁的 DROP TABLE 或非 CONCURRENTLY 的 DETACH PARTITION，与 reader 提前取得的父表 ACCESS SHARE 锁互斥，避免两次详情读取之间分区消失。维护锁等待有界，拿不到锁则退出该次维护并稍后重试，不无限阻塞采集与查询。DETACH PARTITION CONCURRENTLY 不属于该锁协议，启用前须单独验证快照与目录可见性。[PostgreSQL 分区维护](https://www.postgresql.org/docs/18/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-MAINTENANCE)
 

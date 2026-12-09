@@ -1,7 +1,8 @@
 import { constants } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { z } from 'zod';
-import { createConfigManager } from './config.js';
+import { createConfigManager, type ConfigManager, type Configuration } from './config.js';
+import { withOperationDeadline } from './http.js';
 import {
   createAlertWorker,
   createCollector,
@@ -142,97 +143,98 @@ export async function startService(
     },
   });
 
-  if (configSource === 'database') {
-    if (!store.control) throw new Error('Database control store required');
-    const bootstrapOp = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 };
-    const snap = await store.control.loadSnapshot(bootstrapOp);
-    if (snap) {
-      initialParsed = snap.config;
-    } else if (initialParsed && role === 'query') {
-      const seeded = await store.control.seedIfEmpty(
-        initialParsed as Record<string, unknown>,
-        'bootstrap',
-        bootstrapOp,
-      );
-      initialParsed = seeded.config;
-    } else if (!initialParsed) {
-      throw new Error('Control plane snapshot not initialized in database');
-    }
-  }
-  const config = createConfigManager(initialParsed);
-  const configuration = config.current().value;
+  const lifecycle = new AbortController();
+  let activeConfig: ConfigManager | undefined;
+  let shutdownTimeoutMs = 2000;
   let app: ReturnType<typeof createCollector> | undefined;
   let workerInstance: ReturnType<typeof createAlertWorker> | undefined;
-  let closing = false;
-  let reloading = false;
-  let lastText = initialText;
-  let lastRevision = configuration.revision;
-  const pollMs = configSource === 'database' ? 5000 : 15000;
-  const poll = setInterval(() => {
-    if (closing || reloading) return;
-    reloading = true;
-    const refresh =
-      configSource === 'database'
-        ? Promise.resolve().then(async () => {
-            if (!store.control) return;
-            const snap = await store.control.loadSnapshot({
-              signal: new AbortController().signal,
-              deadlineAtMs: Date.now() + 3000,
-            });
-            if (snap && snap.revision > lastRevision) {
-              const parsed = snap.config as { profile?: unknown };
-              if (parsed.profile !== configuration.profile)
-                throw new Error('Configuration profile change refused');
-              requireCapabilities(store.capabilities, configuration.profile);
-              const updated = config.update(parsed);
-              lastRevision = updated.value.revision;
-              emitLog('info', 'config_reloaded', {
-                service: role,
-                revision: updated.value.revision,
-              });
-            }
+  let poll: ReturnType<typeof setInterval> | undefined;
+
+  async function readInitialConfig(): Promise<unknown> {
+    if (configSource === 'file') return initialParsed;
+    const control = store.control;
+    if (!control) throw new Error('Database control store required');
+    return withOperationDeadline(
+      5000,
+      async (op) => {
+        const snap = await control.loadSnapshot(op);
+        if (snap) return snap.config;
+        if (!initialParsed) throw new Error('Control plane snapshot not initialized in database');
+        if (role !== 'query') return initialParsed;
+        op.signal.throwIfAborted();
+        return (
+          await control.seedIfEmpty(initialParsed as Record<string, unknown>, 'bootstrap', op)
+        ).config;
+      },
+      lifecycle.signal,
+    );
+  }
+
+  function startConfigPolling(config: ConfigManager, configuration: Configuration) {
+    let reloading = false;
+    let lastText = initialText;
+    function applyUpdate(parsed: unknown) {
+      if (lifecycle.signal.aborted) return;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        'profile' in parsed &&
+        parsed.profile !== configuration.profile
+      )
+        throw new Error('Configuration profile change refused');
+      requireCapabilities(store.capabilities, configuration.profile);
+      const updated = config.update(parsed);
+      emitLog('info', 'config_reloaded', { service: role, revision: updated.value.revision });
+    }
+    async function refresh() {
+      if (configSource === 'database') {
+        const snap = await withOperationDeadline(
+          3000,
+          (op) => store.control!.loadSnapshot(op),
+          lifecycle.signal,
+        );
+        if (snap && snap.revision > config.status().active_revision) applyUpdate(snap.config);
+        return;
+      }
+      const text = await readFile(configPath!, { encoding: 'utf8', signal: lifecycle.signal });
+      if (text !== lastText) {
+        applyUpdate(JSON.parse(text));
+        lastText = text;
+      }
+    }
+    poll = setInterval(
+      () => {
+        if (lifecycle.signal.aborted || reloading) return;
+        reloading = true;
+        void refresh()
+          .catch(() => {
+            if (lifecycle.signal.aborted) return;
+            metricsSink?.recordReloadFailure();
+            emitLog('warn', 'config_reload_rejected', { service: role });
           })
-        : readFile(configPath!, 'utf8').then((text) => {
-            if (text !== lastText) {
-              const parsed = JSON.parse(text) as { profile?: unknown };
-              if (parsed && typeof parsed === 'object' && parsed.profile !== configuration.profile)
-                throw new Error('Configuration profile change refused');
-              if (parsed.profile === 'ha' || parsed.profile === 'development')
-                requireCapabilities(store.capabilities, parsed.profile);
-              const updated = config.update(parsed);
-              lastText = text;
-              lastRevision = updated.value.revision;
-              emitLog('info', 'config_reloaded', {
-                service: role,
-                revision: updated.value.revision,
-              });
-            }
+          .finally(() => {
+            reloading = false;
           });
-    void refresh
-      .catch(() => {
-        metricsSink?.recordReloadFailure();
-        emitLog('warn', 'config_reload_rejected', { service: role });
-      })
-      .finally(() => {
-        reloading = false;
-      });
-  }, pollMs);
-  poll.unref();
+      },
+      configSource === 'database' ? 5000 : 15000,
+    );
+    poll.unref();
+  }
+
   let shutdownPromise: Promise<void> | undefined;
   function shutdown(): Promise<void> {
     shutdownPromise ??= performShutdown();
     return shutdownPromise;
   }
   async function performShutdown() {
-    closing = true;
+    lifecycle.abort();
     clearInterval(poll);
-    workerInstance?.stop();
     process.off('SIGINT', signal);
     process.off('SIGTERM', signal);
     metricsSink?.startDraining();
-    let timeout = configuration.limits.shutdown_timeout_ms;
+    let timeout = shutdownTimeoutMs;
     try {
-      timeout = config.current().value.limits.shutdown_timeout_ms;
+      timeout = activeConfig?.current().value.limits.shutdown_timeout_ms ?? timeout;
     } catch {}
     const deadlineAtMs = Date.now() + timeout;
     const controller = new AbortController();
@@ -247,13 +249,12 @@ export async function startService(
       ),
     );
     const timer = setTimeout(() => controller.abort(), timeout);
+    const stoppedWorker = workerInstance?.stop(controller.signal);
     try {
-      if (app) {
-        const closingApp = app.close();
-        void closingApp.catch(() => undefined);
-        await Promise.race([closingApp, expired]);
-      }
+      await Promise.race([Promise.all([app?.close(), stoppedWorker]), expired]);
+    } finally {
       if (controller.signal.aborted) {
+        clearTimeout(timer);
         const storeTimeout = Math.min(timeout, 2000);
         const storeController = new AbortController();
         const storeExpired = new Promise<void>((resolve) =>
@@ -271,12 +272,12 @@ export async function startService(
           clearTimeout(storeTimer);
         }
       } else {
-        const closingStore = store.close({ signal: controller.signal, deadlineAtMs });
-        void closingStore.catch(() => undefined);
-        await Promise.race([closingStore, expired]);
+        try {
+          await Promise.race([store.close({ signal: controller.signal, deadlineAtMs }), expired]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
-    } finally {
-      clearTimeout(timer);
     }
   }
   function signal() {
@@ -288,6 +289,11 @@ export async function startService(
   process.once('SIGINT', signal);
   process.once('SIGTERM', signal);
   try {
+    const config = createConfigManager(await readInitialConfig());
+    lifecycle.signal.throwIfAborted();
+    activeConfig = config;
+    const configuration = config.current().value;
+    shutdownTimeoutMs = configuration.limits.shutdown_timeout_ms;
     const onMetricsSink = (sink: ApplicationMetricsSink) => {
       metricsSink = sink;
       for (const incident of bufferedIncidents.splice(0)) sink.recordIncident(incident);
@@ -313,28 +319,17 @@ export async function startService(
       });
       app = workerInstance.createHealthApp();
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), configuration.limits.request_timeout_ms);
-    try {
-      const readiness = await Promise.race([
-        store.readiness({
-          signal: controller.signal,
-          deadlineAtMs: Date.now() + configuration.limits.request_timeout_ms,
-        }),
-        new Promise<never>((_resolve, reject) =>
-          controller.signal.addEventListener(
-            'abort',
-            () => reject(new Error('Startup readiness deadline exceeded')),
-            { once: true },
-          ),
-        ),
-      ]);
-      if (!readiness.ready) throw new Error('Storage readiness unavailable');
-    } finally {
-      clearTimeout(timer);
-    }
-    workerInstance?.start();
+    const readiness = await withOperationDeadline(
+      configuration.limits.request_timeout_ms,
+      (op) => store.readiness(op),
+      lifecycle.signal,
+    );
+    if (!readiness.ready) throw new Error('Storage readiness unavailable');
+    lifecycle.signal.throwIfAborted();
     await app.listen({ host: env.HOST ?? '127.0.0.1', port });
+    lifecycle.signal.throwIfAborted();
+    workerInstance?.start();
+    startConfigPolling(config, configuration);
     return { app, config, close: shutdown };
   } catch (error) {
     await shutdown();

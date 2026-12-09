@@ -1,4 +1,6 @@
 import { inject } from './inject.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { startPostgres } from '../../../../tests/support/postgres.js';
 import { createHmac, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -13,9 +15,7 @@ import { sha256Hex } from '../security.js';
 import { createPostgresStore, migrate } from '../../../storage-postgres/src/index.js';
 import type { TelemetryStore } from '../../../storage-contract/src/index.js';
 
-const connectionString = process.env.TELEMETRY_TEST_DATABASE_URL;
-if (!connectionString)
-  throw new Error('Use the integration runner with TELEMETRY_TEST_DATABASE_URL');
+let database: Awaited<ReturnType<typeof startPostgres>>;
 
 const stores: TelemetryStore[] = [];
 const apps: ReturnType<typeof createCollector>[] = [];
@@ -123,7 +123,7 @@ function makeConfig() {
 let seq = 0;
 function makeStore(role: 'collector' | 'query' | 'worker') {
   const s = createPostgresStore({
-    connectionString: connectionString!,
+    connectionString: database.url,
     profile: 'development',
     role,
     instanceId: `app${++seq}`,
@@ -134,12 +134,17 @@ function makeStore(role: 'collector' | 'query' | 'worker') {
 }
 
 beforeAll(async () => {
-  await migrate(connectionString!);
+  database = await startPostgres();
+  await migrate(database.url);
 });
 
 afterAll(async () => {
   for (const app of apps) await app.close();
-  for (const s of stores) await s.close(operation());
+  try {
+    for (const s of stores) await s.close(operation());
+  } finally {
+    await database?.stop();
+  }
 });
 
 describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and HA alert worker', () => {
@@ -589,7 +594,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       'telemetry_worker_alerts_sent_total',
     );
     worker.start();
-    worker.stop();
+    await worker.stop();
 
     expect(
       (
@@ -1524,5 +1529,78 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(ipAThrottled.statusCode).toBe(429);
     expect(ipAThrottled.json().error.code).toBe('quota_exceeded');
     expect((await browserBatchForIp('203.0.113.20', 1)).statusCode).toBe(200);
+  });
+  it('property: a stale admin snapshot cannot overwrite a newer committed configuration', async () => {
+    const queryStore = makeStore('query');
+    const initial = await queryStore.control!.seedIfEmpty(makeConfig(), 'bootstrap', operation());
+    const config = createConfigManager(initial.config);
+    const queryApi = createQueryApi({
+      store: queryStore,
+      config,
+      cursorKeys,
+      adminTokenSha256: sha256Hex(adminSecret),
+    });
+    apps.push(queryApi);
+    const staleStore = makeStore('query');
+    const staleConfig = createConfigManager(config.current().value);
+    const staleApi = createQueryApi({
+      store: staleStore,
+      config: staleConfig,
+      cursorKeys,
+      adminTokenSha256: sha256Hex(adminSecret),
+    });
+    apps.push(staleApi);
+    const adminHeaders = { authorization: `Bearer ${adminSecret}` };
+    await forAllAsync(
+      arb.record({ revisionMarker: arb.int(1, 999), eventDays: arb.int(31, 60) }),
+      async ({ revisionMarker, eventDays }) => {
+        const before = config.current().value;
+        const project = before.projects[0]!;
+        const name = `Project at revision ${before.revision}, sample ${revisionMarker}`;
+        const change = await inject(queryApi, {
+          method: 'PATCH',
+          url: `/v1/admin/projects/${project.id}`,
+          headers: adminHeaders,
+          payload: { name },
+        });
+        expect(change.statusCode).toBe(200);
+        const oldWrite = await inject(staleApi, {
+          method: 'PATCH',
+          url: '/v1/admin/settings',
+          headers: adminHeaders,
+          payload: { retention: { ...before.retention, event_days: eventDays } },
+        });
+        expect(oldWrite.statusCode).toBe(409);
+        expect(oldWrite.json().error.code).toBe('config_conflict');
+        const latest = (await staleStore.control!.loadSnapshot(operation()))!;
+        expect(latest.revision).toBe(before.revision + 1);
+        expect(latest.config).toMatchObject({
+          projects: [
+            expect.objectContaining({ id: project.id, name }),
+            ...before.projects.slice(1),
+          ],
+          retention: before.retention,
+        });
+        staleConfig.update(latest.config);
+        const retry = await inject(staleApi, {
+          method: 'PATCH',
+          url: '/v1/admin/settings',
+          headers: adminHeaders,
+          payload: { retention: { ...before.retention, event_days: eventDays } },
+        });
+        expect(retry.statusCode).toBe(200);
+        const saved = (await queryStore.control!.loadSnapshot(operation()))!;
+        expect(saved.revision).toBe(before.revision + 2);
+        expect(saved.config).toMatchObject({
+          projects: [
+            expect.objectContaining({ id: project.id, name }),
+            ...before.projects.slice(1),
+          ],
+          retention: { event_days: eventDays },
+        });
+        config.update(saved.config);
+      },
+      { seed: 447, runs: 4 },
+    );
   });
 });

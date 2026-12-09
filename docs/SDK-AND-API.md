@@ -201,6 +201,7 @@ await telemetry.close({ timeoutMs: 2000 });
 | 400 invalid_request / unsupported_schema | JSON、字段或协议版本错误 | 终止该请求，记录本地诊断 |
 | 401 unauthenticated / 403 forbidden | 当前凭证无效或范围不符 | 停止自动重试，等待配置修正 |
 | 409 event_conflict | 相同事件身份、不同规范载荷 | 丢弃明确冲突项；其余原事件可在总预算内重组一次 |
+| 409 config_conflict | 管理操作依据的配置版本已被另一操作更新 | 重新读取配置，确认修改仍适用后重试 |
 | 410 event_expired | 原事件已过保留期或处于删除收据状态 | 不重建、不重试该 ID |
 | 413 payload_too_large | 压缩前/解压后字节或数量上限超出 | 合法事件可拆批一次；超大单事件丢弃 |
 | 415 unsupported_media | 不支持的 `Content-Encoding` 或多层编码 | 终止该请求，记录本地诊断 |

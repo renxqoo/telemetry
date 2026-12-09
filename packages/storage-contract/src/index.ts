@@ -338,6 +338,10 @@ export interface AlertOutboxItem {
   created_at: string;
 }
 
+export interface ClaimedAlertOutboxItem extends AlertOutboxItem {
+  claim_token: string;
+}
+
 export interface AlertDeliveryRecordInput {
   rule_id: string;
   project_id: string;
@@ -351,6 +355,7 @@ export interface AlertDeliveryRecordInput {
   payload: Record<string, unknown>;
   cooldown_seconds: number;
   retention_days: number;
+  outbox?: { id: string; channel: string; token: string };
 }
 
 export interface ThresholdRuleEvaluation {
@@ -388,8 +393,16 @@ export interface AlertStore {
     access: ProductAccess,
     options: OperationOptions,
   ): Promise<AlertOutboxItem | null>;
-  claimOutbox(limit: number, options: OperationOptions): Promise<AlertOutboxItem[]>;
-  completeOutbox(ids: string[], options: OperationOptions): Promise<void>;
+  claimOutbox(limit: number, options: OperationOptions): Promise<ClaimedAlertOutboxItem[]>;
+  renewOutbox(
+    item: Pick<ClaimedAlertOutboxItem, 'id' | 'claim_token'>,
+    nextDeadlineAtMs: number,
+    options: OperationOptions,
+  ): Promise<boolean>;
+  completeOutbox(
+    item: Pick<ClaimedAlertOutboxItem, 'id' | 'claim_token'>,
+    options: OperationOptions,
+  ): Promise<boolean>;
   listMatchingRulesForWorker(
     projectId: string,
     environment: string,
@@ -402,14 +415,21 @@ export interface AlertStore {
     rule: AlertRule,
     options: OperationOptions,
   ): Promise<ThresholdRuleEvaluation>;
-  isInCooldown(ruleId: string, dedupeKey: string, options: OperationOptions): Promise<boolean>;
+  getDeliveryState(
+    ruleId: string,
+    dedupeKey: string,
+    outboxId: string | undefined,
+    options: OperationOptions,
+  ): Promise<{ cooling: boolean; completedChannels: string[] }>;
   recordDelivery(
     input: AlertDeliveryRecordInput,
     options: OperationOptions,
   ): Promise<AlertDelivery>;
-  withLeaderLock<T>(
+  withLeaderLease<T>(
     lockName: string,
-    work: () => Promise<T>,
+    work: (
+      renew: (next: OperationOptions, active: OperationOptions) => Promise<boolean>,
+    ) => Promise<T>,
     options: OperationOptions,
   ): Promise<{ acquired: boolean; result?: T }>;
 }
@@ -737,6 +757,7 @@ export interface ControlStore {
   ): Promise<ControlSnapshot>;
   saveConfig(
     config: Record<string, unknown>,
+    expectedRevision: number,
     actorKeyId: string,
     action: string,
     target: string,

@@ -48,7 +48,7 @@ flowchart LR
 | packages/sdk 的 tracing/server 图 | 本地 span 生命周期、每 tracer ALS、采样、冻结批次、有界重试与关闭 | Node-only；不被 browser/react/next-client 引用；不依赖 application/storage |
 | application trace ingest          | 项目身份、资源服务授权、项目 trace_policy、配额与请求策略快照     | 不导入 PostgreSQL；不把 HTTP DTO 传入驱动                                  |
 | application trace query           | read:traces、过滤器与签名游标、OTLP 与原 API 响应分流             | 无跨表隐式扩大权限                                                         |
-| storage-contract                  | CanonicalSpans/TraceQueryAccess/SpanQuery/结果语义                | 与 HTTP/Fastify、具体 SQL 无关                                             |
+| storage-contract                  | CanonicalSpans/TraceQueryAccess/SpanQuery/结果语义                | 独立于 HTTP 框架和具体 SQL                                                 |
 | storage-postgres                  | receipt 唯一性、span 安全记录、并发、确认屏障、查询审计、保留     | 唯一权威持久状态；无 SDK 依赖                                              |
 | CLI                               | 只经 query API 查询及流式输出                                     | 无数据库访问；资源预算和取消明确                                           |
 
@@ -89,7 +89,7 @@ CanonicalSpans 包含可信 projectId/environment/allowedServices、policyVersio
 5. 校验字段，形成与安全策略无关的规范摘要；根据当前配置生成安全投影。Resource/Scope 数据继承到每条候选，确保改变分组顺序不改变单 span 含义。
 6. 一次 appendSpans，绝不把各资源拆成多个独立提交。确认后映射 ExportTraceServiceResponse；失败映射 Status。所有回应入口（parser/error handler/onRequest 超时/overload）都按 trace 路由选择编码器。
 
-Fastify 默认 JSON parser 必须在封装的 trace plugin 范围内替换；event 路径仍保留32 KiB JSON与现有错误体。路由 bodyLimit 不能简单设成解压后限制：需要原始流上的压缩大小检查和解压输出检查，框架 parser 不得先无界缓冲。共享 runtime 当前直接 sendError 的 deadline 路径也需按 route response policy 分派，否则正常 handler 兼容而超时不兼容。
+Hono 在接收层根据路由读取 Bun 请求流。事件与 Profile 的 JSON 上限是 32 KiB，链路请求使用配置的字节上限。接收层分别检查传输正文和解压输出，按路由选择 JSON 或 OTLP 错误格式。Bun 对超过服务器级正文上限的请求直接返回 413。进入应用后，请求处理使用配置中的截止时间，连接的空闲回收独立生效。
 
 规范化规则由 protocol 单一实现：ID 小写、整数标准十进制、隐式默认值与显式默认值相同、null 归未设置、属性/kvlist 依 key 排序、重复业务 key 拒绝、事件与 link 数组保留原顺序。resource/scope/schemaUrl、service、原 name/status/traceState、所有已知 dropped counts/flags 都属于单 span 摘要。摘要包含固定 canonicalization_version=1，未知字段和接收元数据不包含。对 canonical bytes 做 SHA256，长度分隔且键稳定；不得使用原始 JSON.stringify 或原始 Protobuf bytes 作为等价判断。
 

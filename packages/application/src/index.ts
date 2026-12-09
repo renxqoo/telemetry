@@ -1,6 +1,3 @@
-import { randomUUID } from 'node:crypto';
-import { promisify } from 'node:util';
-import { gunzip } from 'node:zlib';
 import { Hono } from 'hono';
 import { routePath } from 'hono/route';
 import {
@@ -43,17 +40,17 @@ import {
 } from './geo.js';
 import {
   createBunHttpServer,
-  extractRemoteAddress,
   getRequestId,
   getRequestRemoteAddress,
-  jsonContentTypePattern,
+  inflateGzip,
   jsonResponse,
+  parseContentEncoding,
+  parseJsonBody,
   parseQueryStrings,
+  prepareRequest,
   queryParam,
   readBoundedBody,
-  readJsonBody,
-  setRequestId,
-  setRequestRemoteAddress,
+  requireJsonContentType,
   type HttpApplication,
   type ListenOptions,
 } from './http.js';
@@ -126,6 +123,7 @@ interface Context {
   operation: OperationOptions;
   controller: AbortController;
   timer: ReturnType<typeof setTimeout>;
+  interrupt(): void;
   pending: number;
   responded: boolean;
   released: boolean;
@@ -151,8 +149,6 @@ interface Runtime {
   now(): number;
 }
 
-const unzip = promisify(gunzip);
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 const ingestBodyLimitBytes = 32 * 1024;
 const maxServerBodyBytes = 32 * 1024 * 1024;
 const knownHttpMethods = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
@@ -184,45 +180,19 @@ const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint']);
 const detailFilterSet = new Set(['environment', 'service', 'symbolicate']);
 const metaFilterKeys = new Set(['environment', 'cursor', 'from', 'to', 'limit']);
 
-function parseIngestContentEncoding(request: Request): 'gzip' | undefined {
-  if (!jsonContentTypePattern.test(request.headers.get('content-type') ?? ''))
-    throw new HttpError('invalid_request');
-  const rawEncoding = request.headers.get('content-encoding');
-  if (rawEncoding === null) return undefined;
-  const encoding = rawEncoding.trim().toLowerCase();
-  if (encoding === 'identity') return undefined;
-  if (encoding === 'gzip') return 'gzip';
-  throw new HttpError('unsupported_media');
-}
-
 async function decodeIngestJsonBody(
   instance: Runtime,
   request: Request,
   maxBytes: number,
 ): Promise<unknown> {
-  const encoding = parseIngestContentEncoding(request);
+  requireJsonContentType(request);
+  const encoding = parseContentEncoding(request);
   const body = await instance.readBody(request, maxBytes);
-  if (body.length > maxBytes) throw new HttpError('payload_too_large');
-  let raw = body;
-  if (encoding === 'gzip') {
-    raw = await instance.operation(request, async (operation) => {
-      try {
-        const inflated = await unzip(body, { maxOutputLength: maxBytes });
-        if (operation.signal.aborted) throw new HttpError('storage_unavailable');
-        return inflated;
-      } catch (error) {
-        if (error instanceof HttpError) throw error;
-        if ((error as { code?: string }).code === 'ERR_BUFFER_TOO_LARGE')
-          throw new HttpError('payload_too_large');
-        throw new HttpError('invalid_request');
-      }
-    });
-  }
-  try {
-    return JSON.parse(utf8Decoder.decode(raw));
-  } catch {
-    throw new HttpError('invalid_request');
-  }
+  return parseJsonBody(
+    encoding === 'gzip'
+      ? await instance.operation(request, ({ signal }) => inflateGzip(body, maxBytes, signal))
+      : body,
+  );
 }
 
 function hasAllowedBrowserOrigin(
@@ -353,6 +323,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     forceCloseConnection = false,
   ): Response {
     const definition = errorDefinition(error.code);
+    const closeConnection = forceCloseConnection || (request.body !== null && !request.bodyUsed);
     const code =
       error.code !== 'storage_unavailable' && definition === errorDefinition('storage_unavailable')
         ? 'storage_unavailable'
@@ -361,11 +332,16 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     if (isTrace) {
       if (error.outcome === 'unknown')
         traceMetrics.set('unknown', (traceMetrics.get('unknown') ?? 0) + 1);
-      return buildTraceFailureResponse(
-        request,
-        definition.status,
-        definition.message,
-        error.retryAfterMs,
+      return applySecurityHeaders(
+        buildTraceFailureResponse(
+          request,
+          definition.status,
+          definition.message,
+          error.retryAfterMs,
+        ),
+        corsOrigin,
+        draining,
+        true,
       );
     }
     const extraHeaders: Record<string, string> = {};
@@ -386,7 +362,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       definition.status,
       extraHeaders,
     );
-    return applySecurityHeaders(response, corsOrigin, draining, forceCloseConnection);
+    return applySecurityHeaders(response, corsOrigin, draining, closeConnection);
   }
 
   function normalizeFailure(error: unknown): HttpError {
@@ -411,6 +387,18 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     const matched = routePath(c, -1);
     const route = matched === '/*' || matched === '*' ? '/unmatched' : matched;
     const trace = role === 'collector' && request.method === 'POST' && route === '/v1/traces';
+
+    if (request.signal.aborted) {
+      const response = buildErrorResponse(
+        request,
+        new HttpError('storage_unavailable'),
+        undefined,
+        trace,
+      );
+      recordRequestMetrics(route, request.method, response.status, startedAt, undefined);
+      c.res = response;
+      return;
+    }
 
     if (
       (request.method === 'GET' || request.method === 'HEAD') &&
@@ -481,6 +469,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       },
       controller,
       timer: undefined as unknown as ReturnType<typeof setTimeout>,
+      interrupt,
       pending: 0,
       responded: false,
       released: false,
@@ -491,7 +480,8 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       bodyTimedOut: false,
     };
 
-    context.timer = setTimeout(() => {
+    function interrupt() {
+      request.signal.removeEventListener('abort', interrupt);
       if (!context.responded) {
         context.responded = true;
         const response = buildErrorResponse(
@@ -506,28 +496,22 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
         );
         recordRequestMetrics(route, request.method, response.status, startedAt, configuration);
         timeoutResolvers.get(request)?.(response);
-        controller.abort();
-        release(context);
-        return;
       }
       controller.abort();
-    }, configuration.limits.request_timeout_ms);
+      release(context);
+    }
+    context.timer = setTimeout(interrupt, configuration.limits.request_timeout_ms);
 
     contexts.set(request, context);
     active.add(context);
     if (trace) activeTraces += 1;
 
-    const disconnected = () => {
-      controller.abort();
-      context.responded = true;
-      release(context);
-    };
-    request.signal.addEventListener('abort', disconnected, { once: true });
+    request.signal.addEventListener('abort', interrupt, { once: true });
 
     try {
       await next();
     } finally {
-      request.signal.removeEventListener('abort', disconnected);
+      request.signal.removeEventListener('abort', interrupt);
     }
 
     if (!context.responded) {
@@ -683,24 +667,13 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   }
 
   async function readJson(request: Request, maxBytes = ingestBodyLimitBytes): Promise<unknown> {
-    const context = contexts.get(request)!;
-    context.readingBody = true;
-    try {
-      return await readJsonBody(
-        request,
-        maxBytes,
-        context.configuration.limits.body_timeout_ms,
-        context.operation.signal,
-        onBodyTimeoutFor(request, context),
-      );
-    } finally {
-      context.readingBody = false;
-    }
+    requireJsonContentType(request);
+    return parseJsonBody(await readBody(request, maxBytes));
   }
 
-  async function entryFetch(request: Request, env?: unknown): Promise<Response> {
-    setRequestId(request, randomUUID());
-    setRequestRemoteAddress(request, extractRemoteAddress(request, env));
+  const dispatch = app.fetch;
+  app.fetch = async (input, env, executionCtx) => {
+    const request = prepareRequest(input, env);
     serverControl.cancelIdleSweep();
     let resolveTimeout!: (response: Response) => void;
     const timeoutPromise = new Promise<Response>((resolve) => {
@@ -708,23 +681,22 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     });
     timeoutResolvers.set(request, resolveTimeout);
     try {
-      const honoPromise = Promise.resolve(app.fetch(request));
-      honoPromise.catch(() => undefined);
-      return await Promise.race([honoPromise, timeoutPromise]);
+      const response = await Promise.race([dispatch(request, env, executionCtx), timeoutPromise]);
+      return request.method === 'HEAD' && response.body ? new Response(null, response) : response;
     } finally {
       timeoutResolvers.delete(request);
       if (active.size === 0) serverControl.scheduleIdleSweep();
     }
-  }
+  };
 
-  const serverControl = createBunHttpServer(app, entryFetch, {
+  const serverControl = createBunHttpServer(app, {
     maxRequestBodySize: maxServerBodyBytes,
     keepAliveMs,
     isIdle: () => active.size === 0,
     onClose() {
       for (const context of active) {
         clearTimeout(context.timer);
-        context.controller.abort();
+        context.interrupt();
       }
     },
   });

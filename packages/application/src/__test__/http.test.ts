@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createCollector,
   createConfigManager,
+  createAlertWorker,
   createQueryApi,
   type Configuration,
 } from '../index.js';
@@ -18,6 +19,9 @@ import type {
 } from '../../../storage-contract/src/index.js';
 import { StoreError } from '../../../storage-contract/src/index.js';
 import { createServerClient } from '../../../sdk/src/server.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import type { AlertRule } from '../../../protocol/src/types.js';
+import type { AlertDeliveryRecordInput } from '../../../storage-contract/src/index.js';
 type CallableProperties<T> = {
   [K in keyof T]: T[K] extends (...args: infer A) => infer R
     ? (...args: A) => R
@@ -166,7 +170,12 @@ const apps: ReturnType<typeof createCollector>[] = [];
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
 });
-function setup(query = false, value = configuration(), clock = () => now) {
+function setup(
+  query = false,
+  value = configuration(),
+  clock = () => now,
+  keepAliveTimeoutMs?: number,
+) {
   const store = storeFixture();
   const config = createConfigManager(value, { now: clock });
   const app = query
@@ -175,13 +184,22 @@ function setup(query = false, value = configuration(), clock = () => now) {
         config,
         cursorKeys: [{ id: 'current', secret: 's'.repeat(32) }],
         now: clock,
+        keepAliveTimeoutMs,
       })
-    : createCollector({ store, config, now: clock });
+    : createCollector({ store, config, now: clock, keepAliveTimeoutMs });
   apps.push(app);
   return { app, store, config };
 }
 const headers = { authorization: `Bearer ${token}` };
 const writeHeaders = { authorization: `Bearer writer.${'w'.repeat(32)}` };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 describe('versioned configuration', () => {
   it('atomically keeps valid policy when updates are invalid or rolled back', () => {
     const manager = createConfigManager(configuration(), { now: () => now });
@@ -696,6 +714,63 @@ describe('collector authentication and ingestion', () => {
     ).toBe(413);
     expect(store.writer.appendBatch).not.toHaveBeenCalled();
   });
+
+  it('property: event and profile ingestion enforce the same exact JSON byte cap for identity and gzip', async () => {
+    await forAllAsync(
+      arb.record({
+        endpoint: arb.constantFrom('/v1/ingest/server', '/v1/profiles/server'),
+        offset: arb.constantFrom(-1, 0, 1, 25),
+        encoding: arb.constantFrom('identity', 'gzip', 'GZIP'),
+      }),
+      async ({ endpoint, offset, encoding }) => {
+        const { app, store } = setup();
+        const userId = 'budget-subject';
+        const mutate = vi.fn(async () => ({
+          project_id: configuration().projects[0]!.id,
+          environment: 'production',
+          user_id: userId,
+          properties: {},
+          linked_device_ids: [],
+          first_seen_at: new Date(now).toISOString(),
+          last_seen_at: new Date(now).toISOString(),
+          updated_at: new Date(now).toISOString(),
+        }));
+        store.profiles = {
+          mutate,
+          get: vi.fn(async () => null),
+          timeline: vi.fn(async () => {
+            throw new Error('unexpected timeline query');
+          }),
+        };
+        const payload = endpoint.includes('profiles')
+          ? {
+              schema_version: '1',
+              environment: 'production',
+              service: 'web',
+              user_id: userId,
+              set: { plan: 'plus' },
+            }
+          : envelope();
+        const json = JSON.stringify(payload);
+        const raw = Buffer.from(json + ' '.repeat(32768 + offset - Buffer.byteLength(json)));
+        const response = await inject(app, {
+          method: 'POST',
+          url: endpoint,
+          headers: {
+            ...writeHeaders,
+            'content-type': 'application/json',
+            'content-encoding': encoding,
+          },
+          payload: encoding === 'identity' ? raw : gzipSync(raw),
+        });
+        expect(response.statusCode).toBe(offset <= 0 ? 200 : 413);
+        expect(
+          mutate.mock.calls.length + vi.mocked(store.writer.appendBatch).mock.calls.length,
+        ).toBe(offset <= 0 ? 1 : 0);
+      },
+      { seed: 987, runs: 28 },
+    );
+  });
   it('releases admission capacity after a client disconnects during an incomplete request body', async () => {
     const value = configuration();
     value.limits.max_concurrent = 1;
@@ -1152,6 +1227,369 @@ it.each([
 );
 
 describe('production hardening regressions', () => {
+  it('property: every fetch entry enforces deadlines for reused requests and strips HEAD response bodies', async () => {
+    await forAllAsync(
+      arb.record({
+        method: arb.constantFrom('GET', 'HEAD'),
+        callers: arb.int(2, 5),
+      }),
+      async ({ method, callers }) => {
+        const value = configuration();
+        value.limits.request_timeout_ms = 20;
+        value.limits.body_timeout_ms = 20;
+        const { app, store } = setup(false, value);
+        const work = deferred<{ ready: boolean }>();
+        vi.mocked(store.readiness).mockReturnValue(work.promise);
+        const request = new Request('http://localhost/ready', { method });
+        const replies = Promise.all(
+          Array.from({ length: callers }, (_, index) =>
+            Promise.resolve(index % 2 === 0 ? app.fetch(request) : app.app.request(request)),
+          ),
+        );
+        const timeout = setTimeout(() => work.resolve({ ready: true }), 100);
+        try {
+          const responses = await replies;
+          const ids = new Set<string>();
+          for (const response of responses) {
+            expect(response.status).toBe(503);
+            if (method === 'HEAD') {
+              expect(response.body).toBeNull();
+            } else {
+              const body = await response.json();
+              expect(body.error.code).toBe('storage_unavailable');
+              expect(body.request_id).toMatch(/^[0-9a-f-]{36}$/);
+              ids.add(body.request_id);
+            }
+          }
+          if (method === 'GET') expect(ids.size).toBe(callers);
+          expect(vi.mocked(store.readiness).mock.calls).toHaveLength(callers);
+          expect(vi.mocked(store.readiness).mock.calls.every(([op]) => op.signal.aborted)).toBe(
+            true,
+          );
+        } finally {
+          clearTimeout(timeout);
+          work.resolve({ ready: true });
+        }
+      },
+      { seed: 639, runs: 10 },
+    );
+  });
+
+  it('property: aborted in-process requests do not start or wait for storage', async () => {
+    await forAllAsync(
+      arb.constantFrom('before dispatch', 'during storage', 'force close'),
+      async (when) => {
+        const { app, store } = setup();
+        const controller = new AbortController();
+        const work = deferred<{ ready: boolean }>();
+        const started = deferred<void>();
+        vi.mocked(store.readiness).mockImplementation(() => {
+          started.resolve();
+          return work.promise;
+        });
+        if (when === 'before dispatch') controller.abort();
+        const pending = app.request('/ready', { signal: controller.signal });
+        if (when !== 'before dispatch') {
+          await started.promise;
+          if (when === 'during storage') controller.abort();
+          else app.forceClose();
+        }
+        const timeout = setTimeout(() => work.resolve({ ready: true }), 100);
+        try {
+          expect((await pending).status).toBe(503);
+          if (when === 'before dispatch') expect(store.readiness).not.toHaveBeenCalled();
+          else expect(vi.mocked(store.readiness).mock.calls[0]![0].signal.aborted).toBe(true);
+        } finally {
+          clearTimeout(timeout);
+          work.resolve({ ready: true });
+        }
+      },
+      { seed: 1059, runs: 9 },
+    );
+  });
+
+  it('property: Bun keep-alive inactivity cannot cut short an admitted request', async () => {
+    const value = configuration();
+    value.limits.request_timeout_ms = 8500;
+    const { app, store } = setup(false, value, () => now, 50);
+    vi.mocked(store.readiness).mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5500));
+      return { ready: true };
+    });
+    const endpoint = await app.listen({ port: 0 });
+    const responses = await Promise.all(
+      ['GET', 'HEAD'].map((method) =>
+        fetch(`${endpoint}/ready`, { method, signal: AbortSignal.timeout(9000) }),
+      ),
+    );
+    expect(responses.map(({ status }) => status)).toEqual([200, 200]);
+    expect(await responses[0]!.json()).toMatchObject({ ready: true });
+    expect(responses[1]!.body).toBeNull();
+  });
+
+  it('property: early HTTP rejection closes connections with an unread request body', async () => {
+    const { app, store } = setup();
+    const endpoint = await app.listen({ port: 0 });
+    await forAllAsync(
+      arb.record({
+        authorized: arb.boolean(),
+        pendingBytes: arb.int(8, 400),
+      }),
+      async ({ authorized, pendingBytes }) => {
+        const socket = createConnection({
+          host: '127.0.0.1',
+          port: Number(new URL(endpoint).port),
+        });
+        let buffer = '';
+        try {
+          const completed = new Promise<void>((resolve, reject) => {
+            socket.on('data', (chunk: Buffer) => {
+              buffer += chunk.toString('utf8');
+            });
+            socket.once('error', reject);
+            socket.once('close', () => resolve());
+          });
+          const timeout = setTimeout(
+            () => socket.destroy(new Error('response left the connection open')),
+            750,
+          );
+          try {
+            socket.write(
+              `POST /v1/ingest/server HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: ${pendingBytes}\r\n${authorized ? `Authorization: ${writeHeaders.authorization}\r\n` : ''}\r\n{`,
+            );
+            await completed;
+            expect(buffer).toMatch(new RegExp(`^HTTP/1\\.1 ${authorized ? 400 : 401} `));
+            expect(buffer).toMatch(/\r\nconnection: close\r\n/i);
+          } finally {
+            clearTimeout(timeout);
+          }
+        } finally {
+          socket.destroy();
+        }
+        expect(store.writer.appendBatch).not.toHaveBeenCalled();
+      },
+      { seed: 652, runs: 8 },
+    );
+  });
+
+  it('property: one application owns one live listener and never reopens after close', async () => {
+    const bun = (
+      globalThis as unknown as {
+        Bun: { serve: (...args: unknown[]) => { stop(force: boolean): Promise<void> } };
+      }
+    ).Bun;
+    const serve = vi.spyOn(bun, 'serve');
+    try {
+      for (const role of ['collector', 'query', 'worker']) {
+        const { app: service, config, store } = setup(role === 'query');
+        const app =
+          role === 'worker' ? createAlertWorker({ store, config }).createHealthApp() : service;
+        try {
+          const first = await app.listen({ port: 0 });
+          await expect(app.listen({ port: 0 })).rejects.toThrow('already listening');
+          expect((await fetch(`${first}/live`)).status).toBe(200);
+          await app.close();
+          await expect(fetch(`${first}/live`)).rejects.toThrow();
+          await expect(app.listen({ port: 0 })).rejects.toThrow('closed');
+        } finally {
+          await app.close();
+        }
+      }
+    } finally {
+      for (const result of serve.mock.results)
+        if (result.type === 'return') await result.value.stop(true);
+      serve.mockRestore();
+    }
+  });
+
+  it('property: an expired worker reports unready and does not claim alerts', async () => {
+    const value = configuration();
+    const expiresAt = Date.parse(value.expires_at!);
+    await forAllAsync(
+      arb.int(0, 60000),
+      async (elapsed) => {
+        let clock = now;
+        const { store, config } = setup(false, value, () => clock);
+        const claimOutbox = vi.fn(async () => []);
+        store.alerts = { claimOutbox } as unknown as NonNullable<TelemetryStore['alerts']>;
+        const worker = createAlertWorker({ store, config, now: () => clock });
+        const app = worker.createHealthApp();
+        apps.push(app);
+        expect((await app.request('/ready')).status).toBe(200);
+        clock = expiresAt + elapsed;
+        expect((await app.request('/live')).status).toBe(200);
+        const unready = await app.request('/ready');
+        expect(unready.status).toBe(503);
+        expect(await unready.json()).toMatchObject({ ready: false, valid: false });
+        expect(store.readiness).toHaveBeenCalledTimes(1);
+        await expect(worker.runOnce()).rejects.toThrow();
+        expect(claimOutbox).not.toHaveBeenCalled();
+      },
+      { seed: 794, runs: 10 },
+    );
+  });
+
+  it('property: shutdown drains the current alert only and a replacement resumes its unfinished channels', async () => {
+    await forAllAsync(
+      arb.record({ count: arb.int(7, 10), elapsed: arb.int(4300, 4750), restart: arb.boolean() }),
+      async ({ count, elapsed, restart }, rng) => {
+        let clock = now;
+        const timestamp = new Date(clock).toISOString();
+        const { config, store } = setup(false, configuration(), () => clock);
+        const channels = Array.from({ length: count }, (_, index) => ({
+          type: 'webhook' as const,
+          url: `https://alerts.example.com/channel-${index}`,
+        }));
+        const rule: AlertRule = {
+          id,
+          project_id: config.current().value.projects[0]!.id,
+          environment: 'production',
+          name: 'Delivery test',
+          enabled: true,
+          kind: 'new_issue',
+          channels,
+          cooldown_seconds: 120,
+          window_seconds: 60,
+          created_at: timestamp,
+          updated_at: timestamp,
+        };
+        const job = {
+          id,
+          project_id: rule.project_id,
+          environment: rule.environment,
+          service: 'web',
+          kind: 'new_issue',
+          payload: {},
+          created_at: timestamp,
+          claim_token: id,
+        };
+        const completedChannels = new Set<string>();
+        const entered = deferred<void>();
+        const finish = deferred<void>();
+        let accepted = false;
+        let claims = 0;
+        const claimOutbox = vi.fn(async () => {
+          claims += 1;
+          return accepted || claims > 2 ? [] : [job];
+        });
+        const threshold = vi.fn(async () => ({ acquired: false }));
+        const renewOutbox = vi.fn(async () => completedChannels.size === 0 || claims === 2);
+        store.alerts = {
+          claimOutbox,
+          renewOutbox,
+          listMatchingRulesForWorker: async () => [rule],
+          getDeliveryState: async () => ({
+            cooling: false,
+            completedChannels: [...completedChannels],
+          }),
+          recordDelivery: async (delivery: AlertDeliveryRecordInput) => {
+            completedChannels.add(delivery.outbox!.channel);
+          },
+          completeOutbox: async () => {
+            entered.resolve();
+            await finish.promise;
+            accepted = true;
+            return true;
+          },
+          withLeaderLease: threshold,
+        } as unknown as NonNullable<TelemetryStore['alerts']>;
+        const delivered: string[] = [];
+        const fetchAlert: typeof fetch = async (input) => {
+          delivered.push(
+            input instanceof Request ? input.url : input instanceof URL ? input.href : input,
+          );
+          clock += elapsed;
+          return new Response(null, { status: 204 });
+        };
+        const options = { store, config, fetch: fetchAlert, now: () => clock };
+        const interrupted = createAlertWorker(options);
+        await expect(interrupted.runOnce()).rejects.toThrow('lease lost');
+        expect(delivered).toEqual([channels[0]!.url]);
+        rule.channels = rng.shuffle(channels);
+        const replacement = createAlertWorker(options);
+        const run = replacement.runOnce();
+        try {
+          await Promise.race([entered.promise, run]);
+          const stopped = replacement.stop();
+          if (restart) replacement.start();
+          finish.resolve();
+          await stopped;
+          expect(await run).toMatchObject({ outboxClaimed: 1, sent: count - 1 });
+        } finally {
+          finish.resolve();
+          await replacement.stop();
+        }
+        expect(delivered).toEqual([
+          channels[0]!.url,
+          ...rule.channels.filter(({ url }) => url !== channels[0]!.url).map(({ url }) => url),
+        ]);
+        expect(clock - now).toBeGreaterThan(30000);
+        expect(claimOutbox).toHaveBeenCalledTimes(2);
+        expect(threshold).not.toHaveBeenCalled();
+      },
+      { seed: 295, runs: 8 },
+    );
+  });
+
+  it('regression: a cancelled webhook does not keep the worker alive for retry backoff', async () => {
+    const { config, store } = setup();
+    const rule: AlertRule = {
+      id,
+      project_id: config.current().value.projects[0]!.id,
+      environment: 'production',
+      name: 'Threshold test',
+      enabled: true,
+      kind: 'event_threshold',
+      channels: [{ type: 'webhook', url: 'https://alerts.example.com/threshold' }],
+      window_seconds: 60,
+      cooldown_seconds: 0,
+      threshold_value: 1,
+      created_at: new Date(now).toISOString(),
+      updated_at: new Date(now).toISOString(),
+    };
+    const recordDelivery = vi.fn();
+    const alerts: Partial<NonNullable<TelemetryStore['alerts']>> = {
+      claimOutbox: async () => [],
+      withLeaderLease: async (_name, work) => ({
+        acquired: true,
+        result: await work(() => Promise.resolve(true)),
+      }),
+      listEnabledThresholdRules: async () => [rule],
+      evaluateThresholdRule: async () => ({ rule, breached: true, observed_value: 2 }),
+      recordDelivery,
+    };
+    store.alerts = alerts as NonNullable<TelemetryStore['alerts']>;
+    const entered = deferred<void>();
+    const fetchAlert: typeof fetch = (_input, options) =>
+      new Promise((_resolve, reject) => {
+        options!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), {
+          once: true,
+        });
+        entered.resolve();
+      });
+    const worker = createAlertWorker({ config, store, fetch: fetchAlert, now: () => now });
+    const run = worker.runOnce().then(
+      () => 'completed',
+      () => 'aborted',
+    );
+    await Promise.race([entered.promise, run]);
+    const stopped = worker.stop(AbortSignal.abort());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        run,
+        new Promise<string>((resolve) => {
+          timer = setTimeout(() => resolve('retry still pending'), 100);
+        }),
+      ]);
+      expect(result).toBe('aborted');
+      expect(recordDelivery).not.toHaveBeenCalled();
+    } finally {
+      clearTimeout(timer);
+      await stopped;
+    }
+  });
+
   it('regression: idle keep-alive socket closes instead of leaking after response', async () => {
     const store = storeFixture();
     const config = createConfigManager(configuration(), { now: () => now });

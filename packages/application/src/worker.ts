@@ -1,10 +1,12 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Hono } from 'hono';
-import { createBunHttpServer, type HttpApplication } from './http.js';
+import { createBunHttpServer, withOperationDeadline, type HttpApplication } from './http.js';
 import type { AlertChannel, AlertRule } from '../../protocol/src/types.js';
 import type {
-  AlertOutboxItem,
+  AlertDeliveryRecordInput,
+  ClaimedAlertOutboxItem,
   OperationOptions,
   TelemetryStore,
 } from '../../storage-contract/src/index.js';
@@ -26,6 +28,16 @@ export interface AlertWorkerRunSummary {
   sent: number;
   suppressed: number;
   failed: number;
+}
+
+type WorkerOperation = (ms?: number) => OperationOptions;
+interface WorkerLease {
+  op: WorkerOperation;
+  renew(): Promise<void>;
+}
+
+function createRunSummary(): AlertWorkerRunSummary {
+  return { outboxClaimed: 0, thresholdEvaluated: 0, sent: 0, suppressed: 0, failed: 0 };
 }
 
 function isPrivateIp(host: string): boolean {
@@ -179,19 +191,45 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     options.allowPrivateWebhooks ?? options.config.current().value.profile === 'development';
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
   const thresholdIntervalMs = options.thresholdIntervalMs ?? 15000;
+  const leaseDurationMs = 30000;
 
   let running = false;
-  let polling = false;
-  let evaluating = false;
+  let accepting = true;
+  let taskController = new AbortController();
+  let polling: Promise<void> | undefined;
+  let evaluating: Promise<void> | undefined;
+  const manualRuns = new Set<Promise<AlertWorkerRunSummary>>();
   let outboxTimer: ReturnType<typeof setInterval> | undefined;
   let thresholdTimer: ReturnType<typeof setInterval> | undefined;
   const metrics = { sent: 0, suppressed: 0, failed: 0, outboxProcessed: 0, thresholdEvaluated: 0 };
 
-  function op(ms = 5000): OperationOptions {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), ms);
-    timer.unref?.();
-    return { signal: controller.signal, deadlineAtMs: now() + ms };
+  function operations(signal: AbortSignal, deadlineAtMs = Infinity): WorkerOperation {
+    return (ms = 5000) => {
+      signal.throwIfAborted();
+      if (now() >= deadlineAtMs) throw new Error('Worker lease expired');
+      return {
+        signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]),
+        deadlineAtMs: Math.min(now() + ms, deadlineAtMs),
+      };
+    };
+  }
+
+  function renewableLease(
+    initial: OperationOptions,
+    workerOp: WorkerOperation,
+    extend: (next: OperationOptions, active: OperationOptions) => Promise<boolean>,
+  ): WorkerLease {
+    let current = initial;
+    const op: WorkerOperation = (ms) => operations(current.signal, current.deadlineAtMs)(ms);
+    return {
+      op,
+      async renew() {
+        const active = op();
+        const next = workerOp(leaseDurationMs);
+        if (!(await extend(next, active))) throw new Error('Worker lease lost');
+        current = next;
+      },
+    };
   }
 
   async function dispatchToRule(
@@ -202,70 +240,73 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     details: Record<string, unknown>,
     skipCooldown: boolean,
     stats: AlertWorkerRunSummary,
+    lease: WorkerLease,
+    claimedItem?: ClaimedAlertOutboxItem,
   ): Promise<void> {
     const alerts = options.store.alerts;
     if (!alerts) return;
+    const { op } = lease;
     const retentionDays = options.config.current().value.retention.audit_days;
-    if (!skipCooldown && rule.cooldown_seconds > 0) {
-      const cooling = await alerts.isInCooldown(rule.id, dedupeKey, op());
-      if (cooling) {
-        for (const channel of rule.channels) {
-          await alerts.recordDelivery(
-            {
-              rule_id: rule.id,
-              project_id: rule.project_id,
-              environment: rule.environment,
-              dedupe_key: dedupeKey,
-              channel_type: channel.type,
-              status: 'suppressed',
-              attempts: 0,
-              payload: details,
-              cooldown_seconds: rule.cooldown_seconds,
-              retention_days: retentionDays,
-            },
-            op(),
-          );
-          stats.suppressed += 1;
-          metrics.suppressed += 1;
-        }
-        return;
-      }
-    }
+    const enforceCooldown = !skipCooldown && rule.cooldown_seconds > 0;
+    const outboxId = claimedItem?.id;
+    const state =
+      outboxId || enforceCooldown
+        ? await alerts.getDeliveryState(rule.id, dedupeKey, outboxId, op())
+        : undefined;
+    const completed = new Set(state?.completedChannels);
+    const cooling = enforceCooldown && state?.cooling;
 
+    const recipientCounts = new Map<string, number>();
     for (const channel of rule.channels) {
-      let status: 'sent' | 'failed' = 'failed';
+      let outbox: AlertDeliveryRecordInput['outbox'];
+      if (claimedItem) {
+        const recipient = JSON.stringify([channel.type, channel.url]);
+        const occurrence = (recipientCounts.get(recipient) ?? 0) + 1;
+        recipientCounts.set(recipient, occurrence);
+        outbox = {
+          id: claimedItem.id,
+          token: claimedItem.claim_token,
+          channel: createHash('sha256').update(`${recipient}:${occurrence}`).digest('hex'),
+        };
+      }
+      if (outbox && completed.has(outbox.channel)) continue;
+      await lease.renew();
+      let status: 'sent' | 'failed' | 'suppressed' = cooling ? 'suppressed' : 'failed';
       let attempts = 0;
       let lastStatus: number | undefined;
       let lastError: string | undefined;
-      try {
-        validateAlertChannelUrl(channel.url, allowPrivate);
-        const formatted = formatAlertPayload(channel, rule, title, summary, details, now());
-        for (let attempt = 1; attempt <= 3; attempt++) {
-          attempts = attempt;
-          try {
-            const response = await fetcher(formatted.url, {
-              method: 'POST',
-              headers: formatted.headers,
-              body: formatted.body,
-              signal: AbortSignal.timeout(5000),
-              redirect: 'error',
-            });
-            lastStatus = response.status;
-            await response.body?.cancel().catch(() => undefined);
-            if (response.ok) {
-              status = 'sent';
-              lastError = undefined;
-              break;
+      if (!cooling) {
+        try {
+          validateAlertChannelUrl(channel.url, allowPrivate);
+          const formatted = formatAlertPayload(channel, rule, title, summary, details, now());
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            attempts = attempt;
+            const { signal } = op();
+            try {
+              const response = await fetcher(formatted.url, {
+                method: 'POST',
+                headers: formatted.headers,
+                body: formatted.body,
+                signal,
+                redirect: 'error',
+              });
+              lastStatus = response.status;
+              await response.body?.cancel().catch(() => undefined);
+              if (response.ok) {
+                status = 'sent';
+                lastError = undefined;
+                break;
+              }
+              lastError = `HTTP ${response.status}`;
+              if (response.status < 500 && response.status !== 429) break;
+            } catch (error) {
+              lastError = error instanceof Error ? error.message : 'delivery_failed';
             }
-            lastError = `HTTP ${response.status}`;
-            if (response.status < 500 && response.status !== 429) break;
-          } catch (error) {
-            lastError = error instanceof Error ? error.message : 'delivery_failed';
+            if (attempt < 3) await sleep(attempt * 150, undefined, { signal: op().signal });
           }
-          if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, attempt * 150));
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : 'invalid_channel';
         }
-      } catch (error) {
-        lastError = error instanceof Error ? error.message : 'invalid_channel';
       }
       await alerts.recordDelivery(
         {
@@ -281,25 +322,23 @@ export function createAlertWorker(options: AlertWorkerOptions) {
           payload: details,
           cooldown_seconds: rule.cooldown_seconds,
           retention_days: retentionDays,
+          outbox,
         },
         op(),
       );
-      if (status === 'sent') {
-        stats.sent += 1;
-        metrics.sent += 1;
-      } else {
-        stats.failed += 1;
-        metrics.failed += 1;
-      }
+      stats[status] += 1;
+      metrics[status] += 1;
     }
   }
 
   async function processOutboxItem(
-    item: AlertOutboxItem,
+    item: ClaimedAlertOutboxItem,
     stats: AlertWorkerRunSummary,
+    lease: WorkerLease,
   ): Promise<void> {
     const alerts = options.store.alerts;
     if (!alerts) return;
+    const { op } = lease;
     if (item.kind === 'test') {
       if (!item.rule_id) return;
       const rules = await alerts.listEnabledThresholdRules(op());
@@ -330,6 +369,8 @@ export function createAlertWorker(options: AlertWorkerOptions) {
         item.payload,
         true,
         stats,
+        lease,
+        item,
       );
       return;
     }
@@ -362,30 +403,56 @@ export function createAlertWorker(options: AlertWorkerOptions) {
         item.payload,
         false,
         stats,
+        lease,
+        item,
       );
     }
   }
 
-  async function processOutbox(stats: AlertWorkerRunSummary): Promise<void> {
+  function admits(owner: AbortController): boolean {
+    return accepting && taskController === owner;
+  }
+
+  async function processOutbox(
+    stats: AlertWorkerRunSummary,
+    owner: AbortController,
+  ): Promise<void> {
     const alerts = options.store.alerts;
-    if (!alerts) return;
-    const items = await alerts.claimOutbox(50, op());
-    stats.outboxClaimed += items.length;
-    metrics.outboxProcessed += items.length;
-    for (const item of items) {
-      await processOutboxItem(item, stats);
+    const op = operations(owner.signal);
+    for (let index = 0; admits(owner) && index < 50; index++) {
+      options.config.current();
+      if (!alerts) return;
+      const initial = op(leaseDurationMs);
+      const [item] = await alerts.claimOutbox(1, initial);
+      if (!item) return;
+      stats.outboxClaimed += 1;
+      const lease = renewableLease(initial, op, (next, active) =>
+        alerts.renewOutbox(item, next.deadlineAtMs, active),
+      );
+      await processOutboxItem(item, stats, lease);
+      if (await alerts.completeOutbox(item, lease.op())) metrics.outboxProcessed += 1;
     }
   }
 
-  async function evaluateThresholds(stats: AlertWorkerRunSummary): Promise<void> {
+  async function evaluateThresholds(
+    stats: AlertWorkerRunSummary,
+    owner: AbortController,
+  ): Promise<void> {
+    if (!admits(owner)) return;
+    options.config.current();
     const alerts = options.store.alerts;
     if (!alerts) return;
-    await alerts.withLeaderLock(
+    const op = operations(owner.signal);
+    const initial = op(leaseDurationMs);
+    await alerts.withLeaderLease(
       'telemetry:worker:thresholds:v1',
-      async () => {
-        const rules = await alerts.listEnabledThresholdRules(op());
+      async (renew) => {
+        const lease = renewableLease(initial, op, renew);
+        const rules = await alerts.listEnabledThresholdRules(lease.op());
         for (const rule of rules) {
-          const result = await alerts.evaluateThresholdRule(rule, op());
+          if (!admits(owner)) return;
+          await lease.renew();
+          const result = await alerts.evaluateThresholdRule(rule, lease.op());
           stats.thresholdEvaluated += 1;
           metrics.thresholdEvaluated += 1;
           if (!result.breached) continue;
@@ -422,33 +489,50 @@ export function createAlertWorker(options: AlertWorkerOptions) {
             },
             false,
             stats,
+            lease,
           );
         }
       },
-      op(10000),
+      initial,
     );
   }
 
   async function runOnce(): Promise<AlertWorkerRunSummary> {
-    const stats: AlertWorkerRunSummary = {
-      outboxClaimed: 0,
-      thresholdEvaluated: 0,
-      sent: 0,
-      suppressed: 0,
-      failed: 0,
-    };
-    await processOutbox(stats);
-    await evaluateThresholds(stats);
-    return stats;
+    if (!accepting) throw new Error('Worker is stopped');
+    const owner = taskController;
+    const work = (async () => {
+      const stats = createRunSummary();
+      await processOutbox(stats, owner);
+      await evaluateThresholds(stats, owner);
+      return stats;
+    })();
+    manualRuns.add(work);
+    try {
+      return await work;
+    } finally {
+      manualRuns.delete(work);
+    }
   }
 
   function createHealthApp(): HttpApplication {
     const app = new Hono();
     app.get('/live', (c) => c.json({ live: true, role: 'worker' }));
     app.get('/ready', async (c) => {
-      const readiness = await options.store.readiness(op(2000));
-      if (!readiness.ready) return c.json({ ready: false, reason: readiness.reason }, 503);
-      return c.json({ ready: true, role: 'worker', ...options.config.status() });
+      if (!accepting || !options.config.status().valid)
+        return c.json({ ready: false, role: 'worker', ...options.config.status() }, 503);
+      try {
+        const readiness = await withOperationDeadline(
+          2000,
+          (op) => options.store.readiness(op),
+          c.req.raw.signal,
+        );
+        if (!readiness.ready) return c.json({ ready: false, reason: readiness.reason }, 503);
+        const status = options.config.status();
+        const ready = accepting && status.valid;
+        return c.json({ ready, role: 'worker', ...status }, ready ? 200 : 503);
+      } catch {
+        return c.json({ ready: false, role: 'worker', ...options.config.status() }, 503);
+      }
     });
     app.get('/metrics', () => {
       const lines = [
@@ -463,7 +547,7 @@ export function createAlertWorker(options: AlertWorkerOptions) {
         headers: { 'content-type': 'text/plain; version=0.0.4' },
       });
     });
-    return createBunHttpServer(app, (request) => app.fetch(request), {
+    return createBunHttpServer(app, {
       maxRequestBodySize: 32 * 1024,
       keepAliveMs: 5000,
     }).httpApp;
@@ -474,48 +558,47 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     createHealthApp,
     start() {
       if (running) return;
+      if (!accepting) {
+        taskController = new AbortController();
+        accepting = true;
+      }
       running = true;
+      const owner = taskController;
       outboxTimer = setInterval(() => {
         if (!running || polling) return;
-        polling = true;
-        const stats: AlertWorkerRunSummary = {
-          outboxClaimed: 0,
-          thresholdEvaluated: 0,
-          sent: 0,
-          suppressed: 0,
-          failed: 0,
-        };
-        void processOutbox(stats)
+        polling = processOutbox(createRunSummary(), owner)
           .catch(() => undefined)
           .finally(() => {
-            polling = false;
+            polling = undefined;
           });
       }, pollIntervalMs);
       outboxTimer.unref?.();
       thresholdTimer = setInterval(() => {
         if (!running || evaluating) return;
-        evaluating = true;
-        const stats: AlertWorkerRunSummary = {
-          outboxClaimed: 0,
-          thresholdEvaluated: 0,
-          sent: 0,
-          suppressed: 0,
-          failed: 0,
-        };
-        void evaluateThresholds(stats)
+        evaluating = evaluateThresholds(createRunSummary(), owner)
           .catch(() => undefined)
           .finally(() => {
-            evaluating = false;
+            evaluating = undefined;
           });
       }, thresholdIntervalMs);
       thresholdTimer.unref?.();
     },
-    stop() {
+    async stop(signal?: AbortSignal) {
+      accepting = false;
       running = false;
       if (outboxTimer) clearInterval(outboxTimer);
       if (thresholdTimer) clearInterval(thresholdTimer);
       outboxTimer = undefined;
       thresholdTimer = undefined;
+      const controller = taskController;
+      const abort = () => controller.abort();
+      if (signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
+      try {
+        await Promise.allSettled([polling, evaluating, ...manualRuns]);
+      } finally {
+        signal?.removeEventListener('abort', abort);
+      }
     },
   };
 }

@@ -68,3 +68,22 @@
 | 指标探针黑洞、Patroni/watchdog、跨域运行配置、观测与确认核验、进程组清理、依赖门禁                           | [探针与渲染属性](../../ops/__test__/ops.property.test.ts) · [真实 CLI HA 属性](../../ops/__test__/ha.test.ts) · [区域路由属性](../../ops/__test__/render.test.ts) · [生成依赖和别名](../../scripts/__test__/check-architecture.test.ts)                                                                                                                                                     |
 
 历史依据见 [审查修复](REPAIR.md)、[SDK 修复](SDK-REPAIRS.md)、[SDK 边界修复](SDK-BOUNDARY-REPAIRS.md)、[产品修复](PRODUCT-HARDENING.md)、[链路交付](TRACES.md) 和 [生产 HA](PRODUCTION-HA.md)。
+
+## Hono 与 Bun 运行边界
+
+**请求归属与唯一终态。** 对每次分派定义状态 \((r,p)\)。\(r\) 表示响应已经选定，初值为 0，\(p\) 表示正在执行的存储或解码操作数，初值为 0。每次进入操作先检查取消信号，再令 \(p\) 加一，操作通过 `finally` 令 \(p\) 减一。正常响应、请求截止、正文截止、断连和强制关停仅在 \(r=0\) 时将其置为 1。释放准入槽的条件为 \(r=1 \land p=0\)，释放标记只置位一次。按上述转移归纳，槽位不会在待处理操作离开前释放，也不会重复释放。相同的输入 Request 再次分派时创建新的 Request 对象，每次关联独立 ID、取消状态和响应竞争。HEAD 在出口去掉正文。JavaScript 计时论证以事件循环能执行计时回调为前提，不能提供实时调度上界。[HTTP 属性测试](../../packages/application/src/__test__/http.test.ts) · [解压准入](../../packages/application/src/__test__/trace-admission.test.ts)
+
+**监听、取消和停机。** 单实例监听状态只能从未监听进入已监听，再进入关闭，关闭状态禁止创建监听器。启动阶段的共享取消信号在关闭前置位，启动后续步骤在绑定前检查它。Bun 在应用处理期间关闭该请求的原生空闲计时，返回响应时恢复连接空闲计时。旧监听器的反例是连续监听两次后关闭，原端口仍返回 200。Bun 1.4.6 的另一个反例是设原生空闲为 1 秒，5.5 秒的合法请求在约 4 秒时被重置。正式 HTTP 期限从请求进入应用算起，前置代理、客户端、网络和原生传输上限仍有各自的边界。[启动性质](../../packages/application/src/__test__/runtime.test.ts) · [Bun TCP 属性](../../packages/application/src/__test__/http.test.ts)
+
+**配置提交与会话统计。** 同一配置版本 \(v\) 的候选写入以数据库行上的 \(revision=v\) 为更新条件。原子更新成功后版本为 \(v+1\)，其后仍依据 \(v\) 的请求影响零行，也不会提交审计。对同一时刻的会话查询，先以 \(from \le received\_at < to\) 和 \(retain\_until > as\_of\) 选事件，再按身份和会话分组。按事件谓词逐项判断，输入集合不受批次或小时边界影响。维度依赖组内最早的非空值，并且有确定的排序。旧反例包括两台 API 同时更新不同配置字段后前一次修改消失，以及半小时切边后仍计入窗外事件。真实升级探针还观察到小时汇总缺少已确认的存量事件。[控制面属性](../../packages/application/src/__test__/product.integration.test.ts) · [会话属性](../../packages/storage-postgres/src/__test__/performance.integration.test.ts)
+
+**告警归属。** 阈值租约行以名称为唯一键。只有租约到期后，其他 Worker 才能原子替换其 token。释放语句匹配 token，旧持有者不会删除新租约。Outbox 的认领与完成使用独立字段。认领后中断使完成字段保持空值，租约到期后允许重试。只有当前且未过期的认领 token 能写入通道进度和设置完成字段。旧反例是两个 Worker 在同一阈值回调仍进行时均进入回调，以及退出前完成标记已提交导致整个未处理批次消失。保证依赖数据库时钟及 Worker 在租约截止后停止发起后续工作。接管时使用投递保留期内的持久记录恢复通道进度。Webhook 已被接收但本地未提交结果，或原投递记录已经到期时，重试可重复发送。[PostgreSQL 属性](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
+
+| 历史提交                     | 性质与可执行证据                                                                                                                                                                                                                                                     |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `222e30f` · Hono 迁移        | 同一 Request 的每个分派有独立截止，HEAD 无正文，监听器只有一个，活动请求不受空闲计时截断，退出不会重新开放端口。[HTTP](../../packages/application/src/__test__/http.test.ts) · [运行时](../../packages/application/src/__test__/runtime.test.ts)                     |
+| `7039b95` · gzip             | 事件与 Profile 的 identity 和 gzip 编码在同一 JSON 字节边界被接受或拒绝。拒绝没有存储副作用。[应用属性](../../packages/application/src/__test__/http.test.ts)                                                                                                        |
+| `f6f5550` · 会话及脱敏快路径 | 会话结果仅依赖时间窗内尚未到期的事件。认证凭证的文字脱敏适用于协议约定的空白字符。[会话属性](../../packages/storage-postgres/src/__test__/performance.integration.test.ts) · [协议属性](../../packages/protocol/src/__test__/protocol.property.test.ts)              |
+| `c808822` · 锁与索引         | 固定批次只触及每个聚合键的一条分片行，RLS 角色可使用上下文查询索引。真正生产并发的延迟取决于数据量和查询计划。[真实 PostgreSQL 检查](../../packages/storage-postgres/src/__test__/performance.integration.test.ts)                                                   |
+| `cecb422` · 配额与 Profile   | 无效事件仍消耗适用的前置配额，浏览器和服务器配额分离，浏览器来源受独立策略约束。[应用回归](../../packages/application/src/__test__/http.test.ts)                                                                                                                     |
+| `691345a` · 告警和控制面     | 配置原子提交，过期 Worker 摘除就绪并停止新认领，失效租约可接管，旧 token 无法完成工作。[应用集成](../../packages/application/src/__test__/product.integration.test.ts) · [PostgreSQL 属性](../../packages/storage-postgres/src/__test__/product.integration.test.ts) |

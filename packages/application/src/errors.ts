@@ -7,6 +7,11 @@ const definitions: Record<string, { status: number; message: string; retryable: 
   forbidden: { status: 403, message: 'Scope not permitted.', retryable: false },
   not_found: { status: 404, message: 'Record not found.', retryable: false },
   invalid_cursor: { status: 400, message: 'Invalid cursor.', retryable: false },
+  config_conflict: {
+    status: 409,
+    message: 'Configuration revision has changed.',
+    retryable: false,
+  },
   event_conflict: {
     status: 409,
     message: 'Event identity conflicts with an existing payload.',

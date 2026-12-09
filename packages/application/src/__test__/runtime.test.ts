@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { startService, type ServiceStoreOptions } from '../runtime.js';
 import type { TelemetryStore } from '../../../storage-contract/src/index.js';
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
 type CallableProperties<T> = {
   [K in keyof T]: T[K] extends (...args: infer A) => infer R
     ? (...args: A) => R
@@ -217,6 +218,68 @@ it('bounds a stalled startup readiness check and aborts the store operation', as
   await expect(startService('collector', factory, env)).rejects.toThrow();
   expect(vi.mocked(store.readiness).mock.calls[0]![0].signal.aborted).toBe(true);
   expect(store.close).toHaveBeenCalledTimes(1);
+});
+
+it('property: startup cannot reopen a listener after SIGTERM or SIGINT closes the store', async () => {
+  await forAllAsync(
+    arb.record({
+      role: arb.constantFrom('collector' as const, 'query' as const, 'worker' as const),
+      signal: arb.constantFrom('SIGTERM' as const, 'SIGINT' as const),
+    }),
+    async ({ role, signal }) => {
+      const { factory, env, store } = await fixture();
+      const existing = new Set(process.listeners(signal));
+      let release!: () => void;
+      vi.mocked(store.readiness).mockImplementation(
+        () =>
+          new Promise((done) => {
+            release = () => done({ ready: true });
+          }),
+      );
+      const startup = startService(role, factory, {
+        ...env,
+        TELEMETRY_SECRETS_FILE: undefined,
+        DATABASE_URL: 'postgres://private.example/database',
+        TELEMETRY_CURSOR_KEYS_JSON: JSON.stringify([{ id: 'active', secret: 'x'.repeat(32) }]),
+        TELEMETRY_STORE_OPTIONS_JSON: JSON.stringify({ instanceId: 'test', nodeId: 'local' }),
+      }).then(
+        (service) => {
+          services.push(service);
+          return { opened: true };
+        },
+        () => ({ opened: false }),
+      );
+      await vi.waitFor(() => expect(release).toBeDefined(), { interval: 5 });
+      const shutdown = process.listeners(signal).find((listener) => !existing.has(listener));
+      expect(shutdown).toBeDefined();
+      try {
+        shutdown!(signal);
+        await vi.waitFor(() => expect(store.close).toHaveBeenCalledTimes(1), { interval: 5 });
+        expect(vi.mocked(store.readiness).mock.calls[0]![0].signal.aborted).toBe(true);
+      } finally {
+        release();
+        await startup;
+      }
+      expect(await startup).toEqual({ opened: false });
+      await expect(fetch(`http://127.0.0.1:${env.PORT}/live`)).rejects.toThrow();
+    },
+    { seed: 1025, runs: 8 },
+  );
+});
+
+it('property: invalid bootstrap configuration never leaves an owned store open', async () => {
+  await forAllAsync(
+    arb.record({ source: arb.constantFrom('file', 'database'), revision: arb.int(-20, 0) }),
+    async ({ source, revision }) => {
+      const { factory, env, store, configPath, configuration } = await fixture();
+      await writeFile(configPath, JSON.stringify({ ...configuration, revision }));
+      await expect(
+        startService('collector', factory, { ...env, TELEMETRY_CONFIG_SOURCE: source }),
+      ).rejects.toThrow();
+      expect(store.close).toHaveBeenCalledTimes(factory.mock.calls.length);
+    },
+    { seed: 519, runs: 6 },
+  );
 });
 it('atomically reloads only valid newer configurations and keeps expiry visible', async () => {
   const { factory, env, configuration, configPath } = await fixture();
