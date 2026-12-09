@@ -2,7 +2,7 @@ import type { Instrumentation } from 'next';
 import { captureAdapted } from '../adapters.js';
 import type { CaptureContext, FlushOptions, TelemetryClient } from '../types.js';
 
-export { createServerClient } from '../server.js';
+export { createServerClient } from '../server-client.js';
 export type { ServerOptions, TelemetryClient, CaptureContext, CaptureEvent } from '../types.js';
 
 export function createOnRequestError(

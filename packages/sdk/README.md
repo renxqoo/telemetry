@@ -65,3 +65,11 @@ Next `instrumentation-client.ts` 同步调用 `initializeNextClient` 安装监�
 自动全局监听在同一页面仅注册一组；同项目、环境与服务范围由最近创建、未关闭且启用自动错误捕获的实例接收异常。离页补发交给最近创建且未关闭的实例，`captureGlobalErrors:false` 保留手工事件的页面生命周期补发；关闭后恢复此前实例。React 边界和全局监听观察同一个 Error 时，在默认 1 秒窗口内复用事件 ID；独立 Error 对象不会按文案合并。调度、重试预算、去重窗口及 flush/close 截止使用单调时钟，不受墙钟调整影响。
 
 服务端链路追踪从独立 `@oneaster/telemetry/tracing/server` 入口导入，使用手工 span、异步上下文和显式 W3C 传播；详见 [tracing 接入](TRACING.md)。
+
+## 统一安全开箱模式（推荐）
+
+除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、脱敏前端堆栈采集（`captureStackFrames: true`）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）：
+
+- **浏览器**：`createBrowserTelemetry({ dsn })`（`@oneaster/telemetry/browser`）
+- **Next.js 前端**：`initNextTelemetry({ dsn })`（`@oneaster/telemetry/next/client`）
+- **Node/Bun 服务端一体化（事件 + 错误 + 链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用 `track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。

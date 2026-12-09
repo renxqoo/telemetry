@@ -1,11 +1,12 @@
 import {
   canonicalize,
+  parseDsn,
   parseEnvelope,
   projectIdSchema,
+  resolveIngestEndpoint,
   utf8Bytes,
-  validateEndpointUrl,
 } from '../../protocol/src/index.js';
-import type { Envelope, Source } from '../../protocol/src/types.js';
+import type { Envelope, PolicyMode, Source } from '../../protocol/src/types.js';
 import type {
   BrowserOptions,
   CommonOptions,
@@ -33,6 +34,10 @@ const defaults: Limits = {
 };
 export interface Configuration {
   source: Source;
+  mode: PolicyMode;
+  captureStackFrames: boolean;
+  captureSafeMessage: boolean;
+  redactKeys: ReadonlySet<string>;
   envelope: Omit<Envelope, 'events'>;
   endpoints: readonly string[];
   token?: string;
@@ -86,40 +91,56 @@ export function configuration(
   options: CommonOptions & Partial<BrowserOptions & ServerOptions>,
   source: Source,
 ): Configuration {
-  if (
-    !Array.isArray(options.endpoints) ||
-    options.endpoints.length < 1 ||
-    options.endpoints.length > 8
-  )
+  const parsedDsn = options.dsn !== undefined ? parseDsn(options.dsn) : undefined;
+  const rawEndpoints = options.endpoints
+    ? [...options.endpoints]
+    : options.endpoint !== undefined
+      ? [options.endpoint]
+      : parsedDsn
+        ? [parsedDsn.endpoint]
+        : [];
+  if (rawEndpoints.length < 1 || rawEndpoints.length > 8)
     throw new Error('Expected one to eight endpoints');
-  const endpoints = [...options.endpoints];
+  const endpoints = [...rawEndpoints];
   const allowRelativeOrigin =
     source === 'browser' ? (typeof location !== 'undefined' ? location.origin : '') : undefined;
+  const suffix = source === 'browser' ? '/v1/ingest/browser' : '/v1/ingest/server';
   for (const [index, endpoint] of endpoints.entries()) {
     try {
-      endpoints[index] = validateEndpointUrl(endpoint, { allowRelativeOrigin });
+      endpoints[index] = resolveIngestEndpoint(endpoint, suffix, { allowRelativeOrigin });
     } catch {
       throw new Error('Invalid telemetry endpoint');
     }
   }
+  const writeToken =
+    options.writeToken ?? (source === 'server' ? parsedDsn?.credential : undefined);
+  const projectKey =
+    options.projectKey ?? (source === 'browser' ? parsedDsn?.credential : undefined);
   if (
     source === 'server' &&
-    (typeof options.writeToken !== 'string' ||
-      !options.writeToken ||
-      /[^\x21-\x7e]/.test(options.writeToken))
+    (typeof writeToken !== 'string' || !writeToken || /[^\x21-\x7e]/.test(writeToken))
   )
     throw new Error('Missing write token');
   if (source === 'server' && options.projectKey !== undefined)
     throw new Error('Server clients cannot use a browser project key');
   if (source === 'browser' && options.writeToken !== undefined)
     throw new Error('Browser clients cannot use a write token');
+  const environment = options.environment ?? parsedDsn?.environment ?? '';
+  const service = options.service ?? parsedDsn?.service ?? '';
+  const release = options.release !== undefined ? options.release : 'unknown';
+  const buildId = options.buildId !== undefined ? options.buildId : 'unknown';
+  const mode: PolicyMode = options.mode ?? 'strict';
+  if (mode !== 'standard' && mode !== 'strict') throw new Error('Invalid telemetry mode');
+  const captureStackFrames = options.captureStackFrames ?? mode === 'standard';
+  const captureSafeMessage = options.captureSafeMessage ?? mode === 'standard';
+  const redactKeys = new Set((options.redactKeys ?? []).map((key) => key.toLowerCase()));
   const envelope: Omit<Envelope, 'events'> = {
     schema_version: '1',
-    environment: options.environment,
-    service: options.service,
-    release: options.release,
-    build_id: options.buildId,
-    ...(source === 'browser' ? { project_key: options.projectKey } : {}),
+    environment,
+    service,
+    release,
+    build_id: buildId,
+    ...(source === 'browser' ? { project_key: projectKey } : {}),
   };
   parseEnvelope(
     {
@@ -197,9 +218,13 @@ export function configuration(
     throw new Error('Telemetry requires fetch and Web Crypto');
   return {
     source,
+    mode,
+    captureStackFrames,
+    captureSafeMessage,
+    redactKeys,
     envelope,
     endpoints,
-    token: options.writeToken,
+    token: writeToken,
     projectId: options.projectId,
     events,
     errorProperties,

@@ -112,21 +112,26 @@ type Limits struct {
 }
 
 type ClientOptions struct {
-	Endpoints       []string
-	WriteToken      string
-	Environment     string
-	Service         string
-	Release         string
-	BuildID         string
-	ProjectID       string
-	Events          map[string]PropertyDefinitions
-	ErrorProperties PropertyDefinitions
-	ErrorCodes      []string
-	SafeMessages    map[string]string
-	SampleRate      SampleRate
-	EventFilter     func(CaptureEvent) bool
-	Limits          Limits
-	HTTPClient      *http.Client
+	DSN                string
+	Endpoint           string
+	Endpoints          []string
+	WriteToken         string
+	Environment        string
+	Service            string
+	Release            string
+	BuildID            string
+	ProjectID          string
+	Mode               PolicyMode
+	CaptureSafeMessage bool
+	RedactKeys         []string
+	Events             map[string]PropertyDefinitions
+	ErrorProperties    PropertyDefinitions
+	ErrorCodes         []string
+	SafeMessages       map[string]string
+	SampleRate         SampleRate
+	EventFilter        func(CaptureEvent) bool
+	Limits             Limits
+	HTTPClient         *http.Client
 }
 
 type FlushResult struct {
@@ -259,13 +264,16 @@ type eventObserver struct {
 }
 
 type Client struct {
-	endpoints       []string
-	writeToken      string
-	environment     string
-	service         string
-	release         string
-	buildID         string
-	events          map[string]PropertyDefinitions
+	endpoints          []string
+	writeToken         string
+	environment        string
+	service            string
+	release            string
+	buildID            string
+	mode               PolicyMode
+	captureSafeMessage bool
+	redactKeys         map[string]struct{}
+	events             map[string]PropertyDefinitions
 	errorProperties PropertyDefinitions
 	errorCodes      map[string]struct{}
 	safeMessages    map[string]string
@@ -507,8 +515,40 @@ func marshalCompact(v any) ([]byte, error) {
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
+	if options.DSN != "" {
+		parsed, err := ParseDSN(options.DSN)
+		if err != nil {
+			return nil, err
+		}
+		if len(options.Endpoints) == 0 && options.Endpoint == "" {
+			options.Endpoints = []string{parsed.Endpoint}
+		}
+		if options.WriteToken == "" {
+			options.WriteToken = parsed.Token
+		}
+		if options.Environment == "" {
+			options.Environment = parsed.Environment
+		}
+		if options.Service == "" {
+			options.Service = parsed.Service
+		}
+	}
+	if len(options.Endpoints) == 0 && options.Endpoint != "" {
+		options.Endpoints = []string{options.Endpoint}
+	}
 	if len(options.Endpoints) < 1 || len(options.Endpoints) > 8 {
 		return nil, errInvalidConfig
+	}
+	mode := options.Mode
+	if mode == "" {
+		mode = PolicyStrict
+	}
+	if mode != PolicyStrict && mode != PolicyStandard {
+		return nil, errInvalidConfig
+	}
+	redactKeys := make(map[string]struct{}, len(options.RedactKeys))
+	for _, k := range options.RedactKeys {
+		redactKeys[strings.ToLower(k)] = struct{}{}
 	}
 	endpoints := make([]string, len(options.Endpoints))
 	for i, ep := range options.Endpoints {
@@ -590,13 +630,16 @@ func NewClient(options ClientOptions) (*Client, error) {
 		return nil, err
 	}
 	client := &Client{
-		endpoints:       endpoints,
-		writeToken:      options.WriteToken,
-		environment:     options.Environment,
-		service:         options.Service,
-		release:         options.Release,
-		buildID:         options.BuildID,
-		events:          events,
+		endpoints:          endpoints,
+		writeToken:         options.WriteToken,
+		environment:        options.Environment,
+		service:            options.Service,
+		release:            options.Release,
+		buildID:            options.BuildID,
+		mode:               mode,
+		captureSafeMessage: options.CaptureSafeMessage,
+		redactKeys:         redactKeys,
+		events:             events,
 		errorProperties: errorProps,
 		errorCodes:      errorCodes,
 		safeMessages:    safeMessages,
@@ -627,12 +670,16 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 	}
 	c.mu.Unlock()
 
-	defs, ok := c.events[name]
-	if !ok {
+	if !isValidEventName(name) {
 		c.countDrop("unregistered_event")
 		return ""
 	}
-	props, ok := validateProperties(properties, defs)
+	defs, ok := c.events[name]
+	if !ok && c.mode == PolicyStrict {
+		c.countDrop("unregistered_event")
+		return ""
+	}
+	props, propTrunc, ok := validateModeProperties(properties, defs, c.mode, c.redactKeys)
 	if !ok {
 		c.countDrop("invalid_properties")
 		return ""
@@ -642,6 +689,7 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 		c.countDrop("invalid_event")
 		return ""
 	}
+	truncated = truncated || propTrunc
 	if !sampleDecision(c.sampleEvent) {
 		c.countDrop("sampled_out")
 		return ""
@@ -694,7 +742,7 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 	}
 	c.mu.Unlock()
 
-	props, ok := validateProperties(properties, c.errorProperties)
+	props, propTrunc, ok := validateModeProperties(properties, c.errorProperties, c.mode, c.redactKeys)
 	if !ok {
 		c.countDrop("invalid_properties")
 		return ""
@@ -704,6 +752,7 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 		c.countDrop("invalid_event")
 		return ""
 	}
+	truncated = truncated || propTrunc
 	if !sampleDecision(c.sampleError) {
 		c.countDrop("sampled_out")
 		return ""
@@ -711,7 +760,8 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 	if mechanism != MechanismManual && mechanism != MechanismHandledResult {
 		mechanism = MechanismManual
 	}
-	errData := c.normalizeErrorData(err, mechanism, handled, skip+1)
+	errData, msgTrunc := c.normalizeErrorData(err, mechanism, handled, skip+1)
+	truncated = truncated || msgTrunc
 	event := CaptureEvent{
 		ID:         newUUIDv4(),
 		OccurredAt: formatInstant(time.Now()),
@@ -732,7 +782,89 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 	return c.enqueue(event, key)
 }
 
-func (c *Client) normalizeErrorData(err error, mechanism Mechanism, handled bool, skip int) *ErrorData {
+func safeErrorString(err error) (msg string) {
+	defer func() {
+		if recover() != nil {
+			msg = ""
+		}
+	}()
+	return err.Error()
+}
+
+func isValidStandardCode(code string) bool {
+	if !validText(code, 1, 64) {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if i == 0 {
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+				return false
+			}
+			continue
+		}
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == ':' || ch == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validateModeProperties(input map[string]any, defs PropertyDefinitions, mode PolicyMode, redactKeys map[string]struct{}) (map[string]any, bool, bool) {
+	if mode != PolicyStandard {
+		props, ok := validateProperties(input, defs)
+		return props, false, ok
+	}
+	if len(input) == 0 {
+		return map[string]any{}, false, true
+	}
+	if len(input) > 32 {
+		return nil, false, false
+	}
+	out := make(map[string]any, len(input))
+	for k, v := range input {
+		if k == "__proto__" || !validText(k, 1, 128) {
+			return nil, false, false
+		}
+		if rule, hasRule := defs[k]; hasRule {
+			single, ok := validateProperties(map[string]any{k: v}, PropertyDefinitions{k: rule})
+			if !ok {
+				return nil, false, false
+			}
+			out[k] = single[k]
+			continue
+		}
+		if v == nil {
+			out[k] = nil
+			continue
+		}
+		switch val := v.(type) {
+		case string:
+			if strings.ContainsRune(val, 0) {
+				return nil, false, false
+			}
+			out[k] = val
+		case bool:
+			out[k] = val
+		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+			num, ok := normalizeRuleValue(val, PropertyNumber)
+			if !ok {
+				return nil, false, false
+			}
+			out[k] = num
+		default:
+			return nil, false, false
+		}
+	}
+	cleaned, _, truncated := RedactProperties(out, redactKeys)
+	raw, err := marshalCompact(cleaned)
+	if err != nil || len(raw) > 2048 {
+		return nil, false, false
+	}
+	return cleaned, truncated, true
+}
+
+func (c *Client) normalizeErrorData(err error, mechanism Mechanism, handled bool, skip int) (*ErrorData, bool) {
 	errType, code := errorMetadata(err)
 	out := &ErrorData{
 		Type:      errType,
@@ -740,11 +872,22 @@ func (c *Client) normalizeErrorData(err error, mechanism Mechanism, handled bool
 		Handled:   handled,
 		Frames:    captureStackFrames(skip),
 	}
+	truncated := false
 	if _, ok := c.errorCodes[code]; ok {
 		out.Code = code
 		out.SafeMessage = c.safeMessages[code]
+	} else if c.mode == PolicyStandard && isValidStandardCode(code) {
+		out.Code = code
 	}
-	return out
+	if out.SafeMessage == "" && c.captureSafeMessage {
+		rawMsg := strings.TrimSpace(safeErrorString(err))
+		if rawMsg != "" {
+			clean, _, trunc := RedactText(rawMsg, 256)
+			out.SafeMessage = clean
+			truncated = trunc
+		}
+	}
+	return out, truncated
 }
 
 func nilError(err error) bool {

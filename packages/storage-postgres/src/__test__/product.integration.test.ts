@@ -1,0 +1,423 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createHash, randomUUID } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { createPostgresStore, maintain, migrate } from '../index.js';
+import type {
+  CanonicalBatch,
+  ProductAccess,
+  TelemetryStore,
+} from '../../../storage-contract/src/index.js';
+
+const connectionString = process.env.TELEMETRY_TEST_DATABASE_URL;
+if (!connectionString)
+  throw new Error('Use the integration runner with TELEMETRY_TEST_DATABASE_URL');
+
+const stores: TelemetryStore[] = [];
+const project = randomUUID();
+const otherProject = randomUUID();
+const operation = (ms = 5000) => ({
+  signal: new AbortController().signal,
+  deadlineAtMs: Date.now() + ms,
+});
+
+let instance = 0;
+function makeStore(role: 'collector' | 'query' | 'worker') {
+  const s = createPostgresStore({
+    connectionString: connectionString!,
+    profile: 'development',
+    role,
+    instanceId: `prod${++instance}`,
+    nodeId: 'test-node',
+  });
+  stores.push(s);
+  return s;
+}
+
+function access(projectId = project, services = ['api', 'web']): ProductAccess {
+  return {
+    projectId,
+    environment: 'production',
+    allowedServices: services,
+    actorKeyId: 'reader-key',
+    requestId: randomUUID(),
+    queryDigest: '0'.repeat(64),
+    auditRetentionDays: 30,
+  };
+}
+
+beforeAll(async () => {
+  await migrate(connectionString!);
+});
+
+afterAll(async () => {
+  for (const s of stores) await s.close(operation());
+});
+
+describe('PostgreSQL 18 product storage capabilities', () => {
+  it('aggregates issues with sharded counts, affected users, regressions, and transactional alert outbox', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const worker = makeStore('worker');
+    expect((await worker.readiness(operation())).ready).toBe(true);
+
+    const fp = 'v1:fp_checkout_crash';
+    const nowIso = new Date().toISOString();
+    const errBatch: CanonicalBatch = {
+      scope: {
+        projectId: project,
+        environment: 'production',
+        service: 'api',
+        source: 'server',
+        release: '1.0.0',
+        buildId: 'b1',
+        policyVersion: '1',
+        retentionDays: 30,
+        receiptDays: 7,
+      },
+      events: [
+        {
+          payload: {
+            id: randomUUID(),
+            occurred_at: nowIso,
+            kind: 'error',
+            name: 'error',
+            properties: {},
+            context: { user_id: 'user-1' },
+            error: {
+              type: 'PaymentError',
+              code: 'payment_failed',
+              safe_message: 'gateway declined',
+              handled: false,
+              mechanism: 'manual',
+              frames: [{ file: '/app/pay.js', line: 42, column: 3 }],
+            },
+          },
+          digest: 'a'.repeat(64),
+          fingerprint: fp,
+        },
+        {
+          payload: {
+            id: randomUUID(),
+            occurred_at: nowIso,
+            kind: 'error',
+            name: 'error',
+            properties: {},
+            context: { user_id: 'user-2' },
+            error: {
+              type: 'PaymentError',
+              code: 'payment_failed',
+              safe_message: 'gateway declined',
+              handled: false,
+              mechanism: 'manual',
+              frames: [{ file: '/app/pay.js', line: 42, column: 3 }],
+            },
+          },
+          digest: 'b'.repeat(64),
+          fingerprint: fp,
+        },
+      ],
+    };
+
+    await collector.writer.appendBatch(errBatch, operation());
+    const list = await query.issues!.findIssues(
+      { sort: 'count', limit: 20 },
+      access(),
+      operation(),
+    );
+    expect(list.items.length).toBe(1);
+    expect(list.items[0]!.fingerprint).toBe(fp);
+    expect(list.items[0]!.event_count).toBe(2);
+    expect(list.items[0]!.affected_users).toBe(2);
+    expect(list.items[0]!.status).toBe('open');
+
+    const isolated = await query.issues!.findIssues(
+      { sort: 'last_seen', limit: 20 },
+      access(otherProject),
+      operation(),
+    );
+    expect(isolated.items).toEqual([]);
+
+    const outbox1 = await worker.alerts!.claimOutbox(10, operation());
+    const newIssueTrigger = outbox1.find((o) => o.fingerprint === fp);
+    expect(newIssueTrigger?.kind).toBe('new_issue');
+
+    const resolved = await query.issues!.updateIssue(
+      fp,
+      { status: 'resolved', resolved_in_release: '1.0.1' },
+      access(),
+      operation(),
+    );
+    expect(resolved?.status).toBe('resolved');
+    expect(resolved?.resolved_in_release).toBe('1.0.1');
+
+    await collector.writer.appendBatch(
+      {
+        ...errBatch,
+        scope: { ...errBatch.scope, release: '1.0.2' },
+        events: [
+          {
+            ...errBatch.events[0]!,
+            payload: { ...errBatch.events[0]!.payload, id: randomUUID() },
+            digest: 'c'.repeat(64),
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const detail = await query.issues!.getIssue(fp, access(), operation());
+    expect(detail?.issue.status).toBe('open');
+    expect(detail?.issue.regression_count).toBe(1);
+    expect(detail?.issue.event_count).toBe(3);
+    expect(detail?.recent_events.length).toBe(3);
+
+    const outbox2 = await worker.alerts!.claimOutbox(10, operation());
+    const regTrigger = outbox2.find((o) => o.fingerprint === fp);
+    expect(regTrigger?.kind).toBe('issue_regression');
+  });
+
+  it('supports alert rules, cooldowns, deliveries, analytics rollups, funnel, retention, sourcemaps, and control plane', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const worker = makeStore('worker');
+
+    const now = new Date();
+    const from = new Date(now.getTime() - 3600000).toISOString();
+    const to = new Date(now.getTime() + 3600000).toISOString();
+
+    await collector.writer.appendBatch(
+      {
+        scope: {
+          projectId: project,
+          environment: 'production',
+          service: 'web',
+          source: 'browser',
+          release: '1.0.0',
+          buildId: 'web-b1',
+          policyVersion: '1',
+          retentionDays: 30,
+          receiptDays: 7,
+        },
+        events: [
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: now.toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: { user_id: 'u-1' },
+            },
+            digest: '1'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date(now.getTime() + 500).toISOString(),
+              kind: 'event',
+              name: 'checkout_started',
+              properties: {},
+              context: { user_id: 'u-1' },
+            },
+            digest: '2'.repeat(64),
+          },
+          {
+            payload: {
+              id: randomUUID(),
+              occurred_at: now.toISOString(),
+              kind: 'event',
+              name: 'page_view',
+              properties: {},
+              context: { user_id: 'u-2' },
+            },
+            digest: '3'.repeat(64),
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const traceId = '11111111111111111111111111111111';
+    await collector.traces.appendSpans(
+      {
+        projectId: project,
+        environment: 'production',
+        allowedServices: ['api'],
+        policyVersion: '1',
+        retentionDays: 30,
+        receiptDays: 7,
+        spans: [
+          {
+            service: 'api',
+            digest: '4'.repeat(64),
+            payload: {
+              trace_id: traceId,
+              span_id: 'aaaaaaaaaaaaaaaa',
+              parent_span_id: null,
+              trace_state: '',
+              name: 'POST /orders',
+              kind: 2,
+              flags: 1,
+              status: { code: 1, message: '' },
+              start_time_unix_nano: '1000000000',
+              end_time_unix_nano: '1150000000',
+              duration_ns: '150000000',
+              attributes: [],
+              events: [],
+              links: [],
+              dropped_attributes_count: 0,
+              dropped_events_count: 0,
+              dropped_links_count: 0,
+              resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
+              scope: {
+                name: 'sdk',
+                version: '1',
+                attributes: [],
+                dropped_attributes_count: 0,
+                schema_url: '',
+              },
+              collector_dropped: {},
+            },
+          },
+        ],
+      },
+      operation(),
+    );
+
+    const ts = await query.analytics!.timeseries(
+      { from, to, granularity: 'hour' },
+      access(),
+      operation(),
+    );
+    expect(ts.points.length).toBeGreaterThanOrEqual(1);
+    const totalEvents = ts.points.reduce((s, p) => s + p.event_count, 0);
+    const totalSpans = ts.points.reduce((s, p) => s + p.span_count, 0);
+    expect(totalEvents).toBeGreaterThanOrEqual(3);
+    expect(totalSpans).toBeGreaterThanOrEqual(1);
+    expect(ts.points.some((p) => p.p95_ms !== null && p.p95_ms >= 100 && p.p95_ms <= 250)).toBe(
+      true,
+    );
+
+    const topEvents = await query.analytics!.top(
+      { from, to, kind: 'events', limit: 10 },
+      access(),
+      operation(),
+    );
+    expect(topEvents[0]?.key).toBe('page_view');
+    expect(topEvents[0]?.count).toBe(2);
+
+    const funnel = await query.analytics!.funnel(
+      {
+        from,
+        to,
+        window_seconds: 3600,
+        steps: [{ name: 'page_view' }, { name: 'checkout_started' }],
+      },
+      access(),
+      operation(),
+    );
+    expect(funnel.steps[0]?.users).toBe(2);
+    expect(funnel.steps[1]?.users).toBe(1);
+    expect(funnel.steps[1]?.conversion_from_start).toBe(0.5);
+
+    const retention = await query.analytics!.retention(
+      {
+        from,
+        to,
+        cohort_event: 'page_view',
+        return_event: 'checkout_started',
+        periods: 3,
+      },
+      access(),
+      operation(),
+    );
+    expect(retention.cohorts.length).toBe(1);
+    expect(retention.cohorts[0]?.cohort_size).toBe(2);
+    expect(retention.cohorts[0]?.retained[0]).toBe(1);
+
+    const rule = await query.alerts!.createRule(
+      {
+        name: 'High latency',
+        enabled: true,
+        kind: 'trace_latency',
+        service: 'api',
+        threshold_value: 50,
+        window_seconds: 3600,
+        cooldown_seconds: 300,
+        channels: [{ type: 'webhook', url: 'https://hooks.example.com/alert' }],
+      },
+      access(),
+      operation(),
+    );
+    const evalResult = await worker.alerts!.evaluateThresholdRule(rule, operation());
+    expect(evalResult.breached).toBe(true);
+    expect(await worker.alerts!.isInCooldown(rule.id, 'k1', operation())).toBe(false);
+    await worker.alerts!.recordDelivery(
+      {
+        rule_id: rule.id,
+        project_id: project,
+        environment: 'production',
+        dedupe_key: 'k1',
+        channel_type: 'webhook',
+        status: 'sent',
+        attempts: 1,
+        last_http_status: 200,
+        payload: { ok: true },
+        cooldown_seconds: 300,
+        retention_days: 30,
+      },
+      operation(),
+    );
+    expect(await worker.alerts!.isInCooldown(rule.id, 'k1', operation())).toBe(true);
+
+    const mapBody = Buffer.from(
+      JSON.stringify({ version: 3, sources: ['src/app.ts'], names: [], mappings: 'AAAA' }),
+    );
+    const mapGzip = gzipSync(mapBody);
+    const sha256 = createHash('sha256').update(mapBody).digest('hex');
+    const uploaded = await query.sourcemaps!.upsert(
+      {
+        service: 'web',
+        release: '1.0.0',
+        build_id: 'web-b1',
+        file_path: '/app.js',
+        content_gzip: mapGzip,
+        byte_size: mapBody.byteLength,
+        sha256,
+        retention_days: 30,
+      },
+      access(),
+      operation(),
+    );
+    expect(uploaded.sha256).toBe(sha256);
+    const fetched = await query.sourcemaps!.getMapsForBuild(
+      project,
+      'web',
+      '1.0.0',
+      'web-b1',
+      ['/app.js'],
+      operation(),
+    );
+    expect(fetched.get('/app.js')?.byteLength).toBe(mapGzip.byteLength);
+
+    const seeded = await query.control!.seedIfEmpty(
+      { revision: 1, test: true },
+      'bootstrap',
+      operation(),
+    );
+    expect(seeded.revision).toBeGreaterThanOrEqual(1);
+    const saved = await query.control!.saveConfig(
+      { revision: seeded.revision, test: 'updated' },
+      'admin',
+      'update',
+      'settings',
+      operation(),
+    );
+    expect(saved.revision).toBe(seeded.revision + 1);
+    const loaded = await collector.control!.loadSnapshot(operation());
+    expect(loaded?.revision).toBe(saved.revision);
+
+    const maint = await maintain(connectionString!, { prebuildDays: 7 });
+    expect(maint.acquired).toBe(true);
+  });
+});

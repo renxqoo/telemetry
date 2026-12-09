@@ -1,4 +1,5 @@
 import { createTraceStore } from './traces.js';
+import { createProductStores } from './product.js';
 import type {
   CanonicalBatch,
   EventKey,
@@ -393,6 +394,31 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             value,
           );
           if (ins.rowCount !== freshSorted.length) throw new StoreError('storage_integrity_error');
+          const freshFirst = receiptById.get(freshSorted[0]!.payload.id)!;
+          await connections.query(
+            connection,
+            `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::jsonb[],$13::text[])`,
+            [
+              current.projectId,
+              current.environment,
+              current.service,
+              current.source,
+              current.release,
+              new Date(freshFirst.first_received_at).toISOString(),
+              new Date(freshFirst.retain_until).toISOString(),
+              freshSorted.map((e) => e.payload.id),
+              freshSorted.map((e) => e.payload.kind),
+              freshSorted.map((e) => e.payload.name),
+              freshSorted.map((e) =>
+                e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
+              ),
+              freshSorted.map((e) =>
+                e.payload.error !== undefined ? JSON.stringify(e.payload.error) : null,
+              ),
+              freshSorted.map((e) => e.fingerprint ?? null),
+            ],
+            value,
+          );
         }
         const duplicateEvents = events.filter(
           (event) => receiptById.get(event.payload.id)!.first_operation_id !== operationId,
@@ -970,6 +996,13 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     verify,
   });
 
+  const productStores = createProductStores({
+    role: options.role,
+    requireHa,
+    transaction,
+    query: connections.query,
+  });
+
   return {
     capabilities: {
       driver: 'postgresql',
@@ -986,6 +1019,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       findErrors: (query, access, operation) => findInternal(query, access, operation, true),
       getEvent,
     },
+    issues: productStores.issues,
+    alerts: productStores.alerts,
+    analytics: productStores.analytics,
+    sourcemaps: productStores.sourcemaps,
+    control: productStores.control,
     readiness: async (operation) => {
       try {
         const value = budget(operation);
@@ -999,6 +1037,24 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             undefined,
             value,
           );
+          if (options.role === 'worker') {
+            const workerCheck = await connections.query(
+              connection,
+              `SELECT version,
+ has_table_privilege(current_user,'telemetry.alert_rules','SELECT')
+ AND has_table_privilege(current_user,'telemetry.alert_outbox','SELECT')
+ AND has_table_privilege(current_user,'telemetry.alert_outbox','UPDATE')
+ AND has_table_privilege(current_user,'telemetry.alert_deliveries','INSERT') AS worker_ready
+ FROM telemetry.schema_version WHERE version=2`,
+              undefined,
+              value,
+            );
+            if (workerCheck.rowCount !== 1 || !workerCheck.rows[0]?.worker_ready)
+              throw new StoreError('storage_unavailable');
+            await verify(connection, value);
+            await connections.query(connection, 'ROLLBACK', undefined, value);
+            return { ready: true };
+          }
           const schema = await connections.query(
             connection,
             `WITH today AS (SELECT to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYYMMDD') AS suffix)

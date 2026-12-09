@@ -56,8 +56,12 @@ const inventorySchema = z
   });
 const input = process.argv[2],
   output = process.argv[3];
-if (!input || !output)
-  throw new Error('Usage: bun run ops/render.ts INVENTORY_JSON OUTPUT_DIRECTORY');
+const targetFlagIndex = process.argv.indexOf('--target');
+const target = targetFlagIndex >= 0 ? process.argv[targetFlagIndex + 1] : 'k8s';
+if (!input || !output || !['k8s', 'systemd'].includes(target ?? ''))
+  throw new Error(
+    'Usage: bun run ops/render.ts INVENTORY_JSON OUTPUT_DIRECTORY [--target k8s|systemd]',
+  );
 const inventory = inventorySchema.parse(JSON.parse(await readFile(input, 'utf8')));
 const directory = resolve(output);
 await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -476,6 +480,50 @@ await writeFile(
   `[global]\nrepo1-path=${inventory.backup.repository}\nrepo1-retention-full=2\nrepo1-cipher-type=aes-256-cbc\nstart-fast=y\nprocess-max=2\n\n[${inventory.cluster}]\npg1-path=${inventory.data_directory}\n`,
   { mode: 0o600 },
 );
+if (target === 'systemd') {
+  const systemdDir = resolve(directory, 'systemd');
+  await mkdir(systemdDir, { recursive: true, mode: 0o700 });
+  const serviceDefs = [
+    {
+      name: 'telemetry-collector.service',
+      desc: 'OneAster Telemetry Collector',
+      entry: 'dist/apps/collector/src/main.js',
+      envFile: '/etc/oneaster/collector.env',
+      port: 4320,
+    },
+    {
+      name: 'telemetry-query.service',
+      desc: 'OneAster Telemetry Query & Control API',
+      entry: 'dist/apps/query-api/src/main.js',
+      envFile: '/etc/oneaster/query.env',
+      port: 4321,
+    },
+    {
+      name: 'telemetry-worker.service',
+      desc: 'OneAster Telemetry HA Alert Worker',
+      entry: 'dist/apps/worker/src/main.js',
+      envFile: '/etc/oneaster/worker.env',
+      port: 4322,
+    },
+  ];
+  for (const svc of serviceDefs) {
+    await writeFile(
+      resolve(systemdDir, svc.name),
+      `[Unit]\nDescription=${svc.desc}\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=telemetry\nGroup=telemetry\nWorkingDirectory=/opt/oneaster-telemetry\nEnvironmentFile=${svc.envFile}\nEnvironment=NODE_ENV=production\nEnvironment=HOST=0.0.0.0\nEnvironment=PORT=${svc.port}\nEnvironment=TELEMETRY_CONFIG_SOURCE=database\nExecStart=/usr/local/bin/bun ${svc.entry}\nRestart=always\nRestartSec=2\nTimeoutStopSec=25\nNoNewPrivileges=true\nProtectSystem=strict\nProtectHome=true\nPrivateTmp=true\n\n[Install]\nWantedBy=multi-user.target\n`,
+      { mode: 0o600 },
+    );
+  }
+  await writeFile(
+    resolve(systemdDir, 'telemetry-maintain.service'),
+    `[Unit]\nDescription=OneAster Telemetry Partition and Retention Maintenance\nAfter=network-online.target\n\n[Service]\nType=oneshot\nUser=telemetry\nGroup=telemetry\nWorkingDirectory=/opt/oneaster-telemetry\nEnvironmentFile=/etc/oneaster/maintenance.env\nEnvironment=TELEMETRY_REQUIRE_TLS=true\nExecStart=/usr/local/bin/bun dist/scripts/maintain.js\nTimeoutStartSec=120\nNoNewPrivileges=true\nProtectSystem=strict\nPrivateTmp=true\n`,
+    { mode: 0o600 },
+  );
+  await writeFile(
+    resolve(systemdDir, 'telemetry-maintain.timer'),
+    `[Unit]\nDescription=Run OneAster Telemetry Maintenance Hourly\n\n[Timer]\nOnCalendar=hourly\nRandomizedDelaySec=120\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n`,
+    { mode: 0o600 },
+  );
+}
 process.stdout.write(
   `Rendered ${inventory.nodes.length} fault domains and application resources to ${directory}\n`,
 );

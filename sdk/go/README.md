@@ -4,6 +4,9 @@
 
 ## 能力概览
 
+- **一体化入口（`Telemetry`）**：
+  - `New(Options{ DSN: ... })`：单 DSN 或根地址同时初始化 `Client` 与 `Tracer`，默认启用 `PolicyStandard` 安全开箱模式（支持动态事件/属性/错误码与自动 PII 脱敏）、提供统一的 `Track` / `CaptureError` / `WithSpan` / `Middleware` / `Flush` / `Close`。
+  - `ParseDSN`、`RedactText`、`RedactProperties`、`IsSensitiveKey` 可独立调用。
 - **埋点与错误客户端（`Client`）**：
   - `NewClient`、`Track`、`CaptureError`、`CaptureErrorWithProperties`、`CaptureErrorWithMechanism`、`Flush`、`Close`、`Diagnostics`。
   - 本地白名单校验事件名、属性类型/范围/枚举/字节数。错误上报提取结构化 `type`、已注册的 `code`/`safe_message` 与最多 30 帧 Go 堆栈，建议构建使用 `-trimpath`。采集跳过空错误值，元数据访问失败时保留可用的安全信息。

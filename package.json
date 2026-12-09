@@ -21,6 +21,8 @@
     "test": "bun run test:integration && bun run test:e2e",
     "collector": "bun run apps/collector/src/main.ts",
     "query": "bun run apps/query-api/src/main.ts",
+    "worker": "bun run apps/worker/src/main.ts",
+    "ops:bootstrap": "bun run ops/bootstrap.ts",
     "db:migrate": "bun run scripts/migrate.ts",
     "db:maintain": "bun run scripts/maintain.ts",
     "test:load": "bun run scripts/load.ts",

@@ -1,7 +1,7 @@
 export interface PostgresStoreOptions {
   connectionString: string;
   profile: 'development' | 'ha';
-  role: 'collector' | 'query';
+  role: 'collector' | 'query' | 'worker';
   instanceId: string;
   nodeId: string;
   cleanupConnectionString?: string;
@@ -41,6 +41,10 @@ export interface MaintenanceResult {
   receiptsDeleted: number;
   auditsDeleted: number;
   traceAuditsDeleted: number;
+  rollupsCompacted?: number;
+  rollupsDeleted?: number;
+  sourceMapsDeleted?: number;
+  alertDeliveriesDeleted?: number;
 }
 
 export function positiveInteger(value: number, name: string, maximum: number): number {

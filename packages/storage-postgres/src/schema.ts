@@ -1,5 +1,6 @@
 import { Client } from 'pg';
 import { traceSchema } from './trace-schema.js';
+import { productSchema } from './product-schema.js';
 import { StoreError } from '../../storage-contract/src/index.js';
 import {
   budget,
@@ -19,6 +20,7 @@ const roles = [
   'telemetry_owner',
   'telemetry_collector',
   'telemetry_query',
+  'telemetry_worker',
   'telemetry_maintainer',
   'telemetry_cleanup',
 ];
@@ -240,6 +242,10 @@ BEGIN
     AS u(id,kind,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate);
   GET DIAGNOSTICS v_ev = ROW_COUNT;
   IF v_ev <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
+  PERFORM telemetry.record_event_aggregates(
+   p_project_id,p_environment,p_service,p_source,p_release,v_now,v_retain,
+   p_ids,p_kinds,p_names,p_contexts,p_errors,p_fingerprints
+  );
   SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
   INTO v_sync,v_msg,v_recovery;
   IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
@@ -637,6 +643,7 @@ GRANT SELECT,INSERT ON telemetry.telemetry_events TO telemetry_collector;
 GRANT SELECT ON telemetry.ingest_receipts, telemetry.telemetry_events TO telemetry_query;
 GRANT INSERT ON telemetry.query_audit TO telemetry_query;
 ${traceSchema}
+${productSchema}
 RESET ROLE;
 GRANT telemetry_owner, telemetry_cleanup TO telemetry_maintainer;
 GRANT pg_read_all_stats TO telemetry_owner;
@@ -730,6 +737,10 @@ export async function maintain(
     receiptsDeleted: 0,
     auditsDeleted: 0,
     traceAuditsDeleted: 0,
+    rollupsCompacted: 0,
+    rollupsDeleted: 0,
+    sourceMapsDeleted: 0,
+    alertDeliveriesDeleted: 0,
   };
   let connection: Connection | undefined;
   let begun = false;
@@ -923,17 +934,85 @@ export async function maintain(
         );
         const auditsCount = audits.rowCount ?? 0;
         result.auditsDeleted += auditsCount;
+        const removedEventRollups = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.event_rollups_hourly WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.event_rollups_hourly r USING doomed d WHERE r.ctid=d.ctid',
+          [now, batchSize],
+        );
+        const removedTraceRollups = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.trace_rollups_hourly WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_rollups_hourly r USING doomed d WHERE r.ctid=d.ctid',
+          [now, batchSize],
+        );
+        const removedDau = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.daily_active_users WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.daily_active_users u USING doomed d WHERE u.ctid=d.ctid',
+          [now, batchSize],
+        );
+        const rollupsCount =
+          (removedEventRollups.rowCount ?? 0) +
+          (removedTraceRollups.rowCount ?? 0) +
+          (removedDau.rowCount ?? 0);
+        result.rollupsDeleted = (result.rollupsDeleted ?? 0) + rollupsCount;
+        const removedMaps = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.source_maps WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.source_maps m USING doomed d WHERE m.ctid=d.ctid',
+          [now, batchSize],
+        );
+        const mapsCount = removedMaps.rowCount ?? 0;
+        result.sourceMapsDeleted = (result.sourceMapsDeleted ?? 0) + mapsCount;
+        const removedDeliveries = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.alert_deliveries WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.alert_deliveries a USING doomed d WHERE a.ctid=d.ctid',
+          [now, batchSize],
+        );
+        const removedOutbox = await client.query(
+          "WITH doomed AS (SELECT ctid FROM telemetry.alert_outbox WHERE processed_at IS NOT NULL AND processed_at<=$1::timestamptz - interval '7 days' LIMIT $2) DELETE FROM telemetry.alert_outbox o USING doomed d WHERE o.ctid=d.ctid",
+          [now, batchSize],
+        );
+        const deliveriesCount = (removedDeliveries.rowCount ?? 0) + (removedOutbox.rowCount ?? 0);
+        result.alertDeliveriesDeleted = (result.alertDeliveriesDeleted ?? 0) + deliveriesCount;
         deletedInPass =
           spansCount +
           spanReceiptsCount +
           eventsCount +
           receiptsCount +
           traceAuditsCount +
-          auditsCount;
+          auditsCount +
+          rollupsCount +
+          mapsCount +
+          deliveriesCount;
         return deletedInPass > 0;
       });
       if (!acquired) break;
       if (!hasTime(1500)) break;
+    }
+    if (hasTime(1500)) {
+      await runPhase(async (now) => {
+        const compactedEvents = await client.query(
+          `WITH closed AS (
+ SELECT project_id,environment,bucket_hour,service,source,kind,name
+ FROM telemetry.event_rollups_hourly
+ WHERE bucket_hour < date_trunc('hour',$1::timestamptz) - interval '2 hours' AND shard_id > 0
+ GROUP BY 1,2,3,4,5,6,7
+ LIMIT 200
+),
+removed AS (
+ DELETE FROM telemetry.event_rollups_hourly r
+ USING closed c
+ WHERE r.project_id=c.project_id AND r.environment=c.environment AND r.bucket_hour=c.bucket_hour
+   AND r.service=c.service AND r.source=c.source AND r.kind=c.kind AND r.name=c.name AND r.shard_id > 0
+ RETURNING r.project_id,r.environment,r.bucket_hour,r.service,r.source,r.kind,r.name,r.event_count,r.retain_until
+)
+INSERT INTO telemetry.event_rollups_hourly
+ (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
+SELECT project_id,environment,bucket_hour,service,source,kind,name,0,sum(event_count)::bigint,max(retain_until)
+FROM removed
+GROUP BY 1,2,3,4,5,6,7
+ON CONFLICT (project_id,environment,bucket_hour,service,source,kind,name,shard_id)
+DO UPDATE SET event_count=telemetry.event_rollups_hourly.event_count + EXCLUDED.event_count,
+              retain_until=GREATEST(telemetry.event_rollups_hourly.retain_until, EXCLUDED.retain_until)`,
+          [now],
+        );
+        const compactedCount = compactedEvents.rowCount ?? 0;
+        result.rollupsCompacted = (result.rollupsCompacted ?? 0) + compactedCount;
+        return compactedCount > 0;
+      });
     }
     if (dropLockError) throw dropLockError;
     return result;

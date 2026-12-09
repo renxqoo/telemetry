@@ -153,6 +153,8 @@ type TracerLimits struct {
 }
 
 type TracerOptions struct {
+	DSN                string
+	Endpoint           string
 	Endpoints          []string
 	Environment        string
 	Service            string
@@ -599,6 +601,27 @@ func convertAttributes(attrs []Attribute, depth int, limits TracerLimits, budget
 }
 
 func NewTracer(options TracerOptions) (*Tracer, error) {
+	if options.DSN != "" {
+		parsed, err := ParseDSN(options.DSN)
+		if err != nil {
+			return nil, err
+		}
+		if len(options.Endpoints) == 0 && options.Endpoint == "" {
+			options.Endpoints = []string{parsed.Endpoint}
+		}
+		if options.WriteToken == "" {
+			options.WriteToken = parsed.Token
+		}
+		if options.Environment == "" {
+			options.Environment = parsed.Environment
+		}
+		if options.Service == "" {
+			options.Service = parsed.Service
+		}
+	}
+	if len(options.Endpoints) == 0 && options.Endpoint != "" {
+		options.Endpoints = []string{options.Endpoint}
+	}
 	if len(options.Endpoints) < 1 || len(options.Endpoints) > 8 {
 		return nil, errInvalidConfig
 	}

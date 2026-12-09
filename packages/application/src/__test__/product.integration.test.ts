@@ -1,0 +1,682 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  createAlertWorker,
+  createCollector,
+  createConfigManager,
+  createQueryApi,
+  formatAlertPayload,
+  validateAlertChannelUrl,
+} from '../index.js';
+import { sha256Hex } from '../security.js';
+import { createPostgresStore, migrate } from '../../../storage-postgres/src/index.js';
+import type { TelemetryStore } from '../../../storage-contract/src/index.js';
+
+const connectionString = process.env.TELEMETRY_TEST_DATABASE_URL;
+if (!connectionString)
+  throw new Error('Use the integration runner with TELEMETRY_TEST_DATABASE_URL');
+
+const stores: TelemetryStore[] = [];
+const apps: ReturnType<typeof createCollector>[] = [];
+const projectId = randomUUID();
+const writeSecret = '0123456789abcdef0123456789abcdef';
+const readSecret = 'fedcba9876543210fedcba9876543210';
+const adminSecret = 'adminsecret0123456789abcdef0123456789';
+const cursorKeys = [{ id: 'k1', secret: 'cursor-secret-0123456789abcdef0123456789' }];
+
+const operation = () => ({
+  signal: new AbortController().signal,
+  deadlineAtMs: Date.now() + 5000,
+});
+
+function makeConfig() {
+  const now = new Date().toISOString();
+  return {
+    schema_version: '2' as const,
+    revision: 1,
+    created_at: now,
+    not_before: now,
+    profile: 'development' as const,
+    endpoints: ['http://127.0.0.1:4320'],
+    trusted_proxies: [],
+    limits: {
+      max_concurrent: 20,
+      request_timeout_ms: 5000,
+      body_timeout_ms: 2000,
+      shutdown_timeout_ms: 5000,
+      latency_buckets_ms: [10, 50, 100, 500, 1000],
+      traces: {
+        body_bytes: 1048576,
+        max_spans: 256,
+        max_safe_span_bytes: 262144,
+        max_concurrent: 10,
+      },
+      trace_queries: { page_bytes: 4194304 },
+    },
+    retention: { event_days: 30, receipt_days: 7, audit_days: 90, trace_days: 30 },
+    projects: [
+      {
+        id: projectId,
+        name: 'Standard Demo',
+        policy_mode: 'standard' as const,
+        redact_keys: ['custom_secret'],
+        environments: ['production'],
+        services: ['web', 'api'],
+        events: {},
+        error_policy: { properties: {}, codes: [], safe_messages: [] },
+        browser_keys: [
+          {
+            key: 'pub_demo',
+            environment: 'production',
+            service: 'web',
+            origins: ['https://app.example.com'],
+          },
+        ],
+        service_accounts: [
+          {
+            key_id: 'writer',
+            secret_sha256: sha256Hex(writeSecret),
+            environments: ['production'],
+            services: ['web', 'api'],
+            permissions: ['write:server', 'write:traces'],
+          },
+          {
+            key_id: 'operator',
+            secret_sha256: sha256Hex(readSecret),
+            environments: ['production'],
+            services: ['web', 'api'],
+            permissions: [
+              'read:events',
+              'read:errors',
+              'read:traces',
+              'manage:issues',
+              'manage:alerts',
+              'manage:sourcemaps',
+              'admin:control',
+            ],
+          },
+        ],
+        trace_policy: {
+          span_names: [],
+          event_names: [],
+          scope_names: [],
+          scope_versions: [],
+          service_versions: [],
+          schema_urls: [],
+          safe_messages: [],
+          resource: {},
+          scope: {},
+          span: {},
+          event: {},
+          link: {},
+          tracestate_rules: {},
+        },
+        quota: { events_per_second: 1000, burst: 2000 },
+        trace_quota: { spans_per_second: 2000, burst: 4000 },
+        query_quota: { requests_per_second: 500, burst: 1000 },
+      },
+    ],
+  };
+}
+
+let seq = 0;
+function makeStore(role: 'collector' | 'query' | 'worker') {
+  const s = createPostgresStore({
+    connectionString: connectionString!,
+    profile: 'development',
+    role,
+    instanceId: `app${++seq}`,
+    nodeId: 'n1',
+  });
+  stores.push(s);
+  return s;
+}
+
+beforeAll(async () => {
+  await migrate(connectionString!);
+});
+
+afterAll(async () => {
+  for (const app of apps) await app.close();
+  for (const s of stores) await s.close(operation());
+});
+
+describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and HA alert worker', () => {
+  it('validates webhook SSRF protection and formats webhook/feishu/dingtalk/slack payloads', () => {
+    expect(() => validateAlertChannelUrl('http://127.0.0.1:8080/hook', false)).toThrow();
+    expect(() => validateAlertChannelUrl('https://169.254.169.254/latest', false)).toThrow();
+    expect(() => validateAlertChannelUrl('https://10.0.0.5/hook', false)).toThrow();
+    expect(validateAlertChannelUrl('http://127.0.0.1:8080/hook', true)).toBe(
+      'http://127.0.0.1:8080/hook',
+    );
+    const rule = {
+      id: randomUUID(),
+      project_id: projectId,
+      environment: 'production',
+      name: 'Crash Alert',
+      enabled: true,
+      kind: 'new_issue' as const,
+      window_seconds: 300,
+      cooldown_seconds: 300,
+      channels: [],
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const nowMs = 1762000000000;
+    const wh = formatAlertPayload(
+      { type: 'webhook', url: 'https://hooks.example.com/wh', secret: 'my-secret' },
+      rule,
+      'Title',
+      'Body',
+      { k: 1 },
+      nowMs,
+    );
+    const expectedSig = createHmac('sha256', 'my-secret').update(wh.body).digest('hex');
+    expect(wh.headers['x-telemetry-signature-256']).toBe(`sha256=${expectedSig}`);
+
+    const feishu = formatAlertPayload(
+      { type: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/x', secret: 'fs' },
+      rule,
+      'Title',
+      'Body',
+      {},
+      nowMs,
+    );
+    const feishuJson = JSON.parse(feishu.body) as Record<string, unknown>;
+    expect(feishuJson.msg_type).toBe('interactive');
+    expect(typeof feishuJson.sign).toBe('string');
+
+    const ding = formatAlertPayload(
+      {
+        type: 'dingtalk',
+        url: 'https://oapi.dingtalk.com/robot/send?access_token=t',
+        secret: 'dt',
+      },
+      rule,
+      'Title',
+      'Body',
+      {},
+      nowMs,
+    );
+    expect(ding.url).toContain('&timestamp=');
+    expect(ding.url).toContain('&sign=');
+
+    const slack = formatAlertPayload(
+      { type: 'slack', url: 'https://hooks.slack.com/services/T/B/X' },
+      rule,
+      'Title',
+      'Body',
+      {},
+      nowMs,
+    );
+    expect(JSON.parse(slack.body).blocks).toHaveLength(2);
+  });
+
+  it('completes end-to-end standard ingest, redaction, sourcemap symbolication, issues, analytics, alerts, and admin control plane', async () => {
+    const collectorStore = makeStore('collector');
+    const queryStore = makeStore('query');
+    const workerStore = makeStore('worker');
+    const initial = makeConfig();
+    await queryStore.control!.seedIfEmpty(initial, 'bootstrap', operation());
+    const config = createConfigManager(initial);
+
+    const collector = createCollector({ store: collectorStore, config });
+    const queryApi = createQueryApi({
+      store: queryStore,
+      config,
+      cursorKeys,
+      adminTokenSha256: sha256Hex(adminSecret),
+    });
+    apps.push(collector, queryApi);
+
+    const operatorAuth = `Bearer operator.${readSecret}`;
+    const writerAuth = `Bearer writer.${writeSecret}`;
+
+    const mapJson = JSON.stringify({
+      version: 3,
+      sources: ['src/checkout.ts'],
+      names: ['submitOrder'],
+      mappings: 'AAAAA',
+    });
+    const uploadRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/sourcemaps',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        service: 'web',
+        release: '2.0.0',
+        build_id: 'web-build-2',
+        file_path: '/assets/app.js',
+        map: mapJson,
+      },
+    });
+    expect(uploadRes.statusCode).toBe(200);
+
+    const ruleRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/alerts/rules',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        name: 'New Frontend Crash',
+        enabled: true,
+        kind: 'new_issue',
+        service: 'web',
+        window_seconds: 300,
+        cooldown_seconds: 600,
+        channels: [{ type: 'webhook', url: 'https://alerts.example.com/hook', secret: 's3cr3t' }],
+      },
+    });
+    expect(ruleRes.statusCode).toBe(201);
+    const rule = ruleRes.json() as { id: string };
+
+    const errId = randomUUID();
+    const nowIso = new Date().toISOString();
+    const ingestRes = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        project_key: 'pub_demo',
+        environment: 'production',
+        service: 'web',
+        release: '2.0.0',
+        build_id: 'web-build-2',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: nowIso,
+            kind: 'event',
+            name: 'checkout_clicked',
+            properties: {
+              plan: 'pro',
+              password: 'leaked-password',
+              custom_secret: 'my-secret',
+              note: 'email alice@example.com',
+            },
+            context: { user_id: 'u-100' },
+          },
+          {
+            id: errId,
+            occurred_at: nowIso,
+            kind: 'error',
+            name: 'error',
+            properties: { step: 'confirm' },
+            context: { user_id: 'u-100', route: '/checkout' },
+            error: {
+              type: 'TypeError',
+              code: 'checkout_crash',
+              safe_message: 'failed for bob@example.com with sk-1234567890abcdef',
+              handled: false,
+              mechanism: 'window_error',
+              frames: [
+                {
+                  file: 'https://app.example.com/assets/app.js?token=abc',
+                  line: 1,
+                  column: 0,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    expect(ingestRes.statusCode).toBe(200);
+
+    const errDetailRes = await queryApi.inject({
+      method: 'GET',
+      url: `/v1/errors/browser/${errId}?environment=production&service=web&symbolicate=true`,
+      headers: { authorization: operatorAuth },
+    });
+    expect(errDetailRes.statusCode).toBe(200);
+    const errDetail = errDetailRes.json();
+    expect(errDetail.error.safe_message).toBe('failed for [REDACTED_EMAIL] with [REDACTED_KEY]');
+    expect(errDetail.error.frames[0]).toEqual({
+      file: 'src/checkout.ts',
+      function: 'submitOrder',
+      line: 1,
+      column: 0,
+    });
+
+    const eventsRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/events?environment=production&name=checkout_clicked',
+      headers: { authorization: operatorAuth },
+    });
+    expect(eventsRes.statusCode).toBe(200);
+    const ev = eventsRes.json().items[0];
+    expect(ev.properties.password).toBe('[REDACTED]');
+    expect(ev.properties.custom_secret).toBe('[REDACTED]');
+    expect(ev.properties.note).toBe('email [REDACTED_EMAIL]');
+
+    const issuesRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/issues?environment=production',
+      headers: { authorization: operatorAuth },
+    });
+    expect(issuesRes.statusCode).toBe(200);
+    const issuesBody = issuesRes.json();
+    expect(issuesBody.items.length).toBe(1);
+    const fp = issuesBody.items[0].fingerprint as string;
+
+    const patchRes = await queryApi.inject({
+      method: 'PATCH',
+      url: `/v1/issues/${encodeURIComponent(fp)}?environment=production`,
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: { status: 'resolved', resolved_in_release: '2.0.1' },
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json().status).toBe('resolved');
+
+    const deliveredRequests: { url: string; body: string; sig: string | null }[] = [];
+    const worker = createAlertWorker({
+      store: workerStore,
+      config,
+      allowPrivateWebhooks: false,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        const urlStr =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        const bodyStr = typeof init?.body === 'string' ? init.body : '';
+        deliveredRequests.push({
+          url: urlStr,
+          body: bodyStr,
+          sig: headers.get('x-telemetry-signature-256'),
+        });
+        return new Response('ok', { status: 200 });
+      }) as typeof fetch,
+    });
+    const runSummary = await worker.runOnce();
+    expect(runSummary.sent).toBeGreaterThanOrEqual(1);
+    expect(deliveredRequests[0]?.url).toBe('https://alerts.example.com/hook');
+    expect(deliveredRequests[0]?.sig).toMatch(/^sha256=[a-f0-9]{64}$/);
+
+    const deliveriesRes = await queryApi.inject({
+      method: 'GET',
+      url: `/v1/alerts/deliveries?environment=production&rule_id=${rule.id}`,
+      headers: { authorization: operatorAuth },
+    });
+    expect(deliveriesRes.statusCode).toBe(200);
+    expect(deliveriesRes.json().items[0].status).toBe('sent');
+
+    const tsRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/analytics/timeseries?environment=production&granularity=hour',
+      headers: { authorization: operatorAuth },
+    });
+    expect(tsRes.statusCode).toBe(200);
+    expect(tsRes.json().points.length).toBeGreaterThanOrEqual(1);
+
+    const createProjRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/admin/projects',
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: {
+        name: 'Billing App',
+        environments: ['production'],
+        services: ['billing-api'],
+      },
+    });
+    expect(createProjRes.statusCode).toBe(201);
+    const createdProj = createProjRes.json().project as { id: string; policy_mode: string };
+    expect(createdProj.policy_mode).toBe('standard');
+
+    const saRes = await queryApi.inject({
+      method: 'POST',
+      url: `/v1/admin/projects/${createdProj.id}/service-accounts`,
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: {
+        environments: ['production'],
+        services: ['billing-api'],
+        permissions: ['write:server', 'write:traces'],
+      },
+    });
+    expect(saRes.statusCode).toBe(201);
+    const sa = saRes.json() as { token: string; dsn: string };
+    expect(sa.token).toContain('.');
+    expect(sa.dsn).toContain('production/billing-api');
+
+    const badSaRes = await queryApi.inject({
+      method: 'POST',
+      url: `/v1/admin/projects/${createdProj.id}/service-accounts`,
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: {
+        environments: ['production'],
+        services: ['billing-api'],
+        permissions: ['write:server', 'read:events'],
+      },
+    });
+    expect(badSaRes.statusCode).toBe(400);
+
+    const serverIngestWithNewKey = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/server',
+      headers: { authorization: `Bearer ${sa.token}`, 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        environment: 'production',
+        service: 'billing-api',
+        release: '1.0.0',
+        build_id: 'b1',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: nowIso,
+            kind: 'event',
+            name: 'invoice_paid',
+            properties: { amount: 99 },
+          },
+        ],
+      },
+    });
+    expect(serverIngestWithNewKey.statusCode).toBe(200);
+    expect(writerAuth).toBeTruthy();
+
+    const issueDetailRes = await queryApi.inject({
+      method: 'GET',
+      url: `/v1/issues/${encodeURIComponent(fp)}?environment=production&symbolicate=true`,
+      headers: { authorization: operatorAuth },
+    });
+    expect(issueDetailRes.statusCode).toBe(200);
+    expect(issueDetailRes.json().recent_events[0].error.frames[0].file).toBe('src/checkout.ts');
+
+    const mapListRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/sourcemaps?service=web&release=2.0.0&build_id=web-build-2',
+      headers: { authorization: operatorAuth },
+    });
+    expect(mapListRes.statusCode).toBe(200);
+    expect(mapListRes.json().items.length).toBe(1);
+
+    const mapDelRes = await queryApi.inject({
+      method: 'DELETE',
+      url: '/v1/sourcemaps?service=web&release=2.0.0&build_id=web-build-2&file_path=%2Fassets%2Fapp.js',
+      headers: { authorization: operatorAuth },
+    });
+    expect(mapDelRes.statusCode).toBe(200);
+
+    const topRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/analytics/top?environment=production&kind=events&limit=10',
+      headers: { authorization: operatorAuth },
+    });
+    expect(topRes.statusCode).toBe(200);
+    expect(topRes.json().items[0].key).toBe('checkout_clicked');
+
+    const funnelRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/analytics/funnel',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        window_seconds: 3600,
+        steps: [{ name: 'checkout_clicked' }, { name: 'error' }],
+      },
+    });
+    expect(funnelRes.statusCode).toBe(200);
+    expect(funnelRes.json().steps).toHaveLength(2);
+
+    const retentionRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/analytics/retention?environment=production&cohort_event=checkout_clicked&periods=3',
+      headers: { authorization: operatorAuth },
+    });
+    expect(retentionRes.statusCode).toBe(200);
+    expect(retentionRes.json().cohorts.length).toBeGreaterThanOrEqual(1);
+
+    const listRulesRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/alerts/rules?environment=production',
+      headers: { authorization: operatorAuth },
+    });
+    expect(listRulesRes.statusCode).toBe(200);
+    expect(listRulesRes.json().items.length).toBe(1);
+
+    const getRuleRes = await queryApi.inject({
+      method: 'GET',
+      url: `/v1/alerts/rules/${rule.id}?environment=production`,
+      headers: { authorization: operatorAuth },
+    });
+    expect(getRuleRes.statusCode).toBe(200);
+
+    const patchRuleRes = await queryApi.inject({
+      method: 'PATCH',
+      url: `/v1/alerts/rules/${rule.id}?environment=production`,
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: { name: 'Renamed Crash Rule', cooldown_seconds: 120 },
+    });
+    expect(patchRuleRes.statusCode).toBe(200);
+    expect(patchRuleRes.json().name).toBe('Renamed Crash Rule');
+
+    const testTriggerRes = await queryApi.inject({
+      method: 'POST',
+      url: `/v1/alerts/rules/${rule.id}/test?environment=production`,
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {},
+    });
+    expect(testTriggerRes.statusCode).toBe(200);
+
+    const thresholdRuleRes = await queryApi.inject({
+      method: 'POST',
+      url: '/v1/alerts/rules',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        name: 'Error Spike',
+        enabled: true,
+        kind: 'error_threshold',
+        threshold_value: 1,
+        window_seconds: 3600,
+        cooldown_seconds: 600,
+        channels: [{ type: 'slack', url: 'https://hooks.slack.com/services/T/B/X' }],
+      },
+    });
+    expect(thresholdRuleRes.statusCode).toBe(201);
+    const thresholdRule = thresholdRuleRes.json() as { id: string };
+
+    const run2 = await worker.runOnce();
+    expect(run2.sent).toBeGreaterThanOrEqual(2);
+    const run3 = await worker.runOnce();
+    expect(run3.suppressed).toBeGreaterThanOrEqual(1);
+
+    const workerHealth = worker.createHealthApp();
+    apps.push(workerHealth);
+    expect((await workerHealth.inject({ method: 'GET', url: '/live' })).statusCode).toBe(200);
+    expect((await workerHealth.inject({ method: 'GET', url: '/ready' })).statusCode).toBe(200);
+    expect((await workerHealth.inject({ method: 'GET', url: '/metrics' })).body).toContain(
+      'telemetry_worker_alerts_sent_total',
+    );
+    worker.start();
+    worker.stop();
+
+    expect(
+      (
+        await queryApi.inject({
+          method: 'DELETE',
+          url: `/v1/alerts/rules/${thresholdRule.id}?environment=production`,
+          headers: { authorization: operatorAuth },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const getSettingsRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/admin/settings',
+      headers: { authorization: `Bearer ${adminSecret}` },
+    });
+    expect(getSettingsRes.statusCode).toBe(200);
+    const patchSettingsRes = await queryApi.inject({
+      method: 'PATCH',
+      url: '/v1/admin/settings',
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: { trusted_proxies: ['loopback'] },
+    });
+    expect(patchSettingsRes.statusCode).toBe(200);
+
+    const listProjRes = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/admin/projects',
+      headers: { authorization: `Bearer ${adminSecret}` },
+    });
+    expect(listProjRes.statusCode).toBe(200);
+    expect(listProjRes.json().items.length).toBe(2);
+
+    const getProjRes = await queryApi.inject({
+      method: 'GET',
+      url: `/v1/admin/projects/${createdProj.id}`,
+      headers: { authorization: `Bearer ${adminSecret}` },
+    });
+    expect(getProjRes.statusCode).toBe(200);
+
+    const patchProjRes = await queryApi.inject({
+      method: 'PATCH',
+      url: `/v1/admin/projects/${createdProj.id}`,
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: { name: 'Billing Renamed' },
+    });
+    expect(patchProjRes.statusCode).toBe(200);
+
+    const bkRes = await queryApi.inject({
+      method: 'POST',
+      url: `/v1/admin/projects/${createdProj.id}/browser-keys`,
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        service: 'billing-api',
+        origins: ['https://billing.example.com'],
+      },
+    });
+    expect(bkRes.statusCode).toBe(201);
+    const bkKey = bkRes.json().key as string;
+    expect(
+      (
+        await queryApi.inject({
+          method: 'DELETE',
+          url: `/v1/admin/projects/${createdProj.id}/browser-keys/${encodeURIComponent(bkKey)}`,
+          headers: { authorization: `Bearer ${adminSecret}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+
+    const saKeyId = (saRes.json() as { key_id: string }).key_id;
+    expect(
+      (
+        await queryApi.inject({
+          method: 'DELETE',
+          url: `/v1/admin/projects/${createdProj.id}/service-accounts/${saKeyId}`,
+          headers: { authorization: `Bearer ${adminSecret}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+    expect(
+      (
+        await queryApi.inject({
+          method: 'DELETE',
+          url: `/v1/admin/projects/${createdProj.id}`,
+          headers: { authorization: `Bearer ${adminSecret}` },
+        })
+      ).statusCode,
+    ).toBe(200);
+  });
+});

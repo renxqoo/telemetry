@@ -257,3 +257,24 @@ test('regression: rendered production manifests include pgBackRest config, local
   expect(alerts).not.toContain('time() - pgbackrest_backup_since_last_completion_seconds');
   expect(alerts).toContain('pgbackrest_backup_since_last_completion_seconds > 93600');
 });
+
+test('render supports native Linux systemd target with collector, query, worker, and maintain units', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'telemetry-render-systemd-'));
+  directories.push(dir);
+  const inputPath = join(dir, 'inventory.json');
+  const outDir = join(dir, 'out');
+  await writeFile(inputPath, JSON.stringify(inventory()));
+  execFileSync(
+    process.execPath,
+    ['run', resolve('ops/render.ts'), inputPath, outDir, '--target', 'systemd'],
+    { stdio: 'pipe' },
+  );
+  const collectorUnit = await readFile(join(outDir, 'systemd/telemetry-collector.service'), 'utf8');
+  const queryUnit = await readFile(join(outDir, 'systemd/telemetry-query.service'), 'utf8');
+  const workerUnit = await readFile(join(outDir, 'systemd/telemetry-worker.service'), 'utf8');
+  const maintainTimer = await readFile(join(outDir, 'systemd/telemetry-maintain.timer'), 'utf8');
+  expect(collectorUnit).toContain('dist/apps/collector/src/main.js');
+  expect(queryUnit).toContain('dist/apps/query-api/src/main.js');
+  expect(workerUnit).toContain('dist/apps/worker/src/main.js');
+  expect(maintainTimer).toContain('OnCalendar=hourly');
+});

@@ -1,0 +1,204 @@
+import { describe, expect, it } from 'vitest';
+import {
+  isSensitiveKey,
+  parseDsn,
+  parseErrorStack,
+  redactProperties,
+  redactText,
+  redactTraceAttributes,
+  resolveIngestEndpoint,
+  resolveTracesEndpoint,
+  sanitizeFrameFile,
+} from '../index.js';
+import { projectSpan } from '../traces/policy.js';
+import { emptyTracePolicy, type SpanData } from '../traces/types.js';
+
+describe('protocol redaction, DSN, stack parsing, and standard trace projection', () => {
+  it('redacts PII patterns without corrupting safe values', () => {
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456ghi789';
+    const res = redactText(
+      `Bearer secret_token_12345 ${jwt} sk-live1234567890abcdef alice@example.com https://u:p@api.example.com/v1/pay?key=1#top`,
+      512,
+    );
+    expect(res.redacted).toBe(true);
+    expect(res.value).toContain('Bearer [REDACTED]');
+    expect(res.value).toContain('[REDACTED_JWT]');
+    expect(res.value).toContain('[REDACTED_KEY]');
+    expect(res.value).toContain('[REDACTED_EMAIL]');
+    expect(res.value).toContain('https://api.example.com/v1/pay');
+    expect(res.value).not.toContain('u:p');
+    expect(res.value).not.toContain('key=1');
+
+    const card = redactText('card 4532-0151-1283-0366 order 1234567890123');
+    expect(card.value).toContain('[REDACTED_CARD]');
+    expect(card.value).toContain('1234567890123');
+
+    expect(isSensitiveKey('user_password')).toBe(true);
+    expect(isSensitiveKey('custom_secret_col', new Set(['custom_secret_col']))).toBe(true);
+    expect(isSensitiveKey('plan_tier')).toBe(false);
+
+    const props = redactProperties({
+      password: 'plain',
+      email_text: 'bob@example.com',
+      tier: 'pro',
+      retries: 2,
+      empty: null,
+    });
+    expect(props.redacted).toBe(true);
+    expect(props.properties).toEqual({
+      password: '[REDACTED]',
+      email_text: '[REDACTED_EMAIL]',
+      tier: 'pro',
+      retries: 2,
+      empty: null,
+    });
+
+    const traceAttrs = redactTraceAttributes([
+      { key: 'auth_token', value: { type: 'string', value: 'raw' } },
+      { key: 'user.note', value: { type: 'string', value: 'contact dev@example.com' } },
+      {
+        key: 'nested',
+        value: {
+          type: 'kvlist',
+          value: [{ key: 'api_key', value: { type: 'string', value: 'secret' } }],
+        },
+      },
+    ]);
+    expect(traceAttrs.redacted).toBe(3);
+    expect(traceAttrs.attributes[0]?.value).toEqual({ type: 'string', value: '[REDACTED]' });
+    expect(traceAttrs.attributes[1]?.value).toEqual({
+      type: 'string',
+      value: 'contact [REDACTED_EMAIL]',
+    });
+  });
+
+  it('parses DSN and resolves unified root endpoints safely', () => {
+    const browserDsn = parseDsn('https://pub_web_key@telemetry.example.com/production/web');
+    expect(browserDsn).toEqual({
+      endpoint: 'https://telemetry.example.com',
+      credential: 'pub_web_key',
+      environment: 'production',
+      service: 'web',
+    });
+
+    const serverDsn = parseDsn(
+      'http://writer.0123456789abcdef0123456789abcdef@127.0.0.1:4320/staging/core-api',
+    );
+    expect(serverDsn.endpoint).toBe('http://127.0.0.1:4320');
+    expect(serverDsn.credential).toBe('writer.0123456789abcdef0123456789abcdef');
+    expect(serverDsn.environment).toBe('staging');
+    expect(serverDsn.service).toBe('core-api');
+
+    expect(() => parseDsn('http://pub@telemetry.example.com/prod/web')).toThrow();
+    expect(() => parseDsn('https://user:pass@telemetry.example.com/prod/web')).toThrow();
+    expect(() => parseDsn('https://pub@telemetry.example.com/prod')).toThrow();
+
+    expect(resolveIngestEndpoint('https://telemetry.example.com', '/v1/ingest/browser')).toBe(
+      'https://telemetry.example.com/v1/ingest/browser',
+    );
+    expect(
+      resolveIngestEndpoint('https://telemetry.example.com/v1/ingest/server', '/v1/ingest/server'),
+    ).toBe('https://telemetry.example.com/v1/ingest/server');
+    expect(
+      resolveIngestEndpoint('/api/ingest', '/v1/ingest/browser', {
+        allowRelativeOrigin: 'https://app.example.com',
+      }),
+    ).toBe('https://app.example.com/api/ingest');
+    expect(resolveTracesEndpoint('https://telemetry.example.com')).toBe(
+      'https://telemetry.example.com/v1/traces',
+    );
+    expect(resolveTracesEndpoint('https://telemetry.example.com/v1/traces')).toBe(
+      'https://telemetry.example.com/v1/traces',
+    );
+    expect(() => resolveTracesEndpoint('https://telemetry.example.com/other')).toThrow();
+  });
+
+  it('parses V8 and Safari/Firefox stacks into sanitized frames', () => {
+    const v8 = [
+      'TypeError: Boom',
+      '    at async submitOrder (https://app.example.com/assets/app.js?token=123#hash:42:15)',
+      '    at https://user:secret@app.example.com/leak.js:10:5',
+      '    at eval (eval at foo (/app.js:1:1), <anonymous>:1:1)',
+      '    at Object.run (webpack-internal:///./src/page.tsx:12:4)',
+    ].join('\n');
+    const parsedV8 = parseErrorStack(v8);
+    expect(parsedV8).toEqual([
+      { file: '/assets/app.js', function: 'submitOrder', line: 42, column: 14 },
+      { file: 'webpack-internal:///./src/page.tsx', function: 'Object.run', line: 12, column: 3 },
+    ]);
+
+    const gecko = [
+      'handleClick@https://app.example.com/static/bundle.js?v=1:88:9',
+      '@https://app.example.com/static/init.js:3:1',
+    ].join('\n');
+    const parsedGecko = parseErrorStack(gecko);
+    expect(parsedGecko).toEqual([
+      { file: '/static/bundle.js', function: 'handleClick', line: 88, column: 8 },
+      { file: '/static/init.js', line: 3, column: 0 },
+    ]);
+
+    expect(sanitizeFrameFile('javascript:alert(1)')).toBeUndefined();
+    expect(sanitizeFrameFile('file:///srv/app/index.js?x=1')).toBe('/srv/app/index.js');
+  });
+
+  it('projects traces permissively with PII redaction in standard mode', () => {
+    const span: SpanData = {
+      trace_id: '11111111111111111111111111111111',
+      span_id: '2222222222222222',
+      parent_span_id: null,
+      trace_state: '',
+      name: 'POST /orders',
+      kind: 2,
+      flags: 1,
+      status: { code: 2, message: 'failed for alice@example.com' },
+      start_time_unix_nano: '1000',
+      end_time_unix_nano: '2000',
+      duration_ns: '1000',
+      attributes: [
+        { key: 'http.route', value: { type: 'string', value: '/orders' } },
+        { key: 'secret_key', value: { type: 'string', value: 'top-secret' } },
+      ],
+      events: [
+        {
+          time_unix_nano: '1500',
+          name: 'cache.miss',
+          attributes: [{ key: 'cache.key', value: { type: 'string', value: 'orders:1' } }],
+          dropped_attributes_count: 0,
+        },
+      ],
+      links: [],
+      dropped_attributes_count: 0,
+      dropped_events_count: 0,
+      dropped_links_count: 0,
+      resource: {
+        attributes: [
+          { key: 'service.name', value: { type: 'string', value: 'api' } },
+          { key: 'deployment.environment.name', value: { type: 'string', value: 'production' } },
+          { key: 'service.version', value: { type: 'string', value: '1.2.3' } },
+        ],
+        dropped_attributes_count: 0,
+        schema_url: '',
+      },
+      scope: {
+        name: 'custom-scope',
+        version: '1.0.0',
+        attributes: [],
+        dropped_attributes_count: 0,
+        schema_url: '',
+      },
+    };
+    const strict = projectSpan(span, emptyTracePolicy, 'strict');
+    expect(strict.name).toBe('span');
+    expect(strict.attributes).toEqual([]);
+
+    const standard = projectSpan(span, emptyTracePolicy, 'standard');
+    expect(standard.name).toBe('POST /orders');
+    expect(standard.status.message).toBe('failed for [REDACTED_EMAIL]');
+    expect(standard.attributes).toEqual([
+      { key: 'http.route', value: { type: 'string', value: '/orders' } },
+      { key: 'secret_key', value: { type: 'string', value: '[REDACTED]' } },
+    ]);
+    expect(standard.events[0]?.name).toBe('cache.miss');
+    expect(standard.scope.name).toBe('custom-scope');
+  });
+});

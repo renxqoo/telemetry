@@ -8,10 +8,12 @@ await build({
   entryPoints: [
     'apps/collector/src/main.ts',
     'apps/query-api/src/main.ts',
+    'apps/worker/src/main.ts',
     'packages/cli/src/main.ts',
     'scripts/migrate.ts',
     'scripts/maintain.ts',
     'ops/probe.ts',
+    'ops/bootstrap.ts',
     'scripts/load.ts',
     'scripts/ha.ts',
   ],

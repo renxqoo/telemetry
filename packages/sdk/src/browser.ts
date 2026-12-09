@@ -125,6 +125,8 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     flush: internal.flush,
     close: internal.close,
     getDiagnostics: internal.getDiagnostics,
+    setEnabled: internal.setEnabled,
+    isEnabled: internal.isEnabled,
     setUser(id) {
       if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
         throw new Error('Invalid telemetry user ID');
@@ -143,9 +145,22 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
       client,
       internal,
       config.transport,
-      JSON.stringify([options.projectKey, options.environment, options.service]),
+      JSON.stringify([
+        config.envelope.project_key,
+        config.envelope.environment,
+        config.envelope.service,
+      ]),
       options.captureGlobalErrors !== false,
     ),
   );
   return client;
+}
+
+export function createBrowserTelemetry(options: BrowserOptions): BrowserClient {
+  return createBrowserClient({
+    mode: 'standard',
+    captureStackFrames: true,
+    captureSafeMessage: true,
+    ...options,
+  });
 }

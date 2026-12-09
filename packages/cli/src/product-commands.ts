@@ -1,0 +1,432 @@
+import { open } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { projectIdSchema, uuidSchema } from '../../protocol/src/index.js';
+
+export interface ProductCliAuth {
+  token: string;
+  endpoints: string[];
+  activeIndex: number;
+}
+
+export interface ProductCliHelpers {
+  ensure(options: Record<string, string>, keys: string[]): void;
+  fail(message: string, status?: number): never;
+  request(
+    path: string,
+    auth: ProductCliAuth,
+    opts?: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown },
+  ): Promise<unknown>;
+  writeJson(value: unknown): Promise<void>;
+}
+
+const safeReadFlags =
+  fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+
+export const productCommandOptions: Record<string, string[]> = {
+  'issues list': [
+    'environment',
+    'service',
+    'status',
+    'release',
+    'code',
+    'from',
+    'to',
+    'sort',
+    'limit',
+    'cursor',
+    'credentials',
+  ],
+  'issues get': ['environment', 'fingerprint', 'symbolicate', 'credentials'],
+  'issues resolve': ['environment', 'fingerprint', 'release', 'credentials'],
+  'issues ignore': ['environment', 'fingerprint', 'credentials'],
+  'issues reopen': ['environment', 'fingerprint', 'credentials'],
+  'alerts list': ['environment', 'credentials'],
+  'alerts create': [
+    'environment',
+    'name',
+    'kind',
+    'service',
+    'threshold',
+    'window',
+    'cooldown',
+    'channel-type',
+    'channel-url',
+    'channel-secret',
+    'credentials',
+  ],
+  'alerts delete': ['environment', 'id', 'credentials'],
+  'alerts test': ['environment', 'id', 'credentials'],
+  'alerts deliveries': ['environment', 'rule_id', 'limit', 'credentials'],
+  'analytics timeseries': [
+    'environment',
+    'granularity',
+    'from',
+    'to',
+    'service',
+    'event_name',
+    'credentials',
+  ],
+  'analytics top': ['environment', 'kind', 'from', 'to', 'service', 'limit', 'credentials'],
+  'analytics funnel': ['environment', 'steps', 'window', 'from', 'to', 'credentials'],
+  'analytics retention': [
+    'environment',
+    'cohort_event',
+    'return_event',
+    'periods',
+    'from',
+    'to',
+    'service',
+    'credentials',
+  ],
+  'sourcemaps upload': ['service', 'release', 'build_id', 'file_path', 'map', 'credentials'],
+  'sourcemaps list': ['service', 'release', 'build_id', 'limit', 'credentials'],
+  'sourcemaps delete': ['service', 'release', 'build_id', 'file_path', 'credentials'],
+  'projects list': ['credentials'],
+  'projects create': ['name', 'policy_mode', 'environments', 'services', 'credentials'],
+  'projects get': ['id', 'credentials'],
+  'projects update': ['id', 'name', 'policy_mode', 'environments', 'services', 'credentials'],
+  'projects delete': ['id', 'credentials'],
+  'keys create-browser': ['project', 'environment', 'service', 'origins', 'key', 'credentials'],
+  'keys revoke-browser': ['project', 'key', 'credentials'],
+  'keys create-account': [
+    'project',
+    'environments',
+    'services',
+    'permissions',
+    'key_id',
+    'credentials',
+  ],
+  'keys revoke-account': ['project', 'key_id', 'credentials'],
+};
+
+function splitCsv(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function buildParams(options: Record<string, string>, keys: string[]): URLSearchParams {
+  const params = new URLSearchParams();
+  for (const key of keys) {
+    if (options[key]) params.set(key, options[key]!);
+  }
+  return params;
+}
+
+export async function runProductCommand(
+  command: string,
+  options: Record<string, string>,
+  auth: ProductCliAuth,
+  helpers: ProductCliHelpers,
+): Promise<number> {
+  if (command === 'issues list') {
+    helpers.ensure(options, ['environment']);
+    const params = buildParams(options, [
+      'environment',
+      'service',
+      'status',
+      'release',
+      'code',
+      'from',
+      'to',
+      'sort',
+      'limit',
+      'cursor',
+    ]);
+    await helpers.writeJson(await helpers.request(`/v1/issues?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'issues get') {
+    helpers.ensure(options, ['environment', 'fingerprint']);
+    const params = buildParams(options, ['environment', 'symbolicate']);
+    await helpers.writeJson(
+      await helpers.request(
+        `/v1/issues/${encodeURIComponent(options.fingerprint!)}?${params}`,
+        auth,
+      ),
+    );
+    return 0;
+  }
+
+  if (command === 'issues resolve' || command === 'issues ignore' || command === 'issues reopen') {
+    helpers.ensure(options, ['environment', 'fingerprint']);
+    const status =
+      command === 'issues resolve' ? 'resolved' : command === 'issues ignore' ? 'ignored' : 'open';
+    const params = buildParams(options, ['environment']);
+    const body = {
+      status,
+      ...(options.release ? { resolved_in_release: options.release } : {}),
+    };
+    await helpers.writeJson(
+      await helpers.request(
+        `/v1/issues/${encodeURIComponent(options.fingerprint!)}?${params}`,
+        auth,
+        { method: 'PATCH', body },
+      ),
+    );
+    return 0;
+  }
+
+  if (command === 'alerts list') {
+    helpers.ensure(options, ['environment']);
+    const params = buildParams(options, ['environment']);
+    await helpers.writeJson(await helpers.request(`/v1/alerts/rules?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'alerts create') {
+    helpers.ensure(options, ['environment', 'name', 'kind', 'channel-type', 'channel-url']);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      name: options.name,
+      enabled: true,
+      kind: options.kind,
+      channels: [
+        {
+          type: options['channel-type'],
+          url: options['channel-url'],
+          ...(options['channel-secret'] ? { secret: options['channel-secret'] } : {}),
+        },
+      ],
+    };
+    if (options.service) body.service = options.service;
+    if (options.threshold) body.threshold_value = Number(options.threshold);
+    if (options.window) body.window_seconds = Number(options.window);
+    if (options.cooldown) body.cooldown_seconds = Number(options.cooldown);
+    await helpers.writeJson(
+      await helpers.request('/v1/alerts/rules', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'alerts delete' || command === 'alerts test') {
+    helpers.ensure(options, ['environment', 'id']);
+    if (!uuidSchema.safeParse(options.id).success) helpers.fail('Invalid alert rule ID.', 2);
+    const params = buildParams(options, ['environment']);
+    if (command === 'alerts delete') {
+      await helpers.writeJson(
+        await helpers.request(`/v1/alerts/rules/${options.id}?${params}`, auth, {
+          method: 'DELETE',
+        }),
+      );
+    } else {
+      await helpers.writeJson(
+        await helpers.request(`/v1/alerts/rules/${options.id}/test?${params}`, auth, {
+          method: 'POST',
+          body: {},
+        }),
+      );
+    }
+    return 0;
+  }
+
+  if (command === 'alerts deliveries') {
+    helpers.ensure(options, ['environment']);
+    const params = buildParams(options, ['environment', 'rule_id', 'limit']);
+    await helpers.writeJson(await helpers.request(`/v1/alerts/deliveries?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'analytics timeseries') {
+    helpers.ensure(options, ['environment']);
+    const params = buildParams(options, [
+      'environment',
+      'granularity',
+      'from',
+      'to',
+      'service',
+      'event_name',
+    ]);
+    await helpers.writeJson(await helpers.request(`/v1/analytics/timeseries?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'analytics top') {
+    helpers.ensure(options, ['environment']);
+    const params = buildParams(options, ['environment', 'kind', 'from', 'to', 'service', 'limit']);
+    await helpers.writeJson(await helpers.request(`/v1/analytics/top?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'analytics funnel') {
+    helpers.ensure(options, ['environment', 'steps']);
+    const steps = splitCsv(options.steps!).map((name) => ({ name }));
+    if (steps.length < 2) helpers.fail('Funnel requires at least two steps.', 2);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      steps,
+    };
+    if (options.from) body.from = options.from;
+    if (options.to) body.to = options.to;
+    if (options.window) body.window_seconds = Number(options.window);
+    await helpers.writeJson(
+      await helpers.request('/v1/analytics/funnel', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'analytics retention') {
+    helpers.ensure(options, ['environment', 'cohort_event']);
+    const params = buildParams(options, [
+      'environment',
+      'cohort_event',
+      'return_event',
+      'periods',
+      'from',
+      'to',
+      'service',
+    ]);
+    await helpers.writeJson(await helpers.request(`/v1/analytics/retention?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'sourcemaps upload') {
+    helpers.ensure(options, ['service', 'release', 'build_id', 'file_path', 'map']);
+    const handle = await open(options.map!, safeReadFlags);
+    let rawMap: string;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > 16 * 1024 * 1024)
+        helpers.fail('Invalid source map file.', 2);
+      rawMap = await handle.readFile('utf8');
+    } finally {
+      await handle.close();
+    }
+    await helpers.writeJson(
+      await helpers.request('/v1/sourcemaps', auth, {
+        method: 'POST',
+        body: {
+          service: options.service,
+          release: options.release,
+          build_id: options.build_id,
+          file_path: options.file_path,
+          map: rawMap,
+        },
+      }),
+    );
+    return 0;
+  }
+
+  if (command === 'sourcemaps list') {
+    const params = buildParams(options, ['service', 'release', 'build_id', 'limit']);
+    await helpers.writeJson(await helpers.request(`/v1/sourcemaps?${params}`, auth));
+    return 0;
+  }
+
+  if (command === 'sourcemaps delete') {
+    helpers.ensure(options, ['service', 'release', 'build_id', 'file_path']);
+    const params = buildParams(options, ['service', 'release', 'build_id', 'file_path']);
+    await helpers.writeJson(
+      await helpers.request(`/v1/sourcemaps?${params}`, auth, { method: 'DELETE' }),
+    );
+    return 0;
+  }
+
+  if (command === 'projects list') {
+    await helpers.writeJson(await helpers.request('/v1/admin/projects', auth));
+    return 0;
+  }
+
+  if (command === 'projects create') {
+    helpers.ensure(options, ['name']);
+    const body: Record<string, unknown> = { name: options.name };
+    if (options.policy_mode) body.policy_mode = options.policy_mode;
+    if (options.environments) body.environments = splitCsv(options.environments);
+    if (options.services) body.services = splitCsv(options.services);
+    await helpers.writeJson(
+      await helpers.request('/v1/admin/projects', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'projects get' || command === 'projects delete') {
+    helpers.ensure(options, ['id']);
+    if (!projectIdSchema.safeParse(options.id).success) helpers.fail('Invalid project ID.', 2);
+    await helpers.writeJson(
+      await helpers.request(`/v1/admin/projects/${options.id}`, auth, {
+        method: command === 'projects delete' ? 'DELETE' : 'GET',
+      }),
+    );
+    return 0;
+  }
+
+  if (command === 'projects update') {
+    helpers.ensure(options, ['id']);
+    if (!projectIdSchema.safeParse(options.id).success) helpers.fail('Invalid project ID.', 2);
+    const body: Record<string, unknown> = {};
+    if (options.name) body.name = options.name;
+    if (options.policy_mode) body.policy_mode = options.policy_mode;
+    if (options.environments) body.environments = splitCsv(options.environments);
+    if (options.services) body.services = splitCsv(options.services);
+    await helpers.writeJson(
+      await helpers.request(`/v1/admin/projects/${options.id}`, auth, { method: 'PATCH', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'keys create-browser') {
+    helpers.ensure(options, ['project', 'environment', 'service', 'origins']);
+    if (!projectIdSchema.safeParse(options.project).success) helpers.fail('Invalid project ID.', 2);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      service: options.service,
+      origins: splitCsv(options.origins!),
+      ...(options.key ? { key: options.key } : {}),
+    };
+    await helpers.writeJson(
+      await helpers.request(`/v1/admin/projects/${options.project}/browser-keys`, auth, {
+        method: 'POST',
+        body,
+      }),
+    );
+    return 0;
+  }
+
+  if (command === 'keys revoke-browser') {
+    helpers.ensure(options, ['project', 'key']);
+    if (!projectIdSchema.safeParse(options.project).success) helpers.fail('Invalid project ID.', 2);
+    await helpers.writeJson(
+      await helpers.request(
+        `/v1/admin/projects/${options.project}/browser-keys/${encodeURIComponent(options.key!)}`,
+        auth,
+        { method: 'DELETE' },
+      ),
+    );
+    return 0;
+  }
+
+  if (command === 'keys create-account') {
+    helpers.ensure(options, ['project', 'environments', 'services', 'permissions']);
+    if (!projectIdSchema.safeParse(options.project).success) helpers.fail('Invalid project ID.', 2);
+    const body: Record<string, unknown> = {
+      environments: splitCsv(options.environments!),
+      services: splitCsv(options.services!),
+      permissions: splitCsv(options.permissions!),
+      ...(options.key_id ? { key_id: options.key_id } : {}),
+    };
+    await helpers.writeJson(
+      await helpers.request(`/v1/admin/projects/${options.project}/service-accounts`, auth, {
+        method: 'POST',
+        body,
+      }),
+    );
+    return 0;
+  }
+
+  if (command === 'keys revoke-account') {
+    helpers.ensure(options, ['project', 'key_id']);
+    if (!projectIdSchema.safeParse(options.project).success) helpers.fail('Invalid project ID.', 2);
+    await helpers.writeJson(
+      await helpers.request(
+        `/v1/admin/projects/${options.project}/service-accounts/${encodeURIComponent(options.key_id!)}`,
+        auth,
+        { method: 'DELETE' },
+      ),
+    );
+    return 0;
+  }
+
+  helpers.fail('Unsupported command.', 2);
+}

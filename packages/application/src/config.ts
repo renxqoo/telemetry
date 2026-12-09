@@ -85,19 +85,38 @@ const account = z.strictObject({
   environments: strings,
   services: strings,
   permissions: z
-    .array(z.enum(['write:server', 'write:traces', 'read:events', 'read:errors', 'read:traces']))
+    .array(
+      z.enum([
+        'write:server',
+        'write:traces',
+        'read:events',
+        'read:errors',
+        'read:traces',
+        'manage:issues',
+        'manage:alerts',
+        'manage:sourcemaps',
+        'admin:control',
+      ]),
+    )
     .min(1),
 });
 const project = z.strictObject({
   id: projectIdSchema,
+  name: z.string().min(1).max(128).optional(),
+  policy_mode: z.enum(['standard', 'strict']).optional(),
+  redact_keys: z.array(z.string().min(1).max(64)).max(64).optional(),
   environments: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 32)),
   services: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 64)),
-  events: z.record(identifier, propertyMap),
-  error_policy: z.strictObject({
-    properties: propertyMap,
-    codes: z.array(identifier),
-    safe_messages: z.array(z.string().refine((v) => !v.includes('\0') && utf8Bytes(v) <= 256)),
-  }),
+  events: z.record(identifier, propertyMap).default({}),
+  error_policy: z
+    .strictObject({
+      properties: propertyMap.default({}),
+      codes: z.array(identifier).default([]),
+      safe_messages: z
+        .array(z.string().refine((v) => !v.includes('\0') && utf8Bytes(v) <= 256))
+        .default([]),
+    })
+    .default({ properties: {}, codes: [], safe_messages: [] }),
   browser_keys: z.array(
     z.strictObject({
       key: z
@@ -134,7 +153,7 @@ const schema = z
     revision: z.number().int().positive().safe(),
     created_at: instant,
     not_before: instant,
-    expires_at: instant,
+    expires_at: instant.optional(),
     profile: z.enum(['development', 'ha']),
     endpoints: z.array(configEndpoint).min(1),
     trusted_proxies: z.array(z.string().refine(isValidTrustedProxy)),
@@ -175,7 +194,8 @@ const schema = z
       context.addIssue({ code: 'custom', message: 'Invalid configuration constraints' });
     if (
       Date.parse(value.created_at) > Date.parse(value.not_before) ||
-      Date.parse(value.not_before) >= Date.parse(value.expires_at)
+      (value.expires_at !== undefined &&
+        Date.parse(value.not_before) >= Date.parse(value.expires_at))
     )
       issue();
     if (value.limits.body_timeout_ms > value.limits.request_timeout_ms) issue();
@@ -214,7 +234,7 @@ const schema = z
           key.environments.some((env) => !item.environments.includes(env)) ||
           key.services.some((service) => !item.services.includes(service)) ||
           (key.permissions.some((permission) => permission.startsWith('write:')) &&
-            key.permissions.some((permission) => permission.startsWith('read:'))) ||
+            key.permissions.some((permission) => !permission.startsWith('write:'))) ||
           new Set(key.permissions).size !== key.permissions.length
         )
           issue();
@@ -225,6 +245,9 @@ const schema = z
 export type Configuration = z.infer<typeof schema>;
 export type ProjectConfiguration = Configuration['projects'][number];
 export type PropertyRule = z.infer<typeof property>;
+export function validateConfiguration(input: unknown): Configuration {
+  return schema.parse(input);
+}
 export interface ActiveConfig {
   value: Configuration;
   digest: string;
@@ -321,7 +344,8 @@ export function createConfigManager(
     const result = schema.parse(value);
     const createdAtMs = Date.parse(result.created_at);
     const notBeforeMs = Date.parse(result.not_before);
-    const expiresAtMs = Date.parse(result.expires_at);
+    const expiresAtMs =
+      result.expires_at !== undefined ? Date.parse(result.expires_at) : Number.POSITIVE_INFINITY;
     const currentNow = now();
     if (notBeforeMs > currentNow || expiresAtMs <= currentNow)
       throw new Error('Configuration outside validity window');
@@ -358,7 +382,7 @@ export function createConfigManager(
       return {
         active_revision: active.config.value.revision,
         digest: active.config.digest,
-        expires_at: active.config.value.expires_at,
+        expires_at: active.config.value.expires_at ?? '',
         valid: active.expiresAtMs > currentNow && active.notBeforeMs <= currentNow,
       };
     },

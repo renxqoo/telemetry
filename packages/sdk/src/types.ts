@@ -3,6 +3,7 @@ import type {
   ErrorFrame,
   EventContext,
   Mechanism,
+  PolicyMode,
   Properties,
   PropertyValue,
   TelemetryEvent,
@@ -50,12 +51,18 @@ export interface Limits {
   maxDeduplicatedErrors: number;
 }
 export interface CommonOptions {
-  endpoints: readonly string[];
-  environment: string;
-  service: string;
-  release: string;
-  buildId: string;
+  dsn?: string;
+  endpoint?: string;
+  endpoints?: readonly string[];
+  environment?: string;
+  service?: string;
+  release?: string;
+  buildId?: string;
   projectId?: string;
+  mode?: PolicyMode;
+  captureStackFrames?: boolean;
+  captureSafeMessage?: boolean;
+  redactKeys?: readonly string[];
   events?: Readonly<Record<string, PropertyDefinitions>>;
   errorProperties?: PropertyDefinitions;
   errorCodes?: readonly string[];
@@ -66,11 +73,11 @@ export interface CommonOptions {
   transport?: typeof fetch;
 }
 export interface BrowserOptions extends CommonOptions {
-  projectKey: string;
+  projectKey?: string;
   captureGlobalErrors?: boolean;
 }
 export interface ServerOptions extends CommonOptions {
-  writeToken: string;
+  writeToken?: string;
 }
 export interface FlushOptions {
   timeoutMs?: number;
@@ -93,6 +100,8 @@ export interface TelemetryClient {
   flush(this: void, options?: FlushOptions): Promise<FlushResult>;
   close(this: void, options?: FlushOptions): Promise<FlushResult>;
   getDiagnostics(this: void): Diagnostics;
+  setEnabled(this: void, enabled: boolean): void;
+  isEnabled(this: void): boolean;
 }
 export interface BrowserClient extends TelemetryClient {
   setUser(this: void, id: string | null): void;

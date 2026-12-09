@@ -40,6 +40,7 @@ export function createClient(config: Configuration): InternalClient {
   let userId: string | undefined;
   let sessionId: string | undefined;
   let authorizationFailed = false;
+  let enabled = true;
   let deduplication = new WeakMap<object, { id: string; time: number }>();
   let deduplicatedCount = 0;
   let filtering = false;
@@ -409,6 +410,10 @@ export function createClient(config: Configuration): InternalClient {
       count('filter_failure');
       return false;
     }
+    if (!enabled) {
+      count('disabled');
+      return false;
+    }
     if (state === 'closing' || state === 'closed' || authorizationFailed) {
       count(state === 'closed' || state === 'closing' ? 'closed' : 'authorization');
       return false;
@@ -444,27 +449,36 @@ export function createClient(config: Configuration): InternalClient {
         handled,
         config.errorCodes,
         config.safeMessages,
+        {
+          mode: config.mode,
+          captureStackFrames: config.captureStackFrames,
+          captureSafeMessage: config.captureSafeMessage,
+        },
       );
       const normalizedContext = normalizeContext(context, userId, sessionId);
       const operation = read(context, 'operation');
-      const properties = safeProperties(
+      const propertiesResult = safeProperties(
         operation === undefined ? {} : { operation },
         config.errorProperties,
+        config.mode,
+        config.redactKeys,
       );
-      if (!properties) {
+      if (!propertiesResult) {
         count('invalid_properties');
         return null;
       }
+      const wasTruncated =
+        normalizedContext.truncated || normalized.truncated || propertiesResult.truncated;
       const event: TelemetryEvent = {
         id: crypto.randomUUID(),
         occurred_at: new Date().toISOString(),
         kind: 'error',
         name: 'runtime.error',
-        properties,
+        properties: propertiesResult.properties,
         context: normalizedContext.context,
-        error: normalized,
+        error: normalized.error,
         ...(rate < 1 ? { sample_rate: rate } : {}),
-        ...(normalizedContext.truncated ? { truncated: true } : {}),
+        ...(wasTruncated ? { truncated: true } : {}),
       };
       const id = enqueue(event);
       if (id && object) {
@@ -524,7 +538,9 @@ export function createClient(config: Configuration): InternalClient {
     track(name: string, properties: Properties = {}, context?: CaptureContext): string | null {
       try {
         if (!allowed()) return null;
-        if (typeof name !== 'string' || !Object.hasOwn(config.events, name)) {
+        const validName =
+          typeof name === 'string' && /^[a-z][a-z0-9_.-]*$/.test(name) && utf8Bytes(name) <= 64;
+        if (!validName || (config.mode === 'strict' && !Object.hasOwn(config.events, name))) {
           count('unregistered_event');
           return null;
         }
@@ -533,26 +549,48 @@ export function createClient(config: Configuration): InternalClient {
           count('sampled');
           return null;
         }
-        const sanitized = safeProperties(properties, config.events[name]);
+        const sanitized = safeProperties(
+          properties,
+          Object.hasOwn(config.events, name) ? config.events[name]! : {},
+          config.mode,
+          config.redactKeys,
+        );
         if (!sanitized) {
           count('invalid_properties');
           return null;
         }
         const normalized = normalizeContext(context, userId, sessionId);
+        const wasTruncated = normalized.truncated || sanitized.truncated;
         return enqueue({
           id: crypto.randomUUID(),
           occurred_at: new Date().toISOString(),
           kind: 'event',
           name,
-          properties: sanitized,
+          properties: sanitized.properties,
           context: normalized.context,
-          ...(normalized.truncated ? { truncated: true } : {}),
+          ...(wasTruncated ? { truncated: true } : {}),
           ...(rate < 1 ? { sample_rate: rate } : {}),
         });
       } catch {
         count('capture_failure');
         return null;
       }
+    },
+    setEnabled(nextEnabled: boolean) {
+      if (state === 'closing' || state === 'closed') return;
+      enabled = Boolean(nextEnabled);
+      if (!enabled) {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        controller?.abort();
+        controller = undefined;
+        for (const entry of queue.slice()) remove(entry, 'disabled');
+      }
+    },
+    isEnabled() {
+      return enabled && state !== 'closing' && state !== 'closed';
     },
     captureError(error, context) {
       return capture(error, context, 'manual', true);

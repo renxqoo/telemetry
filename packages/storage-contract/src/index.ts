@@ -1,8 +1,24 @@
 import type {
   Acknowledgement,
+  AlertChannel,
+  AlertDelivery,
+  AlertDeliveryStatus,
+  AlertRule,
+  AlertRuleKind,
+  AnalyticsFunnelResponse,
+  AnalyticsFunnelStep,
+  AnalyticsGranularity,
+  AnalyticsRetentionResponse,
+  AnalyticsTimeseriesResponse,
+  AnalyticsTopItem,
+  ErrorIssue,
   ErrorItem,
   EventKind,
+  IssueDetail,
+  IssueStatus,
+  PolicyMode,
   Source,
+  SourceMapMeta,
   TelemetryEvent,
 } from '../../protocol/src/types.js';
 export interface OperationOptions {
@@ -116,6 +132,11 @@ export interface TelemetryStore {
       options: OperationOptions,
     ): Promise<SerializedEventLookup>;
   };
+  issues?: IssueStore;
+  alerts?: AlertStore;
+  analytics?: AnalyticsStore;
+  sourcemaps?: SourceMapStore;
+  control?: ControlStore;
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
 }
@@ -195,4 +216,315 @@ export interface TraceStore {
     access: TraceQueryAccess,
     options: OperationOptions,
   ): Promise<SerializedSpanPage>;
+}
+
+export interface ProductAccess {
+  projectId: string;
+  environment: string;
+  allowedServices: string[];
+  actorKeyId: string;
+  requestId: string;
+  queryDigest: string;
+  auditRetentionDays: number;
+}
+
+export interface IssuePageKey {
+  sort_value: string;
+  fingerprint: string;
+}
+
+export interface IssueQuery {
+  service?: string;
+  status?: IssueStatus;
+  release?: string;
+  code?: string;
+  from?: string;
+  to?: string;
+  sort: 'last_seen' | 'count' | 'first_seen';
+  limit: number;
+  after?: IssuePageKey;
+}
+
+export interface IssueListResult {
+  items: ErrorIssue[];
+  nextCursor: IssuePageKey | null;
+  queryId: string;
+}
+
+export interface IssueUpdateInput {
+  status: IssueStatus;
+  resolved_in_release?: string;
+}
+
+export interface IssueStore {
+  findIssues(
+    query: IssueQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<IssueListResult>;
+  getIssue(
+    fingerprint: string,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<IssueDetail | null>;
+  updateIssue(
+    fingerprint: string,
+    update: IssueUpdateInput,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<ErrorIssue | null>;
+}
+
+export interface AlertRuleCreateInput {
+  name: string;
+  enabled: boolean;
+  kind: AlertRuleKind;
+  service?: string;
+  threshold_value?: number;
+  window_seconds: number;
+  cooldown_seconds: number;
+  channels: AlertChannel[];
+}
+
+export interface AlertRuleUpdateInput {
+  name?: string;
+  enabled?: boolean;
+  service?: string | null;
+  threshold_value?: number | null;
+  window_seconds?: number;
+  cooldown_seconds?: number;
+  channels?: AlertChannel[];
+}
+
+export interface AlertOutboxItem {
+  id: string;
+  project_id: string;
+  environment: string;
+  service: string;
+  kind: 'new_issue' | 'issue_regression' | 'test';
+  fingerprint?: string;
+  rule_id?: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AlertDeliveryRecordInput {
+  rule_id: string;
+  project_id: string;
+  environment: string;
+  dedupe_key: string;
+  channel_type: AlertChannel['type'];
+  status: AlertDeliveryStatus;
+  attempts: number;
+  last_http_status?: number;
+  last_error?: string;
+  payload: Record<string, unknown>;
+  cooldown_seconds: number;
+  retention_days: number;
+}
+
+export interface ThresholdRuleEvaluation {
+  rule: AlertRule;
+  observed_value: number;
+  breached: boolean;
+}
+
+export interface AlertStore {
+  listRules(access: ProductAccess, options: OperationOptions): Promise<AlertRule[]>;
+  getRule(
+    ruleId: string,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AlertRule | null>;
+  createRule(
+    input: AlertRuleCreateInput,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AlertRule>;
+  updateRule(
+    ruleId: string,
+    input: AlertRuleUpdateInput,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AlertRule | null>;
+  deleteRule(ruleId: string, access: ProductAccess, options: OperationOptions): Promise<boolean>;
+  listDeliveries(
+    access: ProductAccess,
+    filter: { rule_id?: string; limit: number },
+    options: OperationOptions,
+  ): Promise<AlertDelivery[]>;
+  enqueueTest(
+    ruleId: string,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AlertOutboxItem | null>;
+  claimOutbox(limit: number, options: OperationOptions): Promise<AlertOutboxItem[]>;
+  completeOutbox(ids: string[], options: OperationOptions): Promise<void>;
+  listMatchingRulesForWorker(
+    projectId: string,
+    environment: string,
+    service: string,
+    kind: AlertRuleKind,
+    options: OperationOptions,
+  ): Promise<AlertRule[]>;
+  listEnabledThresholdRules(options: OperationOptions): Promise<AlertRule[]>;
+  evaluateThresholdRule(
+    rule: AlertRule,
+    options: OperationOptions,
+  ): Promise<ThresholdRuleEvaluation>;
+  isInCooldown(ruleId: string, dedupeKey: string, options: OperationOptions): Promise<boolean>;
+  recordDelivery(
+    input: AlertDeliveryRecordInput,
+    options: OperationOptions,
+  ): Promise<AlertDelivery>;
+  withLeaderLock<T>(
+    lockName: string,
+    work: () => Promise<T>,
+    options: OperationOptions,
+  ): Promise<{ acquired: boolean; result?: T }>;
+}
+
+export interface AnalyticsTimeseriesQuery {
+  from: string;
+  to: string;
+  granularity: AnalyticsGranularity;
+  service?: string;
+  event_name?: string;
+}
+
+export interface AnalyticsTopQuery {
+  from: string;
+  to: string;
+  kind: 'events' | 'errors' | 'spans';
+  service?: string;
+  limit: number;
+}
+
+export interface AnalyticsFunnelQuery {
+  from: string;
+  to: string;
+  window_seconds: number;
+  steps: AnalyticsFunnelStep[];
+}
+
+export interface AnalyticsRetentionQuery {
+  from: string;
+  to: string;
+  cohort_event: string;
+  return_event: string;
+  service?: string;
+  periods: number;
+}
+
+export interface AnalyticsStore {
+  timeseries(
+    query: AnalyticsTimeseriesQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsTimeseriesResponse>;
+  top(
+    query: AnalyticsTopQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsTopItem[]>;
+  funnel(
+    query: AnalyticsFunnelQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsFunnelResponse>;
+  retention(
+    query: AnalyticsRetentionQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalyticsRetentionResponse>;
+}
+
+export interface SourceMapUploadInput {
+  service: string;
+  release: string;
+  build_id: string;
+  file_path: string;
+  content_gzip: Uint8Array;
+  byte_size: number;
+  sha256: string;
+  retention_days: number;
+}
+
+export interface SourceMapStore {
+  upsert(
+    input: SourceMapUploadInput,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<SourceMapMeta>;
+  list(
+    filter: { service?: string; release?: string; build_id?: string; limit: number },
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<SourceMapMeta[]>;
+  getMapsForBuild(
+    projectId: string,
+    service: string,
+    release: string,
+    buildId: string,
+    filePaths: string[],
+    options: OperationOptions,
+  ): Promise<Map<string, Uint8Array>>;
+  remove(
+    key: { service: string; release: string; build_id: string; file_path: string },
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<boolean>;
+}
+
+export interface ControlProjectRecord {
+  id: string;
+  name: string;
+  policy_mode: PolicyMode;
+  environments: string[];
+  services: string[];
+  events: Record<string, unknown>;
+  error_policy: Record<string, unknown>;
+  trace_policy: Record<string, unknown>;
+  redact_keys: string[];
+  quota: { events_per_second: number; burst: number };
+  trace_quota: { spans_per_second: number; burst: number };
+  query_quota: { requests_per_second: number; burst: number };
+}
+
+export interface ControlBrowserKeyRecord {
+  key: string;
+  project_id: string;
+  environment: string;
+  service: string;
+  origins: string[];
+}
+
+export interface ControlServiceAccountRecord {
+  key_id: string;
+  project_id: string;
+  secret_sha256: string;
+  environments: string[];
+  services: string[];
+  permissions: string[];
+}
+
+export interface ControlSnapshot {
+  revision: number;
+  config: Record<string, unknown>;
+}
+
+export interface ControlStore {
+  loadSnapshot(options: OperationOptions): Promise<ControlSnapshot | null>;
+  seedIfEmpty(
+    config: Record<string, unknown>,
+    actorKeyId: string,
+    options: OperationOptions,
+  ): Promise<ControlSnapshot>;
+  saveConfig(
+    config: Record<string, unknown>,
+    actorKeyId: string,
+    action: string,
+    target: string,
+    options: OperationOptions,
+  ): Promise<ControlSnapshot>;
 }

@@ -227,7 +227,11 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
       let rejected = decoded.rejected;
       let warning = false;
       let projectedDropped = 0;
-      const projectBatchSpan = createSpanProjector(project.trace_policy);
+      const projectBatchSpan = createSpanProjector(
+        project.trace_policy,
+        project.policy_mode ?? 'strict',
+        new Set((project.redact_keys ?? []).map((key) => key.toLowerCase())),
+      );
       const resourceCanonCache = new Map<SpanData['resource'], string>();
       const scopeCanonCache = new Map<SpanData['scope'], string>();
       const digestEnvPrefix = `{"canonicalization_version":1,"environment":${JSON.stringify(environment)},"service":`;

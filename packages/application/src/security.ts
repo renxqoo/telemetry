@@ -1,5 +1,11 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { canonicalize, utf8Bytes } from '../../protocol/src/index.js';
+import {
+  canonicalize,
+  redactProperties,
+  redactText,
+  sanitizeFrameFile,
+  utf8Bytes,
+} from '../../protocol/src/index.js';
 import type { Envelope, Source, TelemetryEvent } from '../../protocol/src/types.js';
 import {
   compileConfig,
@@ -20,18 +26,7 @@ const bunCryptoHasher = (
 ).Bun?.CryptoHasher;
 const dummyDigest = Buffer.alloc(32);
 const bearerTokenPattern = /^Bearer ([A-Za-z0-9_-]{1,64})\.([^\s]+)$/;
-const windowsDrivePattern = /^[A-Za-z]:[\\/]/;
-const schemePattern = /^([A-Za-z][A-Za-z0-9+.-]*):/;
-const nodeSchemePattern = /^node:[A-Za-z0-9_./-]+(?:[?#].*)?$/;
-const webpackSchemePattern = /^webpack(?:-internal)?:\/\//;
-const allowedFrameSchemes = new Set([
-  'http',
-  'https',
-  'file',
-  'node',
-  'webpack',
-  'webpack-internal',
-]);
+const standardCodePattern = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
 
 export function sha256Hex(input: string | Uint8Array): string {
   if (bunCryptoHasher) {
@@ -131,36 +126,9 @@ function permitted(value: unknown, rule: PropertyRule): boolean {
   );
 }
 
-function frameFile(value: string): string | undefined {
-  const file = value.trim();
-  if (!file || file.includes('eval at')) return undefined;
-  for (let i = 0; i < file.length; i += 1) {
-    const code = file.charCodeAt(i);
-    if (code < 32 || code === 127) return undefined;
-  }
-  if (windowsDrivePattern.test(file)) return file.split(/[?#]/, 1)[0];
-  const scheme = schemePattern.exec(file)?.[1]?.toLowerCase();
-  if (scheme) {
-    if (!allowedFrameSchemes.has(scheme)) return undefined;
-    if (scheme === 'node' && !nodeSchemePattern.test(file)) return undefined;
-    if (scheme.startsWith('webpack') && !webpackSchemePattern.test(file)) return undefined;
-    try {
-      const url = new URL(file);
-      if (url.username || url.password) return undefined;
-      if (scheme === 'http' || scheme === 'https' || scheme === 'file')
-        return url.pathname || undefined;
-      return file.split(/[?#]/, 1)[0];
-    } catch {
-      return undefined;
-    }
-  }
-  if (file === 'native' || file.startsWith('//') || file.includes('://')) return undefined;
-  return file.split(/[?#]/, 1)[0] || undefined;
-}
-
 const projectPolicyCache = new WeakMap<
   ProjectConfiguration,
-  { codes: Set<string>; safeMessages: Set<string> }
+  { codes: Set<string>; safeMessages: Set<string>; redactKeys: Set<string> }
 >();
 
 function compiledProjectPolicy(project: ProjectConfiguration) {
@@ -172,6 +140,7 @@ function compiledProjectPolicy(project: ProjectConfiguration) {
   const compiled = {
     codes: new Set(project.error_policy.codes),
     safeMessages: new Set(project.error_policy.safe_messages),
+    redactKeys: new Set((project.redact_keys ?? []).map((key) => key.toLowerCase())),
   };
   if (frozen) projectPolicyCache.set(project, compiled);
   return compiled;
@@ -179,6 +148,7 @@ function compiledProjectPolicy(project: ProjectConfiguration) {
 
 export function projectEvents(envelope: Envelope, project: ProjectConfiguration): TelemetryEvent[] {
   const policy = compiledProjectPolicy(project);
+  const standardMode = project.policy_mode === 'standard';
   const failures: { index: number; id: string; reason: string }[] = [];
   const rawEvents = envelope.events;
   const result: TelemetryEvent[] = [];
@@ -190,27 +160,44 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
         : Object.hasOwn(project.events, event.name)
           ? project.events[event.name]
           : undefined;
-    let valid = Boolean(rules);
+    let valid = standardMode ? true : Boolean(rules);
     if (valid && rules) {
       for (const key in event.properties) {
         if (!Object.hasOwn(event.properties, key)) continue;
-        if (!Object.hasOwn(rules, key) || !permitted(event.properties[key], rules[key]!)) {
+        if (Object.hasOwn(rules, key)) {
+          if (!permitted(event.properties[key], rules[key]!)) {
+            valid = false;
+            break;
+          }
+        } else if (!standardMode) {
           valid = false;
           break;
         }
       }
     }
-    if (valid && event.error?.code !== undefined && !policy.codes.has(event.error.code)) {
-      valid = false;
+    if (valid && event.error?.code !== undefined) {
+      if (standardMode) {
+        if (!standardCodePattern.test(event.error.code)) valid = false;
+      } else if (!policy.codes.has(event.error.code)) {
+        valid = false;
+      }
     }
     if (!valid) {
       failures.push({ index, id: event.id, reason: 'unregistered_event_or_property' });
       continue;
     }
+    let projectedProperties = { ...event.properties };
+    let truncated = event.truncated;
+    if (standardMode) {
+      const cleaned = redactProperties(projectedProperties, policy.redactKeys);
+      projectedProperties = cleaned.properties;
+      if (cleaned.truncated) truncated = true;
+    }
     if (!event.error) {
       result.push({
         ...event,
-        properties: { ...event.properties },
+        properties: projectedProperties,
+        ...(truncated !== undefined ? { truncated } : {}),
         ...(event.context ? { context: { ...event.context } } : {}),
       });
       continue;
@@ -222,23 +209,31 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
       : never = [];
     for (let i = 0; i < event.error.frames.length; i += 1) {
       const frame = event.error.frames[i]!;
-      const file = frameFile(frame.file);
+      const file = sanitizeFrameFile(frame.file);
       if (file) frames.push({ ...frame, file });
+    }
+    let safeMessage: string | undefined;
+    if (event.error.safe_message !== undefined) {
+      if (standardMode) {
+        const cleaned = redactText(event.error.safe_message, 256);
+        safeMessage = cleaned.value;
+        if (cleaned.truncated) truncated = true;
+      } else if (policy.safeMessages.has(event.error.safe_message)) {
+        safeMessage = event.error.safe_message;
+      }
     }
     const projectedError: NonNullable<TelemetryEvent['error']> = {
       type: event.error.type,
       ...(event.error.code !== undefined ? { code: event.error.code } : {}),
-      ...(event.error.safe_message !== undefined &&
-      policy.safeMessages.has(event.error.safe_message)
-        ? { safe_message: event.error.safe_message }
-        : {}),
+      ...(safeMessage !== undefined ? { safe_message: safeMessage } : {}),
       handled: event.error.handled,
       mechanism: event.error.mechanism,
       frames,
     };
     result.push({
       ...event,
-      properties: { ...event.properties },
+      properties: projectedProperties,
+      ...(truncated !== undefined ? { truncated } : {}),
       ...(event.context ? { context: { ...event.context } } : {}),
       error: projectedError,
     });

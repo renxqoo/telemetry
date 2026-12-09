@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
-import { utf8Bytes, validateEndpointUrl } from '../../../protocol/src/index.js';
+import { parseDsn, utf8Bytes, validateEndpointUrl } from '../../../protocol/src/index.js';
 import { traceState } from '../../../protocol/src/traces/context.js';
 import {
   traceDefaults,
@@ -29,6 +29,7 @@ export type {
   Attributes,
   TraceFlushResult,
   TracerLimits,
+  TraceStateRules,
 } from './types.js';
 function randomId(bytes: number): string {
   let value: string;
@@ -38,25 +39,36 @@ function randomId(bytes: number): string {
   return value;
 }
 export function createTracer(input: TracerOptions): Tracer {
+  const parsedDsn = input.dsn !== undefined ? parseDsn(input.dsn) : undefined;
+  const rawEndpoints = input.endpoints
+    ? [...input.endpoints]
+    : input.endpoint !== undefined
+      ? [input.endpoint]
+      : parsedDsn
+        ? [parsedDsn.endpoint]
+        : [];
+  const writeToken = input.writeToken ?? parsedDsn?.credential ?? '';
+  const environment = input.environment ?? parsedDsn?.environment ?? '';
+  const service = input.service ?? parsedDsn?.service ?? '';
+  const sampleRate = input.sampleRate ?? 1;
   if (
-    !Array.isArray(input.endpoints) ||
-    !input.endpoints.length ||
-    input.endpoints.length > 8 ||
-    typeof input.writeToken !== 'string' ||
-    !input.writeToken ||
-    /[^\x21-\x7e]/.test(input.writeToken) ||
-    !Number.isFinite(input.sampleRate) ||
-    input.sampleRate < 0 ||
-    input.sampleRate > 1
+    !rawEndpoints.length ||
+    rawEndpoints.length > 8 ||
+    typeof writeToken !== 'string' ||
+    !writeToken ||
+    /[^\x21-\x7e]/.test(writeToken) ||
+    !Number.isFinite(sampleRate) ||
+    sampleRate < 0 ||
+    sampleRate > 1
   )
     throw new Error('Invalid tracer configuration');
   for (const [value, maximum] of [
-    [input.service, 64],
-    [input.environment, 32],
+    [service, 64],
+    [environment, 32],
   ] as const)
     if (typeof value !== 'string' || !value || value.includes('\0') || utf8Bytes(value) > maximum)
       throw new Error('Invalid tracer scope');
-  const endpoints = [...input.endpoints];
+  const endpoints = [...rawEndpoints];
   for (const value of endpoints) {
     try {
       validateEndpointUrl(value, { requireRootPath: true });
@@ -64,9 +76,13 @@ export function createTracer(input: TracerOptions): Tracer {
       throw new Error('Invalid tracer endpoint');
     }
   }
-  const options: TracerOptions = {
+  const options = {
     ...input,
     endpoints,
+    environment,
+    service,
+    writeToken,
+    sampleRate,
     traceStateRules: structuredClone(input.traceStateRules ?? {}),
   };
   for (const [key, rule] of Object.entries(options.traceStateRules!)) {

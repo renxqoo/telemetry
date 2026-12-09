@@ -3,6 +3,7 @@ import { open, readFile } from 'node:fs/promises';
 import { z } from 'zod';
 import { createConfigManager } from './config.js';
 import {
+  createAlertWorker,
   createCollector,
   createQueryApi,
   type ApplicationMetricsSink,
@@ -53,16 +54,19 @@ export type ServiceStoreOptions = z.infer<typeof secretSchema>['store_options'] 
   connectionString: string;
   cleanupConnectionString?: string;
   profile: 'development' | 'ha';
-  role: 'collector' | 'query';
+  role: 'collector' | 'query' | 'worker';
   onIncident?: (incident: StorageIncidentRecord) => void;
 };
 export async function startService(
-  role: 'collector' | 'query',
+  role: 'collector' | 'query' | 'worker',
   createStore: (options: ServiceStoreOptions) => TelemetryStore,
   env: Record<string, string | undefined> = process.env,
 ) {
   const configPath = env.TELEMETRY_CONFIG;
-  if (!configPath) throw new Error('TELEMETRY_CONFIG required');
+  const configSource = env.TELEMETRY_CONFIG_SOURCE ?? 'file';
+  if (configSource !== 'file' && configSource !== 'database')
+    throw new Error('Invalid TELEMETRY_CONFIG_SOURCE');
+  if (configSource === 'file' && !configPath) throw new Error('TELEMETRY_CONFIG required');
   let secrets: unknown;
   if (env.TELEMETRY_SECRETS_FILE) {
     const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
@@ -93,10 +97,8 @@ export async function startService(
     };
   }
   const settings = secretSchema.parse(secrets);
-  const initialText = await readFile(configPath, 'utf8');
-  const config = createConfigManager(JSON.parse(initialText));
-  const configuration = config.current().value;
-  const port = Number(env.PORT ?? (role === 'collector' ? 4320 : 4321));
+  const defaultPort = role === 'collector' ? 4320 : role === 'query' ? 4321 : 4322;
+  const port = Number(env.PORT ?? defaultPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
   if (role === 'query' && !settings.cursor_keys?.length)
     throw new Error('Query cursor keys required');
@@ -104,12 +106,28 @@ export async function startService(
   const bufferedIncidents: StorageIncidentRecord[] = [];
   const instanceId = env.TELEMETRY_INSTANCE_ID ?? settings.store_options.instanceId;
   if (!instanceIdPattern.test(instanceId)) throw new Error('Invalid instanceId');
+
+  let initialText = '';
+  let initialParsed: unknown;
+  let initialProfile: 'development' | 'ha' = env.TELEMETRY_PROFILE === 'ha' ? 'ha' : 'development';
+  if (configPath) {
+    initialText = await readFile(configPath, 'utf8');
+    initialParsed = JSON.parse(initialText);
+    if (
+      initialParsed &&
+      typeof initialParsed === 'object' &&
+      'profile' in initialParsed &&
+      (initialParsed.profile === 'development' || initialParsed.profile === 'ha')
+    ) {
+      initialProfile = initialParsed.profile;
+    }
+  }
   const store = createStore({
     ...settings.store_options,
     instanceId,
     connectionString: settings.database_url,
     cleanupConnectionString: settings.cleanup_database_url,
-    profile: configuration.profile,
+    profile: initialProfile,
     role,
     onIncident(incident) {
       emitLog('warn', 'storage_incident', {
@@ -122,29 +140,74 @@ export async function startService(
       else if (bufferedIncidents.length < 64) bufferedIncidents.push(incident);
     },
   });
+
+  if (configSource === 'database') {
+    if (!store.control) throw new Error('Database control store required');
+    const bootstrapOp = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 };
+    const snap = await store.control.loadSnapshot(bootstrapOp);
+    if (snap) {
+      initialParsed = snap.config;
+    } else if (initialParsed && role === 'query') {
+      const seeded = await store.control.seedIfEmpty(
+        initialParsed as Record<string, unknown>,
+        'bootstrap',
+        bootstrapOp,
+      );
+      initialParsed = seeded.config;
+    } else if (!initialParsed) {
+      throw new Error('Control plane snapshot not initialized in database');
+    }
+  }
+  const config = createConfigManager(initialParsed);
+  const configuration = config.current().value;
   let app: ReturnType<typeof createCollector> | undefined;
+  let workerInstance: ReturnType<typeof createAlertWorker> | undefined;
   let closing = false;
   let reloading = false;
   let lastText = initialText;
+  let lastRevision = configuration.revision;
+  const pollMs = configSource === 'database' ? 5000 : 15000;
   const poll = setInterval(() => {
     if (closing || reloading) return;
     reloading = true;
-    void readFile(configPath, 'utf8')
-      .then((text) => {
-        if (text !== lastText) {
-          const parsed = JSON.parse(text) as { profile?: unknown };
-          if (parsed && typeof parsed === 'object' && parsed.profile !== configuration.profile)
-            throw new Error('Configuration profile change refused');
-          if (parsed.profile === 'ha' || parsed.profile === 'development')
-            requireCapabilities(store.capabilities, parsed.profile);
-          const updated = config.update(parsed);
-          lastText = text;
-          emitLog('info', 'config_reloaded', {
-            service: role,
-            revision: updated.value.revision,
+    const refresh =
+      configSource === 'database'
+        ? Promise.resolve().then(async () => {
+            if (!store.control) return;
+            const snap = await store.control.loadSnapshot({
+              signal: new AbortController().signal,
+              deadlineAtMs: Date.now() + 3000,
+            });
+            if (snap && snap.revision > lastRevision) {
+              const parsed = snap.config as { profile?: unknown };
+              if (parsed.profile !== configuration.profile)
+                throw new Error('Configuration profile change refused');
+              requireCapabilities(store.capabilities, configuration.profile);
+              const updated = config.update(parsed);
+              lastRevision = updated.value.revision;
+              emitLog('info', 'config_reloaded', {
+                service: role,
+                revision: updated.value.revision,
+              });
+            }
+          })
+        : readFile(configPath!, 'utf8').then((text) => {
+            if (text !== lastText) {
+              const parsed = JSON.parse(text) as { profile?: unknown };
+              if (parsed && typeof parsed === 'object' && parsed.profile !== configuration.profile)
+                throw new Error('Configuration profile change refused');
+              if (parsed.profile === 'ha' || parsed.profile === 'development')
+                requireCapabilities(store.capabilities, parsed.profile);
+              const updated = config.update(parsed);
+              lastText = text;
+              lastRevision = updated.value.revision;
+              emitLog('info', 'config_reloaded', {
+                service: role,
+                revision: updated.value.revision,
+              });
+            }
           });
-        }
-      })
+    void refresh
       .catch(() => {
         metricsSink?.recordReloadFailure();
         emitLog('warn', 'config_reload_rejected', { service: role });
@@ -152,7 +215,7 @@ export async function startService(
       .finally(() => {
         reloading = false;
       });
-  }, 15000);
+  }, pollMs);
   poll.unref();
   let shutdownPromise: Promise<void> | undefined;
   function shutdown(): Promise<void> {
@@ -162,6 +225,7 @@ export async function startService(
   async function performShutdown() {
     closing = true;
     clearInterval(poll);
+    workerInstance?.stop();
     process.off('SIGINT', signal);
     process.off('SIGTERM', signal);
     metricsSink?.startDraining();
@@ -227,10 +291,24 @@ export async function startService(
       metricsSink = sink;
       for (const incident of bufferedIncidents.splice(0)) sink.recordIncident(incident);
     };
-    app =
-      role === 'collector'
-        ? createCollector({ store, config, onMetricsSink })
-        : createQueryApi({ store, config, cursorKeys: settings.cursor_keys!, onMetricsSink });
+    if (role === 'collector') {
+      app = createCollector({ store, config, onMetricsSink });
+    } else if (role === 'query') {
+      app = createQueryApi({
+        store,
+        config,
+        cursorKeys: settings.cursor_keys!,
+        adminTokenSha256: env.TELEMETRY_ADMIN_TOKEN_SHA256,
+        onMetricsSink,
+      });
+    } else {
+      workerInstance = createAlertWorker({
+        store,
+        config,
+        allowPrivateWebhooks: env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS === 'true',
+      });
+      app = workerInstance.createHealthApp();
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), configuration.limits.request_timeout_ms);
     try {
@@ -251,6 +329,7 @@ export async function startService(
     } finally {
       clearTimeout(timer);
     }
+    workerInstance?.start();
     await app.listen({ host: env.HOST ?? '127.0.0.1', port });
     return { app, config, close: shutdown };
   } catch (error) {
@@ -259,7 +338,7 @@ export async function startService(
   }
 }
 export async function runServiceEntrypoint(
-  role: 'collector' | 'query',
+  role: 'collector' | 'query' | 'worker',
   createStore: (options: ServiceStoreOptions) => TelemetryStore,
 ): Promise<void> {
   let service: Awaited<ReturnType<typeof startService>> | undefined;

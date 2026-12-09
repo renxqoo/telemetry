@@ -1,0 +1,503 @@
+export const productSchema = `
+CREATE TABLE IF NOT EXISTS telemetry.error_issues (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ fingerprint text NOT NULL,
+ service text NOT NULL,
+ error_type text NOT NULL,
+ error_code text,
+ safe_message text,
+ top_frame jsonb,
+ status text NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved','ignored')),
+ resolved_at timestamptz,
+ resolved_in_release text,
+ regression_count integer NOT NULL DEFAULT 0 CHECK (regression_count >= 0),
+ first_seen_at timestamptz NOT NULL,
+ last_seen_at timestamptz NOT NULL,
+ last_event_id text NOT NULL,
+ last_release text NOT NULL,
+ last_source text NOT NULL CHECK (last_source IN ('browser','server')),
+ updated_at timestamptz NOT NULL,
+ PRIMARY KEY (project_id, environment, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS error_issues_list_idx ON telemetry.error_issues
+ (project_id, environment, status, last_seen_at DESC, fingerprint DESC);
+CREATE INDEX IF NOT EXISTS error_issues_service_idx ON telemetry.error_issues
+ (project_id, environment, service, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS telemetry.issue_shards (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ fingerprint text NOT NULL,
+ shard_id smallint NOT NULL CHECK (shard_id >= 0 AND shard_id < 16),
+ service text NOT NULL,
+ event_count bigint NOT NULL DEFAULT 0 CHECK (event_count >= 0),
+ last_seen_at timestamptz NOT NULL,
+ PRIMARY KEY (project_id, environment, fingerprint, shard_id)
+);
+
+CREATE TABLE IF NOT EXISTS telemetry.issue_affected_users (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ fingerprint text NOT NULL,
+ user_hash text NOT NULL,
+ service text NOT NULL,
+ first_seen_at timestamptz NOT NULL,
+ PRIMARY KEY (project_id, environment, fingerprint, user_hash)
+);
+
+CREATE TABLE IF NOT EXISTS telemetry.event_rollups_hourly (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ bucket_hour timestamptz NOT NULL,
+ service text NOT NULL,
+ source text NOT NULL CHECK (source IN ('browser','server')),
+ kind text NOT NULL CHECK (kind IN ('event','error')),
+ name text NOT NULL,
+ shard_id smallint NOT NULL CHECK (shard_id >= 0 AND shard_id < 16),
+ event_count bigint NOT NULL DEFAULT 0 CHECK (event_count >= 0),
+ retain_until timestamptz NOT NULL,
+ PRIMARY KEY (project_id, environment, bucket_hour, service, source, kind, name, shard_id)
+);
+CREATE INDEX IF NOT EXISTS event_rollups_bucket_idx ON telemetry.event_rollups_hourly
+ (project_id, environment, bucket_hour, service, kind);
+CREATE INDEX IF NOT EXISTS event_rollups_retain_idx ON telemetry.event_rollups_hourly USING brin (retain_until);
+
+CREATE TABLE IF NOT EXISTS telemetry.trace_rollups_hourly (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ bucket_hour timestamptz NOT NULL,
+ service text NOT NULL,
+ name text NOT NULL,
+ status_code integer NOT NULL,
+ shard_id smallint NOT NULL CHECK (shard_id >= 0 AND shard_id < 16),
+ span_count bigint NOT NULL DEFAULT 0 CHECK (span_count >= 0),
+ error_count bigint NOT NULL DEFAULT 0 CHECK (error_count >= 0),
+ duration_sum_ns numeric(30,0) NOT NULL DEFAULT 0,
+ duration_max_ns numeric(20,0) NOT NULL DEFAULT 0,
+ hist_buckets bigint[] NOT NULL CHECK (array_length(hist_buckets,1) = 12),
+ retain_until timestamptz NOT NULL,
+ PRIMARY KEY (project_id, environment, bucket_hour, service, name, status_code, shard_id)
+);
+CREATE INDEX IF NOT EXISTS trace_rollups_bucket_idx ON telemetry.trace_rollups_hourly
+ (project_id, environment, bucket_hour, service);
+CREATE INDEX IF NOT EXISTS trace_rollups_retain_idx ON telemetry.trace_rollups_hourly USING brin (retain_until);
+
+CREATE TABLE IF NOT EXISTS telemetry.daily_active_users (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ day date NOT NULL,
+ service text NOT NULL,
+ event_name text NOT NULL,
+ user_hash text NOT NULL,
+ retain_until timestamptz NOT NULL,
+ PRIMARY KEY (project_id, environment, day, service, event_name, user_hash)
+);
+CREATE INDEX IF NOT EXISTS dau_cohort_idx ON telemetry.daily_active_users
+ (project_id, environment, event_name, day, user_hash);
+CREATE INDEX IF NOT EXISTS dau_retain_idx ON telemetry.daily_active_users USING brin (retain_until);
+
+CREATE TABLE IF NOT EXISTS telemetry.source_maps (
+ project_id text NOT NULL,
+ service text NOT NULL,
+ release text NOT NULL,
+ build_id text NOT NULL,
+ file_path text NOT NULL,
+ content_gzip bytea NOT NULL,
+ byte_size integer NOT NULL CHECK (byte_size > 0 AND byte_size <= 16777216),
+ sha256 text NOT NULL CHECK (sha256 ~ '^[a-f0-9]{64}$'),
+ created_at timestamptz NOT NULL,
+ retain_until timestamptz NOT NULL CHECK (retain_until > created_at),
+ PRIMARY KEY (project_id, service, release, build_id, file_path)
+);
+CREATE INDEX IF NOT EXISTS source_maps_retain_idx ON telemetry.source_maps USING brin (retain_until);
+
+CREATE TABLE IF NOT EXISTS telemetry.alert_rules (
+ id uuid PRIMARY KEY,
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ name text NOT NULL,
+ enabled boolean NOT NULL DEFAULT true,
+ kind text NOT NULL CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency')),
+ service text,
+ threshold_value double precision,
+ window_seconds integer NOT NULL CHECK (window_seconds >= 60 AND window_seconds <= 86400),
+ cooldown_seconds integer NOT NULL CHECK (cooldown_seconds >= 0 AND cooldown_seconds <= 86400),
+ channels jsonb NOT NULL,
+ created_at timestamptz NOT NULL,
+ updated_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS alert_rules_scope_idx ON telemetry.alert_rules
+ (project_id, environment, enabled, kind);
+
+CREATE TABLE IF NOT EXISTS telemetry.alert_outbox (
+ id uuid PRIMARY KEY,
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ service text NOT NULL,
+ kind text NOT NULL CHECK (kind IN ('new_issue','issue_regression','test')),
+ fingerprint text,
+ rule_id uuid,
+ payload jsonb NOT NULL,
+ created_at timestamptz NOT NULL,
+ processed_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS alert_outbox_pending_idx ON telemetry.alert_outbox
+ (created_at) WHERE processed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS telemetry.alert_deliveries (
+ id uuid PRIMARY KEY,
+ rule_id uuid NOT NULL,
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ dedupe_key text NOT NULL,
+ channel_type text NOT NULL CHECK (channel_type IN ('webhook','feishu','dingtalk','slack')),
+ status text NOT NULL CHECK (status IN ('pending','sent','failed','suppressed')),
+ attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+ last_http_status integer,
+ last_error text,
+ payload jsonb NOT NULL,
+ cooldown_until timestamptz NOT NULL,
+ created_at timestamptz NOT NULL,
+ sent_at timestamptz,
+ retain_until timestamptz NOT NULL CHECK (retain_until > created_at)
+);
+CREATE INDEX IF NOT EXISTS alert_deliveries_cooldown_idx ON telemetry.alert_deliveries
+ (rule_id, dedupe_key, cooldown_until DESC);
+CREATE INDEX IF NOT EXISTS alert_deliveries_project_idx ON telemetry.alert_deliveries
+ (project_id, environment, created_at DESC);
+CREATE INDEX IF NOT EXISTS alert_deliveries_retain_idx ON telemetry.alert_deliveries USING brin (retain_until);
+
+CREATE TABLE IF NOT EXISTS telemetry.control_settings (
+ singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+ revision bigint NOT NULL CHECK (revision >= 1),
+ config_json jsonb NOT NULL,
+ updated_at timestamptz NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telemetry.control_audit (
+ id uuid PRIMARY KEY,
+ actor_key_id text NOT NULL,
+ action text NOT NULL,
+ target text NOT NULL,
+ revision bigint NOT NULL,
+ created_at timestamptz NOT NULL
+);
+
+DO $$ DECLARE relation text; BEGIN
+ FOREACH relation IN ARRAY ARRAY[
+  'error_issues','issue_shards','issue_affected_users',
+  'event_rollups_hourly','trace_rollups_hourly','daily_active_users',
+  'source_maps','alert_rules','alert_outbox','alert_deliveries',
+  'control_settings','control_audit'
+ ] LOOP
+  IF NOT EXISTS (
+   SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname='telemetry' AND c.relname=relation AND c.relrowsecurity AND c.relforcerowsecurity
+  ) THEN
+   EXECUTE format('ALTER TABLE telemetry.%I ENABLE ROW LEVEL SECURITY',relation);
+   EXECUTE format('ALTER TABLE telemetry.%I FORCE ROW LEVEL SECURITY',relation);
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='owner_all') THEN
+   EXECUTE format('CREATE POLICY owner_all ON telemetry.%I TO telemetry_owner USING (true) WITH CHECK (true)',relation);
+  END IF;
+ END LOOP;
+
+ FOREACH relation IN ARRAY ARRAY[
+  'error_issues','issue_shards','issue_affected_users',
+  'event_rollups_hourly','trace_rollups_hourly','daily_active_users','alert_outbox'
+ ] LOOP
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='collector_scope') THEN
+   EXECUTE format('CREATE POLICY collector_scope ON telemetry.%I TO telemetry_collector USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[])) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]))',relation);
+  ELSE
+   EXECUTE format('ALTER POLICY collector_scope ON telemetry.%I USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[])) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]))',relation);
+  END IF;
+ END LOOP;
+
+ FOREACH relation IN ARRAY ARRAY[
+  'error_issues','issue_shards','issue_affected_users',
+  'event_rollups_hourly','trace_rollups_hourly','daily_active_users'
+ ] LOOP
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='query_scope') THEN
+   EXECUTE format('CREATE POLICY query_scope ON telemetry.%I TO telemetry_query USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[])) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]))',relation);
+  ELSE
+   EXECUTE format('ALTER POLICY query_scope ON telemetry.%I USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[])) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]))',relation);
+  END IF;
+ END LOOP;
+
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.source_maps'::regclass AND polname='query_scope') THEN
+  CREATE POLICY query_scope ON telemetry.source_maps TO telemetry_query
+   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]))
+   WITH CHECK (project_id=(SELECT current_setting('telemetry.project_id',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[]));
+ END IF;
+
+ FOREACH relation IN ARRAY ARRAY['alert_rules','alert_deliveries','alert_outbox'] LOOP
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='query_scope') THEN
+   EXECUTE format('CREATE POLICY query_scope ON telemetry.%I TO telemetry_query USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true))) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)))',relation);
+  END IF;
+ END LOOP;
+
+ FOREACH relation IN ARRAY ARRAY['alert_rules','alert_outbox','alert_deliveries','event_rollups_hourly','trace_rollups_hourly','error_issues','issue_shards'] LOOP
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='worker_all') THEN
+   EXECUTE format('CREATE POLICY worker_all ON telemetry.%I TO telemetry_worker USING (true) WITH CHECK (true)',relation);
+  END IF;
+ END LOOP;
+
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.control_settings'::regclass AND polname='control_read') THEN
+  CREATE POLICY control_read ON telemetry.control_settings FOR SELECT TO telemetry_collector, telemetry_query, telemetry_worker USING (true);
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.control_settings'::regclass AND polname='control_admin') THEN
+  CREATE POLICY control_admin ON telemetry.control_settings TO telemetry_query
+   USING ((SELECT current_setting('telemetry.admin',true))='true')
+   WITH CHECK ((SELECT current_setting('telemetry.admin',true))='true');
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.control_audit'::regclass AND polname='control_audit_admin') THEN
+  CREATE POLICY control_audit_admin ON telemetry.control_audit TO telemetry_query
+   USING ((SELECT current_setting('telemetry.admin',true))='true')
+   WITH CHECK ((SELECT current_setting('telemetry.admin',true))='true');
+ END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION telemetry.record_event_aggregates(
+ p_project_id text,
+ p_environment text,
+ p_service text,
+ p_source text,
+ p_release text,
+ p_now timestamptz,
+ p_retain timestamptz,
+ p_ids text[],
+ p_kinds text[],
+ p_names text[],
+ p_contexts jsonb[],
+ p_errors jsonb[],
+ p_fingerprints text[]
+) RETURNS void
+ LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+ v_bucket timestamptz;
+ v_day date;
+ v_triggers integer := 0;
+BEGIN
+ v_bucket := date_trunc('hour', p_now);
+ v_day := (p_now AT TIME ZONE 'UTC')::date;
+
+ INSERT INTO telemetry.event_rollups_hourly
+  (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
+ SELECT p_project_id,p_environment,v_bucket,p_service,p_source,g.kind,g.name,g.shard_id,g.cnt,p_retain
+ FROM (
+  SELECT u.kind, u.name, (abs(hashtext(u.id)) & 15)::smallint AS shard_id, count(*)::bigint AS cnt
+  FROM unnest(p_ids,p_kinds,p_names) AS u(id,kind,name)
+  GROUP BY u.kind, u.name, (abs(hashtext(u.id)) & 15)::smallint
+  ORDER BY u.kind COLLATE "C", u.name COLLATE "C", shard_id
+ ) g
+ ON CONFLICT (project_id,environment,bucket_hour,service,source,kind,name,shard_id)
+ DO UPDATE SET event_count = telemetry.event_rollups_hourly.event_count + EXCLUDED.event_count,
+               retain_until = GREATEST(telemetry.event_rollups_hourly.retain_until, EXCLUDED.retain_until);
+
+ INSERT INTO telemetry.daily_active_users
+  (project_id,environment,day,service,event_name,user_hash,retain_until)
+ SELECT DISTINCT p_project_id,p_environment,v_day,p_service,u.name,
+        md5(COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id',''))),
+        p_retain
+ FROM unnest(p_names,p_contexts) AS u(name,ctx)
+ WHERE u.ctx IS NOT NULL
+   AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
+ ON CONFLICT DO NOTHING;
+
+ IF EXISTS (SELECT 1 FROM unnest(p_kinds,p_fingerprints) AS u(kind,fp) WHERE u.kind='error' AND u.fp IS NOT NULL) THEN
+  INSERT INTO telemetry.issue_shards
+   (project_id,environment,fingerprint,shard_id,service,event_count,last_seen_at)
+  SELECT p_project_id,p_environment,g.fp,g.shard_id,p_service,g.cnt,p_now
+  FROM (
+   SELECT u.fp, (abs(hashtext(u.id)) & 15)::smallint AS shard_id, count(*)::bigint AS cnt
+   FROM unnest(p_ids,p_kinds,p_fingerprints) AS u(id,kind,fp)
+   WHERE u.kind='error' AND u.fp IS NOT NULL
+   GROUP BY u.fp, (abs(hashtext(u.id)) & 15)::smallint
+   ORDER BY u.fp COLLATE "C", shard_id
+  ) g
+  ON CONFLICT (project_id,environment,fingerprint,shard_id)
+  DO UPDATE SET event_count = telemetry.issue_shards.event_count + EXCLUDED.event_count,
+                last_seen_at = GREATEST(telemetry.issue_shards.last_seen_at, EXCLUDED.last_seen_at);
+
+  INSERT INTO telemetry.issue_affected_users
+   (project_id,environment,fingerprint,user_hash,service,first_seen_at)
+  SELECT DISTINCT p_project_id,p_environment,u.fp,
+         md5(COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id',''))),
+         p_service,p_now
+  FROM unnest(p_kinds,p_fingerprints,p_contexts) AS u(kind,fp,ctx)
+  WHERE u.kind='error' AND u.fp IS NOT NULL AND u.ctx IS NOT NULL
+    AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
+  ON CONFLICT DO NOTHING;
+
+  WITH dedup AS (
+   SELECT DISTINCT ON (u.fp)
+    u.fp,
+    u.id,
+    COALESCE(u.err->>'type','Error') AS err_type,
+    NULLIF(u.err->>'code','') AS err_code,
+    NULLIF(u.err->>'safe_message','') AS safe_msg,
+    CASE WHEN jsonb_typeof(u.err->'frames')='array' AND jsonb_array_length(u.err->'frames')>0
+         THEN u.err->'frames'->0 ELSE NULL END AS top_frame
+   FROM unnest(p_ids,p_kinds,p_fingerprints,p_errors) AS u(id,kind,fp,err)
+   WHERE u.kind='error' AND u.fp IS NOT NULL
+   ORDER BY u.fp, u.id DESC
+  ),
+  existing_state AS (
+   SELECT d.fp, i.status AS prev_status, i.last_seen_at AS prev_last_seen
+   FROM dedup d
+   LEFT JOIN telemetry.error_issues i
+     ON i.project_id=p_project_id AND i.environment=p_environment AND i.fingerprint=d.fp
+  ),
+  upserted AS (
+   INSERT INTO telemetry.error_issues
+    (project_id,environment,fingerprint,service,error_type,error_code,safe_message,top_frame,status,regression_count,first_seen_at,last_seen_at,last_event_id,last_release,last_source,updated_at)
+   SELECT p_project_id,p_environment,d.fp,p_service,d.err_type,d.err_code,d.safe_msg,d.top_frame,'open',0,p_now,p_now,d.id,p_release,p_source,p_now
+   FROM dedup d
+   JOIN existing_state es ON es.fp = d.fp
+   WHERE es.prev_status IS NULL OR es.prev_status = 'resolved' OR es.prev_last_seen < p_now - interval '5 seconds'
+   ORDER BY d.fp COLLATE "C"
+   ON CONFLICT (project_id,environment,fingerprint)
+   DO UPDATE SET
+    status = CASE WHEN telemetry.error_issues.status = 'resolved' THEN 'open' ELSE telemetry.error_issues.status END,
+    resolved_at = CASE WHEN telemetry.error_issues.status = 'resolved' THEN NULL ELSE telemetry.error_issues.resolved_at END,
+    resolved_in_release = CASE WHEN telemetry.error_issues.status = 'resolved' THEN NULL ELSE telemetry.error_issues.resolved_in_release END,
+    regression_count = CASE WHEN telemetry.error_issues.status = 'resolved' THEN telemetry.error_issues.regression_count + 1 ELSE telemetry.error_issues.regression_count END,
+    safe_message = COALESCE(EXCLUDED.safe_message, telemetry.error_issues.safe_message),
+    top_frame = COALESCE(EXCLUDED.top_frame, telemetry.error_issues.top_frame),
+    last_seen_at = GREATEST(telemetry.error_issues.last_seen_at, EXCLUDED.last_seen_at),
+    last_event_id = EXCLUDED.last_event_id,
+    last_release = EXCLUDED.last_release,
+    last_source = EXCLUDED.last_source,
+    updated_at = EXCLUDED.updated_at
+   RETURNING fingerprint, status, regression_count, error_type, error_code, safe_message, last_event_id, last_release
+  ),
+  triggers AS (
+   INSERT INTO telemetry.alert_outbox
+    (id,project_id,environment,service,kind,fingerprint,payload,created_at)
+   SELECT gen_random_uuid(), p_project_id, p_environment, p_service,
+          CASE WHEN es.prev_status IS NULL THEN 'new_issue' ELSE 'issue_regression' END,
+          u.fingerprint,
+          jsonb_build_object(
+           'fingerprint', u.fingerprint,
+           'service', p_service,
+           'error_type', u.error_type,
+           'error_code', u.error_code,
+           'safe_message', u.safe_message,
+           'event_id', u.last_event_id,
+           'release', u.last_release,
+           'regression_count', u.regression_count
+          ),
+          p_now
+   FROM upserted u
+   JOIN existing_state es ON es.fp = u.fingerprint
+   WHERE es.prev_status IS NULL OR es.prev_status = 'resolved'
+   RETURNING 1
+  )
+  SELECT count(*)::integer INTO v_triggers FROM triggers;
+  IF v_triggers > 0 THEN
+   PERFORM pg_notify('telemetry_alert_outbox', '');
+  END IF;
+ END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION telemetry.record_trace_rollups(
+ p_project_id text,
+ p_environment text,
+ p_now timestamptz,
+ p_retain timestamptz,
+ p_span_ids text[],
+ p_services text[],
+ p_names text[],
+ p_status_codes integer[],
+ p_duration_ns numeric[]
+) RETURNS void
+ LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+ v_bucket timestamptz;
+BEGIN
+ v_bucket := date_trunc('hour', p_now);
+ INSERT INTO telemetry.trace_rollups_hourly
+  (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until)
+ SELECT p_project_id,p_environment,v_bucket,g.service,g.name,g.status_code,g.shard_id,
+        g.cnt,g.err_cnt,g.dur_sum,g.dur_max,
+        ARRAY[g.b1,g.b2,g.b3,g.b4,g.b5,g.b6,g.b7,g.b8,g.b9,g.b10,g.b11,g.b12],
+        p_retain
+ FROM (
+  SELECT
+   u.service,
+   u.name,
+   u.status_code,
+   (abs(hashtext(u.span_id)) & 15)::smallint AS shard_id,
+   count(*)::bigint AS cnt,
+   (count(*) FILTER (WHERE u.status_code = 2))::bigint AS err_cnt,
+   sum(u.dur)::numeric(30,0) AS dur_sum,
+   max(u.dur)::numeric(20,0) AS dur_max,
+   (count(*) FILTER (WHERE u.dur <= 5000000))::bigint AS b1,
+   (count(*) FILTER (WHERE u.dur > 5000000 AND u.dur <= 10000000))::bigint AS b2,
+   (count(*) FILTER (WHERE u.dur > 10000000 AND u.dur <= 25000000))::bigint AS b3,
+   (count(*) FILTER (WHERE u.dur > 25000000 AND u.dur <= 50000000))::bigint AS b4,
+   (count(*) FILTER (WHERE u.dur > 50000000 AND u.dur <= 100000000))::bigint AS b5,
+   (count(*) FILTER (WHERE u.dur > 100000000 AND u.dur <= 250000000))::bigint AS b6,
+   (count(*) FILTER (WHERE u.dur > 250000000 AND u.dur <= 500000000))::bigint AS b7,
+   (count(*) FILTER (WHERE u.dur > 500000000 AND u.dur <= 1000000000))::bigint AS b8,
+   (count(*) FILTER (WHERE u.dur > 1000000000 AND u.dur <= 2500000000))::bigint AS b9,
+   (count(*) FILTER (WHERE u.dur > 2500000000 AND u.dur <= 5000000000))::bigint AS b10,
+   (count(*) FILTER (WHERE u.dur > 5000000000 AND u.dur <= 10000000000))::bigint AS b11,
+   (count(*) FILTER (WHERE u.dur > 10000000000))::bigint AS b12
+  FROM unnest(p_span_ids,p_services,p_names,p_status_codes,p_duration_ns) AS u(span_id,service,name,status_code,dur)
+  GROUP BY u.service, u.name, u.status_code, (abs(hashtext(u.span_id)) & 15)::smallint
+  ORDER BY u.service COLLATE "C", u.name COLLATE "C", u.status_code, shard_id
+ ) g
+ ON CONFLICT (project_id,environment,bucket_hour,service,name,status_code,shard_id)
+ DO UPDATE SET
+  span_count = telemetry.trace_rollups_hourly.span_count + EXCLUDED.span_count,
+  error_count = telemetry.trace_rollups_hourly.error_count + EXCLUDED.error_count,
+  duration_sum_ns = telemetry.trace_rollups_hourly.duration_sum_ns + EXCLUDED.duration_sum_ns,
+  duration_max_ns = GREATEST(telemetry.trace_rollups_hourly.duration_max_ns, EXCLUDED.duration_max_ns),
+  hist_buckets = ARRAY[
+   telemetry.trace_rollups_hourly.hist_buckets[1] + EXCLUDED.hist_buckets[1],
+   telemetry.trace_rollups_hourly.hist_buckets[2] + EXCLUDED.hist_buckets[2],
+   telemetry.trace_rollups_hourly.hist_buckets[3] + EXCLUDED.hist_buckets[3],
+   telemetry.trace_rollups_hourly.hist_buckets[4] + EXCLUDED.hist_buckets[4],
+   telemetry.trace_rollups_hourly.hist_buckets[5] + EXCLUDED.hist_buckets[5],
+   telemetry.trace_rollups_hourly.hist_buckets[6] + EXCLUDED.hist_buckets[6],
+   telemetry.trace_rollups_hourly.hist_buckets[7] + EXCLUDED.hist_buckets[7],
+   telemetry.trace_rollups_hourly.hist_buckets[8] + EXCLUDED.hist_buckets[8],
+   telemetry.trace_rollups_hourly.hist_buckets[9] + EXCLUDED.hist_buckets[9],
+   telemetry.trace_rollups_hourly.hist_buckets[10] + EXCLUDED.hist_buckets[10],
+   telemetry.trace_rollups_hourly.hist_buckets[11] + EXCLUDED.hist_buckets[11],
+   telemetry.trace_rollups_hourly.hist_buckets[12] + EXCLUDED.hist_buckets[12]
+  ],
+  retain_until = GREATEST(telemetry.trace_rollups_hourly.retain_until, EXCLUDED.retain_until);
+END $$;
+
+REVOKE ALL ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) TO telemetry_collector;
+
+REVOKE ALL ON telemetry.error_issues,telemetry.issue_shards,telemetry.issue_affected_users,
+ telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,
+ telemetry.source_maps,telemetry.alert_rules,telemetry.alert_outbox,telemetry.alert_deliveries,
+ telemetry.control_settings,telemetry.control_audit FROM PUBLIC;
+
+GRANT USAGE ON SCHEMA telemetry TO telemetry_worker;
+GRANT EXECUTE ON FUNCTION telemetry.sync_replica_available() TO telemetry_worker;
+GRANT SELECT ON telemetry.schema_version TO telemetry_worker;
+
+GRANT SELECT,INSERT,UPDATE ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly TO telemetry_collector;
+GRANT SELECT,INSERT ON telemetry.issue_affected_users,telemetry.daily_active_users,telemetry.alert_outbox TO telemetry_collector;
+GRANT SELECT ON telemetry.control_settings TO telemetry_collector, telemetry_worker;
+
+GRANT SELECT,UPDATE ON telemetry.error_issues TO telemetry_query;
+GRANT SELECT ON telemetry.issue_shards,telemetry.issue_affected_users,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users TO telemetry_query;
+GRANT SELECT,INSERT,UPDATE,DELETE ON telemetry.source_maps,telemetry.alert_rules TO telemetry_query;
+GRANT SELECT,INSERT ON telemetry.alert_deliveries,telemetry.alert_outbox TO telemetry_query;
+GRANT SELECT,INSERT,UPDATE ON telemetry.control_settings TO telemetry_query;
+GRANT SELECT,INSERT ON telemetry.control_audit TO telemetry_query;
+
+GRANT SELECT ON telemetry.alert_rules,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.error_issues,telemetry.issue_shards TO telemetry_worker;
+GRANT SELECT,UPDATE ON telemetry.alert_outbox TO telemetry_worker;
+GRANT SELECT,INSERT,UPDATE ON telemetry.alert_deliveries TO telemetry_worker;
+`;

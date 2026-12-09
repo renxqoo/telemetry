@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isValidInstant, uuidSchema } from '../../protocol/src/index.js';
 import { traceId } from '../../protocol/src/traces/context.js';
-import type { SpanPageKey, PageKey } from '../../storage-contract/src/index.js';
+import type { IssuePageKey, PageKey, SpanPageKey } from '../../storage-contract/src/index.js';
 import { HttpError } from './errors.js';
 
 const maxCursorLength = 8192;
@@ -18,7 +18,7 @@ interface Payload<T> {
   from: string;
   to: string;
 }
-export function cursorCodec<T extends PageKey | SpanPageKey = PageKey>(
+export function cursorCodec<T extends PageKey | SpanPageKey | IssuePageKey = PageKey>(
   keys: CursorKey[],
   now: () => number,
 ) {
@@ -59,6 +59,11 @@ export function cursorCodec<T extends PageKey | SpanPageKey = PageKey>(
         const payload = JSON.parse(
           Buffer.from(parts[1]!, 'base64url').toString('utf8'),
         ) as Payload<T>;
+        const isIssueCursor =
+          payload.after &&
+          typeof payload.after === 'object' &&
+          'fingerprint' in payload.after &&
+          'sort_value' in payload.after;
         if (
           payload.version !== 1 ||
           !Number.isSafeInteger(payload.expires) ||
@@ -66,23 +71,38 @@ export function cursorCodec<T extends PageKey | SpanPageKey = PageKey>(
           typeof payload.binding !== 'string' ||
           typeof payload.from !== 'string' ||
           typeof payload.to !== 'string' ||
+          !payload.after
+        )
+          throw new Error();
+        if (isIssueCursor) {
+          const issueAfter = payload.after as IssuePageKey;
+          if (
+            typeof issueAfter.fingerprint !== 'string' ||
+            !issueAfter.fingerprint ||
+            typeof issueAfter.sort_value !== 'string' ||
+            !issueAfter.sort_value
+          )
+            throw new Error();
+          return payload;
+        }
+        const paged = payload.after as PageKey | SpanPageKey;
+        if (
           !isValidInstant(payload.from) ||
           !isValidInstant(payload.to) ||
-          !payload.after ||
-          typeof payload.after.received_at !== 'string' ||
-          !isValidInstant(payload.after.received_at) ||
-          ('trace_id' in payload.after
-            ? traceId(payload.after.trace_id) !== payload.after.trace_id ||
-              !('span_id' in payload.after) ||
-              traceId(payload.after.span_id, 16) !== payload.after.span_id
-            : !('service' in payload.after) ||
-              typeof payload.after.service !== 'string' ||
-              !payload.after.service ||
-              payload.after.service.includes('\0') ||
-              !('source' in payload.after) ||
-              !['browser', 'server'].includes(String(payload.after.source)) ||
-              !('id' in payload.after) ||
-              !uuidSchema.safeParse(payload.after.id).success)
+          typeof paged.received_at !== 'string' ||
+          !isValidInstant(paged.received_at) ||
+          ('trace_id' in paged
+            ? traceId(paged.trace_id) !== paged.trace_id ||
+              !('span_id' in paged) ||
+              traceId(paged.span_id, 16) !== paged.span_id
+            : !('service' in paged) ||
+              typeof paged.service !== 'string' ||
+              !paged.service ||
+              paged.service.includes('\0') ||
+              !('source' in paged) ||
+              !['browser', 'server'].includes(String(paged.source)) ||
+              !('id' in paged) ||
+              !uuidSchema.safeParse(paged.id).success)
         )
           throw new Error();
         return payload;

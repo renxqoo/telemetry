@@ -2,6 +2,10 @@ import type { Socket } from 'node:net';
 import type { TraceMetric } from './traces.js';
 import { traceId } from '../../protocol/src/traces/context.js';
 import { registerTraceCollector, registerTraceQueries, sendTraceFailure } from './traces.js';
+import { registerProductRoutes } from './product-routes.js';
+import { symbolicateStoredEvents } from './symbolicate.js';
+export { createAlertWorker, formatAlertPayload, validateAlertChannelUrl } from './worker.js';
+export type { AlertWorkerOptions, AlertWorkerRunSummary } from './worker.js';
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import {
@@ -64,6 +68,7 @@ export interface ApplicationOptions {
 }
 export interface QueryApiOptions extends ApplicationOptions {
   cursorKeys: CursorKey[];
+  adminTokenSha256?: string;
 }
 interface Context {
   configuration: Configuration;
@@ -110,7 +115,7 @@ const sharedFilters = [
 ];
 const eventsFilterSet = new Set([...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id']);
 const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint']);
-const detailFilterSet = new Set(['environment', 'service']);
+const detailFilterSet = new Set(['environment', 'service', 'symbolicate']);
 const metaFilterKeys = new Set(['environment', 'cursor', 'from', 'to', 'limit']);
 
 function hasAllowedBrowserOrigin(
@@ -488,11 +493,12 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   });
   app.get('/metrics', async (_request, reply) => {
     const status = options.config.status();
+    const expiresSeconds = status.expires_at ? Date.parse(status.expires_at) / 1000 : 0;
     const lines = [
       `telemetry_active_requests ${active.size}`,
       `telemetry_config_revision ${status.active_revision}`,
       `telemetry_config_valid ${Number(status.valid)}`,
-      `telemetry_config_expires_at_seconds ${Date.parse(status.expires_at) / 1000}`,
+      `telemetry_config_expires_at_seconds ${expiresSeconds}`,
       `telemetry_config_info{digest="${status.digest}"} 1`,
       `telemetry_config_reload_failures_total ${reloadFailures}`,
     ];
@@ -712,6 +718,17 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
   const { app } = instance;
   const consumeQueryQuota = createTokenBucket();
   registerTraceQueries(instance, options.store, options.cursorKeys, consumeQueryQuota);
+  registerProductRoutes({
+    app,
+    config: options.config,
+    store: options.store,
+    cursorKeys: options.cursorKeys,
+    adminTokenSha256: options.adminTokenSha256,
+    now: () => instance.now(),
+    context: (request) => instance.context(request),
+    operation: (request, work, write) => instance.operation(request, work, write),
+    consumeQueryQuota,
+  });
   const codec = cursorCodec(options.cursorKeys, () => instance.now());
   app.get('/v1/doctor', async (request) => {
     const { configuration } = instance.context(request);
@@ -873,6 +890,15 @@ export function createQueryApi(options: QueryApiOptions): FastifyInstance {
       );
       if (result.status === 'absent') throw new HttpError('not_found');
       if (result.status === 'expired') throw new HttpError('event_expired');
+      if (kind === 'errors' && parameters.symbolicate === 'true' && options.store.sourcemaps) {
+        const parsed = JSON.parse(
+          result.eventJson,
+        ) as import('../../protocol/src/types.js').StoredEvent;
+        const [resolved] = await instance.operation(request, (operationOptions) =>
+          symbolicateStoredEvents([parsed], options.store.sourcemaps, operationOptions),
+        );
+        return reply.type('application/json; charset=utf-8').send(JSON.stringify(resolved));
+      }
       return reply.type('application/json; charset=utf-8').send(result.eventJson);
     });
   }

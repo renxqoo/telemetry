@@ -23,3 +23,16 @@ Trace commands require `read:traces`:
 - Both support `--format json|ndjson`. JSON returns one page; NDJSON follows signed cursors even across short byte-limited pages. `get --format ndjson --out /absolute/trace.ndjson` creates a new file exclusively with mode 0600, writes incrementally, syncs and closes it. Traversal failure exits 3 and prints `complete:false`; full traversal exits 0 and prints `complete:true` to stderr. It does not buffer the whole trace or claim a cross-page snapshot.
 
 Trace default range is the last 24 hours, maximum 7 days, filtered by received time with an exclusive upper bound. Supply explicit bounds for older traces or a recently committed span at the current millisecond. Responses are bounded to 8 MiB; invalid pages or non-advancing pagination fail. Trace credentials use the same protected inputs as event commands. Event list additionally accepts `span_id` with a valid `trace_id`.
+
+Product management, issue triage, alerting, analytics, and source map commands:
+
+- `issues list --environment production [--service web] [--status open|resolved|ignored] [--release v1] [--code err] [--sort last_seen|count|first_seen] [--limit 50] [--cursor ...]`
+- `issues get --environment production --fingerprint <fp> [--symbolicate true]`
+- `issues resolve --environment production --fingerprint <fp> [--release v2]`, `issues ignore`, `issues reopen`
+- `alerts list --environment production`, `alerts create --environment production --name <name> --kind new_issue|issue_regression|error_threshold|trace_latency --channel-type webhook|feishu|dingtalk|slack --channel-url <url> [--channel-secret <sec>] [--service <svc>] [--threshold <n>] [--window <sec>] [--cooldown <sec>]`, `alerts test`, `alerts delete`, `alerts deliveries`
+- `analytics timeseries --environment production [--granularity hour|day] [--from ...] [--to ...] [--service ...] [--event_name ...]`
+- `analytics top --environment production [--kind events|errors|spans] [--limit 20]`
+- `analytics funnel --environment production --steps page_view,checkout_started [--window 3600]`
+- `analytics retention --environment production --cohort_event signup [--return_event purchase] [--periods 7]`
+- `sourcemaps upload --service web --release 1.0.0 --build_id b1 --file_path /app.js --map /abs/app.js.map`, `sourcemaps list`, `sourcemaps delete`
+- `projects list|create|get|update|delete` and `keys create-browser|revoke-browser|create-account|revoke-account` (require `admin:control`)

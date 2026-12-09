@@ -21,6 +21,15 @@ import type {
 
 export * from './types.js';
 export {
+  clipUtf8,
+  isSensitiveKey,
+  redactProperties,
+  redactText,
+  redactTraceAttributes,
+} from './redact.js';
+export { parseDsn, resolveIngestEndpoint, resolveTracesEndpoint, type ParsedDsn } from './dsn.js';
+export { parseErrorStack, sanitizeFrameFile } from './stack.js';
+export {
   isValidInstant,
   projectIdSchema,
   readBoundedBytes,

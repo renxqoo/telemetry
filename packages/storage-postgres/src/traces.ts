@@ -365,6 +365,23 @@ export function createTraceStore(runtime: TraceRuntime): {
         );
         if (ins.rowCount !== freshCandidates.length)
           throw new StoreError('storage_integrity_error');
+        const firstFresh = receipts.get(freshCandidates[0]!.key)!;
+        await query(
+          connection,
+          `SELECT telemetry.record_trace_rollups($1,$2,$3::timestamptz,$4::timestamptz,$5::text[],$6::text[],$7::text[],$8::int[],$9::numeric[])`,
+          [
+            batch.projectId,
+            batch.environment,
+            new Date(firstFresh.first_received_at).toISOString(),
+            new Date(firstFresh.retain_until).toISOString(),
+            freshCandidates.map((c) => c.span_id),
+            freshCandidates.map((c) => c.service),
+            freshCandidates.map((c) => c.item.payload.name),
+            freshCandidates.map((c) => c.item.payload.status.code),
+            freshCandidates.map((c) => c.item.payload.duration_ns),
+          ],
+          value,
+        );
       }
       if (duplicateAccepted.length) {
         const receivedTimes = [

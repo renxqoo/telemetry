@@ -1,0 +1,145 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-telemetry}
+      POSTGRES_USER: ${POSTGRES_USER:-telemetry}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-telemetry_change_me_in_production}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - wal_level=replica
+      - -c
+      - synchronous_commit=on
+      - -c
+      - max_connections=200
+      - -c
+      - random_page_cost=1.1
+    volumes:
+      - telemetry_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-telemetry} -d ${POSTGRES_DB:-telemetry}']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
+      TELEMETRY_PUBLIC_ENDPOINT: ${TELEMETRY_PUBLIC_ENDPOINT:-http://127.0.0.1:4320}
+      TELEMETRY_QUERY_ENDPOINT: ${TELEMETRY_QUERY_ENDPOINT:-http://127.0.0.1:4321}
+      TELEMETRY_BROWSER_ORIGIN: ${TELEMETRY_BROWSER_ORIGIN:-http://127.0.0.1:3000}
+      TELEMETRY_POLICY_MODE: ${TELEMETRY_POLICY_MODE:-standard}
+    command: ['bun', 'dist/ops/bootstrap.js']
+    restart: 'no'
+
+  collector:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - '${COLLECTOR_PORT:-4320}:4320'
+    environment:
+      HOST: 0.0.0.0
+      PORT: '4320'
+      TELEMETRY_CONFIG_SOURCE: database
+      DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
+      TELEMETRY_STORE_OPTIONS_JSON: '{"instanceId":"col1","nodeId":"pg1","maxConnections":20}'
+    command: ['bun', 'dist/apps/collector/src/main.js']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'bun',
+          '-e',
+          "const r = await fetch('http://127.0.0.1:4320/ready'); if (!r.ok) process.exit(1);",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  query-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - '${QUERY_PORT:-4321}:4321'
+    environment:
+      HOST: 0.0.0.0
+      PORT: '4321'
+      TELEMETRY_CONFIG_SOURCE: database
+      DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
+      TELEMETRY_CURSOR_KEYS_JSON: '${TELEMETRY_CURSOR_KEYS_JSON:-[{"id":"k1","secret":"change-this-cursor-signing-secret-32bytes-minimum"}]}'
+      TELEMETRY_STORE_OPTIONS_JSON: '{"instanceId":"qry1","nodeId":"pg1","maxConnections":10}'
+    command: ['bun', 'dist/apps/query-api/src/main.js']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'bun',
+          '-e',
+          "const r = await fetch('http://127.0.0.1:4321/ready'); if (!r.ok) process.exit(1);",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      HOST: 0.0.0.0
+      PORT: '4322'
+      TELEMETRY_CONFIG_SOURCE: database
+      DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
+      TELEMETRY_STORE_OPTIONS_JSON: '{"instanceId":"wrk1","nodeId":"pg1","maxConnections":5}'
+      TELEMETRY_ALLOW_PRIVATE_WEBHOOKS: ${TELEMETRY_ALLOW_PRIVATE_WEBHOOKS:-false}
+    command: ['bun', 'dist/apps/worker/src/main.js']
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'bun',
+          '-e',
+          "const r = await fetch('http://127.0.0.1:4322/ready'); if (!r.ok) process.exit(1);",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 10
+
+  maintainer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    environment:
+      TELEMETRY_MAINTENANCE_DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
+    command: ['sh', '-c', 'while true; do bun dist/scripts/maintain.js; sleep 3600; done']
+
+volumes:
+  telemetry_pgdata:

@@ -124,7 +124,7 @@ export function createConnections(
     throw new Error('Invalid instanceId or nodeId');
   if (
     !['development', 'ha'].includes(input.profile) ||
-    !['collector', 'query'].includes(input.role)
+    !['collector', 'query', 'worker'].includes(input.role)
   )
     throw new Error('Invalid profile or role');
   if (
@@ -246,7 +246,8 @@ export function createConnections(
         const safe = await client.query(`SELECT rolsuper,rolbypassrls,rolconnlimit,
  pg_has_role(session_user,'telemetry_owner','MEMBER') AS owner,
  pg_has_role(session_user,'telemetry_collector','MEMBER') AS collector,
- pg_has_role(session_user,'telemetry_query','MEMBER') AS query
+ pg_has_role(session_user,'telemetry_query','MEMBER') AS query,
+ pg_has_role(session_user,'telemetry_worker','MEMBER') AS worker
  FROM pg_roles WHERE rolname=session_user`);
         const login = safe.rows[0];
         if (
@@ -256,6 +257,7 @@ export function createConnections(
           login.owner ||
           login.collector ||
           login.query ||
+          login.worker ||
           login.rolconnlimit < 1 ||
           login.rolconnlimit > settings.maxCleanupConnections
         )
@@ -700,13 +702,18 @@ export function createConnections(
                 if (!tls.rows[0]?.ssl) throw new StoreError('storage_unavailable');
               }
               if (input.profile === 'ha') {
+                const forbiddenRoles = [
+                  'telemetry_collector',
+                  'telemetry_query',
+                  'telemetry_worker',
+                ].filter((roleName) => roleName !== `telemetry_${input.role}`);
                 const safe = await client.query(
                   `SELECT rolsuper,rolbypassrls,rolconnlimit,
  pg_has_role(session_user,'telemetry_owner','MEMBER') AS owner,
  pg_has_role(session_user,'telemetry_cleanup','MEMBER') AS cleanup,
- pg_has_role(session_user,$1,'MEMBER') AS other
+ (pg_has_role(session_user,$1,'MEMBER') OR pg_has_role(session_user,$2,'MEMBER')) AS other
  FROM pg_roles WHERE rolname=session_user`,
-                  [input.role === 'collector' ? 'telemetry_query' : 'telemetry_collector'],
+                  [forbiddenRoles[0], forbiddenRoles[1]],
                 );
                 const login = safe.rows[0];
                 if (

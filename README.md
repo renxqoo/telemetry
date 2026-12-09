@@ -1,24 +1,54 @@
 # OneAster Telemetry
 
-独立、无头的数据埋点与错误采集平台，通过 SDK 接入业务代码，集中保存数据，通过 API 和 CLI 检索。
+独立、无头、高性能且高可用的数据埋点、错误追踪、分布式链路追踪、告警与产品分析平台。通过统一极简 SDK 接入业务代码，集中保存于 PostgreSQL 18，通过受审计 API 与 CLI 检索、管理与运维。
 
-仓库包含 Browser/Server/React/Next SDK、Go 服务端 SDK（`sdk/go`）、Collector、Query API、PostgreSQL 驱动、CLI、迁移维护工具及生产部署工件。生产可用性目标为 99.99%，单节点或单可用区故障下已确认数据不丢；真实三区部署、容量、fencing、备份还原与长期 SLO 尚未完成生产验收。实际证据见 [验收记录](docs/implementation/ACCEPTANCE.md)。
+## 核心能力
 
-## 当前能力
+- **统一极简 SDK（TS/JS + React + Next + Go）**：单 DSN 或根地址一键初始化（`createTelemetry`、`createBrowserTelemetry`、`initNextTelemetry`、Go `telemetry.New`）；埋点、错误与链路一体化入口，TS 服务端 `AsyncLocalStorage` 与 Go `context.Context` 自动透传关联 `trace_id`/`span_id`。
+- **安全开箱模式与严格合规模式**：项目级 `policy_mode: "standard" | "strict"`。`standard` 默认支持动态事件/属性/错误码/Span，内置全链路自动 PII 脱敏引擎（敏感键名、Bearer/JWT、API Key、邮箱、Luhn 银行卡、URL 凭证与查询参数）及脱敏前端堆栈采集；高敏项目可切换 `strict` 强制双端白名单。
+- **错误 Issue 聚合与 SourceMap 闭环**：基于 16 分片防热锁计数与受影响用户去重实时聚合 Issue，支持 `open`/`resolved`/`ignored` 状态流转与已解决回归自动检测；支持服务端 SourceMap 上传（`POST /v1/sourcemaps`）在线按需还原（`?symbolicate=true`）与 CLI 本地离线还原。
+- **实时多通道告警引擎**：事务型 Outbox + 多副本无状态 HA Worker（`apps/worker`，`SKIP LOCKED` + Advisory Lock 选主），支持新错误、回归、错误数阈值和 Trace P95 延迟告警，内置冷却去重、SSRF 防护与 Webhook（HMAC 签名）/ 飞书 / 钉钉 / Slack 通道。
+- **PostgreSQL 18 单栈产品分析引擎**：16 分片小时级事件与链路（12 桶对数延迟直方图）预聚合 + DAU 宽表，支持 90 天时间序列（含 P50/P95/P99 与 UV）、Top 排行、多步转化漏斗与 N 天留存分析。
+- **动态配置控制面**：PostgreSQL 持久化控制面（`TELEMETRY_CONFIG_SOURCE=database`）+ Admin API/CLI 动态管理项目、浏览器密钥与服务端 Token（创建自动返回 DSN，库内仅存 SHA-256），配置变更自动热生效，支持永不过期或显式有效期窗口。
+- **强持久性与高可用底座**：PostgreSQL 18 同步事务确认、幂等收据表、强制 RLS 隔离、审计屏障、Group Commit 批量合并、分区维护与分片压缩；提供一键 `docker-compose.yml`、原生 Linux `systemd` 与三区 Patroni HA 渲染模板。
 
-- 手工埋点、显式错误上报、浏览器全局异常与 Promise 拒绝、React 错误边界、Next 服务端错误钩子。
-- 有界 SDK 队列、批量发送、分类采样与采集前过滤、相同事件身份重试、ACK 校验、身份切换和关闭清理。
-- 项目、环境、服务和类别隔离，浏览器 Origin 约束，独立服务端读写凭证，配置热更新和到期拒绝。
-- PostgreSQL 幂等收据、同步提交确认、错误指纹、审计查询、签名游标、保留期与分区维护。
-- CLI 列表、详情、NDJSON 导出、doctor 和本地 source map 还原；显式多端点有界切换。
-- 服务端手工 span、异步上下文和 W3C 传播；OTLP JSON/Protobuf/gzip 采集、幂等存储、受审计 API 与 CLI 链路检索。
-- Collector 与 Query API 独立运行，无产品管理 UI，不接入其他业务仓库。
+> 真实三可用区物理容灾、硬件 Watchdog Fencing、异地备份还原与 30 天 99.99% 线上 SLO 仍需在目标三区基础设施上使用 `bun run test:ha` 与 `bun run test:probe` 完成验收。
 
-首期存储为 PostgreSQL 18。SQLite 与 ClickHouse 尚无驱动；生产 HA 需要真实独立故障域、严格同步复制和可靠旧主隔离，不能由单机 profile 替代。
+## 一键启动（Docker Compose）
 
-## 开发与验证
+```sh
+cp .env.example .env
+docker compose up -d --build
+docker compose logs bootstrap
+```
 
-使用 Bun 1.4.4+ 和 PostgreSQL 18。依赖版本见 package.json 与 bun.lock，容器镜像见 Dockerfile。
+`bootstrap` 容器会自动完成数据库迁移并初始化首个 `standard` 模式项目，一次性打印可直接复制的 `browser_dsn`、`server_dsn`、`write_token` 与 `operator_token`。
+
+## 业务接入速览
+
+- **Next.js 前端**（[SDK 文档](packages/sdk/README.md)）：
+  ```ts
+  import { initNextTelemetry } from '@oneaster/telemetry/next/client';
+  export const telemetry = initNextTelemetry({ dsn: process.env.NEXT_PUBLIC_TELEMETRY_DSN! });
+  telemetry.track('checkout_clicked', { plan: 'pro' });
+  ```
+- **Node/Bun 服务端**（[SDK 文档](packages/sdk/README.md)）：
+  ```ts
+  import { createTelemetry } from '@oneaster/telemetry/server';
+  const telemetry = createTelemetry({ dsn: process.env.TELEMETRY_SERVER_DSN! });
+  await telemetry.withSpan({ name: 'orders.create', kind: 2 }, async () => {
+    telemetry.track('order.created', { tier: 'pro' });
+  });
+  ```
+- **Go 服务端**（[Go SDK 文档](sdk/go/README.md)）：
+  ```go
+  tel, _ := telemetry.New(telemetry.Options{DSN: os.Getenv("TELEMETRY_SERVER_DSN")})
+  defer tel.Close(ctx)
+  ```
+
+## 开发、测试与运维命令
+
+使用 Bun 1.4.4+、PostgreSQL 18、Go 1.24+：
 
 ```sh
 bun install --frozen-lockfile
@@ -26,29 +56,20 @@ bun run lint
 bun run typecheck
 bun run build
 bun run test
+bun run test:go
 ```
 
-测试会创建并清理临时数据库；PostgreSQL 18 不在默认路径时设置 `TELEMETRY_PG_BIN`。浏览器测试需要已安装 Playwright Chromium。`bun run test:integration` 包含真实数据库及三节点 TLS 回归，`bun run test:e2e` 验证开发与生产模式的 Next 接入。
+独立运行服务：`bun run ops:bootstrap`、`bun run collector`、`bun run query`、`bun run worker`、`bun run db:migrate`、`bun run db:maintain`。CLI 入口：`bun dist/packages/cli/src/main.js`（详见 [CLI 文档](packages/cli/README.md)）。生产 K8s 与原生 `systemd` 工件渲染：`bun run ops/render.ts INVENTORY_JSON OUT_DIR [--target k8s|systemd]`。
 
-服务通过 `bun run collector` 与 `bun run query` 启动，配置、秘密、数据库角色及迁移步骤见 [运行指南](docs/implementation/RUNNING.md)。构建后的 CLI 入口为 `bun dist/packages/cli/src/main.js`；完整参数见 [CLI 文档](packages/cli/README.md)。
-
-## 文档
+## 文档索引
 
 | 文档 | 内容 |
 | --- | --- |
-| [链路追踪 SDK](packages/sdk/TRACING.md) | 服务端 span、传播、采样与生命周期 |
-| [链路验收](docs/implementation/TRACES.md) | 协议、闭环、迁移与验证证据 |
-| [SDK 接入](packages/sdk/README.md) | 导出入口、事件白名单、采集与生命周期 |
-| [Go SDK 接入](sdk/go/README.md) | 零依赖 Go 埋点、错误、OTLP 链路与 HTTP 中间件 |
-| [HTTP 服务配置](packages/application/README.md) | 配置、鉴权、查询、指标与独立服务入口 |
-| [PostgreSQL 驱动](packages/storage-postgres/README.md) | 持久化、连接预算、维护与 HA 前提 |
-| [系统架构](docs/ARCHITECTURE.md) | 模块职责、依赖边界、数据库选择 |
-| [SDK 与 API 契约](docs/SDK-AND-API.md) | 事件模型、权限、重试、分页和 CLI |
-| [服务端与存储](docs/BACKEND.md) | 幂等事务、确认、审计、保留与恢复 |
-| [生产运行](docs/OPERATIONS.md) | 拓扑、SLO、容量、备份和发布要求 |
-| [交付与验收](docs/DELIVERY.md) | 功能矩阵、验证入口与未完成验收 |
-| [审查修复记录](docs/implementation/REPAIR.md) | 本轮范围、回归与检查证据 |
-| [不变量与回归索引](docs/implementation/AUDIT-INVARIANTS.md) | 配额、持久化和生命周期的论证、反例及历史回归 |
-| [同类产品对照](docs/PRODUCT-COMPARISON.md) | 官方参考、实现证据、能力与验证缺口 |
-
-软件采用免费开源基础设施并自行托管；跨故障域计算、存储、网络、备份和维护仍需要实际资源。
+| [SDK 接入](packages/sdk/README.md) | 统一 DSN、Browser/Server/React/Next 入口、脱敏堆栈与同意控制 |
+| [链路追踪 SDK](packages/sdk/TRACING.md) | 服务端 span、W3C 传播、采样与生命周期 |
+| [Go SDK 接入](sdk/go/README.md) | 零依赖 Go 一体化 `telemetry.New`、中间件与脱敏 |
+| [CLI 文档](packages/cli/README.md) | events/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys 命令 |
+| [HTTP 服务与控制面](packages/application/README.md) | 采集、查询、Issue、分析、告警、SourceMap、Admin API 与 Worker |
+| [PostgreSQL 驱动](packages/storage-postgres/README.md) | 持久化、RLS、分片汇总、连接预算与 HA 前提 |
+| [运行与验收](docs/implementation/RUNNING.md) | 工程门禁、压测、HA 故障装置与生产运行 |
+| [同类产品对照](docs/PRODUCT-COMPARISON.md) | 与 Sentry、PostHog、GlitchTip 的能力对照 |

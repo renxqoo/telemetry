@@ -7,7 +7,7 @@ import {
 import type { SpanData } from '../../../protocol/src/traces/types.js';
 import { maximumTimerDelayMs } from '../config.js';
 import { parseRetryAfterMs } from '../transport.js';
-import type { TraceFlushResult, TracerLimits, TracerOptions } from './types.js';
+import type { ResolvedTracerOptions, TraceFlushResult, TracerLimits } from './types.js';
 interface Entry {
   span: SpanData;
   bytes: number;
@@ -34,7 +34,7 @@ interface Observer {
   wake: () => void;
 }
 export function createExporter(
-  options: TracerOptions,
+  options: ResolvedTracerOptions,
   limits: TracerLimits,
   count: (key: string, n?: number) => void,
 ) {

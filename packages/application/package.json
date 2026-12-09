@@ -8,6 +8,7 @@
     "./runtime": "./src/runtime.ts"
   },
   "dependencies": {
+    "@jridgewell/trace-mapping": "0.3.31",
     "@oneaster/storage-contract": "workspace:*",
     "@oneaster/telemetry-protocol": "workspace:*",
     "fastify": "5.12.7",

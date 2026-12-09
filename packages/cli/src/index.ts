@@ -15,6 +15,7 @@ import {
 import type { SpanPage } from '../../protocol/src/traces/types.js';
 import type { EventPage, StoredEvent } from '../../protocol/src/types.js';
 import { withBuildArtifacts } from './artifacts.js';
+import { productCommandOptions, runProductCommand } from './product-commands.js';
 export interface CliIO {
   stdout(text: string): unknown;
   stderr(text: string): void;
@@ -48,12 +49,26 @@ const filters = [
 function argumentsFor(argv: string[]): { command: string; options: Record<string, string> } {
   let command = argv[0] ?? '';
   let offset = 1;
-  if (command === 'events' || command === 'errors' || command === 'traces') {
+  if (
+    [
+      'events',
+      'errors',
+      'traces',
+      'issues',
+      'alerts',
+      'analytics',
+      'sourcemaps',
+      'projects',
+      'keys',
+    ].includes(command)
+  ) {
     command += ` ${argv[1] ?? ''}`;
     offset = 2;
   }
   const options: Record<string, string> = {};
+  const knownProduct = Object.hasOwn(productCommandOptions, command);
   if (
+    !knownProduct &&
     ![
       'traces list',
       'traces get',
@@ -66,35 +81,40 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
       'symbolicate',
     ].includes(command)
   )
-    throw new CliError('Expected events/errors/traces list/get, export, symbolicate or doctor.', 2);
-  const allowed = command.startsWith('traces ')
-    ? [
-        'environment',
-        'from',
-        'to',
-        'service',
-        'limit',
-        'cursor',
-        'trace_id',
-        'span_id',
-        'name',
-        'status_code',
-        'min_duration_ns',
-        'max_duration_ns',
-        'format',
-        'id',
-        'out',
-        'credentials',
-      ]
-    : command === 'doctor'
-      ? ['credentials']
-      : command === 'symbolicate'
-        ? ['input', 'build-dir']
-        : command === 'export'
-          ? [...filters, 'kind', 'out', 'credentials']
-          : command.endsWith('get')
-            ? ['environment', 'service', 'source', 'id', 'credentials']
-            : [...filters, 'cursor', 'credentials'];
+    throw new CliError(
+      'Expected events/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys, export, symbolicate or doctor.',
+      2,
+    );
+  const allowed = knownProduct
+    ? productCommandOptions[command]!
+    : command.startsWith('traces ')
+      ? [
+          'environment',
+          'from',
+          'to',
+          'service',
+          'limit',
+          'cursor',
+          'trace_id',
+          'span_id',
+          'name',
+          'status_code',
+          'min_duration_ns',
+          'max_duration_ns',
+          'format',
+          'id',
+          'out',
+          'credentials',
+        ]
+      : command === 'doctor'
+        ? ['credentials']
+        : command === 'symbolicate'
+          ? ['input', 'build-dir']
+          : command === 'export'
+            ? [...filters, 'kind', 'out', 'credentials']
+            : command.endsWith('get')
+              ? ['environment', 'service', 'source', 'id', 'symbolicate', 'credentials']
+              : [...filters, 'cursor', 'credentials'];
   for (let index = offset; index < argv.length; index += 2) {
     const key = argv[index]?.replace(/^--/, '');
     const value = argv[index + 1];
@@ -182,25 +202,37 @@ async function request(
   path: string,
   auth: { token: string; endpoints: string[]; activeIndex: number },
   io: CliIO,
+  opts: { method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'; body?: unknown } = {},
 ): Promise<unknown> {
+  const method = opts.method ?? 'GET';
+  const retryable = method === 'GET';
   const start = auth.activeIndex % auth.endpoints.length;
-  for (let attempt = 0; attempt < auth.endpoints.length; attempt += 1) {
+  const maxAttempts = retryable ? auth.endpoints.length : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const index = (start + attempt) % auth.endpoints.length;
-    const signal = AbortSignal.timeout(5000);
+    const signal = AbortSignal.timeout(10000);
+    const headers: Record<string, string> = { Authorization: `Bearer ${auth.token}` };
+    let body: string | undefined;
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(opts.body);
+    }
     let response: Response;
     try {
       response = await io.fetch(new URL(path, auth.endpoints[index]!), {
-        headers: { Authorization: `Bearer ${auth.token}` },
+        method,
+        headers,
+        body,
         signal,
         redirect: 'error',
       });
     } catch {
-      if (attempt + 1 < auth.endpoints.length) continue;
+      if (attempt + 1 < maxAttempts) continue;
       throw new CliError('Endpoint connection failed.');
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      if (response.status >= 500 && attempt + 1 < auth.endpoints.length) continue;
+      if (retryable && response.status >= 500 && attempt + 1 < maxAttempts) continue;
       throw new CliError(`Request failed with HTTP ${response.status}.`);
     }
     if (!response.body) throw new CliError('Endpoint returned invalid JSON.');
@@ -210,7 +242,7 @@ async function request(
     } catch (error) {
       if (error instanceof Error && error.message === 'Oversized response')
         throw new CliError('Response exceeded maximum size.');
-      if (attempt + 1 < auth.endpoints.length) continue;
+      if (attempt + 1 < maxAttempts) continue;
       throw new CliError('Endpoint connection failed while reading the response.');
     }
     try {
@@ -543,6 +575,18 @@ export async function runCli(argv: string[], overrides: Partial<CliIO> = {}): Pr
       return 0;
     }
     const auth = await credentials(options, io);
+    if (Object.hasOwn(productCommandOptions, command)) {
+      return await runProductCommand(command, options, auth, {
+        ensure,
+        fail(message, status = 1) {
+          throw new CliError(message, status);
+        },
+        request: (reqPath, reqAuth, reqOpts) => request(reqPath, reqAuth, io, reqOpts),
+        writeJson: async (value) => {
+          await io.stdout(`${JSON.stringify(value)}\n`);
+        },
+      });
+    }
     if (command.startsWith('traces ')) return await traceCommand(command, options, auth, io);
     if (command === 'export') return await exportEvents(options, auth, io);
     let path: string;
@@ -557,6 +601,7 @@ export async function runCli(argv: string[], overrides: Partial<CliIO> = {}): Pr
       const params = new URLSearchParams({
         environment: options.environment!,
         service: options.service!,
+        ...(options.symbolicate ? { symbolicate: options.symbolicate } : {}),
       });
       path = `/v1/${command.split(' ')[0]}/${options.source}/${options.id}?${params}`;
     } else {

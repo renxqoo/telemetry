@@ -57,16 +57,25 @@ export const tracerDefaults: TracerLimits = {
   maxNameBytes: 256,
 };
 export interface TracerOptions {
-  endpoints: readonly string[];
-  environment: string;
-  service: string;
-  writeToken: string;
-  sampleRate: number;
+  dsn?: string;
+  endpoint?: string;
+  endpoints?: readonly string[];
+  environment?: string;
+  service?: string;
+  writeToken?: string;
+  sampleRate?: number;
   resourceAttributes?: Attributes;
   scope?: { name: string; version?: string; attributes?: Attributes };
   traceStateRules?: TraceStateRules;
   limits?: Partial<TracerLimits>;
   transport?: typeof fetch;
+}
+export interface ResolvedTracerOptions extends TracerOptions {
+  endpoints: readonly string[];
+  environment: string;
+  service: string;
+  writeToken: string;
+  sampleRate: number;
 }
 export interface StartSpanOptions {
   name: string;

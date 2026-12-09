@@ -1,4 +1,6 @@
 import { utf8Bytes } from '../index.js';
+import { redactText, redactTraceAttributes } from '../redact.js';
+import type { PolicyMode } from '../types.js';
 import { filterTraceState, traceState } from './context.js';
 import type {
   AttributeRule,
@@ -98,8 +100,25 @@ function filterAttributes(
   rules: Record<string, AttributeRule>,
   level: string,
   count: (key: string, amount?: number) => void,
+  mode: PolicyMode,
+  extraRedactKeys?: ReadonlySet<string>,
 ): Attributes {
   if (!input.length) return [];
+  if (mode === 'standard') {
+    const out: Attributes = [];
+    for (let i = 0; i < input.length; i++) {
+      const item = input[i]!;
+      const rule = Object.hasOwn(rules, item.key) ? rules[item.key] : undefined;
+      if (rule && !ruleAllows(item.value, rule)) {
+        count(`${level}_attributes`);
+        continue;
+      }
+      out.push(item);
+    }
+    const cleaned = redactTraceAttributes(out, extraRedactKeys);
+    if (cleaned.redacted > 0) count('redacted', cleaned.redacted);
+    return cleaned.attributes;
+  }
   const out: Attributes = [];
   for (let i = 0; i < input.length; i++) {
     const item = input[i]!;
@@ -117,6 +136,8 @@ function projectResource(
   resource: SpanData['resource'],
   policy: TracePolicy,
   compiled: CompiledTracePolicy,
+  mode: PolicyMode,
+  extraRedactKeys?: ReadonlySet<string>,
 ): { value: SafeSpan['resource']; droppedAttributes: number; droppedStrings: number } {
   const resAttrs: Attributes = [];
   let droppedAttributes = 0;
@@ -125,14 +146,30 @@ function projectResource(
     if (item.key === 'service.name' || item.key === 'deployment.environment.name') {
       resAttrs.push({ key: item.key, value: cloneAttributeValue(item.value) });
     } else if (item.key === 'service.version') {
-      if (item.value.type === 'string' && compiled.serviceVersions.has(item.value.value)) {
-        resAttrs.push({ key: item.key, value: cloneAttributeValue(item.value) });
+      if (
+        item.value.type === 'string' &&
+        (mode === 'standard' || compiled.serviceVersions.has(item.value.value))
+      ) {
+        resAttrs.push({
+          key: item.key,
+          value:
+            mode === 'standard'
+              ? { type: 'string', value: redactText(item.value.value, 128).value }
+              : cloneAttributeValue(item.value),
+        });
       } else {
         droppedAttributes += 1;
       }
     } else {
       const rule = Object.hasOwn(policy.resource, item.key) ? policy.resource[item.key] : undefined;
-      if (rule && ruleAllows(item.value, rule)) {
+      if (mode === 'standard') {
+        if (rule && !ruleAllows(item.value, rule)) {
+          droppedAttributes += 1;
+        } else {
+          const cleaned = redactTraceAttributes([item], extraRedactKeys);
+          resAttrs.push(cleaned.attributes[0]!);
+        }
+      } else if (rule && ruleAllows(item.value, rule)) {
         resAttrs.push({ key: item.key, value: cloneAttributeValue(item.value) });
       } else {
         droppedAttributes += 1;
@@ -141,9 +178,11 @@ function projectResource(
   }
   let droppedStrings = 0;
   let schemaUrl = resource.schema_url;
-  if (schemaUrl && !compiled.schemaUrls.has(schemaUrl)) {
+  if (schemaUrl && mode === 'strict' && !compiled.schemaUrls.has(schemaUrl)) {
     schemaUrl = '';
     droppedStrings += 1;
+  } else if (schemaUrl && mode === 'standard') {
+    schemaUrl = redactText(schemaUrl, 256).value;
   }
   return {
     value: {
@@ -160,24 +199,35 @@ function projectScope(
   scope: SpanData['scope'],
   policy: TracePolicy,
   compiled: CompiledTracePolicy,
+  mode: PolicyMode,
+  extraRedactKeys?: ReadonlySet<string>,
 ): { value: SafeSpan['scope']; droppedAttributes: number; droppedStrings: number } {
   let droppedAttributes = 0;
   let droppedStrings = 0;
-  const checkStr = (value: string, set: Set<string>): string => {
-    if (!value || set.has(value)) return value;
+  const checkStr = (value: string, set: Set<string>, maxBytes = 128): string => {
+    if (!value) return '';
+    if (mode === 'standard') return redactText(value, maxBytes).value;
+    if (set.has(value)) return value;
     droppedStrings += 1;
     return '';
   };
-  const attributes = filterAttributes(scope.attributes, policy.scope, 'scope', (_k, n = 1) => {
-    droppedAttributes += n;
-  });
+  const attributes = filterAttributes(
+    scope.attributes,
+    policy.scope,
+    'scope',
+    (_k, n = 1) => {
+      droppedAttributes += n;
+    },
+    mode,
+    extraRedactKeys,
+  );
   return {
     value: {
-      name: checkStr(scope.name, compiled.scopeNames),
-      version: checkStr(scope.version, compiled.scopeVersions),
+      name: checkStr(scope.name, compiled.scopeNames, 128),
+      version: checkStr(scope.version, compiled.scopeVersions, 64),
       attributes,
       dropped_attributes_count: scope.dropped_attributes_count,
-      schema_url: checkStr(scope.schema_url, compiled.schemaUrls),
+      schema_url: checkStr(scope.schema_url, compiled.schemaUrls, 256),
     },
     droppedAttributes,
     droppedStrings,
@@ -191,7 +241,11 @@ export interface ProjectedSpanBatchItem {
   droppedTotal: number;
 }
 
-export function createSpanProjector(policy: TracePolicy) {
+export function createSpanProjector(
+  policy: TracePolicy,
+  mode: PolicyMode = 'strict',
+  extraRedactKeys?: ReadonlySet<string>,
+) {
   const compiled = compilePolicy(policy);
   const resourceCache = new Map<
     SpanData['resource'],
@@ -215,13 +269,13 @@ export function createSpanProjector(policy: TracePolicy) {
   return function projectForBatch(span: SpanData): ProjectedSpanBatchItem {
     let resEntry = resourceCache.get(span.resource);
     if (!resEntry) {
-      const projected = projectResource(span.resource, policy, compiled);
+      const projected = projectResource(span.resource, policy, compiled, mode, extraRedactKeys);
       resEntry = { ...projected, json: JSON.stringify(projected.value) };
       resourceCache.set(span.resource, resEntry);
     }
     let scopeEntry = scopeCache.get(span.scope);
     if (!scopeEntry) {
-      const projected = projectScope(span.scope, policy, compiled);
+      const projected = projectScope(span.scope, policy, compiled, mode, extraRedactKeys);
       scopeEntry = { ...projected, json: JSON.stringify(projected.value) };
       scopeCache.set(span.scope, scopeEntry);
     }
@@ -239,8 +293,14 @@ export function createSpanProjector(policy: TracePolicy) {
     count('scope_attributes', scopeEntry.droppedAttributes);
     count('strings', scopeEntry.droppedStrings);
 
-    function allowed(value: string, set: Set<string>, fallback = ''): string {
-      if (!value || set.has(value)) return value;
+    function allowed(value: string, set: Set<string>, fallback = '', maxBytes = 128): string {
+      if (!value) return '';
+      if (mode === 'standard') {
+        const cleaned = redactText(value, maxBytes);
+        if (cleaned.redacted) count('redacted');
+        return cleaned.value || fallback;
+      }
+      if (set.has(value)) return value;
       count('strings');
       return fallback;
     }
@@ -260,8 +320,15 @@ export function createSpanProjector(policy: TracePolicy) {
     const events = span.events.length
       ? span.events.map((event) => ({
           time_unix_nano: event.time_unix_nano,
-          name: allowed(event.name, compiled.eventNames, 'event'),
-          attributes: filterAttributes(event.attributes, policy.event, 'event', count),
+          name: allowed(event.name, compiled.eventNames, 'event', 128),
+          attributes: filterAttributes(
+            event.attributes,
+            policy.event,
+            'event',
+            count,
+            mode,
+            extraRedactKeys,
+          ),
           dropped_attributes_count: event.dropped_attributes_count,
         }))
       : [];
@@ -272,7 +339,14 @@ export function createSpanProjector(policy: TracePolicy) {
           span_id: link.span_id,
           trace_state: state(link.trace_state),
           flags: link.flags,
-          attributes: filterAttributes(link.attributes, policy.link, 'link', count),
+          attributes: filterAttributes(
+            link.attributes,
+            policy.link,
+            'link',
+            count,
+            mode,
+            extraRedactKeys,
+          ),
           dropped_attributes_count: link.dropped_attributes_count,
         }))
       : [];
@@ -282,17 +356,24 @@ export function createSpanProjector(policy: TracePolicy) {
       span_id: span.span_id,
       parent_span_id: span.parent_span_id,
       trace_state: state(span.trace_state),
-      name: allowed(span.name, compiled.spanNames, 'span'),
+      name: allowed(span.name, compiled.spanNames, 'span', 128),
       kind: span.kind,
       flags: span.flags,
       status: {
         code: span.status.code,
-        message: allowed(span.status.message, compiled.safeMessages),
+        message: allowed(span.status.message, compiled.safeMessages, '', 256),
       },
       start_time_unix_nano: span.start_time_unix_nano,
       end_time_unix_nano: span.end_time_unix_nano,
       duration_ns: span.duration_ns,
-      attributes: filterAttributes(span.attributes, policy.span, 'span', count),
+      attributes: filterAttributes(
+        span.attributes,
+        policy.span,
+        'span',
+        count,
+        mode,
+        extraRedactKeys,
+      ),
       events,
       links,
       dropped_attributes_count: span.dropped_attributes_count,
@@ -313,6 +394,11 @@ export function createSpanProjector(policy: TracePolicy) {
   };
 }
 
-export function projectSpan(span: SpanData, policy: TracePolicy): SafeSpan {
-  return createSpanProjector(policy)(span).payload;
+export function projectSpan(
+  span: SpanData,
+  policy: TracePolicy,
+  mode: PolicyMode = 'strict',
+  extraRedactKeys?: ReadonlySet<string>,
+): SafeSpan {
+  return createSpanProjector(policy, mode, extraRedactKeys)(span).payload;
 }

@@ -169,6 +169,10 @@ BEGIN
     AS u(trace_id,span_id,service,name,parent_span_id,kind,flags,status_message,start_ns,end_ns,status_code,duration_ns,payload);
   GET DIAGNOSTICS v_spans = ROW_COUNT;
   IF v_spans <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
+  PERFORM telemetry.record_trace_rollups(
+   p_project_id,p_environment,v_now,v_retain,
+   p_span_ids,p_services,p_names,p_status_codes,p_duration_ns
+  );
   SELECT current_setting('synchronous_commit'),current_setting('client_min_messages'),pg_is_in_recovery()
   INTO v_sync,v_msg,v_recovery;
   IF v_recovery THEN RAISE EXCEPTION 'storage_in_recovery'; END IF;
