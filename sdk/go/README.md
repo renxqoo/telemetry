@@ -6,10 +6,10 @@
 
 - **一体化入口（`Telemetry`）**：
   - `New(Options{ DSN: ... })`：单 DSN 或根地址同时初始化 `Client` 与 `Tracer`，默认启用 `PolicyStandard` 安全开箱模式（支持动态事件/属性/错误码与自动 PII 脱敏）、提供统一的 `Track` / `RegisterProperties` / `TrackTimerStart` / `TrackTimerEnd` / `ProfileSet` / `ProfileSetOnce` / `ProfileIncrement` / `ProfileUnset` / `CaptureError` / `WithSpan` / `Middleware` / `Flush` / `Close`。
-  - `ParseDSN`、`RedactText`、`RedactProperties`、`IsSensitiveKey` 可独立调用。
+  - `ParseDSN`、`DeterministicEventID`、`RedactText`、`RedactProperties`、`IsSensitiveKey` 可独立调用；`CaptureContext` 支持可选 `EventID`（UUID v4）与 `OccurredAt`（`time.Time`，自动转 UTC）实现业务事件强幂等与真实业务时间回填。
 - **埋点与错误客户端（`Client`）**：
   - `NewClient`、`Track`、`CaptureError`、`CaptureErrorWithProperties`、`CaptureErrorWithMechanism`、`Flush`、`Close`、`Diagnostics`。
-  - 本地白名单校验事件名、属性类型/范围/枚举/字节数。错误上报提取结构化 `type`、已注册的 `code`/`safe_message` 与最多 30 帧 Go 堆栈，建议构建使用 `-trimpath`。采集跳过空错误值，元数据访问失败时保留可用的安全信息。
+  - 本地白名单校验事件名、属性类型/必填（`PropertyRule.Required`）/范围/枚举/字节数。错误上报提取结构化 `type`、已注册的 `code`/`safe_message` 与最多 30 帧 Go 堆栈，建议构建使用 `-trimpath`。采集跳过空错误值，元数据访问失败时保留可用的安全信息。
   - 有界异步队列与错误预留配额（满时原子保护错误上报）、低频普通事件同批合并、指针错误短窗口去重、过滤器重入保护（`filter_failure`）、幂等 UUIDv4 重试、多端点切换、`Retry-After` 退避、代理非 JSON 401/403/404/413/415 正确处置、409/410/422/413 单项剔除与分批拆分、严格 ACK 校验与并发安全生命周期（`Close` 返回独立切片副本并清理内存令牌）。
 - **服务端链路追踪（`Tracer`）**：
   - `NewTracer`、`StartSpan`、`WithSpan`、`CurrentContext`、`ContextWithSpan`、`ExtractTraceContext`、`InjectTraceContext`、`Flush`、`Close`、`Diagnostics`。

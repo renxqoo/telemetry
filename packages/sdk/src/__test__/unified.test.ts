@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBrowserTelemetry, telemetry } from '../browser.js';
 import { detectBrowser, detectDeviceType, detectOS } from '../browser-env.js';
-import { createTelemetry } from '../server.js';
+import { createTelemetry, deterministicEventId } from '../server.js';
 import {
   initNextTelemetry,
   TelemetryErrorBoundary,
@@ -552,5 +552,57 @@ describe('unified ergonomic SDKs', () => {
     });
     expect(srvAck.requests.some((r) => r.url.endsWith('/v1/profiles/server'))).toBe(true);
     await srv.close({ timeoutMs: 2000 });
+
+    const det1 = deterministicEventId('recharge_credited:r-100');
+    const det2 = deterministicEventId('recharge_credited:r-100');
+    expect(det1).toBe('23425d80-0f8d-49a2-a942-3699a7b3feab');
+    expect(det1).toBe(det2);
+
+    const reqAck = ackTransport();
+    const reqSrv = createTelemetry({
+      dsn: 'https://writer.0123456789abcdef0123456789abcdef@telemetry.example.com/production/billing',
+      transport: reqAck.transport,
+      events: {
+        recharge_credited: {
+          recharge_id: { type: 'string', required: true },
+          api_key_id: { type: 'string' },
+          input_tokens: { type: 'number', minimum: 0 },
+        },
+      },
+    });
+    expect(reqSrv.track('recharge_credited', {})).toBeNull();
+    expect(
+      reqSrv.track('recharge_credited', { recharge_id: 'r-100' }, { eventId: 'not-a-uuid' }),
+    ).toBeNull();
+    expect(
+      reqSrv.track('recharge_credited', { recharge_id: 'r-100' }, { occurredAt: 'not-a-date' }),
+    ).toBeNull();
+    const customId = reqSrv.track(
+      'recharge_credited',
+      { recharge_id: 'r-100', api_key_id: 'kid_01', input_tokens: 512 },
+      { eventId: det1.toUpperCase(), occurredAt: '2026-12-09T05:00:00Z' },
+    );
+    expect(customId).toBe(det1);
+    await reqSrv.flush({ timeoutMs: 2000 });
+    const reqSent = reqAck.requests.find((r) => r.url.endsWith('/v1/ingest/server'));
+    const reqEv = (
+      reqSent?.body as
+        | {
+            events?: Array<{
+              id: string;
+              occurred_at: string;
+              properties: Record<string, unknown>;
+            }>;
+          }
+        | undefined
+    )?.events?.[0];
+    expect(reqEv?.id).toBe(det1);
+    expect(reqEv?.occurred_at).toBe('2026-12-09T05:00:00.000Z');
+    expect(reqEv?.properties).toEqual({
+      recharge_id: 'r-100',
+      api_key_id: 'kid_01',
+      input_tokens: 512,
+    });
+    await reqSrv.close({ timeoutMs: 2000 });
   });
 });

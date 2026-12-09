@@ -64,9 +64,59 @@ export function clipUtf8(value: string, maxBytes: number): { value: string; clip
   return { value: out, clipped: false };
 }
 
+const hardSensitiveKeyFragments = [
+  'password',
+  'passwd',
+  'passphrase',
+  'credit_card',
+  'card_number',
+  'cvv',
+  'cvc',
+  'ssn',
+  'cookie',
+  'set_cookie',
+  'private_key',
+];
+
+const safeMetadataSuffixes = ['_id', '_count', '_type', '_status', '_len', '_length', '_prefix'];
+
+function hasExtraSensitiveKey(
+  key: string,
+  lower: string,
+  extraKeys?: ReadonlySet<string>,
+): boolean {
+  return Boolean(extraKeys?.has(lower) || extraKeys?.has(key));
+}
+
+function isSafeMetadataKey(lower: string): boolean {
+  let hasSafeSuffix = false;
+  for (let i = 0; i < safeMetadataSuffixes.length; i++) {
+    if (lower.endsWith(safeMetadataSuffixes[i]!)) {
+      hasSafeSuffix = true;
+      break;
+    }
+  }
+  if (!hasSafeSuffix) return false;
+  for (let i = 0; i < hardSensitiveKeyFragments.length; i++) {
+    if (lower.includes(hardSensitiveKeyFragments[i]!)) return false;
+  }
+  return true;
+}
+
+function isNumericTokenMetric(lower: string, isNumber: boolean): boolean {
+  if (!isNumber || !lower.includes('token')) return false;
+  for (let i = 0; i < defaultSensitiveKeyFragments.length; i++) {
+    const frag = defaultSensitiveKeyFragments[i]!;
+    if (frag === 'token') continue;
+    if (lower.includes(frag)) return false;
+  }
+  return true;
+}
+
 export function isSensitiveKey(key: string, extraKeys?: ReadonlySet<string>): boolean {
   const lower = key.toLowerCase();
-  if (extraKeys?.has(lower) || extraKeys?.has(key)) return true;
+  if (hasExtraSensitiveKey(key, lower, extraKeys)) return true;
+  if (isSafeMetadataKey(lower)) return false;
   for (let i = 0; i < defaultSensitiveKeyFragments.length; i++) {
     if (lower.includes(defaultSensitiveKeyFragments[i]!)) return true;
   }
@@ -146,7 +196,12 @@ export function redactProperties(
       result[key] = null;
       continue;
     }
-    if (isSensitiveKey(key, extraKeys)) {
+    const lower = key.toLowerCase();
+    const explicitExtra = hasExtraSensitiveKey(key, lower, extraKeys);
+    if (
+      explicitExtra ||
+      (!isNumericTokenMetric(lower, typeof val === 'number') && isSensitiveKey(key, extraKeys))
+    ) {
       result[key] = '[REDACTED]';
       redacted = true;
       continue;
@@ -203,7 +258,12 @@ export function redactTraceAttributes(
   let redacted = 0;
   for (let i = 0; i < attrs.length; i++) {
     const item = attrs[i]!;
-    if (isSensitiveKey(item.key, extraKeys)) {
+    const lower = item.key.toLowerCase();
+    const isNumAttr = item.value.type === 'int' || item.value.type === 'double';
+    if (
+      hasExtraSensitiveKey(item.key, lower, extraKeys) ||
+      (!isNumericTokenMetric(lower, isNumAttr) && isSensitiveKey(item.key, extraKeys))
+    ) {
       out.push({ key: item.key, value: { type: 'string', value: '[REDACTED]' } });
       redacted += 1;
       continue;

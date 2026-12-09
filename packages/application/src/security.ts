@@ -161,6 +161,7 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
           ? project.events[event.name]
           : undefined;
     let valid = standardMode ? true : Boolean(rules);
+    let failureReason = 'unregistered_event_or_property';
     if (valid && rules) {
       for (const key in event.properties) {
         if (!Object.hasOwn(event.properties, key)) continue;
@@ -175,6 +176,16 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
         }
       }
     }
+    if (valid && rules) {
+      for (const ruleKey in rules) {
+        if (!Object.hasOwn(rules, ruleKey)) continue;
+        if (rules[ruleKey]!.required && !Object.hasOwn(event.properties, ruleKey)) {
+          valid = false;
+          failureReason = 'missing_required_property';
+          break;
+        }
+      }
+    }
     if (valid && event.error?.code !== undefined) {
       if (standardMode) {
         if (!standardCodePattern.test(event.error.code)) valid = false;
@@ -183,7 +194,7 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
       }
     }
     if (!valid) {
-      failures.push({ index, id: event.id, reason: 'unregistered_event_or_property' });
+      failures.push({ index, id: event.id, reason: failureReason });
       continue;
     }
     let projectedProperties = { ...event.properties };

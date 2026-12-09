@@ -39,6 +39,10 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
     expect(isSensitiveKey('user_password')).toBe(true);
     expect(isSensitiveKey('custom_secret_col', new Set(['custom_secret_col']))).toBe(true);
     expect(isSensitiveKey('plan_tier')).toBe(false);
+    expect(isSensitiveKey('api_key_id')).toBe(false);
+    expect(isSensitiveKey('api_key_id', new Set(['api_key_id']))).toBe(true);
+    expect(isSensitiveKey('api_key')).toBe(true);
+    expect(isSensitiveKey('password_id')).toBe(true);
 
     const props = redactProperties({
       password: 'plain',
@@ -46,6 +50,13 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
       tier: 'pro',
       retries: 2,
       empty: null,
+      api_key_id: 'kid_01hxyz',
+      leaked_api_key_id: 'sk-live1234567890abcdef',
+      api_key: 'raw-key',
+      access_token: 'raw-token',
+      input_tokens: 1520,
+      output_tokens: 340,
+      cvv: 123,
     });
     expect(props.redacted).toBe(true);
     expect(props.properties).toEqual({
@@ -54,11 +65,20 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
       tier: 'pro',
       retries: 2,
       empty: null,
+      api_key_id: 'kid_01hxyz',
+      leaked_api_key_id: '[REDACTED_KEY]',
+      api_key: '[REDACTED]',
+      access_token: '[REDACTED]',
+      input_tokens: 1520,
+      output_tokens: 340,
+      cvv: '[REDACTED]',
     });
 
     const traceAttrs = redactTraceAttributes([
       { key: 'auth_token', value: { type: 'string', value: 'raw' } },
       { key: 'user.note', value: { type: 'string', value: 'contact dev@example.com' } },
+      { key: 'llm.input_tokens', value: { type: 'int', value: '1024' } },
+      { key: 'api_key_id', value: { type: 'string', value: 'kid_trace_1' } },
       {
         key: 'nested',
         value: {
@@ -73,6 +93,8 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
       type: 'string',
       value: 'contact [REDACTED_EMAIL]',
     });
+    expect(traceAttrs.attributes[2]?.value).toEqual({ type: 'int', value: '1024' });
+    expect(traceAttrs.attributes[3]?.value).toEqual({ type: 'string', value: 'kid_trace_1' });
   });
 
   it('parses DSN and resolves unified root endpoints safely', () => {

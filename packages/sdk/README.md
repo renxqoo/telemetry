@@ -28,7 +28,7 @@ await telemetry.flush({ timeoutMs: 5000 });
 await telemetry.close({ timeoutMs: 2000 });
 ```
 
-`events` 是事件与属性的显式白名单；省略它时不接受普通事件。属性规则包含 `type`、`nullable`、`enum`、数字 `minimum`/`maximum` 和字符串 `maxBytes`。`__proto__` 为保留属性键。配置应与 Collector 项目策略一致，服务端仍独立校验。
+`events` 是事件与属性的显式白名单；省略它时不接受普通事件。属性规则包含 `type`、`nullable`、`required`、`enum`、数字 `minimum`/`maximum` 和字符串 `maxBytes`。`__proto__` 为保留属性键。配置应与 Collector 项目策略一致，服务端仍独立校验。
 
 `captureError` 不读取、复制或解析调用方的原始 message、stack 或 cause，错误的 frames 数组为空。错误类型取安全 name，仅 `errorCodes` 内的错误 code 可上传；`safeMessages` 将已注册 code 映射到静态安全文案。`operation` 仅映射到 `errorProperties` 中注册的 operation，其他上下文支持 requestId、traceId、spanId、userId、sessionId、route。
 
@@ -77,4 +77,4 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
   - `installWebVitalsPlugin`：基于 `PerformanceObserver` 采集 `LCP`、`CLS`、`INP`、`TTFB` 及 Core Web Vitals 评级 -> `web_vital`。
   - `installBrowserPlugins(client?, { exposure, autoClick, webVitals })`：组合安装并返回统一清理函数（省略 `client` 时自动绑定全局 `telemetry` 单例）。
 - **Next.js 前端**：`initNextTelemetry({ dsn })`（默认 `autoPageView: true`，适合 `instrumentation-client.ts`）+ 全局单例 `telemetry` + 内置 `<TelemetryProvider>` / `useTelemetry()` / `<TelemetryErrorBoundary>`（`@oneaster/telemetry/next/client`）
-- **Node/Bun 服务端一体化（事件 + 错误 + 链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用 `track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。
+- **Node/Bun 服务端一体化（事件 + 错误 + 链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用 `track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`；同时导出 `deterministicEventId(businessKey)`，并在 `CaptureContext` 支持可选 `eventId`（UUID v4）与 `occurredAt`（UTC ISO-8601 或 `Date`）用于 Outbox 重试幂等与业务真实时间回填。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。

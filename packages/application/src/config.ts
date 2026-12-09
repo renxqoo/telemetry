@@ -54,6 +54,7 @@ const strings = z
 const property = z
   .strictObject({
     type: z.enum(['string', 'number', 'boolean']),
+    required: z.boolean().optional(),
     nullable: z.boolean(),
     values: z.array(z.union([z.string(), z.number(), z.boolean()])).optional(),
     min: z.number().optional(),

@@ -1287,5 +1287,152 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(geoSessionsRes.json().groups.some((g: { value: string }) => g.value === 'CN')).toBe(
       true,
     );
+
+    const patchRequiredRes = await queryApi.inject({
+      method: 'PATCH',
+      url: `/v1/admin/projects/${projectId}`,
+      headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
+      payload: {
+        events: {
+          api_request_finalized: {
+            api_key_id: { type: 'string', nullable: false, required: true },
+            final_status: {
+              type: 'string',
+              nullable: false,
+              required: true,
+              values: ['success', 'failed', 'cancelled'],
+            },
+            input_tokens: { type: 'number', nullable: true, min: 0 },
+          },
+        },
+      },
+    });
+    expect(patchRequiredRes.statusCode).toBe(200);
+    expect(patchRequiredRes.json().events.api_request_finalized.api_key_id.required).toBe(true);
+
+    const missingRequiredId = randomUUID();
+    const missingRequiredDryRun = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/server?dry_run=true',
+      headers: { authorization: writerAuth, 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        environment: 'production',
+        service: 'api',
+        release: '2.4.0',
+        build_id: 'api-build-1',
+        events: [
+          {
+            id: missingRequiredId,
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'api_request_finalized',
+            properties: { api_key_id: 'kid_01hxyz' },
+          },
+        ],
+      },
+    });
+    expect(missingRequiredDryRun.statusCode).toBe(200);
+    expect(missingRequiredDryRun.json().valid).toBe(false);
+    expect(missingRequiredDryRun.json().errors).toEqual([
+      { index: 0, id: missingRequiredId, reason: 'missing_required_property' },
+    ]);
+
+    const missingRequiredIngest = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/server',
+      headers: { authorization: writerAuth, 'content-type': 'application/json' },
+      payload: {
+        schema_version: '1',
+        environment: 'production',
+        service: 'api',
+        release: '2.4.0',
+        build_id: 'api-build-1',
+        events: [
+          {
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'api_request_finalized',
+            properties: { api_key_id: 'kid_01hxyz' },
+          },
+        ],
+      },
+    });
+    expect(missingRequiredIngest.statusCode).toBe(422);
+
+    const rejCheck = await queryApi.inject({
+      method: 'GET',
+      url: '/v1/diagnostics/rejections?environment=production',
+      headers: { authorization: operatorAuth },
+    });
+    expect(rejCheck.statusCode).toBe(200);
+    expect(
+      rejCheck
+        .json()
+        .items.some(
+          (i: { reason: string; event_name?: string }) =>
+            i.reason === 'missing_required_property' && i.event_name === 'api_request_finalized',
+        ),
+    ).toBe(true);
+
+    const billingEventId = randomUUID();
+    const customOccurredAt = new Date(Date.now() - 45_000).toISOString();
+    const billingPayload = {
+      schema_version: '1',
+      environment: 'production',
+      service: 'api',
+      release: '2.4.0',
+      build_id: 'api-build-1',
+      events: [
+        {
+          id: billingEventId,
+          occurred_at: customOccurredAt,
+          kind: 'event',
+          name: 'api_request_finalized',
+          properties: {
+            api_key_id: 'kid_01hxyz',
+            final_status: 'success',
+            input_tokens: 1520,
+            output_tokens: 340,
+            api_key: 'sk-live-secret-999999',
+          },
+          context: { request_id: 'req-finalized-1' },
+        },
+      ],
+    };
+
+    const firstBillingIngest = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/server',
+      headers: { authorization: writerAuth, 'content-type': 'application/json' },
+      payload: billingPayload,
+    });
+    expect(firstBillingIngest.statusCode).toBe(200);
+    expect(firstBillingIngest.json().acknowledged[0].status).toBe('stored');
+
+    const retryBillingIngest = await collector.inject({
+      method: 'POST',
+      url: '/v1/ingest/server',
+      headers: { authorization: writerAuth, 'content-type': 'application/json' },
+      payload: billingPayload,
+    });
+    expect(retryBillingIngest.statusCode).toBe(200);
+    expect(retryBillingIngest.json().acknowledged[0].status).toBe('already_present');
+
+    const storedBillingRes = await queryApi.inject({
+      method: 'GET',
+      url: `/v1/events/server/${billingEventId}?environment=production&service=api`,
+      headers: { authorization: operatorAuth },
+    });
+    expect(storedBillingRes.statusCode).toBe(200);
+    expect(storedBillingRes.json().occurred_at).toBe(customOccurredAt);
+    expect(storedBillingRes.json().properties).toEqual({
+      api_key_id: 'kid_01hxyz',
+      final_status: 'success',
+      input_tokens: 1520,
+      output_tokens: 340,
+      api_key: '[REDACTED]',
+    });
   });
 });

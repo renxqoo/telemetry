@@ -284,3 +284,121 @@ func TestSuperPropsTimersUTMAndProfiles(t *testing.T) {
 		t.Fatalf("expected 4 profile mutations, got %d", len(gotProfiles))
 	}
 }
+
+func TestPrecisionRedactionDeterministicIDAndRequiredRules(t *testing.T) {
+	props, redacted, _ := RedactProperties(map[string]any{
+		"api_key_id":        "kid_01hxyz",
+		"leaked_api_key_id": "sk-live1234567890abcdef",
+		"api_key":           "raw-key",
+		"access_token":      "raw-tok",
+		"input_tokens":      1520,
+		"output_tokens":     340,
+		"cvv":               123,
+		"password_id":       "x",
+	}, nil)
+	if !redacted {
+		t.Fatalf("expected redaction")
+	}
+	if props["api_key_id"] != "kid_01hxyz" || props["input_tokens"] != 1520 || props["output_tokens"] != 340 {
+		t.Fatalf("safe metadata or numeric token counters were unexpectedly redacted: %+v", props)
+	}
+	if props["leaked_api_key_id"] != "[REDACTED_KEY]" || props["api_key"] != "[REDACTED]" || props["access_token"] != "[REDACTED]" || props["cvv"] != "[REDACTED]" || props["password_id"] != "[REDACTED]" {
+		t.Fatalf("sensitive values were not redacted: %+v", props)
+	}
+
+	explicitRedacted, _, _ := RedactProperties(map[string]any{"api_key_id": "kid_01"}, map[string]struct{}{"api_key_id": {}})
+	if explicitRedacted["api_key_id"] != "[REDACTED]" {
+		t.Fatalf("expected explicit redact_keys override to redact api_key_id")
+	}
+
+	detID := DeterministicEventID("recharge_credited:r-100")
+	if detID != "23425d80-0f8d-49a2-a942-3699a7b3feab" || !isValidUUIDv4(detID) {
+		t.Fatalf("unexpected deterministic event id: %q", detID)
+	}
+
+	var mu sync.Mutex
+	var got []CaptureEvent
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var env wireEnvelope
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		got = append(got, env.Events...)
+		mu.Unlock()
+		now := formatInstant(time.Now())
+		retain := formatInstant(time.Now().Add(24 * time.Hour))
+		acks := make([]map[string]any, len(env.Events))
+		for i, ev := range env.Events {
+			acks[i] = map[string]any{
+				"id":           ev.ID,
+				"status":       "stored",
+				"received_at":  now,
+				"retain_until": retain,
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"request_id":   newUUIDv4(),
+			"project_id":   "0fcff045-b764-4f86-a82d-5b999b4b8a4f",
+			"environment":  env.Environment,
+			"service":      env.Service,
+			"source":       "server",
+			"acknowledged": acks,
+		})
+	}))
+	defer server.Close()
+
+	token := "writer.0123456789abcdef0123456789abcdef"
+	client, err := NewClient(ClientOptions{
+		Endpoints:   []string{server.URL},
+		WriteToken:  token,
+		Environment: "production",
+		Service:     "billing",
+		Release:     "1.0.0",
+		BuildID:     "b1",
+		Mode:        PolicyStandard,
+		Events: map[string]PropertyDefinitions{
+			"recharge_credited": {
+				"recharge_id": {Type: PropertyString, Required: true},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if id := client.Track(context.Background(), "recharge_credited", map[string]any{}, nil); id != "" {
+		t.Fatalf("expected missing required property to drop")
+	}
+	if id := client.Track(context.Background(), "recharge_credited", map[string]any{"recharge_id": "r-100"}, &CaptureContext{EventID: "bad"}); id != "" {
+		t.Fatalf("expected invalid custom event id to drop")
+	}
+	bizTime := time.Date(2026, 12, 9, 5, 0, 0, 123000000, time.UTC)
+	acceptedID := client.Track(context.Background(), "recharge_credited", map[string]any{
+		"recharge_id":  "r-100",
+		"api_key_id":   "kid_99",
+		"input_tokens": 2048,
+	}, &CaptureContext{
+		EventID:    strings.ToUpper(detID),
+		OccurredAt: bizTime,
+	})
+	if acceptedID != detID {
+		t.Fatalf("expected deterministic id %q, got %q", detID, acceptedID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client.Close(ctx)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(got))
+	}
+	if got[0].ID != detID || got[0].OccurredAt != "2026-12-09T05:00:00.123Z" {
+		t.Fatalf("unexpected id/occurred_at: %+v", got[0])
+	}
+	if got[0].Properties["api_key_id"] != "kid_99" || got[0].Properties["input_tokens"] != float64(2048) {
+		t.Fatalf("unexpected properties: %+v", got[0].Properties)
+	}
+}

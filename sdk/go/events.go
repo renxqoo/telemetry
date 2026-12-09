@@ -3,8 +3,10 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -27,6 +29,7 @@ const (
 
 type PropertyRule struct {
 	Type     PropertyType
+	Required bool
 	Nullable bool
 	Enum     []any
 	Min      *float64
@@ -66,6 +69,35 @@ type CaptureContext struct {
 	Country      string
 	Region       string
 	City         string
+	EventID      string
+	OccurredAt   time.Time
+}
+
+func DeterministicEventID(businessKey string) string {
+	sum := sha256.Sum256([]byte(businessKey))
+	sum[6] = (sum[6] & 0x0f) | 0x40
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+}
+
+func resolveEventMeta(capture *CaptureContext) (string, string, bool) {
+	id := newUUIDv4()
+	if capture != nil && capture.EventID != "" {
+		candidate := strings.ToLower(strings.TrimSpace(capture.EventID))
+		if !isValidUUIDv4(candidate) {
+			return "", "", false
+		}
+		id = candidate
+	}
+	occurred := formatInstant(time.Now())
+	if capture != nil && !capture.OccurredAt.IsZero() {
+		occurred = formatInstant(capture.OccurredAt)
+		if !isValidInstant(occurred) {
+			return "", "", false
+		}
+	}
+	return id, occurred, true
 }
 
 type EventContext struct {
@@ -462,6 +494,7 @@ func clonePropertyDefinitions(input PropertyDefinitions) (PropertyDefinitions, e
 		copiedRule := PropertyRule{
 			Type:     rule.Type,
 			Nullable: rule.Nullable,
+			Required: rule.Required,
 			MaxBytes: rule.MaxBytes,
 		}
 		if rule.Min != nil {
@@ -739,6 +772,11 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 		c.countDrop("invalid_properties")
 		return ""
 	}
+	eventID, occurredAt, metaOK := resolveEventMeta(capture)
+	if !metaOK {
+		c.countDrop("invalid_event")
+		return ""
+	}
 	evCtx, truncated, err := buildEventContext(ctx, capture)
 	if err != nil {
 		c.countDrop("invalid_event")
@@ -750,8 +788,8 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 		return ""
 	}
 	event := CaptureEvent{
-		ID:         newUUIDv4(),
-		OccurredAt: formatInstant(time.Now()),
+		ID:         eventID,
+		OccurredAt: occurredAt,
 		Kind:       "event",
 		Name:       name,
 		Properties: props,
@@ -802,6 +840,11 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 		c.countDrop("invalid_properties")
 		return ""
 	}
+	eventID, occurredAt, metaOK := resolveEventMeta(capture)
+	if !metaOK {
+		c.countDrop("invalid_event")
+		return ""
+	}
 	evCtx, truncated, ctxErr := buildEventContext(ctx, capture)
 	if ctxErr != nil {
 		c.countDrop("invalid_event")
@@ -818,8 +861,8 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 	errData, msgTrunc := c.normalizeErrorData(err, mechanism, handled, skip+1)
 	truncated = truncated || msgTrunc
 	event := CaptureEvent{
-		ID:         newUUIDv4(),
-		OccurredAt: formatInstant(time.Now()),
+		ID:         eventID,
+		OccurredAt: occurredAt,
 		Kind:       "error",
 		Name:       "runtime.error",
 		Properties: props,
@@ -865,10 +908,24 @@ func isValidStandardCode(code string) bool {
 	return true
 }
 
+func hasMissingRequiredProperty(input map[string]any, defs PropertyDefinitions) bool {
+	for key, rule := range defs {
+		if rule.Required {
+			if _, ok := input[key]; !ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func validateModeProperties(input map[string]any, defs PropertyDefinitions, mode PolicyMode, redactKeys map[string]struct{}) (map[string]any, bool, bool) {
 	if mode != PolicyStandard {
 		props, ok := validateProperties(input, defs)
 		return props, false, ok
+	}
+	if hasMissingRequiredProperty(input, defs) {
+		return nil, false, false
 	}
 	if len(input) == 0 {
 		return map[string]any{}, false, true
@@ -1071,6 +1128,9 @@ func (c *Client) recordDedupeLocked(key any, id string, now time.Time) {
 }
 
 func validateProperties(input map[string]any, definitions PropertyDefinitions) (map[string]any, bool) {
+	if hasMissingRequiredProperty(input, definitions) {
+		return nil, false
+	}
 	if len(input) == 0 {
 		return map[string]any{}, true
 	}

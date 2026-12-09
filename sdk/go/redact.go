@@ -59,15 +59,91 @@ func luhnCheck(digits string) bool {
 	return sum%10 == 0
 }
 
+var hardSensitiveKeyFragments = []string{
+	"password",
+	"passwd",
+	"passphrase",
+	"credit_card",
+	"card_number",
+	"cvv",
+	"cvc",
+	"ssn",
+	"cookie",
+	"set_cookie",
+	"private_key",
+}
+
+var safeMetadataSuffixes = []string{
+	"_id",
+	"_count",
+	"_type",
+	"_status",
+	"_len",
+	"_length",
+	"_prefix",
+}
+
+func hasExtraSensitiveKey(key, lower string, extra map[string]struct{}) bool {
+	if len(extra) == 0 {
+		return false
+	}
+	if _, ok := extra[lower]; ok {
+		return true
+	}
+	_, ok := extra[key]
+	return ok
+}
+
+func isSafeMetadataKey(lower string) bool {
+	hasSafeSuffix := false
+	for _, suffix := range safeMetadataSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			hasSafeSuffix = true
+			break
+		}
+	}
+	if !hasSafeSuffix {
+		return false
+	}
+	for _, frag := range hardSensitiveKeyFragments {
+		if strings.Contains(lower, frag) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericValue(v any) bool {
+	switch v.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return true
+	default:
+		return false
+	}
+}
+
+func isNumericTokenMetric(lower string, isNum bool) bool {
+	if !isNum || !strings.Contains(lower, "token") {
+		return false
+	}
+	for _, frag := range defaultSensitiveKeyFragments {
+		if frag == "token" {
+			continue
+		}
+		if strings.Contains(lower, frag) {
+			return false
+		}
+	}
+	return true
+}
+
 func IsSensitiveKey(key string, extra map[string]struct{}) bool {
 	lower := strings.ToLower(key)
-	if len(extra) > 0 {
-		if _, ok := extra[lower]; ok {
-			return true
-		}
-		if _, ok := extra[key]; ok {
-			return true
-		}
+	if hasExtraSensitiveKey(key, lower, extra) {
+		return true
+	}
+	if isSafeMetadataKey(lower) {
+		return false
 	}
 	for _, frag := range defaultSensitiveKeyFragments {
 		if strings.Contains(lower, frag) {
@@ -140,7 +216,8 @@ func RedactProperties(input map[string]any, extra map[string]struct{}) (map[stri
 			out[k] = nil
 			continue
 		}
-		if IsSensitiveKey(k, extra) {
+		lower := strings.ToLower(k)
+		if hasExtraSensitiveKey(k, lower, extra) || (!isNumericTokenMetric(lower, isNumericValue(v)) && IsSensitiveKey(k, extra)) {
 			out[k] = "[REDACTED]"
 			redacted = true
 			continue

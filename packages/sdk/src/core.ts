@@ -1,4 +1,9 @@
-import { canonicalize, utf8Bytes, validateEvent } from '../../protocol/src/index.js';
+import {
+  canonicalize,
+  isValidInstant,
+  utf8Bytes,
+  validateEvent,
+} from '../../protocol/src/index.js';
 import type {
   Envelope,
   Mechanism,
@@ -39,6 +44,51 @@ interface Observer {
 interface TimerState {
   accumulatedMs: number;
   startedAt: number | null;
+}
+
+const uuidV4InputPattern =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$/;
+const isoDateTimePattern =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function resolveEventMeta(
+  context: CaptureContext | undefined,
+): { id: string; occurredAt: string } | null {
+  const rawId = read(context, 'eventId');
+  let id: string;
+  if (rawId === undefined) {
+    id = crypto.randomUUID();
+  } else if (typeof rawId === 'string' && uuidV4InputPattern.test(rawId.trim())) {
+    id = rawId.trim().toLowerCase();
+  } else {
+    return null;
+  }
+
+  const rawOccurredAt = read(context, 'occurredAt');
+  let occurredAt: string;
+  if (rawOccurredAt === undefined) {
+    occurredAt = new Date().toISOString();
+  } else if (rawOccurredAt instanceof Date) {
+    const ms = rawOccurredAt.getTime();
+    if (!Number.isFinite(ms)) return null;
+    occurredAt = rawOccurredAt.toISOString();
+    if (!isValidInstant(occurredAt)) return null;
+  } else if (typeof rawOccurredAt === 'string') {
+    if (isValidInstant(rawOccurredAt)) {
+      occurredAt = rawOccurredAt;
+    } else if (isoDateTimePattern.test(rawOccurredAt)) {
+      const ms = Date.parse(rawOccurredAt);
+      if (!Number.isFinite(ms)) return null;
+      occurredAt = new Date(ms).toISOString();
+      if (!isValidInstant(occurredAt)) return null;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  return { id, occurredAt };
 }
 
 export function createClient(
@@ -576,11 +626,16 @@ export function createClient(
         count('invalid_properties');
         return null;
       }
+      const eventMeta = resolveEventMeta(context);
+      if (!eventMeta) {
+        count('invalid_event');
+        return null;
+      }
       const wasTruncated =
         normalizedContext.truncated || normalized.truncated || propertiesResult.truncated;
       const event: TelemetryEvent = {
-        id: crypto.randomUUID(),
-        occurred_at: new Date().toISOString(),
+        id: eventMeta.id,
+        occurred_at: eventMeta.occurredAt,
         kind: 'error',
         name: 'runtime.error',
         properties: propertiesResult.properties,
@@ -673,12 +728,17 @@ export function createClient(
         count('invalid_properties');
         return null;
       }
+      const eventMeta = resolveEventMeta(context);
+      if (!eventMeta) {
+        count('invalid_event');
+        return null;
+      }
       const defaults = contextProvider?.();
       const normalized = normalizeContext(context, userId, sessionId, deviceId, defaults);
       const wasTruncated = normalized.truncated || sanitized.truncated;
       return enqueue({
-        id: crypto.randomUUID(),
-        occurred_at: new Date().toISOString(),
+        id: eventMeta.id,
+        occurred_at: eventMeta.occurredAt,
         kind: 'event',
         name,
         properties: sanitized.properties,

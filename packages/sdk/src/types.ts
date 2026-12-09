@@ -33,6 +33,7 @@ export type CaptureEvent = Readonly<Omit<TelemetryEvent, 'properties' | 'context
 
 export interface PropertyRule {
   type: 'string' | 'number' | 'boolean';
+  required?: boolean;
   nullable?: boolean;
   enum?: readonly PropertyValue[];
   minimum?: number;
@@ -65,6 +66,8 @@ export interface CaptureContext {
   city?: string;
   operation?: string;
   handled?: boolean;
+  eventId?: string;
+  occurredAt?: string | Date;
 }
 export interface Limits {
   queueCapacity: number;

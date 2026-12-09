@@ -88,6 +88,10 @@ export function safeProperties(
         }
       }
     }
+    for (const defKey in definitions) {
+      if (!Object.hasOwn(definitions, defKey)) continue;
+      if (definitions[defKey]!.required && !Object.hasOwn(result, defKey)) return null;
+    }
     let finalProps = result;
     let truncated = false;
     if (mode === 'standard') {
