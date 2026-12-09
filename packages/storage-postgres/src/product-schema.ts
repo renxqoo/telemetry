@@ -258,7 +258,19 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_list_idx ON telemetry.ingest_reject
  (project_id, environment, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_rejections USING brin (retain_until);
 
-DO $$ DECLARE relation text; BEGIN
+ DO $$ DECLARE relation text; BEGIN
+ FOREACH relation IN ARRAY ARRAY[
+  'event_rollups_hourly','trace_rollups_hourly','issue_shards','identity_links','user_profiles'
+ ] LOOP
+  IF NOT EXISTS (
+   SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname='telemetry' AND c.relname=relation
+     AND 'fillfactor=70' = ANY(COALESCE(c.reloptions, ARRAY[]::text[]))
+  ) THEN
+   EXECUTE format('ALTER TABLE telemetry.%I SET (fillfactor = 70)', relation);
+  END IF;
+ END LOOP;
+
  FOREACH relation IN ARRAY ARRAY[
   'error_issues','issue_shards','issue_affected_users',
   'event_rollups_hourly','trace_rollups_hourly','daily_active_users','hourly_active_users',
@@ -360,19 +372,21 @@ CREATE OR REPLACE FUNCTION telemetry.record_event_aggregates(
 DECLARE
  v_bucket timestamptz;
  v_day date;
+ v_shard smallint;
  v_triggers integer := 0;
 BEGIN
  v_bucket := date_trunc('hour', p_now);
  v_day := (p_now AT TIME ZONE 'UTC')::date;
+ v_shard := (abs(pg_backend_pid()) & 15)::smallint;
 
  INSERT INTO telemetry.event_rollups_hourly
   (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
- SELECT p_project_id,p_environment,v_bucket,p_service,p_source,g.kind,g.name,g.shard_id,g.cnt,p_retain
+ SELECT p_project_id,p_environment,v_bucket,p_service,p_source,g.kind,g.name,v_shard,g.cnt,p_retain
  FROM (
-  SELECT u.kind, u.name, (abs(hashtext(u.id)) & 15)::smallint AS shard_id, count(*)::bigint AS cnt
-  FROM unnest(p_ids,p_kinds,p_names) AS u(id,kind,name)
-  GROUP BY u.kind, u.name, (abs(hashtext(u.id)) & 15)::smallint
-  ORDER BY u.kind COLLATE "C", u.name COLLATE "C", shard_id
+  SELECT u.kind, u.name, count(*)::bigint AS cnt
+  FROM unnest(p_kinds,p_names) AS u(kind,name)
+  GROUP BY u.kind, u.name
+  ORDER BY u.kind COLLATE "C", u.name COLLATE "C"
  ) g
  ON CONFLICT (project_id,environment,bucket_hour,service,source,kind,name,shard_id)
  DO UPDATE SET event_count = telemetry.event_rollups_hourly.event_count + EXCLUDED.event_count,
@@ -394,7 +408,9 @@ BEGIN
  ORDER BY g.device_id COLLATE "C"
  ON CONFLICT (project_id,environment,device_id)
  DO UPDATE SET user_id = EXCLUDED.user_id,
-               last_linked_at = GREATEST(telemetry.identity_links.last_linked_at, EXCLUDED.last_linked_at);
+               last_linked_at = GREATEST(telemetry.identity_links.last_linked_at, EXCLUDED.last_linked_at)
+ WHERE telemetry.identity_links.user_id IS DISTINCT FROM EXCLUDED.user_id
+    OR telemetry.identity_links.last_linked_at < EXCLUDED.last_linked_at - interval '5 minutes';
 
  INSERT INTO telemetry.daily_active_users
   (project_id,environment,day,service,event_name,user_hash,retain_until)
@@ -403,7 +419,9 @@ BEGIN
         p_retain
  FROM unnest(p_names,p_contexts) AS u(name,ctx)
  LEFT JOIN telemetry.identity_links il
-   ON il.project_id=p_project_id AND il.environment=p_environment AND il.device_id=NULLIF(u.ctx->>'device_id','')
+   ON il.project_id=p_project_id AND il.environment=p_environment
+  AND NULLIF(u.ctx->>'user_id','') IS NULL
+  AND il.device_id=NULLIF(u.ctx->>'device_id','')
  WHERE u.ctx IS NOT NULL
    AND COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
  ON CONFLICT DO NOTHING;
@@ -415,7 +433,9 @@ BEGIN
         p_retain
  FROM unnest(p_names,p_contexts) AS u(name,ctx)
  LEFT JOIN telemetry.identity_links il
-   ON il.project_id=p_project_id AND il.environment=p_environment AND il.device_id=NULLIF(u.ctx->>'device_id','')
+   ON il.project_id=p_project_id AND il.environment=p_environment
+  AND NULLIF(u.ctx->>'user_id','') IS NULL
+  AND il.device_id=NULLIF(u.ctx->>'device_id','')
  WHERE u.ctx IS NOT NULL
    AND COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
  ON CONFLICT DO NOTHING;
@@ -423,13 +443,13 @@ BEGIN
  IF EXISTS (SELECT 1 FROM unnest(p_kinds,p_fingerprints) AS u(kind,fp) WHERE u.kind='error' AND u.fp IS NOT NULL) THEN
   INSERT INTO telemetry.issue_shards
    (project_id,environment,fingerprint,shard_id,service,event_count,last_seen_at)
-  SELECT p_project_id,p_environment,g.fp,g.shard_id,p_service,g.cnt,p_now
+  SELECT p_project_id,p_environment,g.fp,v_shard,p_service,g.cnt,p_now
   FROM (
-   SELECT u.fp, (abs(hashtext(u.id)) & 15)::smallint AS shard_id, count(*)::bigint AS cnt
-   FROM unnest(p_ids,p_kinds,p_fingerprints) AS u(id,kind,fp)
+   SELECT u.fp, count(*)::bigint AS cnt
+   FROM unnest(p_kinds,p_fingerprints) AS u(kind,fp)
    WHERE u.kind='error' AND u.fp IS NOT NULL
-   GROUP BY u.fp, (abs(hashtext(u.id)) & 15)::smallint
-   ORDER BY u.fp COLLATE "C", shard_id
+   GROUP BY u.fp
+   ORDER BY u.fp COLLATE "C"
   ) g
   ON CONFLICT (project_id,environment,fingerprint,shard_id)
   DO UPDATE SET event_count = telemetry.issue_shards.event_count + EXCLUDED.event_count,
@@ -442,7 +462,9 @@ BEGIN
          p_service,p_now
   FROM unnest(p_kinds,p_fingerprints,p_contexts) AS u(kind,fp,ctx)
   LEFT JOIN telemetry.identity_links il
-    ON il.project_id=p_project_id AND il.environment=p_environment AND il.device_id=NULLIF(u.ctx->>'device_id','')
+    ON il.project_id=p_project_id AND il.environment=p_environment
+   AND NULLIF(u.ctx->>'user_id','') IS NULL
+   AND il.device_id=NULLIF(u.ctx->>'device_id','')
   WHERE u.kind='error' AND u.fp IS NOT NULL AND u.ctx IS NOT NULL
     AND COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
   ON CONFLICT DO NOTHING;
@@ -532,11 +554,13 @@ CREATE OR REPLACE FUNCTION telemetry.record_trace_rollups(
  LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE
  v_bucket timestamptz;
+ v_shard smallint;
 BEGIN
  v_bucket := date_trunc('hour', p_now);
+ v_shard := (abs(pg_backend_pid()) & 15)::smallint;
  INSERT INTO telemetry.trace_rollups_hourly
   (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until)
- SELECT p_project_id,p_environment,v_bucket,g.service,g.name,g.status_code,g.shard_id,
+ SELECT p_project_id,p_environment,v_bucket,g.service,g.name,g.status_code,v_shard,
         g.cnt,g.err_cnt,g.dur_sum,g.dur_max,
         ARRAY[g.b1,g.b2,g.b3,g.b4,g.b5,g.b6,g.b7,g.b8,g.b9,g.b10,g.b11,g.b12],
         p_retain
@@ -545,7 +569,6 @@ BEGIN
    u.service,
    u.name,
    u.status_code,
-   (abs(hashtext(u.span_id)) & 15)::smallint AS shard_id,
    count(*)::bigint AS cnt,
    (count(*) FILTER (WHERE u.status_code = 2))::bigint AS err_cnt,
    sum(u.dur)::numeric(30,0) AS dur_sum,
@@ -562,9 +585,9 @@ BEGIN
    (count(*) FILTER (WHERE u.dur > 2500000000 AND u.dur <= 5000000000))::bigint AS b10,
    (count(*) FILTER (WHERE u.dur > 5000000000 AND u.dur <= 10000000000))::bigint AS b11,
    (count(*) FILTER (WHERE u.dur > 10000000000))::bigint AS b12
-  FROM unnest(p_span_ids,p_services,p_names,p_status_codes,p_duration_ns) AS u(span_id,service,name,status_code,dur)
-  GROUP BY u.service, u.name, u.status_code, (abs(hashtext(u.span_id)) & 15)::smallint
-  ORDER BY u.service COLLATE "C", u.name COLLATE "C", u.status_code, shard_id
+  FROM unnest(p_services,p_names,p_status_codes,p_duration_ns) AS u(service,name,status_code,dur)
+  GROUP BY u.service, u.name, u.status_code
+  ORDER BY u.service COLLATE "C", u.name COLLATE "C", u.status_code
  ) g
  ON CONFLICT (project_id,environment,bucket_hour,service,name,status_code,shard_id)
  DO UPDATE SET
@@ -630,7 +653,9 @@ BEGIN
   VALUES (p_project_id,p_environment,p_device_id,p_user_id,p_now,p_now)
   ON CONFLICT (project_id,environment,device_id)
   DO UPDATE SET user_id = EXCLUDED.user_id,
-                last_linked_at = GREATEST(telemetry.identity_links.last_linked_at, EXCLUDED.last_linked_at);
+                last_linked_at = GREATEST(telemetry.identity_links.last_linked_at, EXCLUDED.last_linked_at)
+  WHERE telemetry.identity_links.user_id IS DISTINCT FROM EXCLUDED.user_id
+     OR telemetry.identity_links.last_linked_at < EXCLUDED.last_linked_at - interval '5 minutes';
  END IF;
 
  INSERT INTO telemetry.user_profiles

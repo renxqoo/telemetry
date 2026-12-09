@@ -55,12 +55,25 @@ CREATE TABLE IF NOT EXISTS telemetry.telemetry_events (
  release text NOT NULL, build_id text NOT NULL, name text NOT NULL, properties jsonb NOT NULL,
  context jsonb, error jsonb, fingerprint text, truncated boolean, sample_rate double precision,
  policy_version text NOT NULL, retain_until timestamptz NOT NULL,
+ ctx_request_id text GENERATED ALWAYS AS (context->>'request_id') STORED,
+ ctx_trace_id text GENERATED ALWAYS AS (context->>'trace_id') STORED,
+ ctx_user_id text GENERATED ALWAYS AS (context->>'user_id') STORED,
+ ctx_device_id text GENERATED ALWAYS AS (context->>'device_id') STORED,
+ ctx_session_id text GENERATED ALWAYS AS (context->>'session_id') STORED,
+ ctx_country text GENERATED ALWAYS AS (context->>'country') STORED,
  PRIMARY KEY (project_id,environment,received_at,service,source,event_id),
  FOREIGN KEY (project_id,environment,service,source,event_id,kind)
  REFERENCES telemetry.ingest_receipts (project_id,environment,service,source,event_id,kind),
  CHECK (retain_until > received_at)
 ) PARTITION BY RANGE (received_at);
-DO $$ DECLARE v_pk_3rd text; BEGIN
+ALTER TABLE telemetry.telemetry_events
+ ADD COLUMN IF NOT EXISTS ctx_request_id text GENERATED ALWAYS AS (context->>'request_id') STORED,
+ ADD COLUMN IF NOT EXISTS ctx_trace_id text GENERATED ALWAYS AS (context->>'trace_id') STORED,
+ ADD COLUMN IF NOT EXISTS ctx_user_id text GENERATED ALWAYS AS (context->>'user_id') STORED,
+ ADD COLUMN IF NOT EXISTS ctx_device_id text GENERATED ALWAYS AS (context->>'device_id') STORED,
+ ADD COLUMN IF NOT EXISTS ctx_session_id text GENERATED ALWAYS AS (context->>'session_id') STORED,
+ ADD COLUMN IF NOT EXISTS ctx_country text GENERATED ALWAYS AS (context->>'country') STORED;
+DO $$ DECLARE v_pk_3rd text; idx_name text; idx_def text; BEGIN
  SELECT a.attname INTO v_pk_3rd
  FROM pg_index i
  JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[2]
@@ -68,20 +81,31 @@ DO $$ DECLARE v_pk_3rd text; BEGIN
  IF v_pk_3rd = 'received_at' THEN
   DROP INDEX IF EXISTS telemetry.telemetry_page_idx;
  END IF;
+ FOREACH idx_name IN ARRAY ARRAY[
+  'telemetry_request_idx','telemetry_trace_idx','telemetry_user_idx',
+  'telemetry_device_idx','telemetry_session_idx','telemetry_country_idx'
+ ] LOOP
+  SELECT pg_get_indexdef(c.oid) INTO idx_def
+  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname='telemetry' AND c.relname=idx_name AND c.relkind IN ('i','I');
+  IF idx_def IS NOT NULL AND position('ctx_' in idx_def) = 0 THEN
+   EXECUTE format('DROP INDEX IF EXISTS telemetry.%I', idx_name);
+  END IF;
+ END LOOP;
 END $$;
 DROP INDEX IF EXISTS telemetry.telemetry_detail_idx;
 CREATE INDEX IF NOT EXISTS telemetry_request_idx ON telemetry.telemetry_events
- (project_id,environment,(context->>'request_id'),received_at DESC) WHERE context->>'request_id' IS NOT NULL;
+ (project_id,environment,ctx_request_id,received_at DESC) WHERE ctx_request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_trace_idx ON telemetry.telemetry_events
- (project_id,environment,(context->>'trace_id'),received_at DESC) WHERE context->>'trace_id' IS NOT NULL;
+ (project_id,environment,ctx_trace_id,received_at DESC) WHERE ctx_trace_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_user_idx ON telemetry.telemetry_events
- (project_id,environment,(context->>'user_id'),received_at DESC) WHERE context->>'user_id' IS NOT NULL;
+ (project_id,environment,ctx_user_id,received_at DESC) WHERE ctx_user_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_device_idx ON telemetry.telemetry_events
- (project_id,environment,(context->>'device_id'),received_at DESC) WHERE context->>'device_id' IS NOT NULL;
+ (project_id,environment,ctx_device_id,received_at DESC) WHERE ctx_device_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_session_idx ON telemetry.telemetry_events
- (project_id,environment,(context->>'session_id'),received_at DESC) WHERE context->>'session_id' IS NOT NULL;
+ (project_id,environment,ctx_session_id,received_at DESC) WHERE ctx_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_country_idx ON telemetry.telemetry_events
- (project_id,environment,(context->>'country'),received_at DESC) WHERE context->>'country' IS NOT NULL;
+ (project_id,environment,ctx_country,received_at DESC) WHERE ctx_country IS NOT NULL;
 CREATE INDEX IF NOT EXISTS telemetry_release_idx ON telemetry.telemetry_events
  (project_id,environment,service,release,received_at DESC);
 CREATE INDEX IF NOT EXISTS telemetry_fingerprint_idx ON telemetry.telemetry_events
@@ -486,19 +510,19 @@ BEGIN
   IF p_source IS NOT NULL THEN v_where := v_where || ' AND source=$9'; END IF;
   IF p_name IS NOT NULL THEN v_where := v_where || ' AND name=$10'; END IF;
   IF p_release IS NOT NULL THEN v_where := v_where || ' AND release=$11'; END IF;
-  IF p_request_id_filter IS NOT NULL THEN v_where := v_where || ' AND context->>''request_id''=$12'; END IF;
-  IF p_trace_id IS NOT NULL THEN v_where := v_where || ' AND context->>''trace_id''=$13'; END IF;
+  IF p_request_id_filter IS NOT NULL THEN v_where := v_where || ' AND ctx_request_id=$12'; END IF;
+  IF p_trace_id IS NOT NULL THEN v_where := v_where || ' AND ctx_trace_id=$13'; END IF;
   IF p_span_id IS NOT NULL THEN v_where := v_where || ' AND context->>''span_id''=$14'; END IF;
-  IF p_user_id IS NOT NULL THEN v_where := v_where || ' AND context->>''user_id''=$15'; END IF;
+  IF p_user_id IS NOT NULL THEN v_where := v_where || ' AND ctx_user_id=$15'; END IF;
   IF p_code IS NOT NULL THEN v_where := v_where || ' AND error->>''code''=$16'; END IF;
   IF p_fingerprint IS NOT NULL THEN v_where := v_where || ' AND fingerprint=$17'; END IF;
-  IF p_device_id IS NOT NULL THEN v_where := v_where || ' AND context->>''device_id''=$24'; END IF;
+  IF p_device_id IS NOT NULL THEN v_where := v_where || ' AND ctx_device_id=$24'; END IF;
   IF p_platform IS NOT NULL THEN v_where := v_where || ' AND context->>''platform''=$25'; END IF;
   IF p_device_type IS NOT NULL THEN v_where := v_where || ' AND context->>''device_type''=$26'; END IF;
   IF p_os IS NOT NULL THEN v_where := v_where || ' AND (context->>''os''=$27 OR split_part(context->>''os'','' '',1)=$27)'; END IF;
   IF p_browser IS NOT NULL THEN v_where := v_where || ' AND (context->>''browser''=$28 OR split_part(context->>''browser'','' '',1)=$28)'; END IF;
-  IF p_session_id IS NOT NULL THEN v_where := v_where || ' AND context->>''session_id''=$29'; END IF;
-  IF p_country IS NOT NULL THEN v_where := v_where || ' AND context->>''country''=$30'; END IF;
+  IF p_session_id IS NOT NULL THEN v_where := v_where || ' AND ctx_session_id=$29'; END IF;
+  IF p_country IS NOT NULL THEN v_where := v_where || ' AND ctx_country=$30'; END IF;
   IF p_region IS NOT NULL THEN v_where := v_where || ' AND context->>''region''=$31'; END IF;
   IF p_city IS NOT NULL THEN v_where := v_where || ' AND context->>''city''=$32'; END IF;
   IF p_after_received_at IS NOT NULL THEN
@@ -849,7 +873,7 @@ export async function maintain(
           );
           if (!exists.rowCount) {
             await client.query(
-              `CREATE TABLE telemetry.${name} (LIKE telemetry.${parent} INCLUDING DEFAULTS INCLUDING CONSTRAINTS)`,
+              `CREATE TABLE telemetry.${name} (LIKE telemetry.${parent} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING GENERATED)`,
             );
             await client.query(
               `ALTER TABLE telemetry.${name} ENABLE ROW LEVEL SECURITY; ALTER TABLE telemetry.${name} FORCE ROW LEVEL SECURITY; CREATE POLICY maintenance ON telemetry.${name} TO telemetry_owner USING (true) WITH CHECK (true); REVOKE ALL ON telemetry.${name} FROM PUBLIC`,

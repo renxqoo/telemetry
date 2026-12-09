@@ -107,6 +107,53 @@ export interface ProductStoreRuntime {
 }
 
 const bucketBoundsMs = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
+const emptyProperties: Properties = Object.freeze({});
+const actorExprSql =
+  "COALESCE(NULLIF(e.ctx_user_id,''), il.user_id, NULLIF(e.ctx_device_id,''), NULLIF(e.ctx_session_id,''))";
+const identityJoinSql =
+  "LEFT JOIN telemetry.identity_links il ON il.project_id=e.project_id AND il.environment=e.environment AND NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL AND il.device_id=NULLIF(e.ctx_device_id,'')";
+const profileJoinSql =
+  "LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.ctx_user_id,''), il.user_id)";
+
+function toEpochMs(value: unknown): number {
+  return value instanceof Date ? value.getTime() : Date.parse(String(value));
+}
+
+function inspectFilterFieldNeeds(
+  filterLists: readonly (readonly { field: string }[] | undefined)[],
+) {
+  let needsProperties = false;
+  let needsContext = false;
+  let needsProfile = false;
+  let needsErrorCode = false;
+  let needsService = false;
+  let needsSource = false;
+  let needsRelease = false;
+  let needsKind = false;
+  for (const list of filterLists) {
+    if (!list) continue;
+    for (const f of list) {
+      if (f.field.startsWith('prop.')) needsProperties = true;
+      else if (f.field.startsWith('ctx.')) needsContext = true;
+      else if (f.field.startsWith('user.')) needsProfile = true;
+      else if (f.field === 'error_code') needsErrorCode = true;
+      else if (f.field === 'service') needsService = true;
+      else if (f.field === 'source') needsSource = true;
+      else if (f.field === 'release') needsRelease = true;
+      else if (f.field === 'kind') needsKind = true;
+    }
+  }
+  return {
+    needsProperties,
+    needsContext,
+    needsProfile,
+    needsErrorCode,
+    needsService,
+    needsSource,
+    needsRelease,
+    needsKind,
+  };
+}
 
 export function estimateQuantileMs(
   buckets: number[],
@@ -1321,15 +1368,10 @@ RETURNING o.*`,
           names,
         ];
         const globalFilters = buildFilterClauses(input.filters, params);
-        let needsProfile = globalFilters.needsProfile;
-        for (const step of input.steps) {
-          if (step.filters) {
-            for (const f of step.filters) {
-              if (f.field.startsWith('user.')) needsProfile = true;
-            }
-          }
-        }
-        let joinExpr = 'NULL::text';
+        const stepNeeds = inspectFilterFieldNeeds(input.steps.map((s) => s.filters));
+        let needsProfile = globalFilters.needsProfile || stepNeeds.needsProfile;
+        const needsService = stepNeeds.needsService || input.steps.some((s) => Boolean(s.service));
+        let joinExpr: string | null = null;
         if (input.join_property) {
           const jField = input.join_property.includes('.')
             ? input.join_property
@@ -1338,62 +1380,75 @@ RETURNING o.*`,
           joinExpr = resolvedJoin.expr;
           needsProfile ||= resolvedJoin.needsProfile;
         }
-        let groupExpr = 'NULL::text';
+        let groupExpr: string | null = null;
         if (input.group_by) {
           const resolvedGroup = resolveFieldExpr(input.group_by, params);
           groupExpr = resolvedGroup.expr;
           needsProfile ||= resolvedGroup.needsProfile;
         }
-        const actorExpr =
-          "COALESCE(NULLIF(e.context->>'user_id',''), il.user_id, NULLIF(e.context->>'device_id',''), NULLIF(e.context->>'session_id',''))";
-        const profileJoin = needsProfile
-          ? `LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.context->>'user_id',''), il.user_id)`
-          : '';
+        const profileJoin = needsProfile ? profileJoinSql : '';
         const extraWhere = globalFilters.clauses.length
           ? ` AND ${globalFilters.clauses.join(' AND ')}`
           : '';
+        const selectParts = [`${actorExprSql} AS actor`, 'e.name', 'e.occurred_at'];
+        if (needsService) selectParts.push('e.service');
+        if (stepNeeds.needsSource) selectParts.push('e.source');
+        if (stepNeeds.needsRelease) selectParts.push('e.release');
+        if (stepNeeds.needsKind) selectParts.push('e.kind');
+        if (stepNeeds.needsProperties) selectParts.push('e.properties');
+        if (stepNeeds.needsContext) selectParts.push('e.context');
+        if (stepNeeds.needsErrorCode) selectParts.push("e.error->>'code' AS error_code");
+        if (stepNeeds.needsProfile) selectParts.push('up.properties AS user_properties');
+        if (joinExpr) selectParts.push(`${joinExpr} AS join_val`);
+        if (groupExpr) selectParts.push(`${groupExpr} AS group_val`);
         const res = await query(
           connection,
-          `SELECT ${actorExpr} AS actor,
-  e.name, e.service, e.source, e.release, e.kind, e.occurred_at, e.received_at,
-  e.properties, e.context, e.error->>'code' AS error_code,
-  ${needsProfile ? 'up.properties' : 'NULL::jsonb'} AS user_properties,
-  ${joinExpr} AS join_val,
-  ${groupExpr} AS group_val
+          `SELECT ${selectParts.join(', ')}
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  ${profileJoin}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > clock_timestamp()
    AND e.name = ANY($6::text[])
    AND e.context IS NOT NULL
-   AND ${actorExpr} IS NOT NULL${extraWhere}
+   AND ${actorExprSql} IS NOT NULL${extraWhere}
  ORDER BY actor, e.occurred_at ASC, e.received_at ASC
  LIMIT 200000`,
           params,
           value,
         );
-        const rows: FunnelRow[] = res.rows.map((row) => ({
-          actor: String(row.actor),
-          name: String(row.name),
-          service: String(row.service),
-          source: String(row.source),
-          release: String(row.release),
-          kind: String(row.kind),
-          ts: new Date(row.occurred_at).getTime(),
-          properties: (row.properties ?? {}) as Properties,
-          context: (row.context ?? null) as Record<string, unknown> | null,
-          userProperties: (row.user_properties ?? null) as Properties | null,
-          ...(row.error_code ? { errorCode: String(row.error_code) } : {}),
-          ...(row.join_val !== null && row.join_val !== undefined
-            ? { joinValue: String(row.join_val) }
-            : {}),
-          ...(row.group_val !== null && row.group_val !== undefined
-            ? { groupValue: String(row.group_val) }
-            : {}),
-        }));
+        const rows: FunnelRow[] = [];
+        for (let i = 0; i < res.rows.length; i += 1) {
+          const row = res.rows[i]!;
+          rows.push({
+            actor: String(row.actor),
+            name: String(row.name),
+            service: needsService ? String(row.service) : '',
+            source: stepNeeds.needsSource ? String(row.source) : '',
+            release: stepNeeds.needsRelease ? String(row.release) : '',
+            kind: stepNeeds.needsKind ? String(row.kind) : '',
+            ts: toEpochMs(row.occurred_at),
+            properties: stepNeeds.needsProperties
+              ? ((row.properties ?? emptyProperties) as Properties)
+              : emptyProperties,
+            context: stepNeeds.needsContext
+              ? ((row.context ?? null) as Record<string, unknown> | null)
+              : null,
+            userProperties: stepNeeds.needsProfile
+              ? ((row.user_properties ?? null) as Properties | null)
+              : null,
+            ...(stepNeeds.needsErrorCode && row.error_code
+              ? { errorCode: String(row.error_code) }
+              : {}),
+            ...(joinExpr && row.join_val !== null && row.join_val !== undefined
+              ? { joinValue: String(row.join_val) }
+              : {}),
+            ...(groupExpr && row.group_val !== null && row.group_val !== undefined
+              ? { groupValue: String(row.group_val) }
+              : {}),
+          });
+        }
         const computed = computeFunnelResults(
           rows,
           input.steps,
@@ -1530,7 +1585,7 @@ ORDER BY 1 ASC, 2 ASC`,
         os: "NULLIF(e.context->>'os','')",
         browser: "NULLIF(e.context->>'browser','')",
         route: "NULLIF(e.context->>'route','')",
-        country: "NULLIF(e.context->>'country','')",
+        country: "NULLIF(e.ctx_country,'')",
         region: "NULLIF(e.context->>'region','')",
         city: "NULLIF(e.context->>'city','')",
       };
@@ -1545,10 +1600,9 @@ ORDER BY 1 ASC, 2 ASC`,
           `SELECT COALESCE(${dimExpr}, 'unknown') AS dim_value,
   count(*) FILTER (WHERE e.kind='event')::bigint AS event_count,
   count(*) FILTER (WHERE e.kind='error')::bigint AS error_count,
-  count(DISTINCT COALESCE(NULLIF(e.context->>'user_id',''), il.user_id, NULLIF(e.context->>'device_id',''), NULLIF(e.context->>'session_id','')))::bigint AS unique_users
+  count(DISTINCT ${actorExprSql})::bigint AS unique_users
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > clock_timestamp()
@@ -1657,8 +1711,7 @@ ORDER BY 1 ASC, 2 ASC`,
           groupAliases.push({ alias, field });
         }
 
-        const actorExpr =
-          "COALESCE(NULLIF(e.context->>'user_id',''), il.user_id, NULLIF(e.context->>'device_id',''), NULLIF(e.context->>'session_id',''))";
+        const actorExpr = actorExprSql;
 
         let metricSql = 'count(*)::double precision';
         if (input.metric === 'unique_users') {
@@ -1705,9 +1758,7 @@ ORDER BY 1 ASC, 2 ASC`,
           `count(DISTINCT ${actorExpr})::bigint AS unique_users`,
         );
 
-        const profileJoin = needsProfile
-          ? `LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.context->>'user_id',''), il.user_id)`
-          : '';
+        const profileJoin = needsProfile ? profileJoinSql : '';
         const groupClause = groupCols.length ? `GROUP BY ${groupCols.join(', ')}` : '';
         const orderClause = input.granularity
           ? 'ORDER BY 1 ASC, metric_value DESC NULLS LAST'
@@ -1717,8 +1768,7 @@ ORDER BY 1 ASC, 2 ASC`,
           connection,
           `SELECT ${selectCols.join(', ')}
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  ${profileJoin}
  WHERE ${whereParts.join(' AND ')}
  ${groupClause}
@@ -1865,18 +1915,15 @@ ORDER BY 1 ASC, 2 ASC`,
         }
         const filterBuilt = buildFilterClauses(input.filters, params);
         whereParts.push(...filterBuilt.clauses);
-        const actorExpr =
-          "COALESCE(NULLIF(e.context->>'user_id',''), il.user_id, NULLIF(e.context->>'device_id',''), NULLIF(e.context->>'session_id',''))";
-        whereParts.push(`${actorExpr} IS NOT NULL`);
-        const profileJoin = filterBuilt.needsProfile
-          ? `LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.context->>'user_id',''), il.user_id)`
-          : '';
+        whereParts.push(`${actorExprSql} IS NOT NULL`);
+        const profileJoin = filterBuilt.needsProfile ? profileJoinSql : '';
+        const routeSelect =
+          input.mode === 'route' ? ", NULLIF(e.context->>'route','') AS route" : '';
         const res = await query(
           connection,
-          `SELECT ${actorExpr} AS actor, e.name, NULLIF(e.context->>'route','') AS route, e.occurred_at
+          `SELECT ${actorExprSql} AS actor, e.name${routeSelect}, e.occurred_at
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  ${profileJoin}
  WHERE ${whereParts.join(' AND ')}
  ORDER BY actor, e.occurred_at ASC, e.received_at ASC
@@ -1884,12 +1931,16 @@ ORDER BY 1 ASC, 2 ASC`,
           params,
           value,
         );
-        const rows: PathRow[] = res.rows.map((r) => ({
-          actor: String(r.actor),
-          name: String(r.name),
-          ...(r.route ? { route: String(r.route) } : {}),
-          ts: new Date(r.occurred_at).getTime(),
-        }));
+        const rows: PathRow[] = [];
+        for (let i = 0; i < res.rows.length; i += 1) {
+          const r = res.rows[i]!;
+          rows.push({
+            actor: String(r.actor),
+            name: String(r.name),
+            ...(input.mode === 'route' && r.route ? { route: String(r.route) } : {}),
+            ts: toEpochMs(r.occurred_at),
+          });
+        }
         const computed = computePathAnalysis(rows, {
           direction: input.direction,
           mode: input.mode,
@@ -1928,21 +1979,24 @@ ORDER BY 1 ASC, 2 ASC`,
         browser: "NULLIF(e.context->>'browser','')",
         utm_source: "NULLIF(e.context->>'utm_source','')",
         release: "NULLIF(e.release,'')",
-        country: "NULLIF(e.context->>'country','')",
+        country: "NULLIF(e.ctx_country,'')",
         region: "NULLIF(e.context->>'region','')",
       };
       const dimExpr = input.group_by ? groupExprMap[input.group_by] : undefined;
       if (input.group_by && !dimExpr) throw new StoreError('invalid_request');
-      return transaction(operation, 'telemetry_events', async (connection, value) => {
-        const scope = setScopeSql(access, ['event', 'error']);
-        await query(connection, scope.sql, scope.params, value);
-        const dimSelect = dimExpr
-          ? `, COALESCE((array_agg(${dimExpr} ORDER BY e.occurred_at ASC) FILTER (WHERE ${dimExpr} IS NOT NULL))[1], 'unknown') AS dim_val`
-          : '';
-        const cteSql = `WITH sess AS (
+      return transaction<AnalyticsSessionsResponse>(
+        operation,
+        'telemetry_events',
+        async (connection, value) => {
+          const scope = setScopeSql(access, ['event', 'error']);
+          await query(connection, scope.sql, scope.params, value);
+          const dimSelect = dimExpr
+            ? `, COALESCE((array_agg(${dimExpr} ORDER BY e.occurred_at ASC) FILTER (WHERE ${dimExpr} IS NOT NULL))[1], 'unknown') AS dim_val`
+            : '';
+          const cteSql = `WITH sess AS ${input.group_by ? 'MATERIALIZED ' : ''}(
  SELECT
-  COALESCE(NULLIF(e.context->>'user_id',''), il.user_id, NULLIF(e.context->>'device_id',''), NULLIF(e.context->>'session_id','')) AS actor,
-  NULLIF(e.context->>'session_id','') AS session_id,
+  ${actorExprSql} AS actor,
+  NULLIF(e.ctx_session_id,'') AS session_id,
   count(*)::bigint AS events,
   (count(*) FILTER (WHERE e.name IN ('$pageview','page_view')))::bigint AS page_views,
   bool_or(e.kind = 'error') AS has_error,
@@ -1952,29 +2006,29 @@ ORDER BY 1 ASC, 2 ASC`,
    COALESCE(sum(CASE WHEN e.name = 'page_leave' AND (e.properties->>'duration_ms') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (e.properties->>'duration_ms')::double precision ELSE 0 END), 0)
   )::double precision AS duration_ms${dimSelect}
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > clock_timestamp()
-   AND e.context IS NOT NULL
-   AND NULLIF(e.context->>'session_id','') IS NOT NULL
+   AND e.ctx_session_id IS NOT NULL
+   AND e.ctx_session_id <> ''
    AND ($6::text IS NULL OR e.service=$6)
    AND ($7::text IS NULL OR e.source=$7)
  GROUP BY 1, 2
 )`;
-        const baseParams = [
-          access.projectId,
-          access.environment,
-          access.allowedServices,
-          input.from,
-          input.to,
-          input.service ?? null,
-          input.source ?? null,
-        ];
-        const summaryRes = await query(
-          connection,
-          `${cteSql}
+          const baseParams = [
+            access.projectId,
+            access.environment,
+            access.allowedServices,
+            input.from,
+            input.to,
+            input.service ?? null,
+            input.source ?? null,
+          ];
+          if (!input.group_by) {
+            const summaryRes = await query(
+              connection,
+              `${cteSql}
  SELECT
   count(*)::bigint AS total_sessions,
   count(DISTINCT actor)::bigint AS unique_users,
@@ -1986,16 +2040,38 @@ ORDER BY 1 ASC, 2 ASC`,
   COALESCE(avg(CASE WHEN is_bounce THEN 1.0 ELSE 0.0 END), 0)::double precision AS bounce_rate,
   COALESCE(avg(CASE WHEN has_error THEN 1.0 ELSE 0.0 END), 0)::double precision AS error_session_rate
  FROM sess`,
-          baseParams,
-          value,
-        );
-        const summary = mapSessionSummaryRow(summaryRes.rows[0]);
-        let groups: AnalyticsSessionGroup[] | undefined;
-        if (input.group_by) {
-          const groupRes = await query(
+              baseParams,
+              value,
+            );
+            return {
+              verified: false,
+              result: {
+                range: { from: input.from, to: input.to },
+                summary: mapSessionSummaryRow(summaryRes.rows[0]),
+              },
+            };
+          }
+          const combinedRes = await query(
             connection,
-            `${cteSql}
+            `${cteSql},
+overall AS (
  SELECT
+  true AS is_summary,
+  NULL::text AS dim_val,
+  count(*)::bigint AS total_sessions,
+  count(DISTINCT actor)::bigint AS unique_users,
+  COALESCE(avg(duration_ms), 0)::double precision AS avg_duration_ms,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p50_duration_ms,
+  percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)::double precision AS p95_duration_ms,
+  COALESCE(avg(events), 0)::double precision AS avg_events,
+  COALESCE(avg(page_views), 0)::double precision AS avg_page_views,
+  COALESCE(avg(CASE WHEN is_bounce THEN 1.0 ELSE 0.0 END), 0)::double precision AS bounce_rate,
+  COALESCE(avg(CASE WHEN has_error THEN 1.0 ELSE 0.0 END), 0)::double precision AS error_session_rate
+ FROM sess
+),
+grouped AS (
+ SELECT
+  false AS is_summary,
   dim_val,
   count(*)::bigint AS total_sessions,
   count(DISTINCT actor)::bigint AS unique_users,
@@ -2009,24 +2085,31 @@ ORDER BY 1 ASC, 2 ASC`,
  FROM sess
  GROUP BY dim_val
  ORDER BY total_sessions DESC, dim_val ASC
- LIMIT $8`,
+ LIMIT $8
+)
+SELECT * FROM overall
+UNION ALL
+SELECT * FROM grouped`,
             [...baseParams, limit],
             value,
           );
-          groups = groupRes.rows.map((r) => ({
-            value: String(r.dim_val ?? 'unknown'),
-            ...mapSessionSummaryRow(r),
-          }));
-        }
-        return {
-          verified: false,
-          result: {
-            range: { from: input.from, to: input.to },
-            summary,
-            ...(groups ? { groups } : {}),
-          },
-        };
-      });
+          const summaryRow = combinedRes.rows.find((r) => Boolean(r.is_summary));
+          const groups: AnalyticsSessionGroup[] = combinedRes.rows
+            .filter((r) => !r.is_summary)
+            .map((r) => ({
+              value: String(r.dim_val ?? 'unknown'),
+              ...mapSessionSummaryRow(r),
+            }));
+          return {
+            verified: false,
+            result: {
+              range: { from: input.from, to: input.to },
+              summary: mapSessionSummaryRow(summaryRow),
+              groups,
+            },
+          };
+        },
+      );
     },
 
     async distribution(
@@ -2067,24 +2150,19 @@ ORDER BY 1 ASC, 2 ASC`,
         const filterBuilt = buildFilterClauses(input.filters, params);
         whereParts.push(...filterBuilt.clauses);
         let needsProfile = filterBuilt.needsProfile;
-        const actorExpr =
-          "COALESCE(NULLIF(e.context->>'user_id',''), il.user_id, NULLIF(e.context->>'device_id',''), NULLIF(e.context->>'session_id',''))";
         let values: number[];
         if (input.mode === 'frequency') {
-          const profileJoin = needsProfile
-            ? `LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.context->>'user_id',''), il.user_id)`
-            : '';
+          const profileJoin = needsProfile ? profileJoinSql : '';
           const res = await query(
             connection,
             `SELECT count(*)::double precision AS val
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  ${profileJoin}
  WHERE ${whereParts.join(' AND ')}
    AND e.context IS NOT NULL
-   AND ${actorExpr} IS NOT NULL
- GROUP BY ${actorExpr}
+   AND ${actorExprSql} IS NOT NULL
+ GROUP BY ${actorExprSql}
  LIMIT 200000`,
             params,
             value,
@@ -2096,15 +2174,12 @@ ORDER BY 1 ASC, 2 ASC`,
             : `prop.${input.property!}`;
           const resolvedProp = resolveFieldExpr(propField, params);
           needsProfile ||= resolvedProp.needsProfile;
-          const profileJoin = needsProfile
-            ? `LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.context->>'user_id',''), il.user_id)`
-            : '';
+          const profileJoin = needsProfile ? profileJoinSql : '';
           const res = await query(
             connection,
             `SELECT (${resolvedProp.expr})::double precision AS val
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  ${profileJoin}
  WHERE ${whereParts.join(' AND ')}
    AND ${resolvedProp.expr} ~ '^-?[0-9]+(\\.[0-9]+)?$'
@@ -2154,14 +2229,10 @@ ORDER BY 1 ASC, 2 ASC`,
           input.to,
           names,
         ];
-        let needsProfile = false;
-        for (const list of [input.start_filters, input.end_filters]) {
-          if (!list) continue;
-          for (const f of list) {
-            if (f.field.startsWith('user.')) needsProfile = true;
-          }
-        }
-        let joinExpr = 'NULL::text';
+        const filterNeeds = inspectFilterFieldNeeds([input.start_filters, input.end_filters]);
+        const hasFilters = Boolean(input.start_filters?.length || input.end_filters?.length);
+        let needsProfile = filterNeeds.needsProfile;
+        let joinExpr: string | null = null;
         if (input.join_property) {
           const jField = input.join_property.includes('.')
             ? input.join_property
@@ -2175,50 +2246,79 @@ ORDER BY 1 ASC, 2 ASC`,
           params.push(input.service);
           serviceClause = ` AND e.service=$${params.length}`;
         }
-        const actorExpr =
-          "COALESCE(NULLIF(e.context->>'user_id',''), il.user_id, NULLIF(e.context->>'device_id',''), NULLIF(e.context->>'session_id',''))";
-        const profileJoin = needsProfile
-          ? `LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.context->>'user_id',''), il.user_id)`
-          : '';
+        const profileJoin = needsProfile ? profileJoinSql : '';
+        const selectParts = [`${actorExprSql} AS actor`, 'e.name', 'e.occurred_at'];
+        if (filterNeeds.needsService) selectParts.push('e.service');
+        if (filterNeeds.needsSource) selectParts.push('e.source');
+        if (filterNeeds.needsRelease) selectParts.push('e.release');
+        if (filterNeeds.needsKind) selectParts.push('e.kind');
+        if (filterNeeds.needsProperties) selectParts.push('e.properties');
+        if (filterNeeds.needsContext) selectParts.push('e.context');
+        if (filterNeeds.needsErrorCode) selectParts.push("e.error->>'code' AS error_code");
+        if (filterNeeds.needsProfile) selectParts.push('up.properties AS user_properties');
+        if (joinExpr) selectParts.push(`${joinExpr} AS join_val`);
         const res = await query(
           connection,
-          `SELECT ${actorExpr} AS actor,
-  e.name, e.service, e.source, e.release, e.kind, e.occurred_at, e.received_at,
-  e.properties, e.context, e.error->>'code' AS error_code,
-  ${needsProfile ? 'up.properties' : 'NULL::jsonb'} AS user_properties,
-  ${joinExpr} AS join_val
+          `SELECT ${selectParts.join(', ')}
  FROM telemetry.telemetry_events e
- LEFT JOIN telemetry.identity_links il
-   ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=NULLIF(e.context->>'device_id','')
+ ${identityJoinSql}
  ${profileJoin}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > clock_timestamp()
    AND e.name = ANY($6::text[])
    AND e.context IS NOT NULL
-   AND ${actorExpr} IS NOT NULL${serviceClause}
+   AND ${actorExprSql} IS NOT NULL${serviceClause}
  ORDER BY actor, e.occurred_at ASC, e.received_at ASC
  LIMIT 200000`,
           params,
           value,
         );
         const intervalRows: IntervalRow[] = [];
-        for (const row of res.rows) {
+        for (let i = 0; i < res.rows.length; i += 1) {
+          const row = res.rows[i]!;
+          const name = String(row.name);
+          const actor = String(row.actor);
+          const ts = toEpochMs(row.occurred_at);
+          const joinValue =
+            joinExpr && row.join_val !== null && row.join_val !== undefined
+              ? String(row.join_val)
+              : undefined;
+          if (!hasFilters) {
+            const isStart = name === input.start_event;
+            const isEnd = name === input.end_event;
+            if (!isStart && !isEnd) continue;
+            intervalRows.push({
+              actor,
+              name,
+              ts,
+              ...(joinValue !== undefined ? { joinValue } : {}),
+              isStart,
+              isEnd,
+            });
+            continue;
+          }
           const base: FunnelRow = {
-            actor: String(row.actor),
-            name: String(row.name),
-            service: String(row.service),
-            source: String(row.source),
-            release: String(row.release),
-            kind: String(row.kind),
-            ts: new Date(row.occurred_at).getTime(),
-            properties: (row.properties ?? {}) as Properties,
-            context: (row.context ?? null) as Record<string, unknown> | null,
-            userProperties: (row.user_properties ?? null) as Properties | null,
-            ...(row.error_code ? { errorCode: String(row.error_code) } : {}),
-            ...(row.join_val !== null && row.join_val !== undefined
-              ? { joinValue: String(row.join_val) }
+            actor,
+            name,
+            service: filterNeeds.needsService ? String(row.service) : '',
+            source: filterNeeds.needsSource ? String(row.source) : '',
+            release: filterNeeds.needsRelease ? String(row.release) : '',
+            kind: filterNeeds.needsKind ? String(row.kind) : '',
+            ts,
+            properties: filterNeeds.needsProperties
+              ? ((row.properties ?? emptyProperties) as Properties)
+              : emptyProperties,
+            context: filterNeeds.needsContext
+              ? ((row.context ?? null) as Record<string, unknown> | null)
+              : null,
+            userProperties: filterNeeds.needsProfile
+              ? ((row.user_properties ?? null) as Properties | null)
+              : null,
+            ...(filterNeeds.needsErrorCode && row.error_code
+              ? { errorCode: String(row.error_code) }
               : {}),
+            ...(joinValue !== undefined ? { joinValue } : {}),
           };
           const isStart =
             base.name === input.start_event && matchesInMemoryFilters(base, input.start_filters);
@@ -2229,7 +2329,7 @@ ORDER BY 1 ASC, 2 ASC`,
             actor: base.actor,
             name: base.name,
             ts: base.ts,
-            ...(base.joinValue !== undefined ? { joinValue: base.joinValue } : {}),
+            ...(joinValue !== undefined ? { joinValue } : {}),
             isStart,
             isEnd,
           });
@@ -2675,8 +2775,8 @@ ORDER BY 1 ASC, 2 ASC`,
    AND received_at >= $4::timestamptz AND received_at < $5::timestamptz
    AND retain_until > clock_timestamp()
    AND ($6::text IS NULL OR service=$6)
-   AND context IS NOT NULL
-   AND (context->>'user_id'=$7 OR context->>'device_id'=ANY($8::text[]))
+   AND ((ctx_user_id IS NOT NULL AND ctx_user_id=$7)
+     OR (ctx_device_id IS NOT NULL AND ctx_device_id=ANY($8::text[])))
  ORDER BY occurred_at ${dir}, received_at ${dir}
  LIMIT $9`,
           [

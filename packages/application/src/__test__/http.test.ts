@@ -1376,4 +1376,94 @@ describe('production hardening regressions', () => {
     });
     expect(otherIpOk.statusCode).toBe(200);
   });
+
+  it('regression: heavy analytics burst concurrency sheds overflow with 503 overloaded without blocking operational queries', async () => {
+    const value = configuration();
+    value.limits.max_concurrent = 20;
+    const { app, store } = setup(true, value);
+    const waiters: (() => void)[] = [];
+    store.analytics = {
+      timeseries: vi.fn(),
+      top: vi.fn(),
+      retention: vi.fn(),
+      breakdown: vi.fn(),
+      query: vi.fn(),
+      sql: vi.fn(),
+      path: vi.fn(),
+      sessions: vi.fn(),
+      distribution: vi.fn(),
+      interval: vi.fn(),
+      funnel: vi.fn(
+        async () =>
+          new Promise((resolve) => {
+            waiters.push(() =>
+              resolve({
+                range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-01T12:00:00.000Z' },
+                window_seconds: 3600,
+                steps: [
+                  {
+                    step: 1,
+                    name: 'a',
+                    users: 10,
+                    conversion_from_previous: 1,
+                    conversion_from_start: 1,
+                  },
+                  {
+                    step: 2,
+                    name: 'b',
+                    users: 5,
+                    conversion_from_previous: 0.5,
+                    conversion_from_start: 0.5,
+                  },
+                ],
+              }),
+            );
+          }),
+      ),
+    } as NonNullable<TelemetryStore['analytics']>;
+
+    const payload = {
+      environment: 'production',
+      steps: [{ name: 'a' }, { name: 'b' }],
+    };
+    const inFlight = Array.from({ length: 4 }, () =>
+      app.inject({
+        method: 'POST',
+        url: '/v1/analytics/funnel',
+        headers: { ...headers, 'content-type': 'application/json' },
+        payload,
+      }),
+    );
+    while (waiters.length < 4) await new Promise((r) => setTimeout(r, 5));
+
+    const overflow = await app.inject({
+      method: 'POST',
+      url: '/v1/analytics/funnel',
+      headers: { ...headers, 'content-type': 'application/json' },
+      payload,
+    });
+    expect(overflow.statusCode).toBe(503);
+    expect(overflow.json().error.code).toBe('overloaded');
+
+    const opEvents = await app.inject({
+      method: 'GET',
+      url: '/v1/events?environment=production&limit=10',
+      headers,
+    });
+    expect(opEvents.statusCode).toBe(200);
+
+    for (const release of waiters) release();
+    const settled = await Promise.all(inFlight);
+    expect(settled.every((res) => res.statusCode === 200)).toBe(true);
+
+    const afterDrain = app.inject({
+      method: 'POST',
+      url: '/v1/analytics/funnel',
+      headers: { ...headers, 'content-type': 'application/json' },
+      payload,
+    });
+    while (waiters.length < 5) await new Promise((r) => setTimeout(r, 5));
+    waiters[4]!();
+    expect((await afterDrain).statusCode).toBe(200);
+  });
 });

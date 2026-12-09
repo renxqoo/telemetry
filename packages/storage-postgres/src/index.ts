@@ -556,7 +556,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     active: number;
   }
   const eventLanes = new Map<string, EventLane>();
-  const maxEventFlushers = settings.maxConnections;
+  const maxEventFlushers = Math.min(settings.maxConnections, 8);
   let storeClosing = false;
 
   function cleanupEventWaiter(waiter: EventWaiter) {

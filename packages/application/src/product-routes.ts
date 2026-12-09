@@ -389,6 +389,25 @@ function cloneConfigMutable(configuration: Configuration): Record<string, any> {
 export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   const { app, store, config } = runtime;
   const issueCursor = cursorCodec<IssuePageKey>(runtime.cursorKeys, () => runtime.now());
+  let activeHeavyAnalytics = 0;
+
+  async function runHeavyAnalytics<T>(
+    request: FastifyRequest,
+    configuration: Configuration,
+    work: (op: OperationOptions) => Promise<T>,
+  ): Promise<T> {
+    const limit = Math.min(
+      configuration.limits.max_concurrent,
+      Math.max(4, Math.floor(configuration.limits.max_concurrent / 16)),
+    );
+    if (activeHeavyAnalytics >= limit) throw new HttpError('overloaded');
+    activeHeavyAnalytics += 1;
+    try {
+      return await runtime.operation(request, work);
+    } finally {
+      activeHeavyAnalytics -= 1;
+    }
+  }
 
   function authorizeAny(
     request: FastifyRequest,
@@ -729,7 +748,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       if (step.service && !identity.services.has(step.service)) throw new HttpError('forbidden');
     }
     const access = buildProductAccess(request, configuration, identity, body.environment);
-    return runtime.operation(request, (op) =>
+    return runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.funnel(
         {
           from,
@@ -765,7 +784,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runtime.operation(request, (op) =>
+    return runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.query(
         {
           from,
@@ -942,7 +961,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     )
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runtime.operation(request, (op) =>
+    return runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.breakdown(
         {
           from,
@@ -976,7 +995,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const access = buildProductAccess(request, configuration, identity, body.environment);
     const allowTraces = identity.permissions.has('read:traces');
     const allowErrors = identity.permissions.has('read:errors');
-    const result = await runtime.operation(request, (op) =>
+    const result = await runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.sql(
         { sql: body.sql, limit: body.limit, allowTraces, allowErrors },
         access,
@@ -1009,7 +1028,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runtime.operation(request, (op) =>
+    return runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.path(
         {
           from,
@@ -1068,7 +1087,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     )
       throw new HttpError('invalid_request');
     const access = buildProductAccess(request, configuration, identity, environment, service);
-    return runtime.operation(request, (op) =>
+    return runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.sessions(
         {
           from,
@@ -1113,7 +1132,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runtime.operation(request, (op) =>
+    return runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.distribution(
         {
           from,
@@ -1148,7 +1167,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    return runtime.operation(request, (op) =>
+    return runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.interval(
         {
           from,

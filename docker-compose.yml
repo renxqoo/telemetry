@@ -18,6 +18,12 @@ services:
       - max_connections=200
       - -c
       - random_page_cost=1.1
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - work_mem=32MB
     volumes:
       - telemetry_pgdata:/var/lib/postgresql/data
     healthcheck:

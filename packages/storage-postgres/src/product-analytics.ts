@@ -39,6 +39,15 @@ const allowedContextKeys = new Set([
   'city',
 ]);
 
+const promotedContextColumns = new Set([
+  'request_id',
+  'trace_id',
+  'user_id',
+  'device_id',
+  'session_id',
+  'country',
+]);
+
 export interface ResolvedField {
   expr: string;
   needsProfile: boolean;
@@ -54,6 +63,9 @@ export function resolveFieldExpr(field: string, params: unknown[]): ResolvedFiel
   if (field.startsWith('ctx.')) {
     const key = field.slice(4);
     if (!allowedContextKeys.has(key)) throw new StoreError('invalid_request');
+    if (promotedContextColumns.has(key)) {
+      return { expr: `e.ctx_${key}`, needsProfile: false };
+    }
     return { expr: `e.context->>'${key}'`, needsProfile: false };
   }
   if (field.startsWith('prop.')) {

@@ -67,7 +67,7 @@ export function createTraceStore(runtime: TraceRuntime): {
 } {
   const { query, transaction, verify, coalesceFallback } = runtime;
   let closing = false;
-  const maxSpanFlushers = runtime.maxConnections;
+  const maxSpanFlushers = Math.min(runtime.maxConnections, 8);
 
   function buildSpanArrays(candidates: SpanCandidate[]) {
     const traceIds: string[] = [];
