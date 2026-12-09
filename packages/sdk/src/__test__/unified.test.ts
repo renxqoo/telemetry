@@ -10,15 +10,14 @@ import {
   TelemetryProvider,
   useTelemetry,
 } from '../next/client.js';
+import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 function ackTransport() {
   const requests: { url: string; body: Record<string, any>; headers: Headers }[] = [];
   const transport = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as Record<
-      string,
-      any
-    >;
+    const raw = init?.body ? decodeWireBody(init) : '{}';
+    const body = JSON.parse(raw) as Record<string, any>;
     const headers = new Headers(init?.headers);
     requests.push({ url, body, headers });
     if (url.endsWith('/v1/traces')) {

@@ -3,6 +3,7 @@ import { createBrowserClient } from '../browser.js';
 import { createServerClient } from '../server.js';
 import type { BrowserOptions, CaptureEvent, TelemetryClient } from '../types.js';
 import type { Envelope } from '../../../protocol/src/types.js';
+import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 const clients: TelemetryClient[] = [];
 const projectId = '0fcff045-b764-4f86-a82d-5b999b4b8a4f';
@@ -26,8 +27,7 @@ function browser(overrides: Partial<BrowserOptions> = {}) {
   return client;
 }
 function payload(init: RequestInit | undefined): Envelope {
-  if (typeof init?.body !== 'string') throw new Error('Expected JSON string');
-  return JSON.parse(init.body) as Envelope;
+  return JSON.parse(decodeWireBody(init)) as Envelope;
 }
 function accept() {
   return vi.fn<typeof fetch>(async (_url, init) => {

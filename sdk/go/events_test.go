@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -52,12 +53,24 @@ func writeAckEnvelope(w http.ResponseWriter, projectID string, env wireEnvelope)
 	})
 }
 
+func readTestRequestBody(r *http.Request) ([]byte, error) {
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		return io.ReadAll(gz)
+	}
+	return io.ReadAll(r.Body)
+}
+
 func makeAckHandler(t *testing.T, projectID string, onBody func(wireEnvelope, http.Header)) http.HandlerFunc {
 	t.Helper()
 	return func(w http.ResponseWriter, r *http.Request) {
-		raw, err := io.ReadAll(r.Body)
+		raw, err := readTestRequestBody(r)
 		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
 		var env wireEnvelope
@@ -228,8 +241,8 @@ func TestClientTrackCaptureErrorPrivacyAndFrames(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(headers) == 0 || headers[0].Get("Content-Encoding") != "" {
-		t.Fatalf("expected no Content-Encoding header on /v1/ingest/server")
+	if len(headers) == 0 || headers[0].Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding header on multi-event /v1/ingest/server batch, got %q", headers[0].Get("Content-Encoding"))
 	}
 	if headers[0].Get("Authorization") != "Bearer "+opts.WriteToken {
 		t.Fatalf("unexpected Authorization header: %q", headers[0].Get("Authorization"))
@@ -396,7 +409,7 @@ func TestClientRetryFailoverRedirectPartialItemsAndSplit(t *testing.T) {
 
 	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := readTestRequestBody(r)
 		var env wireEnvelope
 		_ = json.Unmarshal(raw, &env)
 		for _, ev := range env.Events {
@@ -427,7 +440,7 @@ func TestClientRetryFailoverRedirectPartialItemsAndSplit(t *testing.T) {
 	defer failSrv.Close()
 
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := readTestRequestBody(r)
 		var env wireEnvelope
 		_ = json.Unmarshal(raw, &env)
 		for i, ev := range env.Events {
@@ -487,7 +500,7 @@ func TestClient413SplitAnd401PermanentStop(t *testing.T) {
 	projectID := newUUIDv4()
 	var splitTriggered atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := readTestRequestBody(r)
 		var env wireEnvelope
 		_ = json.Unmarshal(raw, &env)
 		if len(env.Events) > 1 {
@@ -722,7 +735,7 @@ func TestClient409And413WithItemsAndStrictAckRejection(t *testing.T) {
 	projectID := newUUIDv4()
 	var stage atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := readTestRequestBody(r)
 		var env wireEnvelope
 		_ = json.Unmarshal(raw, &env)
 		s := stage.Add(1)
@@ -924,5 +937,134 @@ func TestRegressionCloseReturnsIndependentSliceCopies(t *testing.T) {
 	second := client.Close(context.Background())
 	if len(second.AcknowledgedIDs) != 1 || second.AcknowledgedIDs[0] != orig {
 		t.Fatalf("Close returned aliased slice: expected %q, got %+v", orig, second.AcknowledgedIDs)
+	}
+}
+
+func TestClientIngestGzipCompressionAndDisableGzip(t *testing.T) {
+	projectID := newUUIDv4()
+	var mu sync.Mutex
+	var encodings []string
+	var wireLens []int
+	var decodedLens []int
+	var profileEncodings []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		wireRaw, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		enc := r.Header.Get("Content-Encoding")
+		raw := wireRaw
+		if enc == "gzip" {
+			gz, gzErr := gzip.NewReader(strings.NewReader(string(wireRaw)))
+			if gzErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			raw, err = io.ReadAll(gz)
+			_ = gz.Close()
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		if r.URL.Path == "/v1/profiles/server" {
+			var mut wireProfileMutation
+			if err := json.Unmarshal(raw, &mut); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			profileEncodings = append(profileEncodings, enc)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"request_id":"` + newUUIDv4() + `"}`))
+			return
+		}
+		var env wireEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		encodings = append(encodings, enc)
+		wireLens = append(wireLens, len(wireRaw))
+		decodedLens = append(decodedLens, len(raw))
+		mu.Unlock()
+		writeAckEnvelope(w, projectID, env)
+	}))
+	defer srv.Close()
+
+	opts := baseClientOpts(srv.URL)
+	opts.Mode = PolicyStandard
+	client, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close(context.Background())
+
+	client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+	if res := client.Flush(context.Background()); len(res.AcknowledgedIDs) != 1 {
+		t.Fatalf("expected 1 acked small event, got %+v", res)
+	}
+
+	for i := 0; i < 6; i++ {
+		client.Track(context.Background(), "order.created", map[string]any{"tier": "pro", "note": strings.Repeat("a", 64)}, nil)
+	}
+	if res := client.Flush(context.Background()); len(res.AcknowledgedIDs) != 6 {
+		t.Fatalf("expected 6 acked large batch events, got %+v", res)
+	}
+
+	if err := client.ProfileSet(context.Background(), "user-gzip-1", map[string]any{
+		"bio1": strings.Repeat("telemetry ", 18),
+		"bio2": strings.Repeat("telemetry ", 18),
+		"bio3": strings.Repeat("telemetry ", 18),
+		"bio4": strings.Repeat("telemetry ", 18),
+		"plan": "pro",
+	}); err != nil {
+		t.Fatalf("ProfileSet gzip failed: %v", err)
+	}
+
+	plainOpts := baseClientOpts(srv.URL)
+	plainOpts.Mode = PolicyStandard
+	plainOpts.DisableGzip = true
+	plainClient, err := NewClient(plainOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plainClient.Close(context.Background())
+
+	for i := 0; i < 6; i++ {
+		plainClient.Track(context.Background(), "order.created", map[string]any{"tier": "pro", "note": strings.Repeat("c", 64)}, nil)
+	}
+	if res := plainClient.Flush(context.Background()); len(res.AcknowledgedIDs) != 6 {
+		t.Fatalf("expected 6 acked plain events, got %+v", res)
+	}
+	if err := plainClient.ProfileSet(context.Background(), "user-plain-1", map[string]any{
+		"bio1": strings.Repeat("telemetry ", 18),
+		"bio2": strings.Repeat("telemetry ", 18),
+		"bio3": strings.Repeat("telemetry ", 18),
+		"bio4": strings.Repeat("telemetry ", 18),
+	}); err != nil {
+		t.Fatalf("ProfileSet plain failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(encodings) != 3 {
+		t.Fatalf("expected 3 ingest batches, got %d (%v)", len(encodings), encodings)
+	}
+	if encodings[0] != "" {
+		t.Fatalf("expected small batch (<512B) to stay uncompressed, got %q (decoded=%d)", encodings[0], decodedLens[0])
+	}
+	if encodings[1] != "gzip" || wireLens[1] >= decodedLens[1] {
+		t.Fatalf("expected large batch to be gzipped smaller than raw, enc=%q wire=%d raw=%d", encodings[1], wireLens[1], decodedLens[1])
+	}
+	if encodings[2] != "" {
+		t.Fatalf("expected DisableGzip batch to stay uncompressed, got %q", encodings[2])
+	}
+	if len(profileEncodings) != 2 || profileEncodings[0] != "gzip" || profileEncodings[1] != "" {
+		t.Fatalf("expected profile encodings [gzip, \"\"], got %v", profileEncodings)
 	}
 }

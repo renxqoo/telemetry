@@ -6,6 +6,7 @@ import { maximumTimerDelayMs } from '../config.js';
 import { createServerClient } from '../server.js';
 import { parseRetryAfterMs } from '../transport.js';
 import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
+import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 function ackResponse(body: string) {
   const parsed = JSON.parse(body) as {
@@ -54,7 +55,7 @@ describe('event SDK property invariants and bug regressions', () => {
           events: { action: {} },
           limits: { maxAttempts: 1, flushIntervalMs: 10000 },
           transport: async (_url, init) => {
-            const response = (await ackResponse(init?.body as string).json()) as IngestResponse;
+            const response = (await ackResponse(decodeWireBody(init)).json()) as IngestResponse;
             response.project_id = project;
             response.acknowledged.reverse();
             response.acknowledged[0]!.status = 'already_present';
@@ -108,7 +109,7 @@ describe('event SDK property invariants and bug regressions', () => {
           errorCodes: ['E_SAFE'],
           safeMessages: { E_SAFE: 'safe_text' },
           transport: async (_url, init) => {
-            const body = (init?.body as string | undefined) ?? '';
+            const body = decodeWireBody(init);
             sent.push(body);
             return ackResponse(body);
           },
@@ -231,7 +232,7 @@ describe('event SDK property invariants and bug regressions', () => {
           release: '1',
           buildId: 'b1',
           limits: { dedupeWindowMs: 100, flushIntervalMs: 50 },
-          transport: async (_url, init) => ackResponse((init?.body as string | undefined) ?? ''),
+          transport: async (_url, init) => ackResponse(decodeWireBody(init)),
         });
         try {
           const shared = new Error('repeat');
@@ -314,7 +315,7 @@ describe('event SDK property invariants and bug regressions', () => {
           limits: { maxAttempts: 3, retryBaseMs: 1, retryMaxMs: 2, flushIntervalMs: 60000 },
           transport: async (_url, init) => {
             calls++;
-            const body = (init?.body as string | undefined) ?? '';
+            const body = decodeWireBody(init);
             const parsed = JSON.parse(body) as { events: { id: string }[] };
             if (calls === 1) {
               return Response.json(
@@ -385,7 +386,7 @@ describe('event SDK property invariants and bug regressions', () => {
             if (outcome === 'throw') throw new Error('boom');
             return outcome as boolean;
           },
-          transport: async (_url, init) => ackResponse((init?.body as string | undefined) ?? ''),
+          transport: async (_url, init) => ackResponse(decodeWireBody(init)),
         });
         try {
           const id = client.track('e', { k: 'ok' });

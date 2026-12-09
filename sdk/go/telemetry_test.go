@@ -26,8 +26,13 @@ func TestUnifiedTelemetryDSNStandardModeAndRedaction(t *testing.T) {
 			_, _ = w.Write([]byte(`{}`))
 			return
 		}
+		raw, err := readTestRequestBody(r)
+		if err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
 		var env wireEnvelope
-		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		if err := json.Unmarshal(raw, &env); err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -178,8 +183,14 @@ func TestSuperPropsTimersUTMAndProfiles(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/ingest/server":
+			raw, err := readTestRequestBody(r)
+			if err != nil {
+				t.Errorf("read events: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			var env wireEnvelope
-			if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			if err := json.Unmarshal(raw, &env); err != nil {
 				t.Errorf("decode events: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -206,8 +217,14 @@ func TestSuperPropsTimersUTMAndProfiles(t *testing.T) {
 				Acknowledged: acks,
 			})
 		case "/v1/profiles/server":
+			raw, err := readTestRequestBody(r)
+			if err != nil {
+				t.Errorf("read profile: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			var mut wireProfileMutation
-			if err := json.NewDecoder(r.Body).Decode(&mut); err != nil {
+			if err := json.Unmarshal(raw, &mut); err != nil {
 				t.Errorf("decode profile: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -319,8 +336,13 @@ func TestPrecisionRedactionDeterministicIDAndRequiredRules(t *testing.T) {
 	var mu sync.Mutex
 	var got []CaptureEvent
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := readTestRequestBody(r)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		var env wireEnvelope
-		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		if err := json.Unmarshal(raw, &env); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

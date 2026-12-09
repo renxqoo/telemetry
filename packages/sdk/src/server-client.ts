@@ -38,6 +38,7 @@ export function createServerClient(options: ServerOptions): ServerClient {
       config.token,
       config.limits.requestTimeoutMs,
       config.debug === 'dry_run',
+      config.compression,
     );
   }
 

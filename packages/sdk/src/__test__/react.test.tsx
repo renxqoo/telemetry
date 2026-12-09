@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { TelemetryErrorBoundary } from '../react.js';
 import { createServerClient } from '../server.js';
 import type { Envelope } from '../../../protocol/src/types.js';
+import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 describe('TelemetryErrorBoundary', () => {
   it('captures render errors with react_boundary mechanism and resets cleanly when resetKey changes', async () => {
@@ -17,7 +18,7 @@ describe('TelemetryErrorBoundary', () => {
       events: {},
       limits: { flushIntervalMs: 60000 },
       transport: async (_url, init) => {
-        const body = JSON.parse(init?.body as string) as Envelope;
+        const body = JSON.parse(decodeWireBody(init)) as Envelope;
         sent.push(body);
         return Response.json({
           request_id: '00000000-0000-4000-8000-000000000001',

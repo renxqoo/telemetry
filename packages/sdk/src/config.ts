@@ -11,6 +11,7 @@ import type { Envelope, PolicyMode, Source } from '../../protocol/src/types.js';
 import type {
   BrowserOptions,
   CommonOptions,
+  Compression,
   DebugMode,
   Limits,
   PropertyDefinitions,
@@ -52,6 +53,7 @@ export interface Configuration {
   safeMessages: Readonly<Record<string, string>>;
   sampleRate: { event: number; error: number };
   eventFilter?: CommonOptions['eventFilter'];
+  compression: Compression;
   limits: Limits;
   transport: typeof fetch;
 }
@@ -223,6 +225,8 @@ export function configuration(
     throw new Error('Invalid sample rate');
   if (options.eventFilter !== undefined && typeof options.eventFilter !== 'function')
     throw new Error('Invalid event filter');
+  const compression: Compression = options.compression ?? 'gzip';
+  if (compression !== 'gzip' && compression !== 'none') throw new Error('Invalid compression mode');
   const transport = options.transport ?? globalThis.fetch;
   if (typeof transport !== 'function' || typeof globalThis.crypto?.randomUUID !== 'function')
     throw new Error('Telemetry requires fetch and Web Crypto');
@@ -244,6 +248,7 @@ export function configuration(
     safeMessages,
     sampleRate,
     eventFilter: options.eventFilter,
+    compression,
     limits,
     transport,
   };

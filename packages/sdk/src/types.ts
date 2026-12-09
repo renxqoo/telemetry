@@ -13,6 +13,7 @@ export type TrackProperties = Readonly<Record<string, PropertyValue | undefined>
 export type SuperPropertyValue = PropertyValue | undefined | (() => PropertyValue | undefined);
 export type SuperProperties = Readonly<Record<string, SuperPropertyValue>>;
 export type DebugMode = boolean | 'dry_run';
+export type Compression = 'gzip' | 'none';
 export type BrowserPersistence = 'localStorage' | 'memory';
 export interface BrowserIdentity {
   deviceId?: string;
@@ -104,6 +105,7 @@ export interface CommonOptions {
   safeMessages?: Readonly<Record<string, string>>;
   sampleRate?: { event?: number; error?: number };
   eventFilter?: (this: void, event: CaptureEvent) => boolean;
+  compression?: Compression;
   limits?: Partial<Limits>;
   transport?: typeof fetch;
 }

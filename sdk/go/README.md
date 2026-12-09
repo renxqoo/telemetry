@@ -10,7 +10,7 @@
 - **埋点与错误客户端（`Client`）**：
   - `NewClient`、`Track`、`CaptureError`、`CaptureErrorWithProperties`、`CaptureErrorWithMechanism`、`Flush`、`Close`、`Diagnostics`。
   - 本地白名单校验事件名、属性类型/必填（`PropertyRule.Required`）/范围/枚举/字节数。错误上报提取结构化 `type`、已注册的 `code`/`safe_message` 与最多 30 帧 Go 堆栈，建议构建使用 `-trimpath`。采集跳过空错误值，元数据访问失败时保留可用的安全信息。
-  - 有界异步队列与错误预留配额（满时原子保护错误上报）、低频普通事件同批合并、指针错误短窗口去重、过滤器重入保护（`filter_failure`）、幂等 UUIDv4 重试、多端点切换、`Retry-After` 退避、代理非 JSON 401/403/404/413/415 正确处置、409/410/422/413 单项剔除与分批拆分、严格 ACK 校验与并发安全生命周期（`Close` 返回独立切片副本并清理内存令牌）。
+  - 有界异步队列与错误预留配额（满时原子保护错误上报）、低频普通事件同批合并、≥512 字节批次与 Profile 请求自动 `gzip` 压缩（可通过 `DisableGzip` 关闭）、指针错误短窗口去重、过滤器重入保护（`filter_failure`）、幂等 UUIDv4 重试、多端点切换、`Retry-After` 退避、代理非 JSON 401/403/404/413/415 正确处置、409/410/422/413 单项剔除与分批拆分、严格 ACK 校验与并发安全生命周期（`Close` 返回独立切片副本并清理内存令牌）。
 - **服务端链路追踪（`Tracer`）**：
   - `NewTracer`、`StartSpan`、`WithSpan`、`CurrentContext`、`ContextWithSpan`、`ExtractTraceContext`、`InjectTraceContext`、`Flush`、`Close`、`Diagnostics`。
   - 通过标准 `context.Context` 传播 `SpanContext`，支持 W3C `traceparent`/`tracestate`（含白名单策略过滤）与确定性 IEEE-754 `SampleRate` 采样。

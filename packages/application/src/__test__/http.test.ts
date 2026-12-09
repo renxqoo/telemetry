@@ -1,6 +1,7 @@
 import { traceDefaults, emptyTracePolicy } from '../../../protocol/src/traces/types.js';
 import { createHash } from 'node:crypto';
 import { createConnection } from 'node:net';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createCollector,
@@ -540,8 +541,96 @@ describe('collector authentication and ingestion', () => {
       retryable: true,
     });
   });
-  it('rejects oversized and compressed bodies without storage calls', async () => {
+  it('accepts bounded gzip ingest payloads and rejects corrupt, unsupported, or oversized bodies without storage calls', async () => {
     const { app, store } = setup();
+    const validGzip = gzipSync(Buffer.from(JSON.stringify(envelope())));
+    const accepted = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/server',
+      headers: {
+        ...writeHeaders,
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      },
+      payload: validGzip,
+    });
+    expect(accepted.statusCode).toBe(200);
+    expect(accepted.json().acknowledged).toHaveLength(1);
+    expect(store.writer.appendBatch).toHaveBeenCalledTimes(1);
+
+    const mutateProfile = vi.fn(async () => ({
+      project_id: configuration().projects[0]!.id,
+      environment: 'production',
+      user_id: 'user-gzip-1',
+      properties: { plan: 'pro' },
+      linked_device_ids: ['dev-gzip-1'],
+      first_seen_at: '2026-11-01T12:00:00.000Z',
+      last_seen_at: '2026-11-01T12:00:00.000Z',
+      updated_at: '2026-11-01T12:00:00.000Z',
+    }));
+    store.profiles = {
+      mutate: mutateProfile,
+      get: vi.fn(async () => null),
+      timeline: vi.fn(async () => {
+        throw new Error('unexpected timeline query');
+      }),
+    };
+    const profilePayload = {
+      schema_version: '1',
+      environment: 'production',
+      service: 'web',
+      user_id: 'user-gzip-1',
+      device_id: 'dev-gzip-1',
+      set: { plan: 'pro' },
+    };
+    const profileAccepted = await app.inject({
+      method: 'POST',
+      url: '/v1/profiles/server',
+      headers: {
+        ...writeHeaders,
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      },
+      payload: gzipSync(Buffer.from(JSON.stringify(profilePayload))),
+    });
+    expect(profileAccepted.statusCode).toBe(200);
+    expect(mutateProfile).toHaveBeenCalledTimes(1);
+
+    const browserAccepted = await app.inject({
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: {
+        origin: 'https://example.com',
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      },
+      payload: gzipSync(Buffer.from(JSON.stringify(envelope(true)))),
+    });
+    expect(browserAccepted.statusCode).toBe(200);
+    expect(browserAccepted.json().acknowledged).toHaveLength(1);
+    expect(store.writer.appendBatch).toHaveBeenCalledTimes(2);
+
+    const preflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/v1/ingest/browser',
+      headers: { origin: 'https://example.com' },
+    });
+    expect(preflight.statusCode).toBe(204);
+    expect(preflight.headers['access-control-allow-headers']).toBe(
+      'Content-Type, Content-Encoding',
+    );
+
+    const profilePreflight = await app.inject({
+      method: 'OPTIONS',
+      url: '/v1/profiles/browser',
+      headers: { origin: 'https://example.com' },
+    });
+    expect(profilePreflight.statusCode).toBe(204);
+    expect(profilePreflight.headers['access-control-allow-headers']).toBe(
+      'Content-Type, Content-Encoding',
+    );
+
+    vi.mocked(store.writer.appendBatch).mockClear();
     expect(
       (
         await app.inject({
@@ -552,6 +641,48 @@ describe('collector authentication and ingestion', () => {
         })
       ).statusCode,
     ).toBe(400);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/ingest/server',
+          headers: { ...writeHeaders, 'content-encoding': 'br' },
+          payload: envelope(),
+        })
+      ).statusCode,
+    ).toBe(415);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/ingest/server',
+          headers: {
+            ...writeHeaders,
+            'content-type': 'application/json',
+            'content-encoding': 'gzip, gzip',
+          },
+          payload: validGzip,
+        })
+      ).statusCode,
+    ).toBe(415);
+    const gzipBomb = gzipSync(
+      Buffer.from(JSON.stringify({ ...envelope(), extra: 'x'.repeat(40000) })),
+    );
+    expect(gzipBomb.byteLength).toBeLessThan(32 * 1024);
+    expect(
+      (
+        await app.inject({
+          method: 'POST',
+          url: '/v1/ingest/server',
+          headers: {
+            ...writeHeaders,
+            'content-type': 'application/json',
+            'content-encoding': 'gzip',
+          },
+          payload: gzipBomb,
+        })
+      ).statusCode,
+    ).toBe(413);
     expect(
       (
         await app.inject({

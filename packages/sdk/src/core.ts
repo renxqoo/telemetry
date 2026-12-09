@@ -266,6 +266,7 @@ export function createClient(
             abortResult = { status: 429, retryAfterMs };
           },
           dryRunMode,
+          config.compression,
         ).catch(() => abortResult),
         cutoff,
       ]);

@@ -8,6 +8,47 @@ import type {
   ProfileMutationRequest,
   Source,
 } from '../../protocol/src/types.js';
+import type { Compression } from './types.js';
+
+const gzipMinBytes = 512;
+const utf8Encoder = new TextEncoder();
+
+async function compressGzip(serialized: string): Promise<Uint8Array<ArrayBuffer> | null> {
+  const Compressor = (globalThis as { CompressionStream?: typeof CompressionStream })
+    .CompressionStream;
+  if (typeof Compressor !== 'function') return null;
+  const raw = utf8Encoder.encode(serialized);
+  if (raw.byteLength < gzipMinBytes) return null;
+  try {
+    const stream = new Compressor('gzip');
+    const writer = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    const [chunks] = await Promise.all([
+      (async () => {
+        const list: Uint8Array[] = [];
+        for (;;) {
+          const part = await reader.read();
+          if (part.done) break;
+          list.push(part.value);
+        }
+        return list;
+      })(),
+      writer.write(raw).then(() => writer.close()),
+    ]);
+    let total = 0;
+    for (const chunk of chunks) total += chunk.byteLength;
+    if (total === 0 || total >= raw.byteLength) return null;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
 
 const acknowledgementSchema = z
   .strictObject({
@@ -86,15 +127,19 @@ export async function sendAttempt(
   controller: AbortController,
   onRateLimit: (retryAfterMs: number) => void,
   dryRun = false,
+  compression: Compression = 'gzip',
 ): Promise<AttemptResult> {
   const targetUrl = dryRun ? `${endpoint}?dry_run=true` : endpoint;
+  const serialized = canonicalize(envelope);
+  const compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
   const response = await transport(targetUrl, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
+      ...(compressed ? { 'content-encoding': 'gzip' } : {}),
       ...(token ? { authorization: `Bearer ${token}` } : {}),
     },
-    body: canonicalize(envelope),
+    body: compressed ?? serialized,
     signal: controller.signal,
     credentials: 'omit',
     redirect: 'error',
@@ -178,9 +223,11 @@ export async function sendProfileMutation(
   token: string | undefined,
   timeoutMs: number,
   dryRun = false,
+  compression: Compression = 'gzip',
 ): Promise<boolean> {
   if (!endpoints.length) return false;
-  const body = canonicalize(mutation);
+  const serialized = canonicalize(mutation);
+  const compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
   for (const endpoint of endpoints) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
@@ -190,9 +237,10 @@ export async function sendProfileMutation(
         method: 'POST',
         headers: {
           'content-type': 'application/json',
+          ...(compressed ? { 'content-encoding': 'gzip' } : {}),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
         },
-        body,
+        body: compressed ?? serialized,
         signal: controller.signal,
         credentials: 'omit',
         redirect: 'error',

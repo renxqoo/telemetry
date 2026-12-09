@@ -287,8 +287,13 @@ func TestPropertyGoProxyNonJSON400DropsImmediately(t *testing.T) {
 
 func TestPropertyGoRunFilterDeepRecursionAndCrossClientIsolation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := readTestRequestBody(r)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		var env wireEnvelope
-		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		if err := json.Unmarshal(raw, &env); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

@@ -40,6 +40,7 @@ export type {
   BrowserPersistence,
   CaptureContext,
   CaptureEvent,
+  Compression,
   DebugMode,
   DefaultTelemetry,
   Diagnostics,
@@ -223,6 +224,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
       undefined,
       config.limits.requestTimeoutMs,
       config.debug === 'dry_run',
+      config.compression,
     );
   }
 

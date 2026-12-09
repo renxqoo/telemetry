@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -193,6 +194,7 @@ type ClientOptions struct {
 	ErrorCodes         []string
 	SafeMessages       map[string]string
 	SampleRate         SampleRate
+	DisableGzip        bool
 	EventFilter        func(CaptureEvent) bool
 	Limits             Limits
 	HTTPClient         *http.Client
@@ -354,17 +356,18 @@ type Client struct {
 	buildID            string
 	mode               PolicyMode
 	captureSafeMessage bool
+	disableGzip        bool
 	redactKeys         map[string]struct{}
 	events             map[string]PropertyDefinitions
-	errorProperties PropertyDefinitions
-	errorCodes      map[string]struct{}
-	safeMessages    map[string]string
-	sampleEvent     float64
-	sampleError     float64
-	eventFilter     func(CaptureEvent) bool
-	limits          Limits
-	httpClient      *http.Client
-	envelopeBaseLen int
+	errorProperties    PropertyDefinitions
+	errorCodes         map[string]struct{}
+	safeMessages       map[string]string
+	sampleEvent        float64
+	sampleError        float64
+	eventFilter        func(CaptureEvent) bool
+	limits             Limits
+	httpClient         *http.Client
+	envelopeBaseLen    int
 
 	mu             sync.Mutex
 	queue          []*eventEntry
@@ -723,27 +726,28 @@ func NewClient(options ClientOptions) (*Client, error) {
 		buildID:            options.BuildID,
 		mode:               mode,
 		captureSafeMessage: options.CaptureSafeMessage,
+		disableGzip:        options.DisableGzip,
 		redactKeys:         redactKeys,
 		events:             events,
-		errorProperties: errorProps,
-		errorCodes:      errorCodes,
-		safeMessages:    safeMessages,
-		sampleEvent:     sampleEvent,
-		sampleError:     sampleError,
-		eventFilter:     options.EventFilter,
-		limits:          limits,
-		httpClient:      newHTTPClient(options.HTTPClient),
-		envelopeBaseLen: len(baseEnv),
-		dropped:         make(map[string]int),
-		state:           "active",
-		expectedProj:    options.ProjectID,
-		dedupe:          make(map[any]dedupeRecord),
-		observers:       make(map[*eventObserver]struct{}),
-		superProps:      make(map[string]any),
-		timers:          make(map[string]goTimerState),
-		closeDone:       make(chan struct{}),
-		wake:            make(chan struct{}, 1),
-		done:            make(chan struct{}),
+		errorProperties:    errorProps,
+		errorCodes:         errorCodes,
+		safeMessages:       safeMessages,
+		sampleEvent:        sampleEvent,
+		sampleError:        sampleError,
+		eventFilter:        options.EventFilter,
+		limits:             limits,
+		httpClient:         newHTTPClient(options.HTTPClient),
+		envelopeBaseLen:    len(baseEnv),
+		dropped:            make(map[string]int),
+		state:              "active",
+		expectedProj:       options.ProjectID,
+		dedupe:             make(map[any]dedupeRecord),
+		observers:          make(map[*eventObserver]struct{}),
+		superProps:         make(map[string]any),
+		timers:             make(map[string]goTimerState),
+		closeDone:          make(chan struct{}),
+		wake:               make(chan struct{}, 1),
+		done:               make(chan struct{}),
 	}
 	go client.loop()
 	return client, nil
@@ -2119,6 +2123,26 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 	return selected, 0
 }
 
+const ingestGzipMinBytes = 512
+
+func maybeGzipPayload(body []byte) ([]byte, string) {
+	if len(body) < ingestGzipMinBytes {
+		return body, ""
+	}
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
+	if _, err := gz.Write(body); err != nil {
+		return body, ""
+	}
+	if err := gz.Close(); err != nil {
+		return body, ""
+	}
+	if compressed.Len() >= len(body) {
+		return body, ""
+	}
+	return compressed.Bytes(), "gzip"
+}
+
 func (c *Client) sendBatch(ctx context.Context, endpoint string, batch []*eventEntry, expectedProj string) attemptResult {
 	events := make([]CaptureEvent, len(batch))
 	for i, item := range batch {
@@ -2135,11 +2159,18 @@ func (c *Client) sendBatch(ctx context.Context, endpoint string, batch []*eventE
 	if err != nil {
 		return attemptResult{status: 0}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	wireBody, encoding := body, ""
+	if !c.disableGzip {
+		wireBody, encoding = maybeGzipPayload(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(wireBody))
 	if err != nil {
 		return attemptResult{status: 0}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if encoding != "" {
+		req.Header.Set("Content-Encoding", encoding)
+	}
 	req.Header.Set("Authorization", "Bearer "+c.writeToken)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -2618,6 +2649,10 @@ func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	wireBody, encoding := body, ""
+	if !c.disableGzip {
+		wireBody, encoding = maybeGzipPayload(body)
+	}
 	var lastErr error
 	for _, ep := range c.endpoints {
 		if !strings.HasSuffix(ep, "/v1/ingest/server") {
@@ -2625,13 +2660,16 @@ func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) 
 		}
 		profileURL := strings.TrimSuffix(ep, "/v1/ingest/server") + "/v1/profiles/server"
 		reqCtx, cancel := context.WithTimeout(ctx, c.limits.RequestTimeout)
-		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, profileURL, bytes.NewReader(body))
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, profileURL, bytes.NewReader(wireBody))
 		if reqErr != nil {
 			cancel()
 			lastErr = reqErr
 			continue
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if encoding != "" {
+			req.Header.Set("Content-Encoding", encoding)
+		}
 		req.Header.Set("Authorization", "Bearer "+c.writeToken)
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {

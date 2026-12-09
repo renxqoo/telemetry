@@ -1,6 +1,18 @@
+import { gunzipSync } from 'node:zlib';
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import type { Envelope } from '../packages/protocol/src/types.js';
+
+function decodePostJson<T>(request: {
+  headers(): Record<string, string>;
+  postDataBuffer(): Buffer | null;
+}): T {
+  const raw = request.postDataBuffer();
+  if (!raw) throw new Error('Missing request body');
+  const decoded =
+    request.headers()['content-encoding']?.toLowerCase() === 'gzip' ? gunzipSync(raw) : raw;
+  return JSON.parse(decoded.toString('utf8')) as T;
+}
 
 let bundleSource: string;
 let pluginsBundleSource: string;
@@ -31,17 +43,18 @@ test('browser telemetry persists device_id and session_id across reload, capture
   const origin = 'https://dx-app.example:8443';
   const received: Envelope['events'] = [];
   const profileCalls: Record<string, unknown>[] = [];
+  let gzipRequests = 0;
 
   await page.route('**/*', async (route) => {
     const request = route.request();
     const cors = {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'content-type',
+      'access-control-allow-headers': 'content-type, content-encoding',
       'access-control-allow-methods': 'POST',
     };
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     if (request.method() === 'POST' && request.url().includes('/v1/profiles/browser')) {
-      profileCalls.push(request.postDataJSON() as Record<string, unknown>);
+      profileCalls.push(decodePostJson<Record<string, unknown>>(request));
       return route.fulfill({
         status: 200,
         headers: { ...cors, 'content-type': 'application/json' },
@@ -49,7 +62,8 @@ test('browser telemetry persists device_id and session_id across reload, capture
       });
     }
     if (request.method() === 'POST' && request.url().includes('/v1/ingest/browser')) {
-      const body = request.postDataJSON() as Envelope;
+      if (request.headers()['content-encoding']?.toLowerCase() === 'gzip') gzipRequests += 1;
+      const body = decodePostJson<Envelope>(request);
       received.push(...body.events);
       return route.fulfill({
         status: 200,
@@ -158,6 +172,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
 
   const err = received.find((e) => e.kind === 'error');
   expect(err?.error?.handled).toBe(true);
+  expect(gzipRequests).toBeGreaterThanOrEqual(1);
 });
 
 test('browser optional plugins capture data-telemetry-click, data-telemetry-expose, and web_vital in Chromium', async ({
@@ -170,12 +185,12 @@ test('browser optional plugins capture data-telemetry-click, data-telemetry-expo
     const request = route.request();
     const cors = {
       'access-control-allow-origin': origin,
-      'access-control-allow-headers': 'content-type',
+      'access-control-allow-headers': 'content-type, content-encoding',
       'access-control-allow-methods': 'POST',
     };
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     if (request.method() === 'POST' && request.url().includes('/v1/ingest/browser')) {
-      const body = request.postDataJSON() as Envelope;
+      const body = decodePostJson<Envelope>(request);
       received.push(...body.events);
       return route.fulfill({
         status: 200,

@@ -10,6 +10,7 @@ import {
 import { captureHandledResult, createOnRequestError } from '../next/server.js';
 import type { Envelope } from '../../../protocol/src/types.js';
 import type { BrowserOptions, TelemetryClient } from '../types.js';
+import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 const projectId = '0fcff045-b764-4f86-a82d-5b999b4b8a4f';
 const requestId = 'ee31edb7-81b7-4c6d-afba-225a54f1c4b5';
@@ -44,8 +45,7 @@ function browser(overrides: Partial<BrowserOptions> = {}) {
   return client;
 }
 function wireBody(init: RequestInit | undefined): string {
-  if (typeof init?.body !== 'string') throw new Error('Expected JSON string');
-  return init.body;
+  return decodeWireBody(init);
 }
 function payload(init: RequestInit | undefined): Envelope {
   return JSON.parse(wireBody(init)) as Envelope;
@@ -365,10 +365,12 @@ describe('SDK capture and immutable context', () => {
   it('regression: materialized native Error messages with empty names or shortened text must not become uploaded frames', async () => {
     const module = new URL('../server.ts', import.meta.url).href;
     const source = `
+import { gunzipSync } from 'node:zlib';
 import { createServerClient } from ${JSON.stringify(module)};
 const bodies = [];
 const client = createServerClient({ endpoints: ['https://collector.example/v1/ingest/server'], environment: 'test', service: 'api', release: '1', buildId: '1', writeToken: 'writer.' + 's'.repeat(32), transport: async (_url, init) => {
-  const body = JSON.parse(init.body); bodies.push(body);
+  const raw = init.body instanceof Uint8Array ? gunzipSync(init.body).toString('utf8') : init.body;
+  const body = JSON.parse(raw); bodies.push(body);
   return Response.json({ request_id: 'ee31edb7-81b7-4c6d-afba-225a54f1c4b5', project_id: '0fcff045-b764-4f86-a82d-5b999b4b8a4f', environment: 'test', service: 'api', source: 'server', acknowledged: body.events.map((event) => ({ id: event.id, status: 'stored', received_at: '2026-11-01T02:00:01.000Z', retain_until: '2026-12-01T02:00:01.000Z' })) });
 } });
 for (const name of ['', 'Custom Error']) {
@@ -1449,5 +1451,55 @@ describe('sdk production regressions', () => {
         createServerClient({ ...base, writeToken: badToken, transport: accept() }),
       ).toThrow();
     }
+  });
+
+  it('compresses large ingest batches with gzip by default and honors compression: none and missing CompressionStream', async () => {
+    const gzipTransport = accept();
+    const client = browser({ transport: gzipTransport });
+    for (let i = 0; i < 6; i += 1) {
+      client.track('model_viewed', { model_id: `model-${i}-${'a'.repeat(16)}` });
+    }
+    const flushed = client.flush();
+    await settle();
+    expect((await flushed).acknowledgedIds).toHaveLength(6);
+    const gzipInit = gzipTransport.mock.calls[0]?.[1];
+    expect(new Headers(gzipInit?.headers).get('content-encoding')).toBe('gzip');
+    expect(gzipInit?.body).toBeInstanceOf(Uint8Array);
+    const decoded = wireBody(gzipInit);
+    expect((gzipInit!.body as Uint8Array).byteLength).toBeLessThan(Buffer.byteLength(decoded));
+    expect(JSON.parse(decoded).events).toHaveLength(6);
+
+    const plainTransport = accept();
+    const plainClient = browser({ transport: plainTransport, compression: 'none' });
+    for (let i = 0; i < 6; i += 1) {
+      plainClient.track('model_viewed', { model_id: `plain-${i}-${'b'.repeat(16)}` });
+    }
+    const plainFlushed = plainClient.flush();
+    await settle();
+    expect((await plainFlushed).acknowledgedIds).toHaveLength(6);
+    const plainInit = plainTransport.mock.calls[0]?.[1];
+    expect(new Headers(plainInit?.headers).get('content-encoding')).toBeNull();
+    expect(typeof plainInit?.body).toBe('string');
+
+    vi.stubGlobal('CompressionStream', undefined);
+    try {
+      const fallbackTransport = accept();
+      const fallbackClient = browser({ transport: fallbackTransport });
+      for (let i = 0; i < 6; i += 1) {
+        fallbackClient.track('model_viewed', { model_id: `fb-${i}-${'c'.repeat(16)}` });
+      }
+      const fbFlushed = fallbackClient.flush();
+      await settle();
+      expect((await fbFlushed).acknowledgedIds).toHaveLength(6);
+      const fbInit = fallbackTransport.mock.calls[0]?.[1];
+      expect(new Headers(fbInit?.headers).get('content-encoding')).toBeNull();
+      expect(typeof fbInit?.body).toBe('string');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+
+    expect(() =>
+      browser({ transport: accept(), compression: 'br' as unknown as 'gzip' }),
+    ).toThrow();
   });
 });

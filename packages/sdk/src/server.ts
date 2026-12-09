@@ -42,6 +42,7 @@ export type {
   TelemetryClient,
   CaptureContext,
   CaptureEvent,
+  Compression,
   DebugMode,
   FlushOptions,
   FlushResult,

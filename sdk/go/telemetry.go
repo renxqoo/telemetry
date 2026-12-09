@@ -88,6 +88,7 @@ func New(opts Options) (*Telemetry, error) {
 		ErrorCodes:         opts.ErrorCodes,
 		SafeMessages:       opts.SafeMessages,
 		SampleRate:         opts.SampleRate,
+		DisableGzip:        opts.DisableGzip,
 		EventFilter:        opts.EventFilter,
 		Limits:             opts.Limits,
 		HTTPClient:         opts.HTTPClient,

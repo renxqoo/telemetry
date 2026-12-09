@@ -1,3 +1,4 @@
+import { gunzipSync } from 'node:zlib';
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import type { Envelope } from '../packages/protocol/src/types.js';
@@ -42,13 +43,17 @@ for (const scenario of scenarios) {
       const request = route.request();
       const cors = {
         'access-control-allow-origin': origin,
-        'access-control-allow-headers': 'content-type',
+        'access-control-allow-headers': 'content-type, content-encoding',
         'access-control-allow-methods': 'POST',
         'access-control-allow-credentials': 'true',
       };
       if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
       if (request.method() === 'POST') {
-        const body = request.postDataJSON() as Envelope;
+        const raw = request.postDataBuffer();
+        if (!raw) throw new Error('Missing request body');
+        const decoded =
+          request.headers()['content-encoding']?.toLowerCase() === 'gzip' ? gunzipSync(raw) : raw;
+        const body = JSON.parse(decoded.toString('utf8')) as Envelope;
         const url = new URL(request.url());
         requests.push({
           origin: url.origin,

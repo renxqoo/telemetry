@@ -109,6 +109,7 @@ await telemetry.close({ timeoutMs: 2000 });
 | identify | 仅浏览器提供 `identify(id: string 或 null)`，按协议限制校验；服务端每调用显式传 userId |
 | reset | 仅浏览器提供 `reset({ resetDevice? })`，默认清理用户并轮换 session（保留持久化 device_id），`resetDevice: true` 可一并轮换设备标识；已排队事件保留捕获时的不可变上下文 |
 | flush / close | 都接受 timeoutMs，返回 FlushResult；close 还完成关闭状态与资源清理 |
+| compression | 可选 `'gzip'`（默认）或 `'none'`；默认在载荷 ≥512 字节且压缩后更小时通过 Web `CompressionStream('gzip')` 发送 `Content-Encoding: gzip`，不支持该接口时自动回退明文 JSON；离页 `keepalive` 补发保持明文 JSON |
 
 通用 SDK 只公开调用方需要的采集和生命周期能力；框架适配自行设置受支持的 mechanism，不向业务开放任意来源覆盖。所有事件在入队时复制并冻结逻辑快照，调用方后续修改 properties/context 不能改变重试载荷。
 
@@ -136,7 +137,7 @@ await telemetry.close({ timeoutMs: 2000 });
 | `POST /v1/ingest/browser` | 公开 project_key；Origin、环境、服务约束；source 固定 browser |
 | `POST /v1/ingest/server` | `Authorization: Bearer <write-token>`；要求 write:server；source 固定 server |
 
-正常请求 `Content-Type: application/json`。首期不接受压缩请求体，避免解压资源不明确。浏览器可通过同源固定代理路径访问；代理剥离 Cookie、认证头和上游私密头，不给浏览器路径注入服务端写入凭证。跨域方式只开放明确 Origin，浏览器写入不使用 Cookie 认证。
+正常请求 `Content-Type: application/json`，`Content-Encoding` 支持缺省、`identity` 或单层 `gzip`。压缩前与解压后字节上限均为 32 KiB（超限返回 `413 payload_too_large`），其他或重复编码返回 `415 unsupported_media`，损坏的 gzip 返回 `400 invalid_request`；该规则同时适用于 `/v1/ingest/{browser,server}` 与 `/v1/profiles/{browser,server}`，浏览器 CORS 预检允许 `Content-Type, Content-Encoding`。浏览器可通过同源固定代理路径访问；代理剥离 Cookie、认证头和上游私密头，不给浏览器路径注入服务端写入凭证。跨域方式只开放明确 Origin，浏览器写入不使用 Cookie 认证。
 
 请求示例中的标识全部为占位与样本数据：
 
@@ -201,7 +202,8 @@ await telemetry.close({ timeoutMs: 2000 });
 | 401 unauthenticated / 403 forbidden | 当前凭证无效或范围不符 | 停止自动重试，等待配置修正 |
 | 409 event_conflict | 相同事件身份、不同规范载荷 | 丢弃明确冲突项；其余原事件可在总预算内重组一次 |
 | 410 event_expired | 原事件已过保留期或处于删除收据状态 | 不重建、不重试该 ID |
-| 413 payload_too_large | 字节或数量上限超出 | 合法事件可拆批一次；超大单事件丢弃 |
+| 413 payload_too_large | 压缩前/解压后字节或数量上限超出 | 合法事件可拆批一次；超大单事件丢弃 |
+| 415 unsupported_media | 不支持的 `Content-Encoding` 或多层编码 | 终止该请求，记录本地诊断 |
 | 422 invalid_event | 项目事件或属性策略不符 | 按明确索引移除无效项；其余原事件可重组一次 |
 | 429 quota_exceeded | 超出已声明项目配额 | 在总预算内遵循 Retry-After，不增加发送压力 |
 | 503 overloaded / storage_unavailable / confirmation_unknown / audit_unavailable | 系统过载、依赖或确认失败 | 退避重试；unknown 不等于未写入 |
