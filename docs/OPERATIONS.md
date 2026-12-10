@@ -64,7 +64,7 @@ flowchart LR
 
 候选探针参数是ttl=30秒、loop_wait=5秒、retry_timeout=5秒，显式primary_start_timeout=0，避免PostgreSQL崩溃后等待默认300秒才尝试切换。watchdog采用safety_margin=-1，使设备超时为ttl的一半，并在真实设备上验证DCS更新后进程暂停的隔离路径。这些是演练起点，实际RTO还包括仲裁、提升、备库追赶、入口摘除、连接池重建和客户端重试；未量测前不宣称能在30秒内恢复。现有集群必须通过Patroni动态配置应用primary_start_timeout，不能只替换bootstrap文件。[Patroni动态配置](https://patroni.readthedocs.io/en/latest/dynamic_configuration.html)
 
-同步复制会增加延迟，并在缺少安全副本时限制写入；必须保护数据而不是强制提升落后副本。健康时持续监控两个备库的复制延迟，保证失去一个可用区后仍有可提升、可恢复同步写入的节点。[PostgreSQL 同步复制](https://www.postgresql.org/docs/18/warm-standby.html#SYNCHRONOUS-REPLICATION)、[Patroni 复制模式](https://patroni.readthedocs.io/en/latest/replication_modes.html)
+同步复制会增加延迟，并在缺少安全副本时限制写入；必须保护数据而不是强制提升落后副本。健康时持续监控两个备库的复制延迟，保证失去一个可用区后仍有可提升、可恢复同步写入的节点。[PostgreSQL 同步复制](https://www.postgresql.org/docs/17/warm-standby.html#SYNCHRONOUS-REPLICATION)、[Patroni 复制模式](https://patroni.readthedocs.io/en/latest/replication_modes.html)
 
 所有成功 COMMIT、重复确认与查询审计屏障采用 [服务端设计](BACKEND.md#6-批量写入事务与提交确认) 的保护规则。Collector/Query 数据连接固定并核验 client_min_messages=warning，保证同步等待取消的 WARNING 可达；无法恢复或核验时停止该连接的 HA 操作。独立提交截止、消息被屏蔽、取消同步等待、只读重复确认、异步降级都是故障验收重点。
 

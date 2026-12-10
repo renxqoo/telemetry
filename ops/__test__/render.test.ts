@@ -31,8 +31,8 @@ function inventory() {
     })),
     database_cidrs: ['10.0.0.0/8'],
     tls: { ca: '/tls/ca.crt', cert: '/tls/server.crt', key: '/tls/server.key' },
-    postgres_bin: '/usr/lib/postgresql/18/bin',
-    data_directory: '/var/lib/postgresql/18/data',
+    postgres_bin: '/usr/lib/postgresql/17/bin',
+    data_directory: '/var/lib/postgresql/17/data',
     backup: { repository: '/backup' },
   };
 }

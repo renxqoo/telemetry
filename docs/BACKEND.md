@@ -125,7 +125,7 @@ fingerprint v2 使用项目、环境、服务、来源、错误类型、已注�
 
 ## 5. PostgreSQL 逻辑数据模型
 
-以下为目标模型，实际 SQL 迁移要在 PostgreSQL 18 环境验证后生成。
+以下为目标模型，实际 SQL 迁移要在 PostgreSQL 17 环境验证后生成。
 
 | 表 | 关键字段、键与约束 | 依据 |
 | --- | --- | --- |
@@ -181,9 +181,9 @@ sequenceDiagram
 
 ### COMMIT 取消的特殊处理
 
-PostgreSQL 的同步复制等待被取消时，可能出现本地已提交、复制未确认的 WARNING，而不是普通回滚错误。因此只检查 COMMIT 命令标签不足以证明安全确认。[PostgreSQL 18 同步等待源码](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/replication/syncrep.c)
+PostgreSQL 的同步复制等待被取消时，可能出现本地已提交、复制未确认的 WARNING，而不是普通回滚错误。因此只检查 COMMIT 命令标签不足以证明安全确认。[PostgreSQL 17 同步等待源码](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/replication/syncrep.c)
 
-数据操作阶段使用 statement_timeout 与 lock_timeout。PostgreSQL 18 的 finish_xact_command 在最终提交前调用 disable_statement_timeout，不能用 statement_timeout 承诺同步 COMMIT 的等待上界，也不能假设销毁客户端连接会唤醒等待。[PostgreSQL 18 提交入口源码](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/tcop/postgres.c)
+数据操作阶段使用 statement_timeout 与 lock_timeout。PostgreSQL 17 的 finish_xact_command 在最终提交前调用 disable_statement_timeout，不能用 statement_timeout 承诺同步 COMMIT 的等待上界，也不能假设销毁客户端连接会唤醒等待。[PostgreSQL 17 提交入口源码](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/tcop/postgres.c)
 
 驱动在发送 COMMIT 前安装基于单调时钟的独立截止保护，提交等待预算取剩余请求预算扣除响应余量后的值，候选上限 1 秒；不足以安全进入提交阶段时回滚，不发送 COMMIT。到期、调用方取消或断连时，先不可逆地锁定 confirmation_unknown，再对原后端发起有界 CancelRequest；不等待清理完成才结束 HTTP 请求。COMMIT 完成回调也必须重新核对截止与取消状态，避免事件循环延迟导致晚到 COMMIT 被确认为成功。
 
@@ -193,7 +193,7 @@ PostgreSQL 的同步复制等待被取消时，可能出现本地已提交、复
 
 TCP 断开和客户端池销毁不证明数据库后端退出。连接建立时登记目标物理节点、数据库、角色、backend PID、完整精度 backend_start 和非秘密连接 nonce。超时会话进入有界待清理登记，在同一物理节点通过专用清理连接核对 pg_stat_activity；仍存在时按策略先取消、再终止。紧邻每次取消或终止操作前重新核对节点、PID、启动时间、角色和 nonce，以降低 PID 复用误操作风险；清理角色采用最小权限，清理能力不暴露给公网。
 
-使用 pg_cancel_backend/pg_terminate_backend 的清理路径仍有残余竞态：这些函数按 PID 寻址，不接收预期 backend_start 或 nonce，身份核对与发出信号之间没有原子绑定。核对后旧会话退出且 PID 被复用时，信号仍可能影响新会话；即使将核对和函数调用合并到同一 SQL，也不能保证绝对无误操作。未证实原后端退出时，继续计入原物理节点的连接预算。[PostgreSQL 18 信号函数与 PID 复用限制](https://github.com/postgres/postgres/blob/REL_18_STABLE/src/backend/storage/ipc/signalfuncs.c#L98-L103)
+使用 pg_cancel_backend/pg_terminate_backend 的清理路径仍有残余竞态：这些函数按 PID 寻址，不接收预期 backend_start 或 nonce，身份核对与发出信号之间没有原子绑定。核对后旧会话退出且 PID 被复用时，信号仍可能影响新会话；即使将核对和函数调用合并到同一 SQL，也不能保证绝对无误操作。未证实原后端退出时，继续计入原物理节点的连接预算。[PostgreSQL 17 信号函数与 PID 复用限制](https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/storage/ipc/signalfuncs.c)
 
 每节点连接预算包含健康活跃、空闲和尚未证实退出的后端，客户端销毁不能直接释放预算。达到待清理上限时停止向该节点建立新连接；清理通道有独立保留连接和截止时间。只有确认后端退出，或节点重启/可靠隔离证据成立时才回收登记。节点不可达的旧会话按旧物理节点计量，不错误套用新主库的 PID 空间。
 

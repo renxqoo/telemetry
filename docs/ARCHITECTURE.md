@@ -67,7 +67,7 @@ Collector 与 Query API 复用协议和存储适配代码，生产时分开部�
 | 存储适配 | 实现写入与查询语义、迁移、保留期清理 | 数据库细节集中于各自驱动 |
 | CLI | 调用查询 API、输出 JSON/文本、按请求 ID 排查、离线源码映射 | 不直接连接生产数据库，令牌不通过命令行参数传递 |
 
-实现采用 TypeScript、ESM、Bun 1.4.5 统一运行时（工作区、脚本、服务与 CLI）、Hono 5（`Bun.serve` 原生引擎）、Zod 4、`pg` 8 参数化 SQL 和 PostgreSQL 18。SDK 与接收端共用 protocol 的 `zod/mini` schema；公共类型定义位于 protocol/types.ts，运行时输入以 schema 校验。
+实现采用 TypeScript、ESM、Bun 1.4.5 统一运行时（工作区、脚本、服务与 CLI）、Hono 5（`Bun.serve` 原生引擎）、Zod 4、`pg` 8 参数化 SQL 和 PostgreSQL 17。SDK 与接收端共用 protocol 的 `zod/mini` schema；公共类型定义位于 protocol/types.ts，运行时输入以 schema 校验。
 
 依赖补丁以仓库 package.json、bun.lock 为准，生产容器镜像见 Dockerfile。构建生成的 dist/build.json 记录实际 Bun 版本与浏览器包大小；本机验证不替代目标镜像和生产容量验收。
 

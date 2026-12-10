@@ -1,6 +1,6 @@
 # Telemetry 单机 Docker 部署
 
-发布平台为 `linux/amd64`。Docker 运行 Collector、Query API、Worker 和 Maintainer。Telemetry 连接宿主机上独立的 PostgreSQL 18 实例，连接走回环地址。
+发布平台为 `linux/amd64`。Docker 运行 Collector、Query API、Worker 和 Maintainer。Telemetry 连接宿主机上独立的 PostgreSQL 17.11 实例，连接走回环地址。
 
 本手册用于发布审核。正式域名、目标机端口、可用资源、备份去向和执行窗口在上线前确认。单机部署有宿主机和数据库单点。
 
@@ -104,19 +104,26 @@ docker image inspect "$TELEMETRY_IMAGE" --format '{{.Id}} {{.Os}}/{{.Architectur
 
 ## 4. 准备宿主机 PostgreSQL
 
-数据库管理员先确认 PostgreSQL 18 二进制安装位置。若缺少 PostgreSQL 18，仅安装目标系统支持的二进制包，使用独立系统账号 `telemetrypg`、数据目录 `/var/lib/oneaster-telemetry-pg/data`、套接字目录 `/run/oneaster-telemetry-pg` 和独立服务单元 `oneaster-telemetry-pg.service`。现有项目的 PostgreSQL 服务、角色和数据目录不参与迁移。PostgreSQL 角色属于实例，单建一个库无法隔离本项目的角色变更。
+宿主机已有 PostgreSQL 17.11 时，可以复用该版本的 `postgres`、`initdb` 和备份工具。为 Telemetry 创建独立实例，使用系统账号 `telemetrypg`、数据目录 `/var/lib/oneaster-telemetry-pg/data`、套接字目录 `/run/oneaster-telemetry-pg` 和服务单元 `oneaster-telemetry-pg.service`。现有数据库继续由原服务管理。PostgreSQL 角色属于实例，单建一个库无法隔离本项目迁移涉及的角色和后台会话清理权限。
 
-首次初始化由管理员执行。下例中的 `PG18_BIN` 必须替换为核实后的绝对路径。确认数据目录为空，再运行 `initdb`。
+首次初始化由管理员执行。将 `PG17_BIN` 设置为已安装的 PostgreSQL 二进制目录。
 
 ```sh
-PG18_BIN=/实际的/PostgreSQL18/bin
+PG17_BIN=/实际的/PostgreSQL17/bin
+"$PG17_BIN/postgres" --version
+"$PG17_BIN/pg_dump" --version
+```
+
+两条命令均应显示 17.11。确认数据目录为空，再运行 `initdb`。
+
+```sh
 sudo useradd --system --home-dir /var/lib/oneaster-telemetry-pg --shell /sbin/nologin telemetrypg
 sudo install -d -m 0700 -o telemetrypg -g telemetrypg /var/lib/oneaster-telemetry-pg/data
-sudo -u telemetrypg "$PG18_BIN/initdb" -D /var/lib/oneaster-telemetry-pg/data \
+sudo -u telemetrypg "$PG17_BIN/initdb" -D /var/lib/oneaster-telemetry-pg/data \
   -U telemetrypg --auth-local=peer --auth-host=scram-sha-256 --pwprompt --encoding=UTF8
 ```
 
-在新实例的 `postgresql.conf` 设置下列值。按剩余容量确定数据库的内存和磁盘预算。
+以下设置写入新实例的 `postgresql.conf`。按剩余容量确定数据库的内存和磁盘预算。
 
 ```conf
 listen_addresses = '127.0.0.1'
@@ -139,14 +146,14 @@ host    telemetry   telemetry_migration_login,telemetry_collector_login,telemetr
 
 ```ini
 [Unit]
-Description=OneAster Telemetry PostgreSQL 18
+Description=OneAster Telemetry PostgreSQL 17.11
 After=network.target
 
 [Service]
 User=telemetrypg
 Group=telemetrypg
 RuntimeDirectory=oneaster-telemetry-pg
-ExecStart=/实际的/PostgreSQL18/bin/postgres -D /var/lib/oneaster-telemetry-pg/data
+ExecStart=/实际的/PostgreSQL17/bin/postgres -D /var/lib/oneaster-telemetry-pg/data
 KillSignal=SIGINT
 TimeoutStopSec=60
 Restart=on-failure
@@ -158,7 +165,7 @@ WantedBy=multi-user.target
 运行 `sudo systemctl daemon-reload` 和 `sudo systemctl enable --now oneaster-telemetry-pg.service`。随后用该实例的专用套接字进入 `psql`，核对 `SHOW data_directory`、`SHOW server_version` 和 `SHOW port`。
 
 ```sh
-sudo -u telemetrypg "$PG18_BIN/psql" -X -v ON_ERROR_STOP=1 \
+sudo -u telemetrypg "$PG17_BIN/psql" -X -v ON_ERROR_STOP=1 \
   -h /run/oneaster-telemetry-pg -p 55432 -d postgres
 ```
 
@@ -261,13 +268,14 @@ JSON 文件须允许镜像内 UID 10001 读取。探针退出码须为 0，首�
 
 ## 7. 备份和回滚
 
-首次切流前建立专用实例的备份任务。至少备份应用库和角色定义，存入受限目录并复制到异机存储。以下逻辑备份可还原到一个离散的备份点。需要时间点恢复时，另行配置 WAL 归档并演练。
+首次切流前为 Telemetry 实例建立独立备份任务。核对备份命令连接的是 Telemetry 的套接字、端口和数据库。如果同机现有任务按数据库服务或连接串备份，新实例需要单独纳入任务。备份应用库和角色定义，存入受限目录并复制到异机存储。以下逻辑备份可还原到一个离散的备份点。需要时间点恢复时，另行配置 WAL 归档并演练。
 
 ```sh
 umask 077
-sudo -u telemetrypg "$PG18_BIN/pg_dump" -h /run/oneaster-telemetry-pg -p 55432 -Fc telemetry > telemetry.dump
-sudo -u telemetrypg "$PG18_BIN/pg_dumpall" -h /run/oneaster-telemetry-pg -p 55432 \
+sudo -u telemetrypg "$PG17_BIN/pg_dump" -h /run/oneaster-telemetry-pg -p 55432 -Fc telemetry > telemetry.dump
+sudo -u telemetrypg "$PG17_BIN/pg_dumpall" -h /run/oneaster-telemetry-pg -p 55432 \
   --roles-only --no-role-passwords > telemetry-roles.sql
+"$PG17_BIN/pg_restore" --list telemetry.dump >/dev/null
 sha256sum telemetry.dump telemetry-roles.sql > backup.sha256
 ```
 
@@ -277,9 +285,9 @@ sha256sum telemetry.dump telemetry-roles.sql > backup.sha256
 sha256sum -c backup.sha256
 test "$(grep -cx 'CREATE ROLE telemetrypg;' telemetry-roles.sql)" -eq 1
 sed '/^CREATE ROLE telemetrypg;$/d' telemetry-roles.sql |
-  sudo -u telemetrypg "$PG18_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$RESTORE_SOCKET" -p "$RESTORE_PORT" -d postgres
-sudo -u telemetrypg "$PG18_BIN/createdb" -h "$RESTORE_SOCKET" -p "$RESTORE_PORT" telemetry
-sudo -u telemetrypg "$PG18_BIN/pg_restore" --exit-on-error --single-transaction \
+  sudo -u telemetrypg "$PG17_BIN/psql" -X -v ON_ERROR_STOP=1 -h "$RESTORE_SOCKET" -p "$RESTORE_PORT" -d postgres
+sudo -u telemetrypg "$PG17_BIN/createdb" -h "$RESTORE_SOCKET" -p "$RESTORE_PORT" telemetry
+sudo -u telemetrypg "$PG17_BIN/pg_restore" --exit-on-error --single-transaction \
   -h "$RESTORE_SOCKET" -p "$RESTORE_PORT" -d telemetry < telemetry.dump
 ```
 

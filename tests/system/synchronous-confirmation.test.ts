@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { Client } from 'pg';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startPostgres } from '../support/postgres.js';
-describe('PostgreSQL 18 independent synchronous confirmation probe', () => {
+describe('PostgreSQL independent synchronous confirmation probe', () => {
   it.each([
     { timeoutMs: 25, messages: 'warning' },
     { timeoutMs: 50, messages: 'warning' },

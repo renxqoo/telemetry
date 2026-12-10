@@ -55,7 +55,7 @@ afterAll(async () => {
   for (const s of stores) await s.close(operation());
 });
 
-describe('PostgreSQL 18 product storage capabilities', () => {
+describe('PostgreSQL product storage capabilities', () => {
   it('regression: SQL analytics preserves the query role for the next audited read on the pooled connection', async () => {
     const admin = new Client({ connectionString });
     await admin.connect();

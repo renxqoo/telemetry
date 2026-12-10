@@ -75,7 +75,7 @@ M0–M6 已有实现及本地验证，M7 已提供部署工件，M8 仍受生产
 | typecheck | 各包 TypeScript 与公共类型兼容检查 |
 | build | browser/server SDK 与类型声明、Node 服务和 CLI 工件；确认浏览器依赖图无服务端代码 |
 | test:unit | 规范化、授权、序列化、队列、计时和纯规则的行为用例与覆盖率 |
-| test:integration | Node + PostgreSQL 18 的事务、RLS、保留、审计与查询；真实驱动 |
+| test:integration | Bun + PostgreSQL 17 的事务、RLS、保留、审计与查询；真实驱动 |
 | test:e2e | SDK、HTTP、CLI、浏览器和实际 Next 适配的完整路径 |
 | test:ha | 独立故障装置，复现确认、切换、隔离与三故障域验收 |
 

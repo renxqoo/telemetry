@@ -19,13 +19,13 @@ export async function freePort(): Promise<number> {
 }
 export async function postgresBinaries(): Promise<string> {
   if (process.env.TELEMETRY_PG_BIN) return process.env.TELEMETRY_PG_BIN;
-  for (const directory of ['/opt/homebrew/opt/postgresql@18/bin', '/usr/lib/postgresql/18/bin']) {
+  for (const directory of ['/opt/homebrew/opt/postgresql@17/bin', '/usr/lib/postgresql/17/bin']) {
     try {
       await access(join(directory, 'initdb'));
       return directory;
     } catch {}
   }
-  throw new Error('PostgreSQL 18 binaries required. Set TELEMETRY_PG_BIN to the bin directory.');
+  throw new Error('PostgreSQL 17 binaries required. Set TELEMETRY_PG_BIN to the bin directory.');
 }
 export async function startPostgres(): Promise<{
   url: string;

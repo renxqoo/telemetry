@@ -1,6 +1,6 @@
 # OneAster Telemetry
 
-独立、无头、高性能且高可用的数据埋点、错误追踪、分布式链路追踪、告警与产品分析平台。通过统一极简 SDK 接入业务代码，集中保存于 PostgreSQL 18，通过受审计 API 与 CLI 检索、管理与运维。
+独立、无头、高性能且高可用的数据埋点、错误追踪、分布式链路追踪、告警与产品分析平台。通过统一极简 SDK 接入业务代码，集中保存于 PostgreSQL 17，通过受审计 API 与 CLI 检索、管理与运维。
 
 ## 核心能力
 
@@ -9,9 +9,9 @@
 - **服务端强幂等与业务时间戳**：TS（`deterministicEventId`）与 Go（`DeterministicEventID`）SDK 均支持在 `CaptureContext` 中显式传入确定性 UUID v4 `eventId` 与业务发生时间 `occurredAt`，供 Outbox 重试或异步抄送直接命中 Collector 幂等收据。
 - **错误 Issue 聚合与 SourceMap 闭环**：基于 16 分片防热锁计数与受影响用户去重实时聚合 Issue，支持 `open`/`resolved`/`ignored` 状态流转与已解决回归自动检测；支持服务端 SourceMap 上传（`POST /v1/sourcemaps`）在线按需还原（`?symbolicate=true`）与 CLI 本地离线还原。
 - **实时多通道告警引擎**：事务型 Outbox + 多副本 HA Worker（`apps/worker`）。Worker 使用 `SKIP LOCKED` 领取待处理记录，并在数据库租约期内评估阈值规则。进程退出后的未完成记录可重新领取，Webhook 可能重复投递。支持新错误、回归、错误数阈值、Trace P95 延迟以及业务事件峰值和骤降告警，内置冷却去重和 Webhook（HMAC 签名）、飞书、钉钉及 Slack 通道。
-- **PostgreSQL 18 单栈产品分析与用户画像引擎**：16 分片小时级事件与链路（12 桶对数延迟直方图）预聚合 + 真实小时/日 UV 表 + 轻量 `identity_links`（登录前 `device_id` 与登录后 `user_id` 动态串联）+ `user_profiles` 原子画像（`set`/`set_once`/`increment`/`unset`）+ 隐私安全粗粒度地域维度（Collector 基于可信代理 CDN/Nginx 头或本地 MaxMind `.mmdb` 自动补齐 `country`/`region`/`city`，不存储原始 IP），支持受控只读 SQL 分析与 CSV 导出（`POST /v1/analytics/sql`）、通用属性聚合分析（`POST /v1/analytics/query`）、滑动重锚与同属性关联漏斗、N 天留存、用户路径分析（`POST /v1/analytics/path`）、Session 会话聚合（`GET /v1/analytics/sessions`）、频次与属性分布（`POST /v1/analytics/distribution`）、事件间隔耗时（`POST /v1/analytics/interval`）、单用户行为时间线（`/v1/users/:id/timeline`）、`?dry_run=true` 实时校验、脏数据隔离诊断（`/v1/diagnostics/rejections`）与 CLI NDJSON 批量历史数据导入（`import`）及 CSV 导出。
+- **PostgreSQL 17 单栈产品分析与用户画像引擎**：16 分片小时级事件与链路（12 桶对数延迟直方图）预聚合 + 真实小时/日 UV 表 + 轻量 `identity_links`（登录前 `device_id` 与登录后 `user_id` 动态串联）+ `user_profiles` 原子画像（`set`/`set_once`/`increment`/`unset`）+ 隐私安全粗粒度地域维度（Collector 基于可信代理 CDN/Nginx 头或本地 MaxMind `.mmdb` 自动补齐 `country`/`region`/`city`，不存储原始 IP），支持受控只读 SQL 分析与 CSV 导出（`POST /v1/analytics/sql`）、通用属性聚合分析（`POST /v1/analytics/query`）、滑动重锚与同属性关联漏斗、N 天留存、用户路径分析（`POST /v1/analytics/path`）、Session 会话聚合（`GET /v1/analytics/sessions`）、频次与属性分布（`POST /v1/analytics/distribution`）、事件间隔耗时（`POST /v1/analytics/interval`）、单用户行为时间线（`/v1/users/:id/timeline`）、`?dry_run=true` 实时校验、脏数据隔离诊断（`/v1/diagnostics/rejections`）与 CLI NDJSON 批量历史数据导入（`import`）及 CSV 导出。
 - **动态配置控制面**：PostgreSQL 持久化控制面（`TELEMETRY_CONFIG_SOURCE=database`）+ Admin API/CLI 动态管理项目、浏览器密钥与服务端 Token（创建自动返回 DSN，库内仅存 SHA-256），配置变更自动热生效，支持永不过期或显式有效期窗口。
-- **强持久性与高可用底座**：PostgreSQL 18 同步事务确认、幂等收据表、强制 RLS 隔离、审计屏障、Group Commit 批量合并、分区维护与分片压缩；提供一键 `docker-compose.yml`、原生 Linux `systemd` 与三区 Patroni HA 渲染模板。
+- **强持久性与高可用底座**：PostgreSQL 17 同步事务确认、幂等收据表、强制 RLS 隔离、审计屏障、Group Commit 批量合并、分区维护与分片压缩；提供一键 `docker-compose.yml`、原生 Linux `systemd` 与三区 Patroni HA 渲染模板。
 
 > 真实三可用区物理容灾、硬件 Watchdog Fencing、异地备份还原与 30 天 99.99% 线上 SLO 仍需在目标三区基础设施上使用 `bun run test:ha` 与 `bun run test:probe` 完成验收。
 
@@ -25,7 +25,7 @@ docker compose logs bootstrap
 
 `bootstrap` 容器会自动完成数据库迁移并初始化首个 `standard` 模式项目，一次性打印可直接复制的 `browser_dsn`、`server_dsn`、`write_token` 与 `operator_token`。
 
-命名卷 `telemetry_pgdata` 挂载在 `/var/lib/postgresql`，PostgreSQL 18 的数据目录位于其中的 `18/docker`。更换已有实例的容器前，先核对实际数据卷并完成备份。如果数据位于其他卷，先把备份恢复到命名卷，再启动服务。
+Compose 固定使用 PostgreSQL 17.11，将 `telemetry_pg17data` 挂载到 `/var/lib/postgresql/data`。新部署从空卷初始化。已有 PostgreSQL 18 实例继续使用原镜像和卷。需要转移旧数据时，在隔离的 17.11 实例验证逻辑导出和恢复后再切换。
 
 ## 业务接入速览
 
@@ -52,7 +52,7 @@ docker compose logs bootstrap
 
 ## 开发、测试与运维命令
 
-使用 Bun 1.4.5、PostgreSQL 18、Go 1.24+：
+使用 Bun 1.4.5、PostgreSQL 17、Go 1.24+：
 
 ```sh
 bun install --frozen-lockfile
