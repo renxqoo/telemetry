@@ -6,15 +6,15 @@
 
 ## 1. 文件与目录
 
-| 文件 | 放置位置 | 用途 |
-| --- | --- | --- |
-| `telemetry-image.tar.gz` | `releases/<提交号>/` | 本地构建的 Linux amd64 镜像。内含 Bun 1.4.5 与应用 JS。 |
-| `compose.yml` | `releases/<提交号>/` | 使用已加载镜像启动四个服务。 |
-| `release.env` | `releases/<提交号>/` | 镜像标签、配置目录、三个端口及资源上限。 |
-| `MANIFEST.txt`、`SHA256SUMS` | `releases/<提交号>/` | 提交、架构、镜像 ID、文件字节数与摘要。 |
-| `collector.env`、`query-api.env`、`worker.env`、`maintainer.env` | `/opt/oneaster-telemetry/config/` | 各服务的数据库账号、连接池参数及 Query API 密钥。 |
-| `db-admin.env` | 发布窗口内创建在 `config/` | 仅供首次初始化和显式迁移，使用完毕后撤销登录并移除工作副本。 |
-| PostgreSQL 配置、数据、备份 | 宿主机独立目录 | 由数据库管理员保管。备份另存到异机存储。 |
+| 文件                                                             | 放置位置                          | 用途                                                         |
+| ---------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------ |
+| `telemetry-image.tar.gz`                                         | `releases/<提交号>/`              | 本地构建的 Linux amd64 镜像。内含 Bun 1.4.5 与应用 JS。      |
+| `compose.yml`                                                    | `releases/<提交号>/`              | 使用已加载镜像启动四个服务。                                 |
+| `release.env`                                                    | `releases/<提交号>/`              | 镜像标签、配置目录、三个端口及资源上限。                     |
+| `MANIFEST.txt`、`SHA256SUMS`                                     | `releases/<提交号>/`              | 提交、架构、镜像 ID、文件字节数与摘要。                      |
+| `collector.env`、`query-api.env`、`worker.env`、`maintainer.env` | `/opt/oneaster-telemetry/config/` | 各服务的数据库账号、连接池参数及 Query API 密钥。            |
+| `db-admin.env`                                                   | 发布窗口内创建在 `config/`        | 仅供首次初始化和显式迁移，使用完毕后撤销登录并移除工作副本。 |
+| PostgreSQL 配置、数据、备份                                      | 宿主机独立目录                    | 由数据库管理员保管。备份另存到异机存储。                     |
 
 镜像只从构建阶段复制 `dist/apps`、`dist/packages`、`dist/scripts`、`dist/ops` 和 `dist/build.json`。应用运行依赖已打包，PostgreSQL 使用 `pg` 的 JavaScript 驱动。发布目录不需要仓库源码、`node_modules`、开发工具或 Next.js 验收应用。真实配置和凭据只在服务器填入。配置模板随发布包的 `config-examples/` 交付，源文件见 [single-host-config](../ops/production/single-host-config/)。
 
