@@ -17,11 +17,14 @@ jobs:
           cache: false
       - run: bun install --frozen-lockfile
       - run: |
+          major="$(sed -nE 's@^POSTGRES_IMAGE=postgres:([0-9]+)([.-].*|$)@\1@p' .env.example)"
+          test -n "$major"
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl --fail -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
           printf 'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main\n' | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y postgresql-17
+          sudo apt-get install -y "postgresql-$major"
+          printf 'TELEMETRY_PG_BIN=/usr/lib/postgresql/%s/bin\n' "$major" >> "$GITHUB_ENV"
       - run: bun x playwright install --with-deps chromium
       - run: bun run lint
       - run: bun run typecheck
@@ -42,7 +45,6 @@ jobs:
       - run: go vet -C sdk/go ./...
       - run: bun run test
         env:
-          TELEMETRY_PG_BIN: /usr/lib/postgresql/17/bin
           NEXT_TELEMETRY_DISABLED: '1'
       - uses: actions/upload-artifact@v4
         if: always()

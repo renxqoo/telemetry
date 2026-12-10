@@ -40,7 +40,7 @@ export async function runTlsClusterProbe(
 ): Promise<string[]> {
   const otherStandby = scenario.promote === 1 ? 2 : 1;
   const pgBin = await postgresBinaries();
-  const fixture = await mkdtemp(join(tmpdir(), 'telemetry-tls-pg17-'));
+  const fixture = await mkdtemp(join(tmpdir(), 'telemetry-tls-postgres-'));
   const ports: number[] = [];
   if (process.env.TELEMETRY_PG_BASE_PORT) {
     const basePort = Number(process.env.TELEMETRY_PG_BASE_PORT);

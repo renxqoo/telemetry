@@ -1,9 +1,9 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { spawnSync } from 'node:child_process';
-import { access } from 'node:fs/promises';
 export async function freePort(): Promise<number> {
   const server = createServer();
   await new Promise<void>((resolve, reject) => {
@@ -19,13 +19,14 @@ export async function freePort(): Promise<number> {
 }
 export async function postgresBinaries(): Promise<string> {
   if (process.env.TELEMETRY_PG_BIN) return process.env.TELEMETRY_PG_BIN;
-  for (const directory of ['/opt/homebrew/opt/postgresql@17/bin', '/usr/lib/postgresql/17/bin']) {
+  for (const directory of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) {
     try {
-      await access(join(directory, 'initdb'));
-      return directory;
+      await access(join(directory, 'initdb'), constants.X_OK);
+      await access(join(directory, 'pg_ctl'), constants.X_OK);
+      return resolve(directory);
     } catch {}
   }
-  throw new Error('PostgreSQL 17 binaries required. Set TELEMETRY_PG_BIN to the bin directory.');
+  throw new Error('Set TELEMETRY_PG_BIN or add PostgreSQL server binaries to PATH.');
 }
 export async function startPostgres(): Promise<{
   url: string;

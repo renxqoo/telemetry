@@ -2,7 +2,7 @@
 
 需求与验收以 [Space](https://chatgpt.com/space/page_6ae698b7631481918b634bf7420821cf)、本目录的实现记录和公共模块 README 为准。上级设计包保留初始方案输入，具体配置 DTO 与导出以当前代码核对。
 
-环境需要 Bun 1.4.5 和 PostgreSQL 17。根依赖锁定具体补丁，安装使用 `bun install --frozen-lockfile`。本地 PostgreSQL 测试使用独立临时目录和动态端口，不连接现有业务数据库；Linux 默认从 `/usr/lib/postgresql/17/bin` 查找，macOS 从 `/opt/homebrew/opt/postgresql@17/bin` 查找，其他路径通过 `TELEMETRY_PG_BIN` 注入。以普通用户运行 initdb。
+环境需要 Bun 1.4.5 和 PostgreSQL 服务端工具。根依赖锁定具体补丁，安装使用 `bun install --frozen-lockfile`。本地 PostgreSQL 测试使用独立临时目录和动态端口。通过 `TELEMETRY_PG_BIN` 指定与部署匹配的二进制目录，也可把该目录加入 `PATH`。CI 从 `.env.example` 的 PostgreSQL 镜像标签选择同一大版本。以普通用户运行 initdb。
 
 无Docker的Linux测试同样支持独立目录安装Bun和PostgreSQL；必须先满足所选二进制的系统动态库依赖。三节点TLS夹具显式把Unix socket放入自己的临时目录，不依赖发行版的/var/run/postgresql或后台系统数据库服务。单机多进程验证只证明对应复制与进程故障行为，不作为跨可用区或整机故障验收。
 
