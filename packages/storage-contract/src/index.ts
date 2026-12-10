@@ -5,6 +5,7 @@ import type {
   AlertDeliveryStatus,
   AlertRule,
   AlertRuleKind,
+  AlertRuleSource,
   AnalyticsBreakdownDimension,
   AnalyticsBreakdownResponse,
   AnalyticsDistributionResponse,
@@ -307,6 +308,7 @@ export interface AlertRuleCreateInput {
   name: string;
   enabled: boolean;
   kind: AlertRuleKind;
+  source?: AlertRuleSource;
   service?: string;
   event_name?: string;
   threshold_value?: number;
@@ -318,6 +320,7 @@ export interface AlertRuleCreateInput {
 export interface AlertRuleUpdateInput {
   name?: string;
   enabled?: boolean;
+  source?: AlertRuleSource;
   service?: string | null;
   event_name?: string | null;
   threshold_value?: number | null;
@@ -332,6 +335,7 @@ export interface AlertOutboxItem {
   environment: string;
   service: string;
   kind: 'new_issue' | 'issue_regression' | 'test';
+  source?: Source;
   fingerprint?: string;
   rule_id?: string;
   payload: Record<string, unknown>;

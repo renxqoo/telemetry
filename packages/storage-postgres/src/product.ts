@@ -261,6 +261,7 @@ function mapAlertRuleRow(row: Record<string, any>): AlertRule {
     name: String(row.name),
     enabled: Boolean(row.enabled),
     kind: row.kind as AlertRuleKind,
+    source: row.source as AlertRule['source'],
     ...(row.service ? { service: String(row.service) } : {}),
     ...(row.event_name ? { event_name: String(row.event_name) } : {}),
     ...(row.threshold_value !== null && row.threshold_value !== undefined
@@ -624,6 +625,8 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
       operation: OperationOptions,
     ): Promise<AlertRule> {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
+      if (input.kind === 'trace_latency' && input.source === 'browser')
+        throw new StoreError('invalid_request');
       if (input.service !== undefined) {
         if (!access.allowedServices.includes(input.service)) throw new StoreError('forbidden');
       } else if (!access.allowWildcardService) {
@@ -636,8 +639,8 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
         const res = await query(
           connection,
           `INSERT INTO telemetry.alert_rules
- (id,project_id,environment,name,enabled,kind,service,event_name,threshold_value,window_seconds,cooldown_seconds,channels,created_at,updated_at)
- VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,clock_timestamp(),clock_timestamp())
+ (id,project_id,environment,name,enabled,kind,service,event_name,threshold_value,window_seconds,cooldown_seconds,channels,source,created_at,updated_at)
+ VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,clock_timestamp(),clock_timestamp())
  RETURNING *`,
           [
             id,
@@ -652,6 +655,7 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
             input.window_seconds,
             input.cooldown_seconds,
             JSON.stringify(input.channels),
+            input.source ?? 'server',
           ],
           value,
         );
@@ -684,6 +688,8 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
         );
         if (!existing.rows.length) return { verified: false, result: null };
         const current = mapAlertRuleRow(existing.rows[0]!);
+        if (current.kind === 'trace_latency' && input.source === 'browser')
+          throw new StoreError('invalid_request');
         const updateParams: unknown[] = [
           input.name ?? current.name,
           input.enabled ?? current.enabled,
@@ -695,6 +701,7 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
           input.window_seconds ?? current.window_seconds,
           input.cooldown_seconds ?? current.cooldown_seconds,
           JSON.stringify(input.channels ?? current.channels),
+          input.source ?? current.source,
           ruleId,
           access.projectId,
           access.environment,
@@ -703,8 +710,8 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
         const res = await query(
           connection,
           `UPDATE telemetry.alert_rules
- SET name=$1, enabled=$2, service=$3, event_name=$4, threshold_value=$5, window_seconds=$6, cooldown_seconds=$7, channels=$8::jsonb, updated_at=clock_timestamp()
- WHERE id=$9::uuid AND project_id=$10 AND environment=$11 AND ${updateSvc}
+ SET name=$1, enabled=$2, service=$3, event_name=$4, threshold_value=$5, window_seconds=$6, cooldown_seconds=$7, channels=$8::jsonb, source=$9, updated_at=clock_timestamp()
+ WHERE id=$10::uuid AND project_id=$11 AND environment=$12 AND ${updateSvc}
  RETURNING *`,
           updateParams,
           value,
@@ -862,6 +869,7 @@ RETURNING o.*`,
             environment: String(row.environment),
             service: String(row.service),
             kind: row.kind as AlertOutboxItem['kind'],
+            ...(row.source ? { source: row.source as AlertOutboxItem['source'] } : {}),
             ...(row.fingerprint ? { fingerprint: String(row.fingerprint) } : {}),
             ...(row.rule_id ? { rule_id: String(row.rule_id) } : {}),
             payload: (row.payload ?? {}) as Record<string, unknown>,
@@ -976,7 +984,8 @@ RETURNING o.*`,
    AND retain_until > statement_timestamp()
    AND bucket_hour >= date_trunc('hour', (clock_timestamp() - make_interval(secs => $4)) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
    AND ($5::text IS NULL OR service=$5)
-   AND ($6::text IS NULL OR name=$6)`,
+   AND ($6::text IS NULL OR name=$6)
+   AND ($7::text='all' OR source=$7)`,
             [
               rule.project_id,
               rule.environment,
@@ -984,6 +993,7 @@ RETURNING o.*`,
               rule.window_seconds,
               rule.service ?? null,
               rule.event_name ?? null,
+              rule.source,
             ],
             value,
           );
@@ -1020,13 +1030,15 @@ SELECT
    AND r.bucket_hour >= cur.cur_hour - make_interval(hours => $3 * 2)
    AND r.bucket_hour < cur.cur_hour
    AND ($4::text IS NULL OR r.service=$4)
-   AND ($5::text IS NULL OR r.name=$5)`,
+   AND ($5::text IS NULL OR r.name=$5)
+   AND ($6::text='all' OR r.source=$6)`,
             [
               rule.project_id,
               rule.environment,
               hours,
               rule.service ?? null,
               rule.event_name ?? null,
+              rule.source,
             ],
             value,
           );

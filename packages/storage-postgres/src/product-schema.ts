@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_rules (
  updated_at timestamptz NOT NULL
 );
 ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS event_name text;
+ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'server'
+ CHECK (source IN ('server','browser','all') AND (kind <> 'trace_latency' OR source <> 'browser'));
 DO $$ DECLARE c record; BEGIN
  FOR c IN
   SELECT conname FROM pg_constraint
@@ -164,6 +166,8 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_outbox (
 );
 ALTER TABLE telemetry.alert_outbox ADD COLUMN IF NOT EXISTS claim_token uuid;
 ALTER TABLE telemetry.alert_outbox ADD COLUMN IF NOT EXISTS claim_until timestamptz;
+ALTER TABLE telemetry.alert_outbox ADD COLUMN IF NOT EXISTS source text
+ CHECK (source IN ('server','browser'));
 CREATE INDEX IF NOT EXISTS alert_outbox_pending_idx ON telemetry.alert_outbox
  (created_at) WHERE processed_at IS NULL;
 
@@ -596,8 +600,8 @@ BEGIN
   ),
   new_triggers AS (
    INSERT INTO telemetry.alert_outbox
-    (id,project_id,environment,service,kind,fingerprint,payload,created_at)
-   SELECT gen_random_uuid(), p_project_id, p_environment, p_service, 'new_issue', n.fingerprint,
+    (id,project_id,environment,service,kind,source,fingerprint,payload,created_at)
+   SELECT gen_random_uuid(), p_project_id, p_environment, p_service, 'new_issue', p_source, n.fingerprint,
           jsonb_build_object(
            'fingerprint', n.fingerprint,
            'service', p_service,
@@ -652,8 +656,8 @@ BEGIN
   ),
   reg_triggers AS (
    INSERT INTO telemetry.alert_outbox
-    (id,project_id,environment,service,kind,fingerprint,payload,created_at)
-   SELECT gen_random_uuid(), p_project_id, p_environment, p_service, 'issue_regression', r.fingerprint,
+    (id,project_id,environment,service,kind,source,fingerprint,payload,created_at)
+   SELECT gen_random_uuid(), p_project_id, p_environment, p_service, 'issue_regression', p_source, r.fingerprint,
           jsonb_build_object(
            'fingerprint', r.fingerprint,
            'service', p_service,

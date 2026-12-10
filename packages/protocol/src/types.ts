@@ -10,6 +10,7 @@ export type AlertRuleKind =
   | 'event_threshold'
   | 'event_drop';
 export type AlertChannelType = 'webhook' | 'feishu' | 'dingtalk' | 'slack';
+export type AlertRuleSource = Source | 'all';
 export type AlertDeliveryStatus = 'pending' | 'sent' | 'failed' | 'suppressed';
 export type AnalyticsGranularity = 'hour' | 'day';
 export type DeviceType = 'desktop' | 'mobile' | 'tablet' | 'bot' | 'unknown';
@@ -179,6 +180,7 @@ export interface AlertRule {
   name: string;
   enabled: boolean;
   kind: AlertRuleKind;
+  source: AlertRuleSource;
   service?: string;
   event_name?: string;
   threshold_value?: number;

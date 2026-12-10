@@ -1,4 +1,14 @@
 import { defineConfig } from '@playwright/test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+if (!process.env.TELEMETRY_E2E_STATE_DIR) {
+  const directory = mkdtempSync(join(tmpdir(), 'telemetry-e2e-'));
+  process.env.TELEMETRY_E2E_STATE_DIR = directory;
+  process.once('exit', () => rmSync(directory, { recursive: true, force: true }));
+}
+
 export default defineConfig({
   testDir: './e2e',
   fullyParallel: false,

@@ -52,6 +52,7 @@ export const productCommandOptions: Record<string, string[]> = {
     'environment',
     'name',
     'kind',
+    'source',
     'service',
     'event_name',
     'threshold',
@@ -329,6 +330,7 @@ export async function runProductCommand(
       ],
     };
     if (options.service) body.service = options.service;
+    if (options.source) body.source = options.source;
     if (options.event_name) body.event_name = options.event_name;
     if (options.threshold) body.threshold_value = Number(options.threshold);
     if (options.window) body.window_seconds = Number(options.window);

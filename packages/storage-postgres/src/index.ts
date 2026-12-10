@@ -901,7 +901,9 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               connection,
               `SELECT version,
  has_table_privilege(current_user,'telemetry.alert_rules','SELECT')
+ AND has_column_privilege(current_user,'telemetry.alert_rules','source','SELECT')
  AND has_table_privilege(current_user,'telemetry.alert_outbox','SELECT')
+ AND has_column_privilege(current_user,'telemetry.alert_outbox','source','SELECT')
  AND has_table_privilege(current_user,'telemetry.alert_outbox','UPDATE')
  AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_token','UPDATE')
  AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_until','UPDATE')
@@ -953,8 +955,10 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
    AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[])','EXECUTE')
+   AND has_column_privilege(current_user,'telemetry.alert_outbox','source','INSERT')
    AND has_function_privilege(current_user,'telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean)','EXECUTE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
+   AND has_column_privilege(current_user,'telemetry.alert_rules','source','UPDATE')
    AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE')
    AND pg_has_role(current_user,'telemetry_sql_reader','SET') END AS privileges_ready

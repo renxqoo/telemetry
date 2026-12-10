@@ -67,6 +67,8 @@ const alertChannelUpdateSchema = z.strictObject({
   secret: z.string().max(256).nullable().optional(),
 });
 
+const alertSourceSchema = z.enum(['server', 'browser', 'all']);
+
 const alertRuleCreateSchema = z.strictObject({
   environment: z.string().min(1).max(32),
   name: z.string().min(1).max(128),
@@ -79,6 +81,7 @@ const alertRuleCreateSchema = z.strictObject({
     'event_threshold',
     'event_drop',
   ]),
+  source: alertSourceSchema.optional(),
   service: z.string().min(1).max(64).optional(),
   event_name: z.string().min(1).max(64).optional(),
   threshold_value: z.number().positive().finite().optional(),
@@ -90,6 +93,7 @@ const alertRuleCreateSchema = z.strictObject({
 const alertRuleUpdateSchema = z.strictObject({
   name: z.string().min(1).max(128).optional(),
   enabled: z.boolean().optional(),
+  source: alertSourceSchema.optional(),
   service: z.string().min(1).max(64).nullable().optional(),
   event_name: z.string().min(1).max(64).nullable().optional(),
   threshold_value: z.number().positive().finite().nullable().optional(),
@@ -1337,6 +1341,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
     const body = parseBody(alertRuleCreateSchema, await runtime.readJson(request));
+    if (body.kind === 'trace_latency' && body.source === 'browser')
+      throw new HttpError('invalid_request');
     validateAlertThreshold(body.kind, body.threshold_value);
     const allowPrivate =
       runtime.allowPrivateWebhooks === true && configuration.profile === 'development';
@@ -1415,6 +1421,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       store.alerts!.getRule(id, access, op),
     );
     if (!existing) throw new HttpError('not_found');
+    if (existing.kind === 'trace_latency' && body.source === 'browser')
+      throw new HttpError('invalid_request');
     const nextThreshold =
       body.threshold_value === undefined ? existing.threshold_value : body.threshold_value;
     validateAlertThreshold(existing.kind, nextThreshold);

@@ -870,6 +870,7 @@ describe('application property invariants and bug regressions', () => {
           name: 'Disabled Rule',
           enabled: false,
           kind: 'new_issue',
+          source: 'server',
           window_seconds: 300,
           cooldown_seconds: 600,
           channels: [
@@ -1196,6 +1197,7 @@ describe('application property invariants and bug regressions', () => {
           name: input.name,
           enabled: input.enabled,
           kind: input.kind,
+          source: input.source ?? 'server',
           service: input.service,
           event_name: input.event_name,
           threshold_value: input.threshold_value,

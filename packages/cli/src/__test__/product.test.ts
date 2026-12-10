@@ -718,6 +718,8 @@ describe('CLI product commands', () => {
           'Order Drop',
           '--kind',
           'event_drop',
+          '--source',
+          'server',
           '--event_name',
           'order_paid',
           '--threshold',
@@ -843,7 +845,11 @@ describe('CLI product commands', () => {
     }
 
     const alertCall = calls.find((c) => c.path === '/v1/alerts/rules');
-    expect(alertCall?.body).toMatchObject({ kind: 'event_drop', event_name: 'order_paid' });
+    expect(alertCall?.body).toMatchObject({
+      kind: 'event_drop',
+      source: 'server',
+      event_name: 'order_paid',
+    });
     const patchProj = calls.find(
       (c) => c.method === 'PATCH' && c.path.includes('/v1/admin/projects/'),
     );

@@ -381,6 +381,7 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       op(),
     );
     for (const rule of rules) {
+      if (rule.source !== 'all' && (!item.source || rule.source !== item.source)) continue;
       const label = item.kind === 'new_issue' ? 'New Error Issue' : 'Error Issue Regression';
       const errType =
         typeof item.payload.error_type === 'string' ? item.payload.error_type : 'Error';

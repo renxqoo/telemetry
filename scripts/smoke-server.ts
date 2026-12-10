@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { startPostgres } from '../tests/support/postgres.js';
 import { createTestConfiguration } from '../tests/support/config.js';
 import {
@@ -11,6 +13,8 @@ import { createPostgresStore, migrate } from '../packages/storage-postgres/src/i
 const mode = process.argv[2];
 if (mode !== 'development' && mode !== 'production')
   throw new Error('Expected development or production');
+const { TELEMETRY_E2E_STATE_DIR: stateDirectory, ...environment } = process.env;
+if (!stateDirectory) throw new Error('Smoke servers must be started by Playwright');
 const port = mode === 'development' ? 4317 : 4318;
 const origin = `http://127.0.0.1:${port}`;
 const database = await startPostgres();
@@ -34,6 +38,7 @@ const query = createQueryApi({
   cursorKeys: [{ id: 'smoke', secret: fixture.cursorSecret }],
 });
 let child: ReturnType<typeof spawn> | undefined;
+let connectionFile: string | undefined;
 let stopping = false;
 async function stop(): Promise<void> {
   if (stopping) return;
@@ -42,7 +47,11 @@ async function stop(): Promise<void> {
   await Promise.allSettled([collector.close(), query.close()]);
   const options = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 3000 };
   await Promise.allSettled([collectorStore.close(options), queryStore.close(options)]);
-  await database.stop();
+  try {
+    await database.stop();
+  } finally {
+    if (connectionFile) await rm(connectionFile, { force: true });
+  }
 }
 process.once('SIGTERM', () => {
   void stop().then(() => process.exit(0));
@@ -53,6 +62,12 @@ process.once('SIGINT', () => {
 try {
   const collectorUrl = await collector.listen({ host: '127.0.0.1', port: 0 });
   const queryUrl = await query.listen({ host: '127.0.0.1', port: 0 });
+  const stateFile = join(stateDirectory, `${mode}.json`);
+  await writeFile(stateFile, JSON.stringify({ queryUrl, readToken: fixture.readToken }), {
+    mode: 0o600,
+    flag: 'wx',
+  });
+  connectionFile = stateFile;
   child = spawn(
     process.execPath,
     [
@@ -67,11 +82,9 @@ try {
     {
       stdio: 'inherit',
       env: {
-        ...process.env,
+        ...environment,
         NEXT_TELEMETRY_DISABLED: '1',
         TELEMETRY_SMOKE_COLLECTOR: collectorUrl,
-        TELEMETRY_SMOKE_QUERY: queryUrl,
-        TELEMETRY_SMOKE_READ_TOKEN: fixture.readToken,
         TELEMETRY_SMOKE_WRITE_TOKEN: fixture.writeToken,
       },
     },
