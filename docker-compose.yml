@@ -147,6 +147,8 @@ services:
     environment:
       TELEMETRY_MAINTENANCE_DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
     command: ['sh', '-c', 'while true; do bun dist/scripts/maintain.js; sleep 3600; done']
+    healthcheck:
+      disable: true
 
 volumes:
   telemetry_pgdata:
