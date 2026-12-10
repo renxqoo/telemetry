@@ -175,13 +175,9 @@ export interface ServerClient extends TelemetryClient {
   profileUnset(this: void, userId: string, keys: readonly string[]): Promise<boolean>;
 }
 export interface BrowserClient extends TelemetryClient {
-  identify(this: void, id: string | null, traits?: TrackProperties): void;
+  identify(this: void, id: string | null): void;
   reset(this: void, options?: ResetOptions): void;
   getIdentity(this: void): BrowserIdentity;
-  profileSet(this: void, properties: TrackProperties): Promise<boolean>;
-  profileSetOnce(this: void, properties: TrackProperties): Promise<boolean>;
-  profileIncrement(this: void, deltas: Readonly<Record<string, number>>): Promise<boolean>;
-  profileUnset(this: void, keys: readonly string[]): Promise<boolean>;
 }
 export interface QueuePersistenceAdapter {
   load(): TelemetryEvent[];

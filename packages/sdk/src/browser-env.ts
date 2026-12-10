@@ -1,11 +1,10 @@
 import { localePattern, platformPattern, referrerHostPattern } from '../../protocol/src/index.js';
-import type { DeviceType, Properties, TelemetryEvent } from '../../protocol/src/types.js';
+import type { DeviceType, TelemetryEvent } from '../../protocol/src/types.js';
 import type { BrowserPersistence, CaptureContext, QueuePersistenceAdapter } from './types.js';
 
 const deviceStorageKey = '__oa_telemetry_device_id';
 const sessionStorageKey = '__oa_telemetry_session';
 const utmStorageKey = '__oa_telemetry_utm';
-const firstTouchStorageKey = '__oa_telemetry_first_touch';
 const queueStoragePrefix = '__oa_telemetry_q_';
 const defaultSessionTimeoutMs = 30 * 60 * 1000;
 const utmKeys = [
@@ -262,13 +261,11 @@ export function extractUtmFromSearch(search: string | undefined): Partial<Captur
 
 export interface UtmTracker {
   readCurrent(): Partial<CaptureContext>;
-  getFirstTouchProperties(): Properties;
 }
 
 export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
   const useStorage = persistence === 'localStorage';
   let lastTouch: Partial<CaptureContext> = {};
-  let firstTouch: Properties = {};
 
   if (useStorage) {
     const rawUtm = readStorage('local', utmStorageKey);
@@ -281,15 +278,6 @@ export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
         }
       } catch {}
     }
-    const rawFirst = readStorage('local', firstTouchStorageKey);
-    if (rawFirst) {
-      try {
-        const parsed = JSON.parse(rawFirst) as Record<string, unknown>;
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === 'string' && v && !v.includes('\0')) firstTouch[k] = v.slice(0, 256);
-        }
-      } catch {}
-    }
   }
 
   function refresh(): Partial<CaptureContext> {
@@ -299,41 +287,12 @@ export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
       lastTouch = { ...fromUrl };
       if (useStorage) writeStorage('local', utmStorageKey, JSON.stringify(lastTouch));
     }
-    if (Object.keys(firstTouch).length === 0) {
-      const nextFirst: Properties = { first_visit_at: new Date().toISOString() };
-      if (
-        typeof document !== 'undefined' &&
-        typeof document.referrer === 'string' &&
-        document.referrer
-      ) {
-        try {
-          const parsed = new URL(document.referrer);
-          if (
-            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-            parsed.hostname &&
-            referrerHostPattern.test(parsed.hostname)
-          ) {
-            nextFirst.first_referrer_host = parsed.hostname.toLowerCase();
-          }
-        } catch {}
-      }
-      for (const [paramKey, ctxKey] of utmKeys) {
-        const val = fromUrl[ctxKey] ?? lastTouch[ctxKey];
-        if (val) nextFirst[`first_${paramKey}`] = val;
-      }
-      firstTouch = nextFirst;
-      if (useStorage) writeStorage('local', firstTouchStorageKey, JSON.stringify(firstTouch));
-    }
     return lastTouch;
   }
 
   refresh();
   return {
     readCurrent: refresh,
-    getFirstTouchProperties() {
-      refresh();
-      return { ...firstTouch };
-    },
   };
 }
 

@@ -137,7 +137,7 @@ await telemetry.close({ timeoutMs: 2000 });
 | `POST /v1/ingest/browser` | 公开 project_key；Origin、环境、服务约束；source 固定 browser |
 | `POST /v1/ingest/server` | `Authorization: Bearer <write-token>`；要求 write:server；source 固定 server |
 
-正常请求 `Content-Type: application/json`，`Content-Encoding` 支持缺省、`identity` 或单层 `gzip`。压缩前与解压后字节上限均为 32 KiB（超限返回 `413 payload_too_large`），其他或重复编码返回 `415 unsupported_media`，损坏的 gzip 返回 `400 invalid_request`；该规则同时适用于 `/v1/ingest/{browser,server}` 与 `/v1/profiles/{browser,server}`，浏览器 CORS 预检允许 `Content-Type, Content-Encoding`。浏览器可通过同源固定代理路径访问；代理剥离 Cookie、认证头和上游私密头，不给浏览器路径注入服务端写入凭证。跨域方式只开放明确 Origin，浏览器写入不使用 Cookie 认证。
+正常请求 `Content-Type: application/json`，`Content-Encoding` 支持缺省、`identity` 或单层 `gzip`。压缩前与解压后字节上限均为 32 KiB（超限返回 `413 payload_too_large`），其他或重复编码返回 `415 unsupported_media`，损坏的 gzip 返回 `400 invalid_request`；该规则同时适用于 `/v1/ingest/{browser,server}` 与需要 `write:server` 的 `/v1/profiles/server`，浏览器 CORS 预检允许 `Content-Type, Content-Encoding`。浏览器可通过同源固定代理路径访问；代理剥离 Cookie、认证头和上游私密头，不给浏览器路径注入服务端写入凭证。跨域方式只开放明确 Origin，浏览器写入不使用 Cookie 认证。浏览器 SDK 的 `identify(userId)` 只为事件设置用户标识。画像与持久化设备关联由服务端在确认业务身份后写入。告警规则响应只返回渠道类型和签名密钥配置状态，渠道 URL 和密钥通过写入接口配置。
 
 请求示例中的标识全部为占位与样本数据：
 

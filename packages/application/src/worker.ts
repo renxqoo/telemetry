@@ -157,13 +157,12 @@ export function createAlertWorker(options: AlertWorkerOptions) {
   const fetcher = options.fetch ?? fetch;
   const resolveHost =
     options.resolveHost ??
-    (options.fetch === undefined
-      ? async (hostname: string) =>
-          (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address)
-      : undefined);
+    (async (hostname: string) =>
+      (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address));
   const now = options.now ?? Date.now;
   const allowPrivate =
-    options.allowPrivateWebhooks ?? options.config.current().value.profile === 'development';
+    options.allowPrivateWebhooks === true &&
+    options.config.current().value.profile === 'development';
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
   const thresholdIntervalMs = options.thresholdIntervalMs ?? 15000;
   const leaseDurationMs = 30000;
@@ -252,32 +251,55 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       let lastError: string | undefined;
       if (!cooling) {
         try {
-          const validatedHref = validateAlertChannelUrl(channel.url, allowPrivate);
-          if (!allowPrivate && resolveHost) {
-            const parsedTarget = new URL(validatedHref);
-            let bareHost = parsedTarget.hostname;
-            if (bareHost.startsWith('[') && bareHost.endsWith(']'))
-              bareHost = bareHost.slice(1, -1);
-            bareHost = bareHost.replace(/\.+$/, '');
-            if (isIP(bareHost) === 0) {
-              const addresses = await resolveHost(bareHost);
-              if (addresses.length === 0 || addresses.some((addr) => isPrivateOrReservedIp(addr))) {
-                throw new Error('Private alert webhook targets are forbidden');
-              }
-            }
+          const validatedUrl = new URL(validateAlertChannelUrl(channel.url, allowPrivate));
+          const hostname = validatedUrl.hostname.replace(/^\[|\]$|\.+$/g, '');
+          const pin = !allowPrivate && !isIP(hostname);
+          let addresses: readonly string[] = [hostname];
+          if (pin) {
+            const resolution = op();
+            addresses = await withOperationDeadline(
+              Math.max(0, resolution.deadlineAtMs - now()),
+              () => resolveHost(hostname),
+              resolution.signal,
+            );
+          }
+          if (
+            !allowPrivate &&
+            (!addresses.length ||
+              addresses.some(
+                (address) =>
+                  !isIP(address) || address.includes('%') || isPrivateOrReservedIp(address),
+              ))
+          ) {
+            throw new Error('Private alert webhook targets are forbidden');
           }
           const formatted = formatAlertPayload(channel, rule, title, summary, details, now());
           for (let attempt = 1; attempt <= 3; attempt++) {
             attempts = attempt;
             const { signal } = op();
             try {
-              const response = await fetcher(formatted.url, {
+              const destination = new URL(formatted.url);
+              const request: RequestInit & {
+                proxy: false;
+                tls?: { serverName?: string; rejectUnauthorized: true };
+              } = {
                 method: 'POST',
                 headers: formatted.headers,
                 body: formatted.body,
                 signal,
+                proxy: false,
                 redirect: 'error',
-              });
+              };
+              if (destination.protocol === 'https:') {
+                request.tls = { rejectUnauthorized: true };
+              }
+              if (pin) {
+                const address = addresses[(attempt - 1) % addresses.length]!;
+                destination.hostname = isIP(address) === 6 ? '[' + address + ']' : address;
+                request.headers = { ...formatted.headers, host: validatedUrl.host };
+                request.tls = { serverName: hostname, rejectUnauthorized: true };
+              }
+              const response = await fetcher(destination.href, request);
               lastStatus = response.status;
               await response.body?.cancel().catch(() => undefined);
               if (response.ok) {
@@ -287,13 +309,13 @@ export function createAlertWorker(options: AlertWorkerOptions) {
               }
               lastError = `HTTP ${response.status}`;
               if (response.status < 500 && response.status !== 429) break;
-            } catch (error) {
-              lastError = error instanceof Error ? error.message : 'delivery_failed';
+            } catch {
+              lastError = 'delivery_failed';
             }
             if (attempt < 3) await sleep(attempt * 150, undefined, { signal: op().signal });
           }
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : 'invalid_channel';
+        } catch {
+          lastError = 'invalid_destination';
         }
       }
       await alerts.recordDelivery(

@@ -1,9 +1,8 @@
-import type { BrowserClient, TrackProperties } from './types.js';
+import type { BrowserClient } from './types.js';
 
 interface DefaultSlot {
   client?: BrowserClient;
   pendingUserId?: string;
-  pendingTraits?: TrackProperties;
 }
 
 const defaultSlotKey = Symbol.for('oneaster.telemetry.default.browser.v1');
@@ -24,15 +23,12 @@ export function setDefaultBrowserClient(client: BrowserClient | undefined): void
   state.client = client;
   if (client && state.pendingUserId !== undefined) {
     const pending = state.pendingUserId;
-    const pendingTraits = state.pendingTraits;
     state.pendingUserId = undefined;
-    state.pendingTraits = undefined;
-    client.identify(pending, pendingTraits);
+    client.identify(pending);
   }
 }
 
-export function setPendingDefaultUser(id: string | null, traits?: TrackProperties): void {
+export function setPendingDefaultUser(id: string | null): void {
   const state = slot();
   state.pendingUserId = id ?? undefined;
-  state.pendingTraits = id !== null && traits ? { ...traits } : undefined;
 }

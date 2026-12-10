@@ -42,7 +42,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
 }) => {
   const origin = 'https://dx-app.example:8443';
   const received: Envelope['events'] = [];
-  const profileCalls: Record<string, unknown>[] = [];
+  let profileCalls = 0;
   let gzipRequests = 0;
 
   await page.route('**/*', async (route) => {
@@ -54,12 +54,8 @@ test('browser telemetry persists device_id and session_id across reload, capture
     };
     if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
     if (request.method() === 'POST' && request.url().includes('/v1/profiles/browser')) {
-      profileCalls.push(decodePostJson<Record<string, unknown>>(request));
-      return route.fulfill({
-        status: 200,
-        headers: { ...cors, 'content-type': 'application/json' },
-        body: JSON.stringify({ request_id: 'ee31edb7-81b7-4c6d-afba-225a54f1c4b5' }),
-      });
+      profileCalls += 1;
+      return route.fulfill({ status: 404, headers: cors });
     }
     if (request.method() === 'POST' && request.url().includes('/v1/ingest/browser')) {
       if (request.headers()['content-encoding']?.toLowerCase() === 'gzip') gzipRequests += 1;
@@ -106,7 +102,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
     });
     const beforeIdentify = sdk.telemetry.getIdentity();
     sdk.telemetry.registerProperties({ tenant: 'acme' });
-    sdk.telemetry.identify('user-real-1', { tier: 'pro' });
+    sdk.telemetry.identify('user-real-1');
     sdk.telemetry.trackTimerStart('cta_click');
     await new Promise((r) => setTimeout(r, 15));
     sdk.telemetry.trackTimerEnd('cta_click', { plan: 'pro', optional: undefined });
@@ -166,9 +162,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
   expect(click?.context?.utm_campaign).toBe('launch');
   expect(JSON.stringify(received)).not.toContain('secret_query');
 
-  expect(profileCalls.length).toBeGreaterThanOrEqual(1);
-  expect(profileCalls[0]?.user_id).toBe('user-real-1');
-  expect(profileCalls[0]?.device_id).toBe(firstRun.deviceId);
+  expect(profileCalls).toBe(0);
 
   const err = received.find((e) => e.kind === 'error');
   expect(err?.error?.handled).toBe(true);

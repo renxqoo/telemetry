@@ -140,9 +140,10 @@ export function configuration(
   const debug: DebugMode = options.debug ?? false;
   if (debug !== false && debug !== true && debug !== 'dry_run')
     throw new Error('Invalid debug mode');
-  const profileEndpoints = endpoints
-    .map((ep) => resolveProfileEndpoint(ep, source))
-    .filter((ep): ep is string => Boolean(ep));
+  const profileEndpoints =
+    source === 'server'
+      ? endpoints.map(resolveProfileEndpoint).filter((ep): ep is string => Boolean(ep))
+      : [];
   const captureStackFrames = options.captureStackFrames ?? mode === 'standard';
   const captureSafeMessage = options.captureSafeMessage ?? mode === 'standard';
   const redactKeys = new Set((options.redactKeys ?? []).map((key) => key.toLowerCase()));

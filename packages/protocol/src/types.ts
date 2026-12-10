@@ -423,7 +423,6 @@ export interface SourceMapMeta {
 }
 export interface ProfileMutationRequest {
   schema_version?: '1';
-  project_key?: string;
   environment: string;
   service?: string;
   user_id: string;

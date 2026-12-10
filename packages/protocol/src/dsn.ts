@@ -115,14 +115,11 @@ export function resolveTracesEndpoint(
   throw new Error('Invalid trace endpoint');
 }
 
-export function resolveProfileEndpoint(
-  ingestEndpoint: string,
-  source: 'browser' | 'server',
-): string | undefined {
+export function resolveProfileEndpoint(ingestEndpoint: string): string | undefined {
   try {
     const parsed = new URL(ingestEndpoint);
-    const ingestSuffix = `/v1/ingest/${source}`;
-    const profileSuffix = `/v1/profiles/${source}`;
+    const ingestSuffix = '/v1/ingest/server';
+    const profileSuffix = '/v1/profiles/server';
     if (parsed.pathname === ingestSuffix) {
       return `${parsed.origin}${profileSuffix}`;
     }

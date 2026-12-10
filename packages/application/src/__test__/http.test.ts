@@ -91,7 +91,6 @@ function configuration(): Configuration {
         trace_policy: structuredClone(emptyTracePolicy),
         trace_quota: { spans_per_second: 2000, burst: 4000 },
         quota: { events_per_second: 1, burst: 20 },
-        allow_browser_profiles: true,
         browser_ip_quota: { events_per_second: 60, burst: 120 },
         query_quota: { requests_per_second: 100, burst: 200 },
       },
@@ -636,16 +635,6 @@ describe('collector authentication and ingestion', () => {
     });
     expect(preflight.statusCode).toBe(204);
     expect(preflight.headers['access-control-allow-headers']).toBe(
-      'Content-Type, Content-Encoding',
-    );
-
-    const profilePreflight = await inject(app, {
-      method: 'OPTIONS',
-      url: '/v1/profiles/browser',
-      headers: { origin: 'https://example.com' },
-    });
-    expect(profilePreflight.statusCode).toBe(204);
-    expect(profilePreflight.headers['access-control-allow-headers']).toBe(
       'Content-Type, Content-Encoding',
     );
 
@@ -1494,14 +1483,20 @@ describe('production hardening regressions', () => {
           withLeaderLease: threshold,
         } as unknown as NonNullable<TelemetryStore['alerts']>;
         const delivered: string[] = [];
-        const fetchAlert: typeof fetch = async (input) => {
-          delivered.push(
-            input instanceof Request ? input.url : input instanceof URL ? input.href : input,
-          );
+        const fetchAlert: typeof fetch = async (input, init) => {
+          const destination = new URL(input instanceof Request ? input.url : input);
+          destination.host = new Headers(init?.headers).get('host')!;
+          delivered.push(destination.href);
           clock += elapsed;
           return new Response(null, { status: 204 });
         };
-        const options = { store, config, fetch: fetchAlert, now: () => clock };
+        const options = {
+          store,
+          config,
+          fetch: fetchAlert,
+          now: () => clock,
+          resolveHost: async () => ['93.184.216.34'],
+        };
         const interrupted = createAlertWorker(options);
         await expect(interrupted.runOnce()).rejects.toThrow('lease lost');
         expect(delivered).toEqual([channels[0]!.url]);
@@ -1531,64 +1526,79 @@ describe('production hardening regressions', () => {
     );
   });
 
-  it('regression: a cancelled webhook does not keep the worker alive for retry backoff', async () => {
-    const { config, store } = setup();
-    const rule: AlertRule = {
-      id,
-      project_id: config.current().value.projects[0]!.id,
-      environment: 'production',
-      name: 'Threshold test',
-      enabled: true,
-      kind: 'event_threshold',
-      channels: [{ type: 'webhook', url: 'https://alerts.example.com/threshold' }],
-      window_seconds: 60,
-      cooldown_seconds: 0,
-      threshold_value: 1,
-      created_at: new Date(now).toISOString(),
-      updated_at: new Date(now).toISOString(),
-    };
-    const recordDelivery = vi.fn();
-    const alerts: Partial<NonNullable<TelemetryStore['alerts']>> = {
-      claimOutbox: async () => [],
-      withLeaderLease: async (_name, work) => ({
-        acquired: true,
-        result: await work(() => Promise.resolve(true)),
-      }),
-      listEnabledThresholdRules: async () => [rule],
-      evaluateThresholdRule: async () => ({ rule, breached: true, observed_value: 2 }),
-      recordDelivery,
-    };
-    store.alerts = alerts as NonNullable<TelemetryStore['alerts']>;
-    const entered = deferred<void>();
-    const fetchAlert: typeof fetch = (_input, options) =>
-      new Promise((_resolve, reject) => {
-        options!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), {
-          once: true,
-        });
-        entered.resolve();
-      });
-    const worker = createAlertWorker({ config, store, fetch: fetchAlert, now: () => now });
-    const run = worker.runOnce().then(
-      () => 'completed',
-      () => 'aborted',
-    );
-    await Promise.race([entered.promise, run]);
-    const stopped = worker.stop(AbortSignal.abort());
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const result = await Promise.race([
-        run,
-        new Promise<string>((resolve) => {
-          timer = setTimeout(() => resolve('retry still pending'), 100);
+  it.each(['request', 'DNS resolution'] as const)(
+    'regression: a cancelled webhook does not keep the worker alive during %s',
+    async (stage) => {
+      const { config, store } = setup();
+      const rule: AlertRule = {
+        id,
+        project_id: config.current().value.projects[0]!.id,
+        environment: 'production',
+        name: 'Threshold test',
+        enabled: true,
+        kind: 'event_threshold',
+        channels: [{ type: 'webhook', url: 'https://alerts.example.com/threshold' }],
+        window_seconds: 60,
+        cooldown_seconds: 0,
+        threshold_value: 1,
+        created_at: new Date(now).toISOString(),
+        updated_at: new Date(now).toISOString(),
+      };
+      const recordDelivery = vi.fn();
+      const alerts: Partial<NonNullable<TelemetryStore['alerts']>> = {
+        claimOutbox: async () => [],
+        withLeaderLease: async (_name, work) => ({
+          acquired: true,
+          result: await work(() => Promise.resolve(true)),
         }),
-      ]);
-      expect(result).toBe('aborted');
-      expect(recordDelivery).not.toHaveBeenCalled();
-    } finally {
-      clearTimeout(timer);
-      await stopped;
-    }
-  });
+        listEnabledThresholdRules: async () => [rule],
+        evaluateThresholdRule: async () => ({ rule, breached: true, observed_value: 2 }),
+        recordDelivery,
+      };
+      store.alerts = alerts as NonNullable<TelemetryStore['alerts']>;
+      const entered = deferred<void>();
+      const resolution = deferred<string[]>();
+      const fetchAlert: typeof fetch = (_input, options) =>
+        new Promise((_resolve, reject) => {
+          options!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), {
+            once: true,
+          });
+          entered.resolve();
+        });
+      const worker = createAlertWorker({
+        config,
+        store,
+        fetch: fetchAlert,
+        now: () => now,
+        resolveHost: async () => {
+          if (stage === 'request') return ['93.184.216.34'];
+          entered.resolve();
+          return resolution.promise;
+        },
+      });
+      const run = worker.runOnce().then(
+        () => 'completed',
+        () => 'aborted',
+      );
+      await Promise.race([entered.promise, run]);
+      const stopped = worker.stop(AbortSignal.abort());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const result = await Promise.race([
+          run,
+          new Promise<string>((resolve) => {
+            timer = setTimeout(() => resolve('retry still pending'), 100);
+          }),
+        ]);
+        expect(result).toBe('aborted');
+        expect(recordDelivery).not.toHaveBeenCalled();
+      } finally {
+        clearTimeout(timer);
+        resolution.resolve(['93.184.216.34']);
+        await stopped;
+      }
+    },
+  );
 
   it('regression: idle keep-alive socket closes instead of leaking after response', async () => {
     const store = storeFixture();
@@ -1834,6 +1844,45 @@ describe('production hardening regressions', () => {
     } finally {
       await app.close();
     }
+  });
+
+  it('regression: the Collector does not expose browser profile mutations', async () => {
+    const value = configuration();
+    Object.assign(value.projects[0]!, { allow_browser_profiles: true });
+    const { app, config } = setup(false, value);
+    expect(config.current().value.projects[0]).not.toHaveProperty('allow_browser_profiles');
+    for (const method of ['OPTIONS', 'POST'] as const) {
+      const response = await inject(app, {
+        method,
+        url: '/v1/profiles/browser',
+        headers: { origin: 'https://example.com', 'content-type': 'application/json' },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+  });
+
+  it('regression: malformed browser requests consume the request budget before body decoding', async () => {
+    const value = configuration();
+    value.trusted_proxies = ['loopback'];
+    value.projects[0]!.browser_ip_quota = { events_per_second: 0.001, burst: 1 };
+    const { app, store } = setup(false, value);
+    const send = (ip: string, payload: string | ReturnType<typeof envelope>) =>
+      inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/browser',
+        headers: {
+          origin: 'https://example.com',
+          'content-type': 'application/json',
+          'x-forwarded-for': ip,
+        },
+        payload,
+      });
+    expect((await send('203.0.113.10', '{')).statusCode).toBe(400);
+    const limited = await send('203.0.113.10', envelope(true));
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers['access-control-allow-origin']).toBe('https://example.com');
+    expect((await send('203.0.113.20', envelope(true))).statusCode).toBe(200);
+    expect(store.writer.appendBatch).toHaveBeenCalledOnce();
   });
 
   it('regression: invalid events consume quota before validation and browser_ip_quota isolates abusive IPs with bounded LRU', async () => {

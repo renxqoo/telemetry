@@ -56,6 +56,50 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL product storage capabilities', () => {
+  it('regression: browser event identity stays on the event and cannot create a stored device link', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const projectId = randomUUID();
+    const userId = 'profile-user';
+    await collector.profiles!.mutate(
+      { projectId, environment: 'production', userId, set: { plan: 'pro' } },
+      operation(),
+    );
+    for (const source of ['browser', 'server'] as const) {
+      await collector.writer.appendBatch(
+        {
+          scope: {
+            projectId,
+            environment: 'production',
+            service: 'web',
+            source,
+            release: '1',
+            buildId: 'b1',
+            policyVersion: '1',
+            retentionDays: 30,
+            receiptDays: 7,
+          },
+          events: [
+            {
+              payload: {
+                id: randomUUID(),
+                occurred_at: new Date().toISOString(),
+                kind: 'event',
+                name: 'session_started',
+                properties: {},
+                context: { user_id: userId, device_id: `${source}-device` },
+              },
+              digest: 'a'.repeat(64),
+            },
+          ],
+        },
+        operation(),
+      );
+    }
+    const profile = await query.profiles!.get(userId, access(projectId), operation());
+    expect(profile?.linked_device_ids).toEqual(['server-device']);
+  });
+
   it('regression: SQL analytics preserves the query role for the next audited read on the pooled connection', async () => {
     const admin = new Client({ connectionString });
     await admin.connect();
@@ -2019,6 +2063,15 @@ describe('PostgreSQL product storage capabilities', () => {
             digest: createHash('sha256').update(`${p}:b`).digest('hex'),
           },
         ],
+      },
+      operation(),
+    );
+    await collector.profiles!.mutate(
+      {
+        projectId: p,
+        environment: 'production',
+        userId: 'user_B',
+        deviceId: 'shared_dev_1',
       },
       operation(),
     );

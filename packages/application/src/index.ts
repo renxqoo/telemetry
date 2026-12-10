@@ -118,6 +118,7 @@ export interface ApplicationOptions {
 export interface QueryApiOptions extends ApplicationOptions {
   cursorKeys: CursorKey[];
   adminTokenSha256?: string;
+  allowPrivateWebhooks?: boolean;
 }
 
 interface Context {
@@ -203,7 +204,7 @@ function hasAllowedBrowserOrigin(
   configuration: Configuration,
   origin: string | undefined,
 ): boolean {
-  return Boolean(origin && compileConfig(configuration).allowedBrowserOrigins.has(origin));
+  return Boolean(origin && compileConfig(configuration).browserRequestQuotasByOrigin.has(origin));
 }
 
 function applySecurityHeaders(
@@ -431,11 +432,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     }
 
     let corsOrigin: string | undefined;
-    if (
-      role === 'collector' &&
-      (route === '/v1/ingest/browser' || route === '/v1/profiles/browser') &&
-      request.method === 'POST'
-    ) {
+    if (role === 'collector' && route === '/v1/ingest/browser' && request.method === 'POST') {
       const origin = request.headers.get('origin') ?? undefined;
       if (
         request.headers.get('authorization') ||
@@ -754,26 +751,27 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
   const { app } = instance;
   registerTraceCollector(instance, options.store);
   const consumeQuota = createTokenBucket();
-  const consumeBrowserIpQuota = createTokenBucket(undefined, 10_000);
+  const browserIpBucketCapacity = 10_000;
+  const consumeBrowserRequestQuota = createTokenBucket(undefined, browserIpBucketCapacity);
+  const consumeBrowserIpQuota = createTokenBucket(undefined, browserIpBucketCapacity);
 
-  for (const corsPath of ['/v1/ingest/browser', '/v1/profiles/browser'] as const)
-    app.options(corsPath, (c) => {
-      const request = c.req.raw;
-      const origin = request.headers.get('origin') ?? undefined;
-      if (!hasAllowedBrowserOrigin(instance.context(request).configuration, origin))
-        throw new HttpError('forbidden');
-      return new Response(null, {
-        status: 204,
-        headers: {
-          'access-control-allow-origin': origin!,
-          vary: 'Origin',
-          'access-control-allow-methods': 'POST',
-          'access-control-allow-headers': 'Content-Type, Content-Encoding',
-          'access-control-expose-headers': 'Retry-After',
-          'access-control-max-age': '600',
-        },
-      });
+  app.options('/v1/ingest/browser', (c) => {
+    const request = c.req.raw;
+    const origin = request.headers.get('origin') ?? undefined;
+    if (!hasAllowedBrowserOrigin(instance.context(request).configuration, origin))
+      throw new HttpError('forbidden');
+    return new Response(null, {
+      status: 204,
+      headers: {
+        'access-control-allow-origin': origin!,
+        vary: 'Origin',
+        'access-control-allow-methods': 'POST',
+        'access-control-allow-headers': 'Content-Type, Content-Encoding',
+        'access-control-expose-headers': 'Retry-After',
+        'access-control-max-age': '600',
+      },
     });
+  });
 
   for (const source of ['browser', 'server'] as const)
     app.post(`/v1/ingest/${source}`, async (c) => {
@@ -785,8 +783,25 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
           ? authenticateAccount(configuration, request.headers.get('authorization') ?? undefined)
           : undefined;
       if (identity && !identity.permissions.has('write:server')) throw new HttpError('forbidden');
-      const parsedBody = await decodeIngestJsonBody(instance, request, ingestBodyLimitBytes);
       const compiled = compileConfig(configuration);
+      const peerRequest: PeerRequest = {
+        headers: request.headers,
+        remoteAddress: getRequestRemoteAddress(request),
+      };
+      const origin = context.corsOrigin;
+      const clientIp =
+        source === 'browser' ? resolveClientIp(peerRequest, configuration) : undefined;
+      if (origin && clientIp) {
+        const quota = compiled.browserRequestQuotasByOrigin.get(origin)!;
+        consumeBrowserRequestQuota(
+          configuration,
+          `${origin}\0${clientIp}`,
+          1,
+          quota.events_per_second,
+          quota.burst,
+        );
+      }
+      const parsedBody = await decodeIngestJsonBody(instance, request, ingestBodyLimitBytes);
       const { envelope, eventCanonicals } = parseEnvelopeWithCanonicals(parsedBody, source);
       let project = identity?.project;
       if (source === 'browser') {
@@ -795,7 +810,6 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
           : undefined;
         if (!entry) throw new HttpError('unauthenticated');
         project = entry.project;
-        const origin = request.headers.get('origin') ?? undefined;
         if (
           !origin ||
           !entry.origins.has(origin) ||
@@ -819,21 +833,14 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
             !identity.services.has(envelope.service)))
       )
         throw new HttpError('forbidden');
-      const peerRequest: PeerRequest = {
-        headers: request.headers,
-        remoteAddress: getRequestRemoteAddress(request),
-      };
-      if (source === 'browser') {
-        const clientIp = resolveClientIp(peerRequest, configuration);
-        if (clientIp) {
-          consumeBrowserIpQuota(
-            configuration,
-            `${project.id}:${clientIp}`,
-            envelope.events.length,
-            project.browser_ip_quota.events_per_second,
-            project.browser_ip_quota.burst,
-          );
-        }
+      if (clientIp) {
+        consumeBrowserIpQuota(
+          configuration,
+          `${project.id}:${clientIp}`,
+          envelope.events.length,
+          project.browser_ip_quota.events_per_second,
+          project.browser_ip_quota.burst,
+        );
       }
       consumeQuota(
         configuration,
@@ -984,118 +991,71 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
       );
     });
 
-  for (const source of ['browser', 'server'] as const)
-    app.post(`/v1/profiles/${source}`, async (c) => {
-      const request = c.req.raw;
-      const context = instance.context(request);
-      const configuration = context.configuration;
-      const identity =
-        source === 'server'
-          ? authenticateAccount(configuration, request.headers.get('authorization') ?? undefined)
-          : undefined;
-      if (identity && !identity.permissions.has('write:server')) throw new HttpError('forbidden');
-      if (!options.store.profiles) throw new HttpError('storage_unavailable');
-      const parsedBody = await decodeIngestJsonBody(instance, request, ingestBodyLimitBytes);
-      const compiled = compileConfig(configuration);
-      const mutation = parseProfileMutation(parsedBody, source);
-      let project = identity?.project;
-      if (source === 'browser') {
-        const entry = mutation.project_key
-          ? compiled.browserKeysByKey.get(mutation.project_key)
-          : undefined;
-        if (!entry) throw new HttpError('unauthenticated');
-        project = entry.project;
-        const origin = request.headers.get('origin') ?? undefined;
-        if (
-          !origin ||
-          !entry.origins.has(origin) ||
-          entry.key.environment !== mutation.environment ||
-          (mutation.service && entry.key.service !== mutation.service)
-        ) {
-          if (!origin || !entry.origins.has(origin)) {
-            context.corsOrigin = undefined;
-          }
-          throw new HttpError('forbidden');
-        }
-      }
-      const compiledProject = project ? compiled.projectsById.get(project.id) : undefined;
-      if (
-        !project ||
-        !compiledProject ||
-        !compiledProject.environments.has(mutation.environment) ||
-        (identity && !identity.environments.has(mutation.environment)) ||
-        (identity &&
-          mutation.service !== undefined &&
-          (!compiledProject.services.has(mutation.service) ||
-            !identity.services.has(mutation.service)))
-      )
-        throw new HttpError('forbidden');
-      if (source === 'browser' && !project.allow_browser_profiles) throw new HttpError('forbidden');
-      if (source === 'browser') {
-        const clientIp = resolveClientIp(
-          { headers: request.headers, remoteAddress: getRequestRemoteAddress(request) },
-          configuration,
-        );
-        if (clientIp) {
-          consumeBrowserIpQuota(
-            configuration,
-            `${project.id}:${clientIp}`,
-            1,
-            project.browser_ip_quota.events_per_second,
-            project.browser_ip_quota.burst,
-          );
-        }
-      }
-      consumeQuota(
-        configuration,
-        `${project.id}:${source}`,
-        1,
-        project.quota.events_per_second,
-        project.quota.burst,
-      );
-      const redactSet = compiledProjectPolicy(project).redactKeys;
-      const safeSet = mutation.set
-        ? redactProperties(mutation.set, redactSet).properties
-        : undefined;
-      const safeSetOnce = mutation.set_once
-        ? redactProperties(mutation.set_once, redactSet).properties
-        : undefined;
-      const dryRun = queryParam(request.url, 'dry_run') === 'true';
-      if (dryRun) {
-        return jsonResponse({
-          dry_run: true,
-          valid: true,
-          request_id: getRequestId(request),
-          project_id: project.id,
-          environment: mutation.environment,
-          user_id: mutation.user_id,
-          ...(mutation.device_id ? { device_id: mutation.device_id } : {}),
-          ...(safeSet ? { set: safeSet } : {}),
-          ...(safeSetOnce ? { set_once: safeSetOnce } : {}),
-          ...(mutation.increment ? { increment: mutation.increment } : {}),
-          ...(mutation.unset ? { unset: mutation.unset } : {}),
-        });
-      }
-      const profile = await instance.operation(
-        request,
-        (operationOptions) =>
-          options.store.profiles!.mutate(
-            {
-              projectId: project.id,
-              environment: mutation.environment,
-              userId: mutation.user_id,
-              deviceId: mutation.device_id,
-              set: safeSet,
-              setOnce: safeSetOnce,
-              increment: mutation.increment,
-              unset: mutation.unset,
-            },
-            operationOptions,
-          ),
-        true,
-      );
-      return jsonResponse({ request_id: getRequestId(request), profile });
-    });
+  app.post('/v1/profiles/server', async (c) => {
+    const request = c.req.raw;
+    const { configuration } = instance.context(request);
+    const { project, permissions, environments, services } = authenticateAccount(
+      configuration,
+      request.headers.get('authorization') ?? undefined,
+    );
+    if (!permissions.has('write:server')) throw new HttpError('forbidden');
+    if (!options.store.profiles) throw new HttpError('storage_unavailable');
+    const mutation = parseProfileMutation(
+      await decodeIngestJsonBody(instance, request, ingestBodyLimitBytes),
+    );
+    if (
+      !environments.has(mutation.environment) ||
+      (mutation.service && !services.has(mutation.service))
+    )
+      throw new HttpError('forbidden');
+    consumeQuota(
+      configuration,
+      `${project.id}:server`,
+      1,
+      project.quota.events_per_second,
+      project.quota.burst,
+    );
+    const redactSet = compiledProjectPolicy(project).redactKeys;
+    const safeSet = mutation.set ? redactProperties(mutation.set, redactSet).properties : undefined;
+    const safeSetOnce = mutation.set_once
+      ? redactProperties(mutation.set_once, redactSet).properties
+      : undefined;
+    const dryRun = queryParam(request.url, 'dry_run') === 'true';
+    if (dryRun) {
+      return jsonResponse({
+        dry_run: true,
+        valid: true,
+        request_id: getRequestId(request),
+        project_id: project.id,
+        environment: mutation.environment,
+        user_id: mutation.user_id,
+        ...(mutation.device_id ? { device_id: mutation.device_id } : {}),
+        ...(safeSet ? { set: safeSet } : {}),
+        ...(safeSetOnce ? { set_once: safeSetOnce } : {}),
+        ...(mutation.increment ? { increment: mutation.increment } : {}),
+        ...(mutation.unset ? { unset: mutation.unset } : {}),
+      });
+    }
+    const profile = await instance.operation(
+      request,
+      (operationOptions) =>
+        options.store.profiles!.mutate(
+          {
+            projectId: project.id,
+            environment: mutation.environment,
+            userId: mutation.user_id,
+            deviceId: mutation.device_id,
+            set: safeSet,
+            setOnce: safeSetOnce,
+            increment: mutation.increment,
+            unset: mutation.unset,
+          },
+          operationOptions,
+        ),
+      true,
+    );
+    return jsonResponse({ request_id: getRequestId(request), profile });
+  });
 
   return instance.httpApp;
 }
@@ -1111,6 +1071,7 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
     store: options.store,
     cursorKeys: options.cursorKeys,
     adminTokenSha256: options.adminTokenSha256,
+    allowPrivateWebhooks: options.allowPrivateWebhooks,
     now: () => instance.now(),
     context: (request) => instance.context(request),
     readJson: (request, maxBytes) => instance.readJson(request, maxBytes),

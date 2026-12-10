@@ -379,7 +379,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     const worker = createAlertWorker({
       store: workerStore,
       config,
-      allowPrivateWebhooks: false,
+      resolveHost: async () => ['93.184.216.34'],
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const headers = new Headers(init?.headers);
         const urlStr =
@@ -395,7 +395,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     const runSummary = await worker.runOnce();
     expect(runSummary.sent).toBeGreaterThanOrEqual(1);
-    expect(deliveredRequests[0]?.url).toBe('https://alerts.example.com/hook');
+    expect(deliveredRequests[0]?.url).toBe('https://93.184.216.34/hook');
     expect(deliveredRequests[0]?.sig).toMatch(/^sha256=[a-f0-9]{64}$/);
 
     const deliveriesRes = await inject(queryApi, {
@@ -824,11 +824,10 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
 
     const profRes = await inject(collector, {
       method: 'POST',
-      url: '/v1/profiles/browser',
-      headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
+      url: '/v1/profiles/server',
+      headers: { authorization: writerAuth, 'content-type': 'application/json' },
       payload: {
         schema_version: '1',
-        project_key: 'pub_demo',
         environment: 'production',
         service: 'web',
         user_id: 'u-http-linked',
@@ -1069,7 +1068,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     const bizWorker = createAlertWorker({
       store: workerStore,
       config,
-      allowPrivateWebhooks: false,
+      resolveHost: async () => ['93.184.216.34'],
       fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         const urlStr =
           typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -1084,7 +1083,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       }) as typeof fetch,
     });
     await bizWorker.runOnce();
-    const spikeMsg = bizSent.find((m) => m.url === 'https://alerts.example.com/biz');
+    const spikeMsg = bizSent.find((m) => m.url === 'https://93.184.216.34/biz');
     expect(spikeMsg?.body.title).toBe('[Event Spike] Order Paid Spike');
     expect((spikeMsg?.body.details as Record<string, unknown>)?.event_name).toBe('order_paid');
 
@@ -1446,31 +1445,14 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       url: `/v1/admin/projects/${projectId}`,
       headers: { authorization: `Bearer ${adminSecret}`, 'content-type': 'application/json' },
       payload: {
-        allow_browser_profiles: false,
         browser_ip_quota: { events_per_second: 0.001, burst: 2 },
       },
     });
     expect(patchHardeningRes.statusCode).toBe(200);
-    expect(patchHardeningRes.json().allow_browser_profiles).toBe(false);
     expect(patchHardeningRes.json().browser_ip_quota).toEqual({
       events_per_second: 0.001,
       burst: 2,
     });
-
-    const blockedBrowserProfile = await inject(collector, {
-      method: 'POST',
-      url: '/v1/profiles/browser',
-      headers: { origin: 'https://app.example.com', 'content-type': 'application/json' },
-      payload: {
-        schema_version: '1',
-        project_key: 'pub_demo',
-        environment: 'production',
-        service: 'web',
-        user_id: 'u-victim',
-        set: { tier: 'hacked' },
-      },
-    });
-    expect(blockedBrowserProfile.statusCode).toBe(403);
 
     const serverProfileAllowed = await inject(collector, {
       method: 'POST',

@@ -141,7 +141,7 @@ const project = z.strictObject({
     events_per_second: z.number().positive().finite(),
     burst: z.number().int().min(20),
   }),
-  allow_browser_profiles: z.boolean().default(true),
+  allow_browser_profiles: z.boolean().optional(),
   browser_ip_quota: z
     .strictObject({
       events_per_second: z.number().positive().finite(),
@@ -195,7 +195,9 @@ const schema = z
       receipt_days: z.number().int().min(1).max(3660),
       audit_days: z.number().int().min(1).max(3660),
     }),
-    projects: z.array(project).min(1),
+    projects: z
+      .array(project.transform(({ allow_browser_profiles: _retired, ...value }) => value))
+      .min(1),
   })
   .superRefine((value, context) => {
     const issue = () =>
@@ -286,7 +288,7 @@ export interface CompiledProject {
 export interface CompiledConfig {
   serviceAccountsByKeyId: Map<string, CompiledAccount>;
   browserKeysByKey: Map<string, CompiledBrowserKey>;
-  allowedBrowserOrigins: Set<string>;
+  browserRequestQuotasByOrigin: Map<string, ProjectConfiguration['browser_ip_quota']>;
   projectsById: Map<string, CompiledProject>;
 }
 const compiledCache = new WeakMap<Configuration, CompiledConfig>();
@@ -298,7 +300,7 @@ export function compileConfig(configuration: Configuration): CompiledConfig {
   }
   const serviceAccountsByKeyId = new Map<string, CompiledAccount>();
   const browserKeysByKey = new Map<string, CompiledBrowserKey>();
-  const allowedBrowserOrigins = new Set<string>();
+  const browserRequestQuotasByOrigin = new Map<string, ProjectConfiguration['browser_ip_quota']>();
   const projectsById = new Map<string, CompiledProject>();
   for (const item of configuration.projects) {
     projectsById.set(item.id, {
@@ -308,7 +310,21 @@ export function compileConfig(configuration: Configuration): CompiledConfig {
     for (const key of item.browser_keys) {
       const origins = new Set(key.origins);
       browserKeysByKey.set(key.key, { project: item, key, origins });
-      for (const entry of key.origins) allowedBrowserOrigins.add(entry);
+      for (const origin of origins) {
+        const quota = browserRequestQuotasByOrigin.get(origin);
+        browserRequestQuotasByOrigin.set(
+          origin,
+          quota
+            ? {
+                events_per_second: Math.max(
+                  quota.events_per_second,
+                  item.browser_ip_quota.events_per_second,
+                ),
+                burst: Math.max(quota.burst, item.browser_ip_quota.burst),
+              }
+            : item.browser_ip_quota,
+        );
+      }
     }
     for (const acc of item.service_accounts) {
       serviceAccountsByKeyId.set(acc.key_id, {
@@ -325,7 +341,7 @@ export function compileConfig(configuration: Configuration): CompiledConfig {
   const compiled: CompiledConfig = {
     serviceAccountsByKeyId,
     browserKeysByKey,
-    allowedBrowserOrigins,
+    browserRequestQuotasByOrigin,
     projectsById,
   };
   if (frozen) compiledCache.set(configuration, compiled);

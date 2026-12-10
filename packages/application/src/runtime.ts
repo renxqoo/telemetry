@@ -318,16 +318,14 @@ export async function startService(
         config,
         cursorKeys: settings.cursor_keys!,
         adminTokenSha256: env.TELEMETRY_ADMIN_TOKEN_SHA256,
+        allowPrivateWebhooks: env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS === 'true',
         onMetricsSink,
       });
     } else {
       workerInstance = createAlertWorker({
         store,
         config,
-        allowPrivateWebhooks:
-          env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS !== undefined
-            ? env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS === 'true'
-            : undefined,
+        allowPrivateWebhooks: env.TELEMETRY_ALLOW_PRIVATE_WEBHOOKS === 'true',
       });
       app = workerInstance.createHealthApp();
     }

@@ -679,10 +679,9 @@ describe('event SDK property invariants and bug regressions', () => {
     await forAllAsync(
       arb.record({
         userId: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_', 3, 12),
-        tier: arb.constantFrom('free', 'pro', 'enterprise'),
         delta: arb.int(-50, 50),
       }),
-      async ({ userId, tier, delta }) => {
+      async ({ userId, delta }) => {
         const unifiedEvents: string[] = [];
         const unifiedTraces: string[] = [];
         const unified = createTelemetry({
@@ -745,9 +744,8 @@ describe('event SDK property invariants and bug regressions', () => {
           await unified.close({ timeoutMs: 100 });
         }
 
-        const profileBodies: Record<string, unknown>[] = [];
         const browserEventBodies: string[] = [];
-        telemetry.identify(userId, { tier });
+        telemetry.identify(userId);
         const browser = telemetry.init({
           endpoints: ['https://collector.example'],
           projectKey: 'pub_singleton',
@@ -758,10 +756,7 @@ describe('event SDK property invariants and bug regressions', () => {
           transport: async (url, init) => {
             const href = typeof url === 'string' ? url : url instanceof URL ? url.href : url.url;
             const body = decodeWireBody(init);
-            if (href.includes('/v1/profiles/browser')) {
-              profileBodies.push(JSON.parse(body) as Record<string, unknown>);
-              return Response.json({ ok: true });
-            }
+            expect(new URL(href).pathname).toBe('/v1/ingest/browser');
             browserEventBodies.push(body);
             return ackResponse(body);
           },
@@ -777,11 +772,7 @@ describe('event SDK property invariants and bug regressions', () => {
           expect(typeof adaptedId).toBe('string');
           await browser.flush({ timeoutMs: 1000 });
           expect(browserEventBodies.length).toBe(1);
-          expect(
-            profileBodies.some(
-              (p) => p.user_id === userId && (p.set as Record<string, unknown>)?.tier === tier,
-            ),
-          ).toBe(true);
+          expect(JSON.parse(browserEventBodies[0]!).events[0].context.user_id).toBe(userId);
         } finally {
           await browser.close({ timeoutMs: 100 });
         }

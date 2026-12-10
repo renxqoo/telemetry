@@ -493,7 +493,7 @@ BEGIN
  FROM unnest(p_contexts) AS u(ctx)
  WHERE u.ctx IS NOT NULL;
 
- IF v_has_identity THEN
+ IF p_source = 'server' AND v_has_identity THEN
   INSERT INTO telemetry.identity_links
    (project_id,environment,device_id,user_id,first_linked_at,last_linked_at)
   SELECT p_project_id,p_environment,g.device_id,g.user_id,p_now,p_now

@@ -95,6 +95,7 @@ services:
       PORT: '4321'
       TELEMETRY_CONFIG_SOURCE: database
       DATABASE_URL: postgres://${POSTGRES_USER:-telemetry}:${POSTGRES_PASSWORD:-telemetry_change_me_in_production}@postgres:5432/${POSTGRES_DB:-telemetry}
+      TELEMETRY_ALLOW_PRIVATE_WEBHOOKS: ${TELEMETRY_ALLOW_PRIVATE_WEBHOOKS:-false}
       TELEMETRY_CURSOR_KEYS_JSON: '${TELEMETRY_CURSOR_KEYS_JSON:-[{"id":"k1","secret":"change-this-cursor-signing-secret-32bytes-minimum"}]}'
       TELEMETRY_STORE_OPTIONS_JSON: '{"instanceId":"qry1","nodeId":"pg1","maxConnections":10}'
     command: ['bun', 'dist/apps/query-api/src/main.js']

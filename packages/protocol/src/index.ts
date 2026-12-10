@@ -713,11 +713,9 @@ export function parseEnvelope(input: unknown, source: Source): Envelope {
   return parseEnvelopeWithCanonicals(input, source).envelope;
 }
 
-export function parseProfileMutation(input: unknown, source: Source): ProfileMutationRequest {
-  if (source !== 'browser' && source !== 'server') throw new ProtocolError('invalid_request');
+export function parseProfileMutation(input: unknown): ProfileMutationRequest {
   if (!isPlainObject(input)) throw new ProtocolError('invalid_request');
   const keys = Object.keys(input);
-  let projectKey: string | undefined;
   let environment: string | undefined;
   let service: string | undefined;
   let userId: string | undefined;
@@ -732,9 +730,6 @@ export function parseProfileMutation(input: unknown, source: Source): ProfileMut
     const val = readDataProp(input, key);
     if (key === 'schema_version') {
       if (val !== '1') throw new ProtocolError('unsupported_schema');
-    } else if (key === 'project_key') {
-      if (source !== 'browser') throw new ProtocolError('invalid_request');
-      projectKey = validateText(val, 128, 1, 'invalid_request');
     } else if (key === 'environment') {
       environment = validateText(val, 32, 1, 'invalid_request');
     } else if (key === 'service') {
@@ -777,7 +772,6 @@ export function parseProfileMutation(input: unknown, source: Source): ProfileMut
     }
   }
 
-  if (source === 'browser' && !projectKey) throw new ProtocolError('invalid_request');
   if (!environment || !userId) throw new ProtocolError('invalid_request');
   const hasOp =
     Boolean(deviceId) ||
@@ -789,7 +783,6 @@ export function parseProfileMutation(input: unknown, source: Source): ProfileMut
 
   const out: ProfileMutationRequest = {
     schema_version: '1',
-    ...(projectKey !== undefined ? { project_key: projectKey } : {}),
     environment,
     ...(service !== undefined ? { service } : {}),
     user_id: userId,

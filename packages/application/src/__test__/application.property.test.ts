@@ -969,19 +969,26 @@ describe('application property invariants and bug regressions', () => {
         expect(deliveries[0]!.status).toBe('failed');
 
         claimedOnce = false;
-        let allowedCalls = 0;
+        const send = vi.fn<typeof fetch>(async () => new Response('ok', { status: 200 }));
         const workerOk = createAlertWorker({
           store: workerStore,
           config: createConfigManager(fixture.configuration),
           allowPrivateWebhooks: false,
           resolveHost: async () => ['93.184.216.34'],
-          fetch: async () => {
-            allowedCalls += 1;
-            return new Response('ok', { status: 200 });
-          },
+          fetch: send,
         });
         const okSummary = await workerOk.runOnce();
-        expect(allowedCalls).toBe(1);
+        expect(send).toHaveBeenCalledOnce();
+        const [target, options] = send.mock.calls[0]!;
+        expect(new URL(target instanceof Request ? target.url : target).hostname).toBe(
+          '93.184.216.34',
+        );
+        expect(options).toMatchObject({
+          headers: { host: new URL(disabledRule.channels[0]!.url).host },
+          tls: { serverName: new URL(disabledRule.channels[0]!.url).hostname },
+          proxy: false,
+          redirect: 'error',
+        });
         expect(okSummary.sent).toBe(1);
       },
       { seed: 515, runs: 15 },
@@ -1418,6 +1425,13 @@ describe('application property invariants and bug regressions', () => {
       expect(createdBody.channels[0]!.secret).toBeUndefined();
       expect(createdBody.channels[0]!.has_secret).toBe(true);
       expect(JSON.stringify(createdBody)).not.toContain(secretValue);
+      const readRule = await inject(api, {
+        method: 'GET',
+        url: `/v1/alerts/rules/${createdBody.id}?environment=test`,
+        headers: { authorization: `Bearer ${errOnly.token}` },
+      });
+      expect(readRule.statusCode).toBe(200);
+      expect(readRule.json().channels).toEqual([{ type: 'webhook', has_secret: true }]);
 
       const patchPreserve = await inject(api, {
         method: 'PATCH',

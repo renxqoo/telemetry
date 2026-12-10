@@ -37,6 +37,7 @@ export interface ProductRoutesRuntime {
   store: TelemetryStore;
   cursorKeys: CursorKey[];
   adminTokenSha256?: string;
+  allowPrivateWebhooks?: boolean;
   now(): number;
   context(request: Request): { configuration: Configuration };
   readJson(request: Request, maxBytes?: number): Promise<unknown>;
@@ -255,11 +256,11 @@ function parseTimeRange(
   return { from, to };
 }
 
-function sanitizeAlertRuleForResponse(rule: AlertRule): AlertRule {
+function sanitizeAlertRuleForResponse(rule: AlertRule) {
   return {
     ...rule,
-    channels: rule.channels.map(({ secret, ...rest }) => ({
-      ...rest,
+    channels: rule.channels.map(({ type, secret }) => ({
+      type,
       ...(secret ? { has_secret: true } : {}),
     })),
   };
@@ -313,7 +314,6 @@ const projectCreateSchema = z.strictObject({
   environments: z.array(z.string().min(1).max(32)).min(1).default(['production', 'staging']),
   services: z.array(z.string().min(1).max(64)).min(1).default(['web', 'api']),
   redact_keys: z.array(z.string().min(1).max(64)).max(64).default([]),
-  allow_browser_profiles: z.boolean().default(true),
   browser_ip_quota: z
     .strictObject({
       events_per_second: z.number().positive().finite(),
@@ -354,7 +354,6 @@ const projectPatchSchema = z.strictObject({
   environments: z.array(z.string().min(1).max(32)).min(1).optional(),
   services: z.array(z.string().min(1).max(64)).min(1).optional(),
   redact_keys: z.array(z.string().min(1).max(64)).max(64).optional(),
-  allow_browser_profiles: z.boolean().optional(),
   browser_ip_quota: z
     .strictObject({
       events_per_second: z.number().positive().finite(),
@@ -1339,7 +1338,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
     const body = parseBody(alertRuleCreateSchema, await runtime.readJson(request));
     validateAlertThreshold(body.kind, body.threshold_value);
-    const allowPrivate = configuration.profile === 'development';
+    const allowPrivate =
+      runtime.allowPrivateWebhooks === true && configuration.profile === 'development';
     for (const ch of body.channels) {
       try {
         validateAlertChannelUrl(ch.url, allowPrivate);
@@ -1391,7 +1391,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
     const body = parseBody(alertRuleUpdateSchema, await runtime.readJson(request));
     if (body.channels) {
-      const allowPrivate = configuration.profile === 'development';
+      const allowPrivate =
+        runtime.allowPrivateWebhooks === true && configuration.profile === 'development';
       for (const ch of body.channels) {
         try {
           validateAlertChannelUrl(ch.url, allowPrivate);
@@ -1508,7 +1509,21 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const items = await runtime.operation(request, (op) =>
       store.alerts!.listDeliveries(access, { rule_id, limit }, op),
     );
-    return jsonResponse({ items });
+    return jsonResponse({
+      items: items.map(({ last_error, ...item }) => ({
+        ...item,
+        ...(last_error
+          ? {
+              last_error:
+                item.last_http_status && /^HTTP [1-5]\d{2}$/.test(last_error)
+                  ? last_error
+                  : last_error === 'invalid_destination'
+                    ? last_error
+                    : 'delivery_failed',
+            }
+          : {}),
+      })),
+    });
   });
 
   async function commitControlChange(
@@ -1594,7 +1609,6 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         environments: p.environments,
         services: p.services,
         redact_keys: p.redact_keys,
-        allow_browser_profiles: p.allow_browser_profiles,
         browser_ip_quota: p.browser_ip_quota,
         browser_key_count: p.browser_keys.length,
         service_account_count: p.service_accounts.length,
@@ -1618,7 +1632,6 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       name: body.name,
       policy_mode: body.policy_mode,
       redact_keys: body.redact_keys,
-      allow_browser_profiles: body.allow_browser_profiles,
       browser_ip_quota: body.browser_ip_quota,
       environments: body.environments,
       services: body.services,

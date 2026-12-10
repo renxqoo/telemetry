@@ -11,15 +11,12 @@ import {
   watchBrowserRoutes,
   watchPageLeave,
 } from './browser-env.js';
-import { safeProperties, sanitizeProfileIncrement, sanitizeProfileUnset } from './normalize.js';
 import {
   getDefaultBrowserClient,
   setDefaultBrowserClient,
   setPendingDefaultUser,
 } from './singleton.js';
-import { sendProfileMutation } from './transport.js';
 import { utf8Bytes } from '../../protocol/src/index.js';
-import type { ProfileMutationRequest } from '../../protocol/src/types.js';
 import type {
   BrowserClient,
   BrowserIdentity,
@@ -30,7 +27,6 @@ import type {
   FlushResult,
   InternalClient,
   ResetOptions,
-  TrackProperties,
 } from './types.js';
 
 export type {
@@ -200,34 +196,6 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     internal.setContextProvider(() => readDynamicBrowserContext(staticContext, utmTracker));
   }
 
-  async function mutateProfile(
-    patch: Omit<
-      ProfileMutationRequest,
-      'schema_version' | 'project_key' | 'environment' | 'service' | 'user_id' | 'device_id'
-    >,
-  ): Promise<boolean> {
-    if (!internal.isEnabled() || !userId || !config.profileEndpoints.length) return false;
-    const deviceId = identityManager.getDeviceId();
-    const mutation: ProfileMutationRequest = {
-      schema_version: '1',
-      ...(config.envelope.project_key ? { project_key: config.envelope.project_key } : {}),
-      environment: config.envelope.environment,
-      service: config.envelope.service,
-      user_id: userId,
-      ...(deviceId ? { device_id: deviceId } : {}),
-      ...patch,
-    };
-    return sendProfileMutation(
-      config.transport,
-      config.profileEndpoints,
-      mutation,
-      undefined,
-      config.limits.requestTimeoutMs,
-      config.debug === 'dry_run',
-      config.compression,
-    );
-  }
-
   const client: BrowserClient = {
     track(name, properties, context) {
       syncIdentity(true);
@@ -252,21 +220,11 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     getDiagnostics: internal.getDiagnostics,
     setEnabled: internal.setEnabled,
     isEnabled: internal.isEnabled,
-    identify(id, traits) {
+    identify(id) {
       if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
         throw new Error('Invalid telemetry user ID');
       userId = id ?? undefined;
       syncIdentity(true);
-      if (userId && traits) {
-        const sanitized = safeProperties(traits, {}, 'standard', config.redactKeys);
-        const firstTouch = utmTracker?.getFirstTouchProperties();
-        if (sanitized && Object.keys(sanitized.properties).length > 0) {
-          void mutateProfile({
-            set: sanitized.properties,
-            ...(firstTouch && Object.keys(firstTouch).length ? { set_once: firstTouch } : {}),
-          });
-        }
-      }
     },
     reset(resetOptions?: ResetOptions) {
       userId = undefined;
@@ -281,30 +239,6 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
         ...(deviceId !== undefined ? { deviceId } : {}),
         ...(userId !== undefined ? { userId } : {}),
       };
-    },
-    async profileSet(properties: TrackProperties): Promise<boolean> {
-      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
-      if (!sanitized || !Object.keys(sanitized.properties).length) return false;
-      const firstTouch = utmTracker?.getFirstTouchProperties();
-      return mutateProfile({
-        set: sanitized.properties,
-        ...(firstTouch && Object.keys(firstTouch).length ? { set_once: firstTouch } : {}),
-      });
-    },
-    async profileSetOnce(properties: TrackProperties): Promise<boolean> {
-      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
-      if (!sanitized || !Object.keys(sanitized.properties).length) return false;
-      return mutateProfile({ set_once: sanitized.properties });
-    },
-    async profileIncrement(deltas: Readonly<Record<string, number>>): Promise<boolean> {
-      const valid = sanitizeProfileIncrement(deltas);
-      if (!valid) return false;
-      return mutateProfile({ increment: valid });
-    },
-    async profileUnset(keys: readonly string[]): Promise<boolean> {
-      const valid = sanitizeProfileUnset(keys);
-      if (!valid) return false;
-      return mutateProfile({ unset: valid });
     },
   };
   registerClient(client, internal);
@@ -408,15 +342,15 @@ export const telemetry: DefaultTelemetry = {
   trackTimerEnd(eventName, properties, context) {
     return getDefaultBrowserClient()?.trackTimerEnd(eventName, properties, context) ?? null;
   },
-  identify(id, traits) {
+  identify(id) {
     const client = getDefaultBrowserClient();
     if (client) {
-      client.identify(id, traits);
+      client.identify(id);
       return;
     }
     if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
       throw new Error('Invalid telemetry user ID');
-    setPendingDefaultUser(id, traits);
+    setPendingDefaultUser(id);
   },
   reset(resetOptions) {
     setPendingDefaultUser(null);
@@ -424,18 +358,6 @@ export const telemetry: DefaultTelemetry = {
   },
   getIdentity() {
     return getDefaultBrowserClient()?.getIdentity() ?? { sessionId: '' };
-  },
-  async profileSet(properties) {
-    return (await getDefaultBrowserClient()?.profileSet(properties)) ?? false;
-  },
-  async profileSetOnce(properties) {
-    return (await getDefaultBrowserClient()?.profileSetOnce(properties)) ?? false;
-  },
-  async profileIncrement(deltas) {
-    return (await getDefaultBrowserClient()?.profileIncrement(deltas)) ?? false;
-  },
-  async profileUnset(keys) {
-    return (await getDefaultBrowserClient()?.profileUnset(keys)) ?? false;
   },
   setEnabled(enabled) {
     getDefaultBrowserClient()?.setEnabled(enabled);

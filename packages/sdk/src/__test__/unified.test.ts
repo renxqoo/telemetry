@@ -446,7 +446,7 @@ describe('unified ergonomic SDKs', () => {
     });
     expect(client.getRegisteredProperties()).toMatchObject({ tenant: 'acme', override_me: 'base' });
 
-    client.identify('u-p0-1', { plan: 'pro' });
+    client.identify('u-p0-1');
     client.trackTimerStart('ai_generate');
     await new Promise((r) => setTimeout(r, 15));
     client.trackTimerPause('ai_generate');
@@ -455,9 +455,6 @@ describe('unified ergonomic SDKs', () => {
     expect(timedId).toBeTruthy();
 
     client.unregisterProperty('override_me');
-    await client.profileIncrement({ credits_used: 5 });
-    await client.profileSetOnce({ onboarded: true });
-    await client.profileUnset(['legacy_flag']);
 
     historyMock.pushState({}, '', '/dashboard');
 
@@ -479,11 +476,8 @@ describe('unified ergonomic SDKs', () => {
     expect(leaveEv?.properties.next_route).toBe('/dashboard');
     expect(leaveEv?.properties.duration_ms).toBeGreaterThan(0);
 
-    const profileReqs = requests.filter((r) => r.url.endsWith('/v1/profiles/browser'));
-    expect(profileReqs.length).toBeGreaterThanOrEqual(4);
-    expect(profileReqs[0]?.body.set).toEqual({ plan: 'pro' });
-    expect(profileReqs[0]?.body.set_once?.first_utm_source).toBe('google');
-    expect(profileReqs[0]?.body.set_once?.first_referrer_host).toBe('news.ycombinator.com');
+    expect(timedEv.context.user_id).toBe('u-p0-1');
+    expect(requests.every((request) => request.url.endsWith('/v1/ingest/browser'))).toBe(true);
 
     await client.close({ timeoutMs: 2000 });
 

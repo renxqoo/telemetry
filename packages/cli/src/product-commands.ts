@@ -194,7 +194,6 @@ export const productCommandOptions: Record<string, string[]> = {
     'policy_mode',
     'environments',
     'services',
-    'allow_browser_profiles',
     'browser_ip_quota',
     'credentials',
   ],
@@ -206,7 +205,6 @@ export const productCommandOptions: Record<string, string[]> = {
     'environments',
     'services',
     'redact_keys',
-    'allow_browser_profiles',
     'browser_ip_quota',
     'events',
     'events_file',
@@ -793,11 +791,6 @@ export async function runProductCommand(
     if (options.policy_mode) body.policy_mode = options.policy_mode;
     if (options.environments) body.environments = splitCsv(options.environments);
     if (options.services) body.services = splitCsv(options.services);
-    if (options.allow_browser_profiles !== undefined) {
-      if (options.allow_browser_profiles !== 'true' && options.allow_browser_profiles !== 'false')
-        helpers.fail('Invalid --allow_browser_profiles (true|false).', 2);
-      body.allow_browser_profiles = options.allow_browser_profiles === 'true';
-    }
     if (options.browser_ip_quota) {
       try {
         body.browser_ip_quota = JSON.parse(options.browser_ip_quota);
@@ -833,11 +826,6 @@ export async function runProductCommand(
     if (options.environments) body.environments = splitCsv(options.environments);
     if (options.services) body.services = splitCsv(options.services);
     if (options.redact_keys) body.redact_keys = splitCsv(options.redact_keys);
-    if (options.allow_browser_profiles !== undefined) {
-      if (options.allow_browser_profiles !== 'true' && options.allow_browser_profiles !== 'false')
-        helpers.fail('Invalid --allow_browser_profiles (true|false).', 2);
-      body.allow_browser_profiles = options.allow_browser_profiles === 'true';
-    }
     if (options.browser_ip_quota) {
       try {
         body.browser_ip_quota = JSON.parse(options.browser_ip_quota);

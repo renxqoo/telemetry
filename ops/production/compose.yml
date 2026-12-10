@@ -52,6 +52,7 @@ services:
     environment:
       <<: *http-environment
       PORT: ${TELEMETRY_QUERY_PORT:-4321}
+      TELEMETRY_ALLOW_PRIVATE_WEBHOOKS: 'false'
     command: [bun, --no-install, --no-env-file, dist/apps/query-api/src/main.js]
     healthcheck: *http-health
 

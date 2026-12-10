@@ -512,15 +512,14 @@ describe('protocol property invariants and bug regressions', () => {
     );
   });
 
-  it('property: parseProfileMutation validates source, guards sparse/getter unset arrays, unsafe numbers, and 32 KiB limit', () => {
+  it('property: parseProfileMutation guards sparse/getter unset arrays, unsafe numbers, and 32 KiB limit', () => {
     forAll(
       arb.record({
         userId: arb.string('abcdefghijklmnopqrstuvwxyz0123456789_-', 2, 16),
         propKey: arb.string('abcdefghijklmnopqrstuvwxyz', 2, 10),
         incDelta: arb.int(-10000, 10000),
-        badSource: arb.constantFrom('mobile', 'admin', 'BROWSER', '', 'worker'),
       }),
-      ({ userId, propKey, incDelta, badSource }) => {
+      ({ userId, propKey, incDelta }) => {
         const base = {
           schema_version: '1',
           environment: 'production',
@@ -528,18 +527,13 @@ describe('protocol property invariants and bug regressions', () => {
           user_id: userId,
           increment: { [propKey]: incDelta },
         };
-        const valid = parseProfileMutation(base, 'server');
+        const valid = parseProfileMutation(base);
         expect(valid.user_id).toBe(userId);
         expect(valid.increment?.[propKey]).toBe(incDelta);
-        expect(() => parseProfileMutation(base, badSource as 'browser' | 'server')).toThrow(
-          ProtocolError,
-        );
 
         const sparse: string[] = [];
         sparse[1] = propKey;
-        expect(() => parseProfileMutation({ ...base, unset: sparse }, 'server')).toThrow(
-          ProtocolError,
-        );
+        expect(() => parseProfileMutation({ ...base, unset: sparse })).toThrow(ProtocolError);
 
         let getterTouched = false;
         const getterUnset: unknown[] = [];
@@ -550,23 +544,16 @@ describe('protocol property invariants and bug regressions', () => {
             return propKey;
           },
         });
-        expect(() => parseProfileMutation({ ...base, unset: getterUnset }, 'server')).toThrow(
-          ProtocolError,
-        );
+        expect(() => parseProfileMutation({ ...base, unset: getterUnset })).toThrow(ProtocolError);
         expect(getterTouched).toBe(false);
 
         expect(() =>
-          parseProfileMutation(
-            { ...base, increment: { [propKey]: Number.MAX_SAFE_INTEGER + 1 } },
-            'server',
-          ),
+          parseProfileMutation({ ...base, increment: { [propKey]: Number.MAX_SAFE_INTEGER + 1 } }),
         ).toThrow(ProtocolError);
 
         const oversized: Record<string, string> = {};
         for (let i = 0; i < 64; i += 1) oversized[`k_${i}`] = 'x'.repeat(600);
-        expect(() => parseProfileMutation({ ...base, set: oversized }, 'server')).toThrow(
-          ProtocolError,
-        );
+        expect(() => parseProfileMutation({ ...base, set: oversized })).toThrow(ProtocolError);
       },
       { seed: 112, runs: 50 },
     );
