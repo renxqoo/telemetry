@@ -23,7 +23,7 @@ await build({
   platform: 'node',
   target: 'es2024',
   format: 'esm',
-  packages: 'external',
+  external: ['pg-native'],
   sourcemap: false,
 });
 const browser = await build({

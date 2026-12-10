@@ -1,0 +1,76 @@
+name: oneaster-telemetry
+
+x-runtime: &runtime
+  image: ${TELEMETRY_IMAGE:?set TELEMETRY_IMAGE}
+  platform: linux/amd64
+  pull_policy: never
+  network_mode: host
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 25s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  mem_limit: ${TELEMETRY_CONTAINER_MEMORY:-512m}
+  cpus: ${TELEMETRY_CONTAINER_CPUS:-1}
+  logging:
+    driver: local
+    options:
+      max-size: 10m
+      max-file: '3'
+
+x-http-environment: &http-environment
+  HOST: 127.0.0.1
+  TELEMETRY_CONFIG_SOURCE: database
+  TELEMETRY_PROFILE: development
+
+x-http-health: &http-health
+  test:
+    - CMD
+    - bun
+    - --no-install
+    - -e
+    - 'const r = await fetch("http://127.0.0.1:" + process.env.PORT + "/ready"); if (!r.ok) process.exit(1);'
+  interval: 10s
+  timeout: 3s
+  retries: 6
+
+services:
+  collector:
+    <<: *runtime
+    env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/collector.env']
+    environment:
+      <<: *http-environment
+      PORT: ${TELEMETRY_COLLECTOR_PORT:-4320}
+    command: [bun, --no-install, --no-env-file, dist/apps/collector/src/main.js]
+    healthcheck: *http-health
+
+  query-api:
+    <<: *runtime
+    env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/query-api.env']
+    environment:
+      <<: *http-environment
+      PORT: ${TELEMETRY_QUERY_PORT:-4321}
+    command: [bun, --no-install, --no-env-file, dist/apps/query-api/src/main.js]
+    healthcheck: *http-health
+
+  worker:
+    <<: *runtime
+    env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/worker.env']
+    environment:
+      <<: *http-environment
+      PORT: ${TELEMETRY_WORKER_PORT:-4322}
+      TELEMETRY_ALLOW_PRIVATE_WEBHOOKS: 'false'
+    command: [bun, --no-install, --no-env-file, dist/apps/worker/src/main.js]
+    healthcheck: *http-health
+
+  maintainer:
+    <<: *runtime
+    env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/maintainer.env']
+    command:
+      - sh
+      - -ec
+      - while true; do bun --no-install --no-env-file dist/scripts/maintain.js; sleep 3600; done
+    healthcheck:
+      disable: true

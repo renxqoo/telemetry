@@ -2,6 +2,8 @@
 
 状态：生产运行要求与部署工件说明。仓库已有本地负载、真实 PostgreSQL 和 TLS 复制探针，生产部署与三区故障演练尚未完成；既有容量证据见 [REPAIR](implementation/REPAIR.md)，本次包含traces且不用Docker的范围与原生Linux验证见 [PRODUCTION-HA](implementation/PRODUCTION-HA.md)。用户明确目标为 99.99% 与单节点/单可用区故障下已确认数据不丢；其他数字为本方案的验证基线，需按业务负载校准。
 
+单机 Docker 发布、宿主机 PostgreSQL、配置和回滚见 [单机部署手册](DEPLOY-SINGLE-HOST.md)。以下章节描述三区生产拓扑。
+
 ## 1. SLO、故障模型与容量基线
 
 | 指标 | 基线与范围 |

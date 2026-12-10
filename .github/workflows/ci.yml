@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.4
+          bun-version: 1.4.5
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
@@ -27,6 +27,17 @@ jobs:
       - run: bun run typecheck
       - run: bun run build
       - run: bun -e "for (const p of ['./dist/telemetry-sdk/server.js', './dist/telemetry-sdk/tracing/server.js']) await import(p);"
+      - name: Verify the runtime image
+        run: |
+          docker build --platform linux/amd64 --tag "telemetry-ci:${GITHUB_SHA}" .
+          docker run --rm --network none --entrypoint sh "telemetry-ci:${GITHUB_SHA}" -ec '
+            test "$(bun --version)" = 1.4.5
+            test ! -e /app/node_modules
+            if output=$(bun --no-install --no-env-file dist/scripts/migrate.js 2>&1); then
+              exit 1
+            fi
+            printf "%s\n" "$output" | grep -F "TELEMETRY_MIGRATION_DATABASE_URL is required"
+          '
       - run: bun run test:go
       - run: go vet -C sdk/go ./...
       - run: bun run test
