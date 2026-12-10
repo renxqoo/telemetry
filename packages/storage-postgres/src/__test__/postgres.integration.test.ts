@@ -3,6 +3,7 @@ import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Socket } from 'node:net';
 import { createPostgresStore, maintain, migrate } from '../index.js';
+import { startPostgres } from '../../../../tests/support/postgres.js';
 import type {
   CanonicalBatch,
   QueryAccess,
@@ -101,13 +102,13 @@ function range(limit = 100) {
   };
 }
 
-async function synchronousStandbys(value: string) {
-  await admin.query(`ALTER SYSTEM SET synchronous_standby_names=${admin.escapeLiteral(value)}`);
-  await admin.query('SELECT pg_reload_conf()');
+async function synchronousStandbys(value: string, client = admin) {
+  await client.query(`ALTER SYSTEM SET synchronous_standby_names=${client.escapeLiteral(value)}`);
+  await client.query('SELECT pg_reload_conf()');
   const until = Date.now() + 1000;
   while (Date.now() < until) {
     if (
-      (await admin.query('SHOW synchronous_standby_names')).rows[0].synchronous_standby_names ===
+      (await client.query('SHOW synchronous_standby_names')).rows[0].synchronous_standby_names ===
       value
     )
       return;
@@ -768,7 +769,7 @@ describe('PostgreSQL storage public contract', () => {
 
   it('a reader holds the parent partition lock through audit and returns its pre-expiry snapshot', async () => {
     const writer = store('collector');
-    const reader = store('query');
+    const reader = store('query', { lockTimeoutMs: 3000, statementTimeoutMs: 4000 });
     const data = batch();
     await writer.writer.appendBatch(data, operation());
     const old = new Date(Date.now() - 3 * 86400000);
@@ -847,6 +848,9 @@ describe('PostgreSQL storage public contract', () => {
         await reader.reader.getEvent(key, access({ queryKind: 'event' }), operation()),
       ).toEqual({ status: 'expired' });
       expect((await maintain(connectionString!)).partitionsDropped).toBeGreaterThanOrEqual(1);
+      expect(
+        (await admin.query('SELECT to_regclass($1) AS relation', [`telemetry.${partition}`])).rows,
+      ).toEqual([{ relation: null }]);
     } finally {
       await pending.catch(() => undefined);
       await admin.query('DROP TRIGGER test_audit_lock ON telemetry.query_audit');
@@ -983,35 +987,42 @@ describe('PostgreSQL storage public contract', () => {
     },
   );
 
-  it('maintenance returns unknown within its deadline instead of waiting indefinitely in synchronous COMMIT', async () => {
+  it('maintenance returns unknown within its deadline while the audit deletion waits in synchronous COMMIT', async () => {
+    const database = await startPostgres();
+    const observer = new Client({ connectionString: database.url });
     const auditId = randomUUID();
-    await admin.query(
-      `INSERT INTO telemetry.query_audit
- (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
- VALUES ($1,$2,'production','reader',$3,'events','commit-budget','services',ARRAY['event','error'],clock_timestamp(),0,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '1 second')`,
-      [auditId, project, randomUUID()],
-    );
-    const original = (await admin.query('SHOW synchronous_standby_names')).rows[0]
-      .synchronous_standby_names;
-    await admin.query('SET synchronous_commit=off');
-    await synchronousStandbys('telemetry_missing_replica');
     let pending: Promise<unknown> | undefined;
     let emergency: ReturnType<typeof setTimeout> | undefined;
     try {
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await migrate(database.url);
+      await observer.connect();
+      await observer.query(
+        `INSERT INTO telemetry.query_audit
+ (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
+ VALUES ($1,$2,'production','reader',$3,'events','commit-budget','services',ARRAY['event','error'],clock_timestamp(),0,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '1 second')`,
+        [auditId, project, randomUUID()],
+      );
+      await observer.query('SET synchronous_commit=off');
+      await synchronousStandbys('telemetry_missing_replica', observer);
       const started = Date.now();
-      pending = maintain(connectionString!, { deadlineAtMs: started + 150 }).catch(
+      pending = maintain(database.url, { deadlineAtMs: started + 150 }).catch(
         (error: unknown) => error,
       );
       emergency = setTimeout(() => {
-        void admin.query(
-          "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
-        );
+        void observer
+          .query(
+            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
+          )
+          .catch(() => undefined);
       }, 450);
       let waitingForReplication = false;
       while (Date.now() < started + 150) {
-        const activity = await admin.query(
-          "SELECT 1 FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:') AND datname=current_database() AND query='COMMIT' AND wait_event='SyncRep'",
+        const activity = await observer.query(
+          `SELECT 1 FROM pg_stat_activity a
+           WHERE starts_with(a.application_name,'telemetry:maintenance-admin:')
+             AND a.datname=current_database() AND a.query='COMMIT' AND a.wait_event='SyncRep'
+             AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.granted
+               AND l.relation='telemetry.query_audit'::regclass AND l.mode='RowExclusiveLock')`,
         );
         if (activity.rowCount) {
           waitingForReplication = true;
@@ -1028,7 +1039,7 @@ describe('PostgreSQL storage public contract', () => {
       let sessions = 1;
       while (sessions && Date.now() < until) {
         sessions = (
-          await admin.query(
+          await observer.query(
             "SELECT count(*)::integer AS count FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
           )
         ).rows[0].count;
@@ -1036,17 +1047,14 @@ describe('PostgreSQL storage public contract', () => {
       }
       expect(sessions).toBe(0);
       expect(
-        (await admin.query('SELECT 1 FROM telemetry.query_audit WHERE audit_id=$1', [auditId]))
+        (await observer.query('SELECT 1 FROM telemetry.query_audit WHERE audit_id=$1', [auditId]))
           .rowCount,
       ).toBe(0);
     } finally {
       if (emergency) clearTimeout(emergency);
-      await admin.query(
-        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
-      );
-      await synchronousStandbys(original);
-      if (pending) await pending;
-      await admin.query('SET synchronous_commit=on');
+      await observer.end().catch(() => undefined);
+      await database.stop();
+      await pending;
     }
   });
 

@@ -2143,7 +2143,7 @@ LIMIT $${params.length}`;
             [limit + 1],
             value,
           );
-          await query(connection, 'RESET ROLE', undefined, value);
+          await query(connection, 'SET LOCAL ROLE telemetry_query', undefined, value);
         } catch (error) {
           const code = error instanceof Error && 'code' in error ? String(error.code) : '';
           if (code === '42501') throw new StoreError('forbidden');

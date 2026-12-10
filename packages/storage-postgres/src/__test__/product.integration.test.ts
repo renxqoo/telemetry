@@ -56,6 +56,56 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL 18 product storage capabilities', () => {
+  it('regression: SQL analytics preserves the query role for the next audited read on the pooled connection', async () => {
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    try {
+      await admin.query(`CREATE ROLE product_query_login LOGIN;
+        GRANT telemetry_query TO product_query_login WITH INHERIT FALSE, SET TRUE`);
+      const loginUrl = new URL(connectionString!);
+      loginUrl.username = 'product_query_login';
+      const reader = createPostgresStore({
+        connectionString: loginUrl.href,
+        cleanupConnectionString: connectionString!,
+        profile: 'development',
+        role: 'query',
+        instanceId: 'sql-role',
+        nodeId: 'test-node',
+        maxConnections: 1,
+      });
+      try {
+        expect(await reader.readiness(operation())).toEqual({ ready: true });
+        const scope = access(randomUUID());
+        const result = await reader.analytics!.sql(
+          {
+            sql: 'SELECT count(*)::integer AS event_count FROM telemetry_events',
+            limit: 1,
+            allowTraces: false,
+          },
+          scope,
+          operation(),
+        );
+        expect(result.rows).toEqual([{ event_count: 0 }]);
+        const event = await reader.reader.getEvent(
+          { environment: 'production', service: 'api', source: 'server', id: randomUUID() },
+          { ...scope, queryKind: 'event', allowedKinds: ['event'] },
+          operation(),
+        );
+        expect(event).toEqual({ status: 'absent' });
+        const audit = await admin.query(
+          'SELECT row_count FROM telemetry.query_audit WHERE request_id=$1',
+          [scope.requestId],
+        );
+        expect(audit.rows).toEqual([{ row_count: 0 }]);
+      } finally {
+        await reader.close(operation());
+        await admin.query('DROP ROLE product_query_login');
+      }
+    } finally {
+      await admin.end();
+    }
+  });
+
   it('property: readiness rejects missing migration dependencies for collectors and workers', async () => {
     const admin = new Client({ connectionString });
     await admin.connect();

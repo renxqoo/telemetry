@@ -56,12 +56,14 @@ interface Resource {
     };
   };
 }
-async function render(input: ReturnType<typeof inventory>) {
+async function render(input: ReturnType<typeof inventory>, target?: 'k8s' | 'systemd') {
   const directory = await mkdtemp(join(tmpdir(), 'telemetry-render-'));
   directories.push(directory);
   const path = join(directory, 'inventory.json');
   await writeFile(path, JSON.stringify(input));
-  execFileSync(process.execPath, [resolve('ops/render.ts'), path, directory], {
+  const args = [resolve('ops/render.ts'), path, directory];
+  if (target) args.push('--target', target);
+  execFileSync(process.execPath, args, {
     timeout: 5000,
     stdio: 'pipe',
   });
@@ -69,6 +71,21 @@ async function render(input: ReturnType<typeof inventory>) {
     items: Resource[];
   };
 }
+test.each(['k8s', 'systemd'] as const)(
+  'regression: %s Patroni configuration provides TLS etcd addresses accepted by etcd3.hosts',
+  async (target) => {
+    const input = inventory();
+    await render(input, target);
+    const directory = directories.at(-1)!;
+    for (const node of input.nodes) {
+      const { etcd3 } = JSON.parse(
+        await readFile(join(directory, `${node.name}.patroni.json`), 'utf8'),
+      );
+      expect(etcd3.protocol).toBe('https');
+      expect(etcd3.hosts).toEqual(input.nodes.map((member) => `${member.etcd_host}:2379`));
+    }
+  },
+);
 test('regression: PostgreSQL crash recovery cannot consume the 30 second failover budget', async () => {
   await render(inventory());
   const configuration = JSON.parse(

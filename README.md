@@ -25,6 +25,8 @@ docker compose logs bootstrap
 
 `bootstrap` 容器会自动完成数据库迁移并初始化首个 `standard` 模式项目，一次性打印可直接复制的 `browser_dsn`、`server_dsn`、`write_token` 与 `operator_token`。
 
+命名卷 `telemetry_pgdata` 挂载在 `/var/lib/postgresql`，PostgreSQL 18 的数据目录位于其中的 `18/docker`。更换已有实例的容器前，先核对实际数据卷并完成备份。如果数据位于其他卷，先把备份恢复到命名卷，再启动服务。
+
 ## 业务接入速览
 
 - **Next.js 前端**（[SDK 文档](packages/sdk/README.md)）：

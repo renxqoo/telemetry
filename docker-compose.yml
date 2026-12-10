@@ -25,7 +25,7 @@ services:
       - -c
       - work_mem=32MB
     volumes:
-      - telemetry_pgdata:/var/lib/postgresql/data
+      - telemetry_pgdata:/var/lib/postgresql
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-telemetry} -d ${POSTGRES_DB:-telemetry}']
       interval: 5s

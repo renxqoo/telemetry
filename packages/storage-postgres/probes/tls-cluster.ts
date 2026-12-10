@@ -167,6 +167,18 @@ export async function runTlsClusterProbe(
     }
     throw new Error(`Timeout: ${label}`);
   }
+  async function waitForSynchronousFlush(port: number, standbys: number, label: string) {
+    const { lsn } = (await sql(port, 'SELECT pg_current_wal_flush_lsn() AS lsn')).rows[0];
+    await waitFor(async () => {
+      const result = await sql(
+        port,
+        `SELECT count(*)::int AS count FROM pg_stat_replication
+         WHERE state='streaming' AND sync_state='quorum' AND flush_lsn >= $1::pg_lsn`,
+        [lsn],
+      );
+      return result.rows[0].count === standbys;
+    }, label);
+  }
   function config(role: 'collector' | 'query', instanceId: string) {
     return {
       connectionString: url(ports[0], `probe_${role}`),
@@ -179,7 +191,6 @@ export async function runTlsClusterProbe(
       maxCleanupConnections: 2,
       cleanupTimeoutMs: 300,
       poolWaitMs: 250,
-      commitTimeoutMs: scenario.commitTimeoutMs,
       physicalNodes: ports.map((port, index) => ({
         id: `node${index}`,
         connectionString: url(port, `probe_${role}`),
@@ -187,8 +198,8 @@ export async function runTlsClusterProbe(
       })),
     };
   }
-  function driver(role: 'collector' | 'query', instanceId: string) {
-    const value = createPostgresStore(config(role, instanceId));
+  function driver(role: 'collector' | 'query', instanceId: string, commitTimeoutMs?: number) {
+    const value = createPostgresStore({ ...config(role, instanceId), commitTimeoutMs });
     stores.add(value);
     return value;
   }
@@ -340,18 +351,7 @@ export async function runTlsClusterProbe(
     );
     await sql(ports[0], "ALTER SYSTEM SET synchronous_standby_names='ANY 1 (node1,node2)'");
     await sql(ports[0], 'SELECT pg_reload_conf()');
-    await waitFor(
-      async () =>
-        Number(
-          (
-            await sql(
-              ports[0],
-              "SELECT count(*) FROM pg_stat_replication WHERE sync_state='quorum'",
-            )
-          ).rows[0].count,
-        ) === 2,
-      'synchronous replication',
-    );
+    await waitForSynchronousFlush(ports[0], 2, 'both synchronous standbys have caught up');
     const writer = driver('collector', 'tlswriter');
     const reader = driver('query', 'tlsreader');
     const confirmedBeforeFault: CanonicalBatch[] = [];
@@ -778,6 +778,12 @@ export async function runTlsClusterProbe(
     await pass(
       'synchronous COMMIT deadlines remain unknown and actual backend counts stay bounded',
       async () => {
+        const writeInstance = 'tls-deadline-w';
+        const readInstance = 'tls-deadline-r';
+        const deadlineWriter = driver('collector', writeInstance, scenario.commitTimeoutMs);
+        const deadlineReader = driver('query', readInstance, scenario.commitTimeoutMs);
+        assert.deepEqual(await deadlineWriter.readiness(operation()), { ready: true });
+        assert.deepEqual(await deadlineReader.readiness(operation()), { ready: true });
         for (const index of [scenario.promote, otherStandby]) {
           const result = await sql(ports[index], 'SELECT pid FROM pg_stat_wal_receiver');
           const pid = Number(result.rows[0].pid);
@@ -840,19 +846,19 @@ export async function runTlsClusterProbe(
         const blockedEvent = batch();
         const blockedSpan = spanBatch();
         for (const candidate of [blockedEvent, original!])
-          await expectUnknownCommit('tlswriter', () =>
-            writer.writer.appendBatch(candidate, operation()),
+          await expectUnknownCommit(writeInstance, () =>
+            deadlineWriter.writer.appendBatch(candidate, operation()),
           );
         const hidden = structuredClone(originalSpan);
         hidden.allowedServices = ['hidden'];
         hidden.spans[0].service = 'hidden';
         hidden.spans[0].digest = 'b'.repeat(64);
         for (const candidate of [blockedSpan, originalSpan, hidden])
-          await expectUnknownCommit('tlswriter', () =>
-            writer.traces.appendSpans(candidate, operation()),
+          await expectUnknownCommit(writeInstance, () =>
+            deadlineWriter.traces.appendSpans(candidate, operation()),
           );
-        await expectUnknownCommit('tlsreader', () =>
-          reader.traces.findSpans(
+        await expectUnknownCommit(readInstance, () =>
+          deadlineReader.traces.findSpans(
             {
               from: new Date(Date.now() - 86400000).toISOString(),
               to: new Date(Date.now() + 1000).toISOString(),
@@ -881,7 +887,10 @@ export async function runTlsClusterProbe(
               (
                 await sql(
                   ports[0],
-                  "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE 'telemetry:tlswriter:%' AND application_name NOT LIKE '%:cleanup:%'",
+                  `SELECT count(*) FROM pg_stat_activity WHERE
+                   (starts_with(application_name,$1) OR starts_with(application_name,$2))
+                   AND application_name NOT LIKE '%:cleanup:%'`,
+                  [`telemetry:${writeInstance}:`, `telemetry:${readInstance}:`],
                 )
               ).rows[0].count,
             ) === 0,
@@ -897,18 +906,9 @@ export async function runTlsClusterProbe(
         }
         for (const pid of paused) process.kill(pid, 'SIGCONT');
         paused.clear();
-        await waitFor(
-          async () =>
-            Number(
-              (
-                await sql(
-                  ports[0],
-                  "SELECT count(*) FROM pg_stat_replication WHERE sync_state='quorum'",
-                )
-              ).rows[0].count,
-            ) === 2,
-          'resumed replication',
-        );
+        await waitForSynchronousFlush(ports[0], 2, 'both resumed standbys have caught up');
+        assert.deepEqual(await deadlineWriter.readiness(operation()), { ready: true });
+        assert.deepEqual(await deadlineReader.readiness(operation()), { ready: true });
         assert.equal(
           (await writer.writer.appendBatch(original!, operation())).acknowledged[0].status,
           'already_present',
@@ -930,6 +930,10 @@ export async function runTlsClusterProbe(
           ).rows,
           [{ span_id: blockedSpan.spans[0].payload.span_id }],
         );
+        for (const deadlineStore of [deadlineReader, deadlineWriter]) {
+          await deadlineStore.close(operation());
+          stores.delete(deadlineStore);
+        }
       },
     );
     await pass(
@@ -1020,17 +1024,10 @@ export async function runTlsClusterProbe(
           `ALTER SYSTEM SET synchronous_standby_names='ANY 1 (node${otherStandby})'`,
         );
         await sql(primaryPort, 'SELECT pg_reload_conf()');
-        await waitFor(
-          async () =>
-            Number(
-              (
-                await sql(
-                  primaryPort,
-                  "SELECT count(*) FROM pg_stat_replication WHERE sync_state='quorum'",
-                )
-              ).rows[0].count,
-            ) === 1,
-          'new synchronous topology',
+        await waitForSynchronousFlush(
+          primaryPort,
+          1,
+          'the promoted primary has a caught-up standby',
         );
         assert.equal(
           (await writer.writer.appendBatch(original!, operation(10000))).acknowledged[0].status,

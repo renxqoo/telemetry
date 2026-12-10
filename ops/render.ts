@@ -71,8 +71,8 @@ const directory = resolve(output);
 await mkdir(directory, { recursive: true, mode: 0o700 });
 const json = async (name: string, value: unknown) =>
   writeFile(resolve(directory, name), JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+const etcdEndpoints = inventory.nodes.map((node) => `${node.etcd_host}:2379`);
 for (const node of inventory.nodes) {
-  const etcdEndpoints = inventory.nodes.map((item) => `https://${item.etcd_host}:2379`);
   await json(`${node.name}.patroni.json`, {
     scope: inventory.cluster,
     namespace: '/oneaster/',
