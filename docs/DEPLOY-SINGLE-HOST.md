@@ -1,6 +1,6 @@
 # Telemetry 单机 Docker 部署
 
-目标主机为 `47.236.107.192`，发布平台为 `linux/amd64`。Docker 运行 Collector、Query API、Worker 和 Maintainer。Telemetry 连接宿主机上独立的 PostgreSQL 18 实例，连接走回环地址。
+发布平台为 `linux/amd64`。Docker 运行 Collector、Query API、Worker 和 Maintainer。Telemetry 连接宿主机上独立的 PostgreSQL 18 实例，连接走回环地址。
 
 本手册用于发布审核。正式域名、目标机端口、可用资源、备份去向和执行窗口在上线前确认。单机部署有宿主机和数据库单点。
 
@@ -83,11 +83,11 @@ docker ps --format '{{.Names}} {{.Ports}}'
 
 示例端口为应用 `4320–4322`、数据库 `55432`。只绑定 `127.0.0.1`，云安全组无须放通。Compose 的主机网络共享端口空间，必须先确认端口空闲。默认每容器上限 512 MiB、1 vCPU，四个容器合计上限 2 GiB，另留 PostgreSQL、镜像加载、备份和同机业务的余量。
 
-用发布账号创建 `/opt/oneaster-telemetry/releases/<提交号>/` 和权限为 `0700` 的 `/opt/oneaster-telemetry/config/`。目录准备好后，在构建机上传。
+用发布账号创建 `/opt/oneaster-telemetry/releases/<提交号>/` 和权限为 `0700` 的 `/opt/oneaster-telemetry/config/`。目录准备好后，在构建机用本机配置的 SSH 别名上传。
 
 ```sh
-DEPLOY_LOGIN=实际登录账号
-rsync -a -- "$OUT/" "$DEPLOY_LOGIN@47.236.107.192:/opt/oneaster-telemetry/releases/$REV/"
+DEPLOY_SSH=你的SSH别名
+rsync -a -- "$OUT/" "$DEPLOY_SSH:/opt/oneaster-telemetry/releases/$REV/"
 ```
 
 在目标机用对应发布提交号设置 `REV`，检查摘要并加载镜像。
