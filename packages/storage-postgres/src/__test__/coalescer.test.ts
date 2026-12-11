@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { StoreError } from '../../../storage-contract/src/index.js';
+import { RequestDeadlineExceeded } from '../connections.js';
 import {
   coalesceFallback,
   createCoalescingDispatcher,
@@ -7,17 +8,27 @@ import {
 } from '../coalescer.js';
 import { arb, forAllAsync } from '../../../../tests/support/property.js';
 
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 describe('coalescer property invariants', () => {
   it('property: short-deadline waiter timeout never poisons longer-deadline coalesced siblings', async () => {
     await forAllAsync(
       arb.record({
         longWaiters: arb.int(1, 5),
-        shortDeltaMs: arb.int(10, 80),
+        shortDeltaMs: arb.int(40, 90),
       }),
       async ({ longWaiters, shortDeltaMs }) => {
         const budget = createGlobalFlusherBudget(2);
         let groupCalls = 0;
         let soloCalls = 0;
+        const base = Date.now();
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(base);
         let releaseGate!: () => void;
         const gate = new Promise<void>((resolve) => {
           releaseGate = resolve;
@@ -38,50 +49,54 @@ describe('coalescer property invariants', () => {
           },
           runGroup: async (inputs, ctx) => {
             groupCalls += 1;
-            if (ctx.operation.deadlineAtMs < Date.now() + 500) {
-              throw new StoreError('storage_unavailable', 'not_committed');
+            if (ctx.operation.deadlineAtMs === base + shortDeltaMs) {
+              clock.mockReturnValue(base + shortDeltaMs - 26);
+              throw new RequestDeadlineExceeded();
             }
             ctx.markCommitStarted();
             return inputs.map((x) => `group:${x.id}`);
           },
         });
 
-        const base = Date.now();
-        const blocker = dispatcher.enqueue(
-          'same-lane',
-          { id: 'blk', tag: 'blocker' },
-          { signal: new AbortController().signal, deadlineAtMs: base + 10_000 },
-        );
-        const blocker2 = dispatcher.enqueue(
-          'same-lane',
-          { id: 'blk2', tag: 'blocker' },
-          { signal: new AbortController().signal, deadlineAtMs: base + 10_000 },
-        );
-        const shortPromise = dispatcher.enqueue(
-          'same-lane',
-          { id: 'short-1', tag: 'short' },
-          { signal: new AbortController().signal, deadlineAtMs: base + shortDeltaMs },
-        );
-        const longPromises = Array.from({ length: longWaiters }, (_, i) =>
-          dispatcher.enqueue(
+        try {
+          const blocker = dispatcher.enqueue(
             'same-lane',
-            { id: `long-${i}`, tag: 'long' },
+            { id: 'blk', tag: 'blocker' },
             { signal: new AbortController().signal, deadlineAtMs: base + 10_000 },
-          ),
-        );
-        releaseGate();
-        await expect(blocker).resolves.toBe('solo:blk');
-        await expect(blocker2).resolves.toBe('solo:blk2');
-        await expect(shortPromise).rejects.toMatchObject({
-          code: 'storage_unavailable',
-          outcome: 'not_committed',
-        });
-        const longResults = await Promise.all(longPromises);
-        expect(longResults).toEqual(
-          Array.from({ length: longWaiters }, (_, i) => `solo:long-${i}`),
-        );
-        expect(groupCalls).toBeGreaterThanOrEqual(1);
-        expect(soloCalls).toBeGreaterThanOrEqual(2 + longWaiters);
+          );
+          const blocker2 = dispatcher.enqueue(
+            'same-lane',
+            { id: 'blk2', tag: 'blocker' },
+            { signal: new AbortController().signal, deadlineAtMs: base + 10_000 },
+          );
+          const shortPromise = dispatcher.enqueue(
+            'same-lane',
+            { id: 'short-1', tag: 'short' },
+            { signal: new AbortController().signal, deadlineAtMs: base + shortDeltaMs },
+          );
+          const longPromises = Array.from({ length: longWaiters }, (_, i) =>
+            dispatcher.enqueue(
+              'same-lane',
+              { id: `long-${i}`, tag: 'long' },
+              { signal: new AbortController().signal, deadlineAtMs: base + 10_000 },
+            ),
+          );
+          releaseGate();
+          await expect(blocker).resolves.toBe('solo:blk');
+          await expect(blocker2).resolves.toBe('solo:blk2');
+          await expect(shortPromise).rejects.toMatchObject({
+            code: 'storage_unavailable',
+            outcome: 'not_committed',
+          });
+          const longResults = await Promise.all(longPromises);
+          expect(longResults).toEqual(
+            Array.from({ length: longWaiters }, (_, i) => `solo:long-${i}`),
+          );
+          expect(groupCalls).toBeGreaterThanOrEqual(1);
+          expect(soloCalls).toBeGreaterThanOrEqual(2 + longWaiters);
+        } finally {
+          clock.mockRestore();
+        }
       },
       { seed: 701, runs: 15 },
     );
@@ -147,6 +162,157 @@ describe('coalescer property invariants', () => {
       { seed: 702, runs: 15 },
     );
   });
+
+  it('property: earlier pending spans cannot starve behind a continuous event lane', async () => {
+    await forAllAsync(
+      arb.int(1, 6),
+      async (capacity) => {
+        const budget = createGlobalFlusherBudget(capacity);
+        const initial = gate();
+        const entered: string[] = [];
+        const dispatcher = () =>
+          createCoalescingDispatcher<string, string>({
+            budget,
+            maxLaneFlushers: capacity,
+            maxQueuePerLane: 64,
+            maxGroupSize: 4,
+            maxGroupItems: 32,
+            poolWaitMs: 1000,
+            itemCount: () => 1,
+            itemKeys: (id) => [id],
+            runSolo: async (id) => {
+              entered.push(id);
+              if (id.startsWith('initial-')) await initial.promise;
+              return id;
+            },
+            runGroup: async (ids) => {
+              entered.push(...ids);
+              return ids;
+            },
+          });
+        const events = dispatcher();
+        const traces = dispatcher();
+        const operation = () => ({
+          signal: new AbortController().signal,
+          deadlineAtMs: Date.now() + 5000,
+        });
+        const first = Array.from({ length: capacity }, (_, i) =>
+          events.enqueue('events', `initial-${i}`, operation()),
+        );
+        const span = traces.enqueue('spans', 'early-span', operation());
+        const next = Array.from({ length: capacity * 2 }, (_, i) =>
+          events.enqueue('events', `later-${i}`, operation()),
+        );
+        initial.resolve();
+        await expect(Promise.all([...first, span, ...next])).resolves.toHaveLength(
+          capacity * 3 + 1,
+        );
+        expect(entered.slice(capacity, capacity + 1)).toEqual(['early-span']);
+      },
+      { seed: 704, runs: 12 },
+    );
+  });
+
+  it('property: an expired queued write cannot start when completion beats the delayed admission timer', async () => {
+    await forAllAsync(
+      arb.int(12, 25),
+      async (waitMs) => {
+        const active = gate();
+        const dispatcher = createCoalescingDispatcher<string, string>({
+          budget: createGlobalFlusherBudget(1),
+          maxLaneFlushers: 1,
+          maxQueuePerLane: 4,
+          maxGroupSize: 4,
+          maxGroupItems: 4,
+          poolWaitMs: waitMs,
+          itemCount: () => 1,
+          itemKeys: (id) => [id],
+          runSolo: async (id) => {
+            if (id === 'active') await active.promise;
+            return id;
+          },
+          runGroup: async (ids) => ids,
+        });
+        const operation = () => ({
+          signal: new AbortController().signal,
+          deadlineAtMs: Date.now() + 5000,
+        });
+        const first = dispatcher.enqueue('events', 'active', operation());
+        const queued = dispatcher.enqueue('events', 'queued', operation());
+        const outcome = Promise.allSettled([first, queued]);
+        active.resolve();
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs + 10);
+        expect(await outcome).toEqual([
+          { status: 'fulfilled', value: 'active' },
+          {
+            status: 'rejected',
+            reason: expect.objectContaining({ code: 'overloaded', outcome: 'not_committed' }),
+          },
+        ]);
+        await expect(dispatcher.enqueue('events', 'recovered', operation())).resolves.toBe(
+          'recovered',
+        );
+      },
+      { seed: 705, runs: 8 },
+    );
+  });
+
+  it.each([0, 4990])(
+    'property: unrelated pre-COMMIT storage failures at %i ms do not replay live siblings',
+    async (elapsedMs) => {
+      await forAllAsync(
+        arb.int(2, 8),
+        async (count) => {
+          const initial = gate();
+          const base = Date.now();
+          const clock = vi.spyOn(Date, 'now').mockReturnValue(base);
+          const dispatcher = createCoalescingDispatcher<string, string>({
+            budget: createGlobalFlusherBudget(1),
+            maxLaneFlushers: 1,
+            maxQueuePerLane: 16,
+            maxGroupSize: 16,
+            maxGroupItems: 16,
+            poolWaitMs: 1000,
+            itemCount: () => 1,
+            itemKeys: (id) => [id],
+            runSolo: async (id) => {
+              if (id === 'initial') await initial.promise;
+              return id;
+            },
+            runGroup: async () => {
+              clock.mockReturnValue(base + elapsedMs);
+              throw new StoreError('storage_unavailable');
+            },
+          });
+          const operation = (offset: number) => ({
+            signal: new AbortController().signal,
+            deadlineAtMs: base + 5000 + offset,
+          });
+          try {
+            const first = dispatcher.enqueue('events', 'initial', operation(0));
+            const jobs = Array.from({ length: count }, (_, index) =>
+              dispatcher.enqueue('events', String(index), operation(index)),
+            );
+            const outcomes = Promise.allSettled(jobs);
+            initial.resolve();
+            await expect(first).resolves.toBe('initial');
+            expect(await outcomes).toEqual(
+              Array.from({ length: count }, () => ({
+                status: 'rejected',
+                reason: expect.objectContaining({
+                  code: 'storage_unavailable',
+                  outcome: 'not_committed',
+                }),
+              })),
+            );
+          } finally {
+            clock.mockRestore();
+          }
+        },
+        { seed: 706, runs: 12 },
+      );
+    },
+  );
 
   it('property: overlapping itemKeys are never coalesced together, and post-commit abort returns confirmation_unknown', async () => {
     await forAllAsync(

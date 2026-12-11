@@ -24,21 +24,35 @@ export interface Connection {
   busy: boolean;
 }
 
+export class RequestDeadlineExceeded extends StoreError {
+  constructor() {
+    super('storage_unavailable');
+  }
+}
+
 export interface Budget {
   options: OperationOptions;
   expires: number;
+  requestExpires: number;
 }
 
 export function budget(options: OperationOptions): Budget {
   if (!Number.isFinite(options.deadlineAtMs)) throw new StoreError('storage_unavailable');
-  return { options, expires: performance.now() + Math.max(0, options.deadlineAtMs - Date.now()) };
+  const expires = performance.now() + Math.max(0, options.deadlineAtMs - Date.now());
+  return { options, expires, requestExpires: expires };
 }
 
 export function remaining(value: Budget): number {
   if (value.options.signal.aborted) throw new StoreError('storage_unavailable');
   const left = Math.floor(value.expires - performance.now());
-  if (left <= 0) throw new StoreError('storage_unavailable');
+  if (left <= 0) throw expiredBudget(value);
   return left;
+}
+
+function expiredBudget(value: Budget): StoreError {
+  return value.expires === value.requestExpires
+    ? new RequestDeadlineExceeded()
+    : new StoreError('storage_unavailable');
 }
 
 async function identity(client: Client, nodeId: string): Promise<Backend> {
@@ -639,7 +653,7 @@ export function createConnections(
     await guardedWait(reconcile(), admission);
     while (true) {
       remaining(value);
-      if (closing) throw new StoreError('overloaded');
+      if (closing || performance.now() >= expires) throw new StoreError('overloaded');
       for (const backend of pending.values()) scheduleCleanup(backend);
       for (const connection of all) {
         if (!connection.busy && !connection.broken) {
@@ -791,7 +805,11 @@ export function createConnections(
         const timer = setTimeout(
           () => {
             done();
-            reject(new StoreError('overloaded'));
+            reject(
+              admission.expires === admission.requestExpires
+                ? new RequestDeadlineExceeded()
+                : new StoreError('overloaded'),
+            );
           },
           Math.max(1, expires - performance.now()),
         );
@@ -856,12 +874,17 @@ export function createConnections(
     return guardedWait(pendingQuery, value, () => discard(connection));
   }
 
-  async function commit(connection: Connection, value: Budget): Promise<void> {
+  async function commit(
+    connection: Connection,
+    value: Budget,
+    onCommitStart?: () => void,
+  ): Promise<void> {
     const allowed = Math.min(
       settings.commitTimeoutMs,
       remaining(value) - settings.responseReserveMs,
     );
-    if (allowed <= 0) throw new StoreError('storage_unavailable');
+    if (allowed <= 0) throw new RequestDeadlineExceeded();
+    onCommitStart?.();
     const expires = performance.now() + allowed;
     let unknown = false;
     let rejectUnknown: (error: StoreError) => void = () => undefined;
@@ -982,7 +1005,9 @@ async function guardedWait<T>(promise: Promise<T>, value: Budget, cancel?: () =>
     const fail = () => {
       cleanup();
       cancel?.();
-      reject(new StoreError('storage_unavailable'));
+      reject(
+        value.options.signal.aborted ? new StoreError('storage_unavailable') : expiredBudget(value),
+      );
     };
     const timer = setTimeout(fail, left);
     function cleanup() {
@@ -995,7 +1020,11 @@ async function guardedWait<T>(promise: Promise<T>, value: Budget, cancel?: () =>
         cleanup();
         if (value.options.signal.aborted || performance.now() >= value.expires) {
           cancel?.();
-          reject(new StoreError('storage_unavailable'));
+          reject(
+            value.options.signal.aborted
+              ? new StoreError('storage_unavailable')
+              : expiredBudget(value),
+          );
           return;
         }
         resolve(result);

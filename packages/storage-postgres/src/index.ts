@@ -151,11 +151,10 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
         await connections.query(connection, setupSql, undefined, dataBudget);
         const { result, verified } = await work(connection, dataBudget);
         if (!verified) await verify(connection, dataBudget);
-        if (remaining(value) <= settings.responseReserveMs)
-          throw new StoreError('storage_unavailable');
-        commitStarted = true;
-        onCommitStart?.();
-        await connections.commit(connection, value);
+        await connections.commit(connection, value, () => {
+          commitStarted = true;
+          onCommitStart?.();
+        });
         ended = true;
         return result;
       } catch (error) {

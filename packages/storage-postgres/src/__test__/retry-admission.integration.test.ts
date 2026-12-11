@@ -3,6 +3,7 @@ import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { createPostgresStore, migrate } from '../index.js';
+import { budget, createConnections, RequestDeadlineExceeded } from '../connections.js';
 import { startPostgres } from '../../../../tests/support/postgres.js';
 import type { CanonicalBatch } from '../../../storage-contract/src/index.js';
 
@@ -109,6 +110,104 @@ it.each([500, 620, 740])(
       await writer.close(operation());
       await admin.end();
       await database.stop();
+    }
+  },
+);
+
+it.each([80, 120, 180])(
+  'property: an expired %i ms pool waiter cannot borrow a released connection after the event loop stalls',
+  async (poolWaitMs) => {
+    const database = await startPostgres();
+    const pool = createConnections({
+      connectionString: database.url,
+      profile: 'development',
+      role: 'query',
+      instanceId: 'expired-pool',
+      nodeId: 'local',
+      maxConnections: 1,
+      poolWaitMs,
+    });
+    const operation = () =>
+      budget({
+        signal: new AbortController().signal,
+        deadlineAtMs: Date.now() + 5000,
+      });
+    try {
+      await migrate(database.url);
+      const held = await pool.acquire(operation());
+      const queued = pool.acquire(operation()).then(
+        (connection) => {
+          pool.release(connection);
+          return { acquired: true };
+        },
+        (error: unknown) => ({ acquired: false, error }),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      pool.release(held);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, poolWaitMs + 15);
+      expect(await queued).toEqual({
+        acquired: false,
+        error: expect.objectContaining({ code: 'overloaded', outcome: 'not_committed' }),
+      });
+      pool.release(await pool.acquire(operation()));
+    } finally {
+      await pool.close(operation().options);
+      await database.stop();
+    }
+  },
+);
+
+it.each([20, 40, 80])(
+  'property: exhausting the %i ms caller budget preserves deadline provenance before checkout and COMMIT',
+  async (deadlineMs) => {
+    const connectionString = process.env.TELEMETRY_TEST_DATABASE_URL;
+    if (!connectionString) throw new Error('Use the integration runner');
+    await migrate(connectionString);
+    const pool = createConnections({
+      connectionString,
+      profile: 'development',
+      role: 'query',
+      instanceId: 'caller-budget',
+      nodeId: 'local',
+      maxConnections: 1,
+      poolWaitMs: 300,
+      responseReserveMs: deadlineMs,
+    });
+    const operation = (ms = 5000) => ({
+      signal: new AbortController().signal,
+      deadlineAtMs: Date.now() + ms,
+    });
+    const held = await pool.acquire(budget(operation()));
+    try {
+      const queued = await pool.acquire(budget(operation(deadlineMs))).then(
+        (connection) => {
+          pool.release(connection);
+          return null;
+        },
+        (error: unknown) => error,
+      );
+      await pool.query(held, 'BEGIN', undefined, budget(operation()));
+      let commitStarted = false;
+      const commit = await pool
+        .commit(held, budget(operation(deadlineMs)), () => {
+          commitStarted = true;
+        })
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      expect({ queued, commit }).toEqual({
+        queued: expect.any(RequestDeadlineExceeded),
+        commit: expect.any(RequestDeadlineExceeded),
+      });
+      expect(commitStarted).toBe(false);
+    } finally {
+      try {
+        await pool.query(held, 'ROLLBACK', undefined, budget(operation()));
+      } finally {
+        pool.release(held);
+        await pool.close(operation());
+      }
     }
   },
 );

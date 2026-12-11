@@ -851,10 +851,9 @@ export async function maintain(
       );
       if (safe.rows[0].sync !== 'on' || safe.rows[0].messages !== 'warning')
         throw new StoreError('storage_unavailable');
-      if (remaining(value) <= connections.settings.responseReserveMs)
-        throw new StoreError('storage_unavailable');
-      commitStarted = true;
-      await connections.commit(connection!, value);
+      await connections.commit(connection!, value, () => {
+        commitStarted = true;
+      });
       ended = true;
       return true;
     }

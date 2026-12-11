@@ -1,18 +1,22 @@
+import { performance } from 'node:perf_hooks';
 import { StoreError, type OperationOptions } from '../../storage-contract/src/index.js';
+import { RequestDeadlineExceeded } from './connections.js';
 
 export const coalesceFallback = Symbol('coalesce_fallback');
 
 export interface GlobalFlusherBudget {
   readonly maxFlushers: number;
   active: number;
-  readonly listeners: Set<() => void>;
+  readonly ready: Set<() => void>;
+  pumping: boolean;
 }
 
 export function createGlobalFlusherBudget(maxFlushers: number): GlobalFlusherBudget {
   return {
     maxFlushers: Math.max(1, maxFlushers),
     active: 0,
-    listeners: new Set(),
+    ready: new Set(),
+    pumping: false,
   };
 }
 
@@ -22,6 +26,7 @@ interface CoalesceWaiter<TInput, TResult> {
   resolve: (value: TResult) => void;
   reject: (error: unknown) => void;
   settled: boolean;
+  queueExpires: number;
   timer: ReturnType<typeof setTimeout>;
   onAbort: () => void;
 }
@@ -51,6 +56,7 @@ export interface CoalescingDispatcher<TInput, TResult> {
 
 interface Lane<TInput, TResult> {
   queue: CoalesceWaiter<TInput, TResult>[];
+  flush: () => void;
   active: number;
 }
 
@@ -58,7 +64,6 @@ export function createCoalescingDispatcher<TInput, TResult>(
   options: CoalescingDispatcherOptions<TInput, TResult>,
 ): CoalescingDispatcher<TInput, TResult> {
   const lanes = new Map<string, Lane<TInput, TResult>>();
-  const pendingLaneKeys = new Set<string>();
   const { budget } = options;
   let closing = false;
 
@@ -67,193 +72,182 @@ export function createCoalescingDispatcher<TInput, TResult>(
     waiter.operation.signal.removeEventListener('abort', waiter.onAbort);
   }
 
-  function schedulePendingLanes(): void {
-    if (closing || budget.active >= budget.maxFlushers) return;
-    for (const laneKey of pendingLaneKeys) {
-      if (budget.active >= budget.maxFlushers) break;
-      const lane = lanes.get(laneKey);
-      if (!lane || lane.queue.length === 0) {
-        pendingLaneKeys.delete(laneKey);
-        if (lane && lane.active === 0) lanes.delete(laneKey);
-        continue;
-      }
-      if (lane.active < options.maxLaneFlushers) {
-        pendingLaneKeys.delete(laneKey);
-        void drainLane(laneKey, lane);
-      }
+  function markReady(lane: Lane<TInput, TResult>): void {
+    if (!closing && lane.active < options.maxLaneFlushers && lane.queue.length > 0) {
+      budget.ready.add(lane.flush);
+    } else {
+      budget.ready.delete(lane.flush);
     }
   }
 
-  budget.listeners.add(schedulePendingLanes);
-
-  function notifyBudgetListeners(): void {
-    for (const listener of budget.listeners) {
-      if (budget.active >= budget.maxFlushers) break;
-      listener();
+  function pumpBudget(): void {
+    if (budget.pumping) return;
+    budget.pumping = true;
+    try {
+      for (const flush of budget.ready) {
+        if (budget.active >= budget.maxFlushers) break;
+        budget.ready.delete(flush);
+        flush();
+      }
+    } finally {
+      budget.pumping = false;
     }
+  }
+
+  function removeIdleLane(laneKey: string, lane: Lane<TInput, TResult>): void {
+    if (lane.queue.length !== 0) return;
+    budget.ready.delete(lane.flush);
+    if (lane.active === 0) lanes.delete(laneKey);
   }
 
   async function drainLane(laneKey: string, lane: Lane<TInput, TResult>): Promise<void> {
     lane.active += 1;
     budget.active += 1;
     try {
-      while (lane.queue.length > 0 && !closing) {
-        const now = Date.now();
-        const group: CoalesceWaiter<TInput, TResult>[] = [];
-        const seenKeys = new Set<string>();
-        let totalItems = 0;
-        let idx = 0;
-        while (idx < lane.queue.length) {
-          const waiter = lane.queue[idx]!;
-          if (waiter.settled) {
-            lane.queue.splice(idx, 1);
-            continue;
-          }
-          if (waiter.operation.signal.aborted || waiter.operation.deadlineAtMs <= now) {
-            lane.queue.splice(idx, 1);
-            waiter.settled = true;
-            cleanupWaiter(waiter);
-            waiter.reject(new StoreError('storage_unavailable'));
-            continue;
-          }
-          const count = options.itemCount(waiter.input);
-          if (
-            group.length > 0 &&
-            (group.length >= options.maxGroupSize || totalItems + count > options.maxGroupItems)
-          ) {
-            break;
-          }
-          const keys = options.itemKeys(waiter.input);
-          let collides = false;
-          for (let j = 0; j < keys.length; j += 1) {
-            if (seenKeys.has(keys[j]!)) {
-              collides = true;
-              break;
-            }
-          }
-          if (collides) {
-            idx += 1;
-            continue;
-          }
+      const now = Date.now();
+      const admittedAt = performance.now();
+      const group: CoalesceWaiter<TInput, TResult>[] = [];
+      const seenKeys = new Set<string>();
+      let totalItems = 0;
+      let idx = 0;
+      while (idx < lane.queue.length) {
+        const waiter = lane.queue[idx]!;
+        if (waiter.settled) {
+          lane.queue.splice(idx, 1);
+          continue;
+        }
+        const expired = waiter.operation.signal.aborted || waiter.operation.deadlineAtMs <= now;
+        if (expired || admittedAt >= waiter.queueExpires) {
           lane.queue.splice(idx, 1);
           waiter.settled = true;
           cleanupWaiter(waiter);
-          for (let j = 0; j < keys.length; j += 1) seenKeys.add(keys[j]!);
-          group.push(waiter);
-          totalItems += count;
-        }
-        if (group.length === 0) break;
-
-        if (group.length === 1) {
-          const only = group[0]!;
-          try {
-            only.resolve(await options.runSolo(only.input, only.operation));
-          } catch (error) {
-            only.reject(error);
-          }
+          waiter.reject(new StoreError(expired ? 'storage_unavailable' : 'overloaded'));
           continue;
         }
+        const count = options.itemCount(waiter.input);
+        if (
+          group.length > 0 &&
+          (group.length >= options.maxGroupSize || totalItems + count > options.maxGroupItems)
+        ) {
+          break;
+        }
+        const keys = options.itemKeys(waiter.input);
+        let collides = false;
+        for (let j = 0; j < keys.length; j += 1) {
+          if (seenKeys.has(keys[j]!)) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) {
+          idx += 1;
+          continue;
+        }
+        lane.queue.splice(idx, 1);
+        waiter.settled = true;
+        cleanupWaiter(waiter);
+        for (let j = 0; j < keys.length; j += 1) seenKeys.add(keys[j]!);
+        group.push(waiter);
+        totalItems += count;
+      }
+      if (group.length === 0) return;
 
-        const aborted = new Set<CoalesceWaiter<TInput, TResult>>();
-        const groupController = new AbortController();
-        const listeners: Array<{ signal: AbortSignal; fn: () => void }> = [];
-        let commitStarted = false;
-        let minDeadline = Infinity;
-        let maxDeadline = -Infinity;
+      if (group.length === 1) {
+        const only = group[0]!;
+        try {
+          only.resolve(await options.runSolo(only.input, only.operation));
+        } catch (error) {
+          only.reject(error);
+        }
+        return;
+      }
+
+      const aborted = new Set<CoalesceWaiter<TInput, TResult>>();
+      const groupController = new AbortController();
+      const listeners: Array<{ signal: AbortSignal; fn: () => void }> = [];
+      let commitStarted = false;
+      let minDeadline = Infinity;
+      let maxDeadline = -Infinity;
+      for (let i = 0; i < group.length; i += 1) {
+        const w = group[i]!;
+        if (w.operation.deadlineAtMs < minDeadline) minDeadline = w.operation.deadlineAtMs;
+        if (w.operation.deadlineAtMs > maxDeadline) maxDeadline = w.operation.deadlineAtMs;
+        const fn = () => {
+          aborted.add(w);
+          if (!commitStarted || aborted.size === group.length) groupController.abort();
+        };
+        w.operation.signal.addEventListener('abort', fn, { once: true });
+        listeners.push({ signal: w.operation.signal, fn });
+        if (w.operation.signal.aborted) fn();
+      }
+      const detach = () => {
+        for (let i = 0; i < listeners.length; i += 1) {
+          const entry = listeners[i]!;
+          entry.signal.removeEventListener('abort', entry.fn);
+        }
+      };
+
+      try {
+        if (aborted.size > 0) throw coalesceFallback;
+        const results = await options.runGroup(
+          group.map((w) => w.input),
+          {
+            operation: { signal: groupController.signal, deadlineAtMs: minDeadline },
+            markCommitStarted: () => {
+              commitStarted = true;
+            },
+          },
+        );
+        detach();
         for (let i = 0; i < group.length; i += 1) {
           const w = group[i]!;
-          if (w.operation.deadlineAtMs < minDeadline) minDeadline = w.operation.deadlineAtMs;
-          if (w.operation.deadlineAtMs > maxDeadline) maxDeadline = w.operation.deadlineAtMs;
-          const fn = () => {
-            aborted.add(w);
-            if (!commitStarted || aborted.size === group.length) groupController.abort();
-          };
-          w.operation.signal.addEventListener('abort', fn, { once: true });
-          listeners.push({ signal: w.operation.signal, fn });
-          if (w.operation.signal.aborted) fn();
-        }
-        const detach = () => {
-          for (let i = 0; i < listeners.length; i += 1) {
-            const entry = listeners[i]!;
-            entry.signal.removeEventListener('abort', entry.fn);
+          if (aborted.has(w)) {
+            w.reject(new StoreError('confirmation_unknown', 'unknown'));
+            continue;
           }
-        };
-
-        try {
-          if (aborted.size > 0) throw coalesceFallback;
-          const results = await options.runGroup(
-            group.map((w) => w.input),
-            {
-              operation: { signal: groupController.signal, deadlineAtMs: minDeadline },
-              markCommitStarted: () => {
-                commitStarted = true;
-              },
-            },
-          );
-          detach();
+          w.resolve(results[i]!);
+        }
+      } catch (error) {
+        detach();
+        const deadlineMismatchRetry =
+          minDeadline < maxDeadline && error instanceof RequestDeadlineExceeded;
+        if (
+          !commitStarted &&
+          (error === coalesceFallback || aborted.size > 0 || deadlineMismatchRetry)
+        ) {
+          const live: CoalesceWaiter<TInput, TResult>[] = [];
           for (let i = 0; i < group.length; i += 1) {
             const w = group[i]!;
-            if (aborted.has(w)) {
-              w.reject(new StoreError('confirmation_unknown', 'unknown'));
+            if (aborted.has(w) || w.operation.signal.aborted) {
+              w.reject(new StoreError('storage_unavailable', 'not_committed'));
+            } else if (deadlineMismatchRetry && w.operation.deadlineAtMs <= minDeadline) {
+              w.reject(error);
+            } else {
+              live.push(w);
+            }
+          }
+          for (let i = 0; i < live.length; i += 1) {
+            const w = live[i]!;
+            if (w.operation.signal.aborted || Date.now() >= w.operation.deadlineAtMs) {
+              w.reject(new StoreError('storage_unavailable', 'not_committed'));
               continue;
             }
-            w.resolve(results[i]!);
-          }
-        } catch (error) {
-          detach();
-          const deadlineMismatchRetry =
-            !commitStarted &&
-            minDeadline < maxDeadline &&
-            error instanceof StoreError &&
-            error.code === 'storage_unavailable' &&
-            error.outcome === 'not_committed';
-          if (
-            error === coalesceFallback ||
-            (!commitStarted && aborted.size > 0) ||
-            deadlineMismatchRetry
-          ) {
-            const live: CoalesceWaiter<TInput, TResult>[] = [];
-            for (let i = 0; i < group.length; i += 1) {
-              const w = group[i]!;
-              if (aborted.has(w) || w.operation.signal.aborted) {
-                w.reject(new StoreError('storage_unavailable', 'not_committed'));
-              } else if (deadlineMismatchRetry && w.operation.deadlineAtMs <= minDeadline) {
-                w.reject(error);
-              } else {
-                live.push(w);
-              }
+            try {
+              w.resolve(await options.runSolo(w.input, w.operation));
+            } catch (soloError) {
+              w.reject(soloError);
             }
-            for (let i = 0; i < live.length; i += 1) {
-              const w = live[i]!;
-              if (w.operation.signal.aborted || Date.now() >= w.operation.deadlineAtMs) {
-                w.reject(new StoreError('storage_unavailable', 'not_committed'));
-                continue;
-              }
-              try {
-                w.resolve(await options.runSolo(w.input, w.operation));
-              } catch (soloError) {
-                w.reject(soloError);
-              }
-            }
-          } else {
-            for (let i = 0; i < group.length; i += 1) group[i]!.reject(error);
           }
+        } else {
+          for (let i = 0; i < group.length; i += 1) group[i]!.reject(error);
         }
       }
     } finally {
       lane.active -= 1;
       budget.active -= 1;
-      if (lane.queue.length > 0 && !closing) {
-        if (lane.active < options.maxLaneFlushers && budget.active < budget.maxFlushers) {
-          void drainLane(laneKey, lane);
-        } else {
-          pendingLaneKeys.add(laneKey);
-        }
-      } else if (lane.active === 0 && lane.queue.length === 0) {
-        pendingLaneKeys.delete(laneKey);
-        lanes.delete(laneKey);
-      }
-      notifyBudgetListeners();
+      removeIdleLane(laneKey, lane);
+      markReady(lane);
+      pumpBudget();
     }
   }
 
@@ -265,8 +259,16 @@ export function createCoalescingDispatcher<TInput, TResult>(
       if (leftMs <= 0) return Promise.reject(new StoreError('storage_unavailable'));
       let lane = lanes.get(laneKey);
       if (!lane) {
-        lane = { queue: [], active: 0 };
-        lanes.set(laneKey, lane);
+        const created: Lane<TInput, TResult> = {
+          active: 0,
+          queue: [],
+          flush() {
+            void drainLane(laneKey, created);
+            markReady(created);
+          },
+        };
+        lane = created;
+        lanes.set(laneKey, created);
       }
       if (lane.queue.length >= options.maxQueuePerLane) {
         return Promise.reject(new StoreError('overloaded'));
@@ -278,6 +280,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
           resolve,
           reject,
           settled: false,
+          queueExpires: performance.now() + options.poolWaitMs,
           timer: undefined as unknown as ReturnType<typeof setTimeout>,
           onAbort: () => {
             if (waiter.settled) return;
@@ -285,6 +288,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
             clearTimeout(waiter.timer);
             const pos = lane.queue.indexOf(waiter);
             if (pos >= 0) lane.queue.splice(pos, 1);
+            removeIdleLane(laneKey, lane);
             reject(new StoreError('storage_unavailable'));
           },
         };
@@ -295,24 +299,25 @@ export function createCoalescingDispatcher<TInput, TResult>(
             operation.signal.removeEventListener('abort', waiter.onAbort);
             const pos = lane.queue.indexOf(waiter);
             if (pos >= 0) lane.queue.splice(pos, 1);
-            reject(new StoreError('overloaded'));
+            removeIdleLane(laneKey, lane);
+            reject(
+              new StoreError(
+                operation.deadlineAtMs <= Date.now() ? 'storage_unavailable' : 'overloaded',
+              ),
+            );
           },
           Math.max(1, Math.min(options.poolWaitMs, leftMs)),
         );
         operation.signal.addEventListener('abort', waiter.onAbort, { once: true });
         lane.queue.push(waiter);
-        if (lane.active < options.maxLaneFlushers && budget.active < budget.maxFlushers) {
-          void drainLane(laneKey, lane);
-        } else {
-          pendingLaneKeys.add(laneKey);
-        }
+        markReady(lane);
+        pumpBudget();
       });
     },
     rejectQueued(): void {
       closing = true;
-      budget.listeners.delete(schedulePendingLanes);
-      pendingLaneKeys.clear();
-      for (const lane of lanes.values()) {
+      for (const [laneKey, lane] of lanes) {
+        budget.ready.delete(lane.flush);
         for (const waiter of lane.queue.splice(0)) {
           if (!waiter.settled) {
             waiter.settled = true;
@@ -320,6 +325,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
             waiter.reject(new StoreError('overloaded'));
           }
         }
+        removeIdleLane(laneKey, lane);
       }
     },
   };
