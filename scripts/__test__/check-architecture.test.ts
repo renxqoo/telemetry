@@ -110,6 +110,19 @@ it('ignores regular expressions and template text while checking real imports', 
 });
 
 it.each([
+  "import { createServerClient } from './server-client.js';",
+  "export { createServerClient } from './server-client.js';",
+  "await import('./server-client.js');",
+])(
+  'property: browser-reachable SDK modules reject internal server-client references %s',
+  async (source) => {
+    const result = await check('sdk', source, 'browser.ts');
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain('server-client');
+  },
+);
+
+it.each([
   ['sdk', "import { parseEnvelope } from '@oneaster/telemetry-protocol';", 'probe.ts'],
   ['application', "import type { TelemetryStore } from '@oneaster/storage-contract';", 'probe.ts'],
   ['storage-postgres', "import { StoreError } from '@oneaster/storage-contract';", 'probe.ts'],

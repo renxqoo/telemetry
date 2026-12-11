@@ -246,6 +246,8 @@ test -z "$running_worker"
 
 确认所有旧 Worker 均已停止，再进入候选发布目录。临时授权迁移账号后执行候选镜像内的 `dist/scripts/migrate.js`。迁移完成后执行 `ALTER ROLE telemetry_migration_login NOLOGIN PASSWORD NULL` 并移除迁移配置工作副本。普通启动不会执行迁移。
 
+从没有区分信号的活跃用户表升级时，迁移会锁定原始事件表并重建派生统计。在旧发布目录一并停止 `collector` 和 `maintainer`。先在目标数据量的副本确认重建可在迁移的 30 秒 SQL 截止内完成。若迁移超时，数据库回滚整笔事务，停服期间可按第 7 节恢复旧应用。
+
 ```sh
 set -eu
 . ./release.env

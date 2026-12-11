@@ -448,13 +448,14 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       async (renew) => {
         const lease = renewableLease(initial, op, renew);
         const rules = await alerts.listEnabledThresholdRules(lease.op());
-        for (const rule of rules) {
+        for (const candidate of rules) {
           if (!admits(owner)) return;
           await lease.renew();
-          const result = await alerts.evaluateThresholdRule(rule, lease.op());
+          const result = await alerts.evaluateThresholdRule(candidate, lease.op());
           stats.thresholdEvaluated += 1;
           metrics.thresholdEvaluated += 1;
           if (!result.breached) continue;
+          const rule = result.rule;
           const windowBucket = Math.floor(now() / (Math.max(60, rule.window_seconds) * 1000));
           const title =
             rule.kind === 'error_threshold'

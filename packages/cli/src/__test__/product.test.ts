@@ -568,15 +568,23 @@ describe('CLI product commands', () => {
           return new Response(
             JSON.stringify({
               dry_run: true,
+              valid: true,
+              request_id: '00000000-0000-4000-8000-000000000002',
+              project_id: '00000000-0000-4000-8000-000000000001',
+              environment: body?.environment ?? 'production',
+              source: 'server',
+              service: body?.service ?? 'api',
               accepted_count: events.length,
               rejected_count: 0,
+              projected_events: events,
+              errors: [],
             }),
             { status: 200, headers: { 'content-type': 'application/json' } },
           );
         }
         return new Response(
           JSON.stringify({
-            request_id: 'req-import',
+            request_id: '00000000-0000-4000-8000-000000000002',
             project_id: '00000000-0000-4000-8000-000000000001',
             environment: body?.environment ?? 'production',
             source: 'server',

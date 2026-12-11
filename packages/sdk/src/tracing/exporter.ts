@@ -83,6 +83,25 @@ export function createExporter(
     count('dropped', dropped);
     notify();
   }
+  function discard() {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    scheduledAt = Infinity;
+    const discarded = batch;
+    batch = undefined;
+    if (discarded) {
+      const unknown = discarded.unknown || controller !== undefined;
+      settle(
+        discarded.entries,
+        0,
+        0,
+        unknown ? discarded.entries.length : 0,
+        unknown ? 0 : discarded.entries.length,
+      );
+    }
+    for (const entry of queue.slice()) settle([entry], 0, 0, 0, 1);
+    controller?.abort();
+  }
   function schedule(delay = limits.flushIntervalMs) {
     if (stopped || running || !queue.length) return;
     const deadline = Math.max(
@@ -176,8 +195,9 @@ export function createExporter(
             rejectAbort = () => reject(new Error('aborted'));
             signal.addEventListener('abort', rejectAbort, { once: true });
           });
-          const response = await Promise.race([
-            (options.transport ?? fetch)(new URL('/v1/traces', options.endpoints[endpoint]), {
+          const pending = (options.transport ?? fetch)(
+            new URL('/v1/traces', options.endpoints[endpoint]),
+            {
               method: 'POST',
               headers: {
                 authorization: `Bearer ${options.writeToken}`,
@@ -189,11 +209,14 @@ export function createExporter(
               redirect: 'error',
               credentials: 'omit',
               cache: 'no-store',
-            }),
-            aborted,
-          ]);
+            },
+          ).then((response) => {
+            if (signal.aborted) void response.body?.cancel().catch(() => undefined);
+            return response;
+          });
+          const response = await Promise.race([pending, aborted]);
           status = response.status;
-          if (stopped) {
+          if (stopped || batch !== current) {
             void response.body?.cancel().catch(() => undefined);
             break;
           }
@@ -202,7 +225,7 @@ export function createExporter(
               readBoundedBytes(response, limits.responseBytes, signal),
               aborted,
             ]);
-            if (stopped) break;
+            if (stopped || batch !== current) break;
             const type = response.headers.get('content-type') ?? '';
             if (!/^application\/json(?:\s*;|$)/i.test(type)) throw new Error('invalid_response');
             const rejected = decodeTraceJsonResponse(payload, current.entries.length);
@@ -241,7 +264,7 @@ export function createExporter(
           if (rejectAbort) signal.removeEventListener('abort', rejectAbort);
           controller = undefined;
         }
-        if (stopped) break;
+        if (stopped || batch !== current) continue;
         current.unknown ||= unknown;
         if (status !== 429) endpoint = (endpoint + 1) % options.endpoints.length;
         const delay = Math.max(
@@ -311,23 +334,8 @@ export function createExporter(
         for (const waiting of observers) if (waiting.entries.size) waiting.forced = true;
         stopped = true;
         options.writeToken = '';
-        if (timer !== undefined) clearTimeout(timer);
-        timer = undefined;
-        scheduledAt = Infinity;
         cooldownUntil = 0;
-        if (batch) {
-          if (controller) batch.unknown = true;
-          settle(
-            batch.entries,
-            0,
-            0,
-            batch.unknown ? batch.entries.length : 0,
-            batch.unknown ? 0 : batch.entries.length,
-          );
-          batch = undefined;
-        }
-        for (const entry of queue.slice()) settle([entry], 0, 0, 0, 1);
-        controller?.abort();
+        discard();
         notify();
       }
       return Object.freeze({
@@ -340,6 +348,7 @@ export function createExporter(
     }
   }
   return {
+    discard,
     enqueue(span: SpanData) {
       const entry: Entry = {
         span,

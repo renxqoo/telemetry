@@ -477,12 +477,16 @@ describe('CLI property invariants and bug regressions', () => {
 
   it('property: import computes exact envelope bytes, splits duplicate IDs across batches, and reports real acknowledged counts', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'cli-import-prop-'));
+    const properties = Object.fromEntries(
+      Array.from({ length: 8 }, (_, index) => [`padding${index}`, 'x'.repeat(238)]),
+    );
+    let exercisedByteLimit = false;
     try {
       await forAllAsync(
         arb.record({
-          uniqueCount: arb.int(2, 10),
+          uniqueCount: arb.constantFrom(2, 6, 10, 19, 24),
           dupCount: arb.int(1, 4),
-          batchSize: arb.int(2, 6),
+          batchSize: arb.constantFrom(2, 6, 18, 20),
         }),
         async ({ uniqueCount, dupCount, batchSize }) => {
           const lines: string[] = [];
@@ -494,7 +498,7 @@ describe('CLI property invariants and bug regressions', () => {
                 occurred_at: '2026-11-01T00:00:00.000Z',
                 kind: 'event',
                 name: 'checkout_done',
-                properties: { pad: 'x'.repeat(200) },
+                properties,
               }),
             );
           }
@@ -505,7 +509,7 @@ describe('CLI property invariants and bug regressions', () => {
                 occurred_at: '2026-11-01T00:00:00.000Z',
                 kind: 'event',
                 name: 'checkout_done',
-                properties: { pad: 'x'.repeat(200) },
+                properties,
               }),
             );
           }
@@ -572,9 +576,154 @@ describe('CLI property invariants and bug regressions', () => {
           expect(summary.accepted).toBe(uniqueCount);
           expect(summary.duplicate).toBe(dupCount);
           expect(summary.rejected).toBe(0);
+          exercisedByteLimit ||= batchSize >= 16 && uniqueCount >= 16;
         },
         { seed: 609, runs: 20 },
       );
+      expect(exercisedByteLimit).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('property: import cannot report success without a complete receipt for the submitted batch', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cli-import-receipts-'));
+    try {
+      const identity = {
+        request_id: '00000000-0000-4000-8000-000000000001',
+        project_id: '11111111-1111-4111-8111-111111111111',
+        source: 'server',
+        environment: 'production',
+        service: 'api',
+      };
+      const events = Array.from({ length: 2 }, () => ({
+        id: crypto.randomUUID(),
+        occurred_at: '2026-11-01T00:00:00.000Z',
+        kind: 'event',
+        name: 'checkout_done',
+        properties: {},
+      }));
+      const acknowledged = events.map(({ id }) => ({
+        id,
+        status: 'stored',
+        received_at: '2026-11-01T00:00:00.000Z',
+        retain_until: '2026-12-01T00:00:00.000Z',
+      }));
+      const file = join(dir, 'events.ndjson');
+      await writeFile(file, events.map((event) => JSON.stringify(event)).join('\n'));
+      const cases = [
+        { payload: { ...identity, acknowledged: acknowledged.toReversed() }, valid: true },
+        { payload: { ...identity, acknowledged: [] } },
+        { payload: { ...identity, acknowledged: [acknowledged[0], acknowledged[0]] } },
+        {
+          payload: {
+            ...identity,
+            acknowledged: [{ ...acknowledged[0], id: crypto.randomUUID() }, acknowledged[1]],
+          },
+        },
+        { payload: { ...identity, service: 'other', acknowledged } },
+        { payload: { ...identity, source: 'browser', acknowledged } },
+        {
+          payload: {
+            ...identity,
+            acknowledged: [
+              { ...acknowledged[0], retain_until: acknowledged[0]!.received_at },
+              acknowledged[1],
+            ],
+          },
+        },
+        {
+          payload: {
+            ...identity,
+            dry_run: true,
+            valid: true,
+            accepted_count: 2,
+            rejected_count: 0,
+            projected_events: events,
+            errors: [],
+          },
+          dryRun: true,
+          valid: true,
+        },
+        { payload: { accepted_count: 2, rejected_count: 0 }, dryRun: true },
+        {
+          payload: {
+            ...identity,
+            dry_run: true,
+            valid: true,
+            accepted_count: 1,
+            rejected_count: 0,
+            projected_events: [events[0]],
+            errors: [],
+          },
+          dryRun: true,
+        },
+        { status: 429 },
+      ];
+      for (const { payload, status, dryRun, valid } of cases) {
+        let calls = 0;
+        let output = '';
+        const code = await runCli(
+          [
+            'import',
+            '--file',
+            file,
+            '--environment',
+            'production',
+            '--service',
+            'api',
+            ...(dryRun ? ['--dry_run', 'true'] : []),
+          ],
+          {
+            env: {
+              TELEMETRY_TOKEN: `writer.${'w'.repeat(32)}`,
+              TELEMETRY_ENDPOINTS: 'https://collector.example',
+            },
+            fetch: async () => {
+              calls += 1;
+              return status
+                ? new Response(null, { status, headers: { 'retry-after': '10' } })
+                : Response.json(payload);
+            },
+            stdout: (line) => {
+              output += line;
+            },
+            stderr: () => undefined,
+          },
+        );
+        expect(calls).toBe(1);
+        expect(code).toBe(valid ? 0 : 1);
+        if (valid)
+          expect(JSON.parse(output)).toMatchObject({ accepted: 2, duplicate: 0, rejected: 0 });
+        else expect(output).toBe('');
+      }
+      for (const spelling of ['TRUE', '1', 'yes']) {
+        const code = await runCli(
+          [
+            'import',
+            '--file',
+            file,
+            '--environment',
+            'production',
+            '--service',
+            'api',
+            '--dry_run',
+            spelling,
+          ],
+          {
+            env: {
+              TELEMETRY_TOKEN: `writer.${'w'.repeat(32)}`,
+              TELEMETRY_ENDPOINTS: 'https://collector.example',
+            },
+            fetch: async () => {
+              throw new Error('invalid dry-run input must not send a request');
+            },
+            stdout: () => undefined,
+            stderr: () => undefined,
+          },
+        );
+        expect(code).toBe(2);
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

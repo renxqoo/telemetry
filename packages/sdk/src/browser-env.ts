@@ -296,8 +296,8 @@ export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
   };
 }
 
-export function createLocalQueueStorage(keyHash: string): QueuePersistenceAdapter {
-  const storageKey = `${queueStoragePrefix}${keyHash}`;
+export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapter {
+  const storageKey = `${queueStoragePrefix}${scopeKey}`;
   return {
     load(): TelemetryEvent[] {
       const raw = readStorage('local', storageKey);

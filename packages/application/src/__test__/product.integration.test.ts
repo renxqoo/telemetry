@@ -149,142 +149,150 @@ afterAll(async () => {
 });
 
 describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and HA alert worker', () => {
-  it('regression: default alert rules exclude browser signals on the same service', async () => {
-    const settings = makeConfig();
-    settings.projects[0]!.id = randomUUID();
-    const config = createConfigManager(settings);
-    const collector = createCollector({ store: makeStore('collector'), config });
-    const query = createQueryApi({ store: makeStore('query'), config, cursorKeys });
-    apps.push(collector, query);
-    const operator = {
-      authorization: `Bearer operator.${readSecret}`,
-      'content-type': 'application/json',
-    };
-    const rules = new Map<string, string>();
-    for (const [name, kind, source] of [
-      ['trusted_issue', 'new_issue', undefined],
-      ['browser_issue', 'new_issue', 'browser'],
-      ['trusted_threshold', 'event_threshold', undefined],
-    ] as const) {
-      const response = await inject(query, {
+  it.each([
+    ['browser', 'server'],
+    ['server', 'browser'],
+  ] as const)(
+    'property: default alert rules exclude browser signals with arrival order %s then %s',
+    async (first, second) => {
+      const settings = makeConfig();
+      settings.projects[0]!.id = randomUUID();
+      const config = createConfigManager(settings);
+      const collector = createCollector({ store: makeStore('collector'), config });
+      const query = createQueryApi({ store: makeStore('query'), config, cursorKeys });
+      apps.push(collector, query);
+      const operator = {
+        authorization: `Bearer operator.${readSecret}`,
+        'content-type': 'application/json',
+      };
+      const rules = new Map<string, string>();
+      for (const [name, kind, source] of [
+        ['trusted_issue', 'new_issue', undefined],
+        ['browser_issue', 'new_issue', 'browser'],
+        ['trusted_threshold', 'event_threshold', undefined],
+      ] as const) {
+        const response = await inject(query, {
+          method: 'POST',
+          url: '/v1/alerts/rules',
+          headers: operator,
+          payload: {
+            name,
+            kind,
+            environment: 'production',
+            service: 'web',
+            ...(source ? { source } : {}),
+            ...(kind === 'event_threshold' ? { event_name: 'checkout', threshold_value: 1 } : {}),
+            channels: [{ type: 'webhook', url: `https://alerts.example.com/${name}` }],
+          },
+        });
+        expect(response.statusCode).toBe(201);
+        expect(response.json().source).toBe(source ?? 'server');
+        rules.set(name, response.json().id);
+      }
+      const sent: string[] = [];
+      const worker = createAlertWorker({
+        store: makeStore('worker'),
+        config,
+        resolveHost: async () => ['93.184.216.34'],
+        fetch: async (target) => {
+          sent.push(new URL(target instanceof Request ? target.url : target).pathname);
+          return new Response(null, { status: 204 });
+        },
+      });
+      const expectedDeliveries: string[] = [];
+      for (const source of [first, second]) {
+        const response = await inject(collector, {
+          method: 'POST',
+          url: `/v1/ingest/${source}`,
+          headers: {
+            'content-type': 'application/json',
+            ...(source === 'browser'
+              ? { origin: 'https://app.example.com' }
+              : { authorization: `Bearer writer.${writeSecret}` }),
+          },
+          payload: {
+            schema_version: '1',
+            ...(source === 'browser' ? { project_key: 'pub_demo' } : {}),
+            environment: 'production',
+            service: 'web',
+            release: '1',
+            build_id: '1',
+            events: [
+              {
+                id: randomUUID(),
+                occurred_at: new Date().toISOString(),
+                kind: 'event',
+                name: 'checkout',
+                properties: {},
+              },
+              {
+                id: randomUUID(),
+                occurred_at: new Date().toISOString(),
+                kind: 'error',
+                name: 'error',
+                properties: {},
+                error: { type: 'Error', handled: true, mechanism: 'manual', frames: [] },
+              },
+            ],
+          },
+        });
+        expect(response.statusCode).toBe(200);
+        await worker.runOnce();
+        if (source === 'browser') expectedDeliveries.push('/browser_issue');
+        else expectedDeliveries.push('/trusted_issue', '/trusted_threshold');
+        expect(sent).toEqual(expectedDeliveries);
+      }
+
+      const result = await inject(query, {
         method: 'POST',
-        url: '/v1/alerts/rules',
+        url: '/v1/analytics/query',
         headers: operator,
         payload: {
-          name,
-          kind,
           environment: 'production',
           service: 'web',
-          ...(source ? { source } : {}),
-          ...(kind === 'event_threshold' ? { event_name: 'checkout', threshold_value: 1 } : {}),
-          channels: [{ type: 'webhook', url: `https://alerts.example.com/${name}` }],
+          event_name: 'checkout',
+          metric: 'count',
+          filters: [{ field: 'source', op: 'eq', value: 'server' }],
         },
       });
-      expect(response.statusCode).toBe(201);
-      expect(response.json().source).toBe(source ?? 'server');
-      rules.set(name, response.json().id);
-    }
-    const sent: string[] = [];
-    const worker = createAlertWorker({
-      store: makeStore('worker'),
-      config,
-      resolveHost: async () => ['93.184.216.34'],
-      fetch: async (target) => {
-        sent.push(new URL(target instanceof Request ? target.url : target).pathname);
-        return new Response(null, { status: 204 });
-      },
-    });
-    for (const source of ['browser', 'server'] as const) {
-      const response = await inject(collector, {
-        method: 'POST',
-        url: `/v1/ingest/${source}`,
-        headers: {
-          'content-type': 'application/json',
-          ...(source === 'browser'
-            ? { origin: 'https://app.example.com' }
-            : { authorization: `Bearer writer.${writeSecret}` }),
-        },
-        payload: {
-          schema_version: '1',
-          ...(source === 'browser' ? { project_key: 'pub_demo' } : {}),
-          environment: 'production',
-          service: 'web',
-          release: '1',
-          build_id: '1',
-          events: [
-            {
-              id: randomUUID(),
-              occurred_at: new Date().toISOString(),
-              kind: 'event',
-              name: 'checkout',
-              properties: {},
-            },
-            {
-              id: randomUUID(),
-              occurred_at: new Date().toISOString(),
-              kind: 'error',
-              name: 'error',
-              properties: {},
-              error: { type: 'Error', handled: true, mechanism: 'manual', frames: [] },
-            },
-          ],
-        },
+      expect(result.statusCode).toBe(200);
+      expect(result.json().rows).toEqual([expect.objectContaining({ value: 1 })]);
+
+      const changedRule = await inject(query, {
+        method: 'PATCH',
+        headers: operator,
+        url: `/v1/alerts/rules/${rules.get('browser_issue')}?environment=production`,
+        payload: { source: 'all' },
       });
-      expect(response.statusCode).toBe(200);
-      await worker.runOnce();
-      if (source === 'browser') expect(sent).toEqual(['/browser_issue']);
-    }
-    expect(sent).toEqual(['/browser_issue', '/trusted_issue', '/trusted_threshold']);
+      expect(changedRule.statusCode).toBe(200);
+      expect(changedRule.json().source).toBe('all');
 
-    const result = await inject(query, {
-      method: 'POST',
-      url: '/v1/analytics/query',
-      headers: operator,
-      payload: {
-        environment: 'production',
-        service: 'web',
-        event_name: 'checkout',
-        metric: 'count',
-        filters: [{ field: 'source', op: 'eq', value: 'server' }],
-      },
-    });
-    expect(result.statusCode).toBe(200);
-    expect(result.json().rows).toEqual([expect.objectContaining({ value: 1 })]);
-
-    const changedRule = await inject(query, {
-      method: 'PATCH',
-      headers: operator,
-      url: `/v1/alerts/rules/${rules.get('browser_issue')}?environment=production`,
-      payload: { source: 'all' },
-    });
-    expect(changedRule.statusCode).toBe(200);
-    expect(changedRule.json().source).toBe('all');
-
-    const databaseClient = new Client({ connectionString: database.url });
-    await databaseClient.connect();
-    try {
-      await databaseClient.query(
-        `INSERT INTO telemetry.alert_outbox
+      const databaseClient = new Client({ connectionString: database.url });
+      await databaseClient.connect();
+      try {
+        await databaseClient.query(
+          `INSERT INTO telemetry.alert_outbox
           (id,project_id,environment,service,kind,payload,created_at)
          VALUES ($1::uuid,$2,'production','web','new_issue','{}'::jsonb,clock_timestamp())`,
-        [randomUUID(), settings.projects[0]!.id],
-      );
-    } finally {
-      await databaseClient.end();
-    }
-    sent.length = 0;
-    await worker.runOnce();
-    expect(sent).toEqual(['/browser_issue']);
+          [randomUUID(), settings.projects[0]!.id],
+        );
+      } finally {
+        await databaseClient.end();
+      }
+      sent.length = 0;
+      await worker.runOnce();
+      expect(sent).toEqual(['/browser_issue']);
 
-    for (const id of rules.values()) {
-      const response = await inject(query, {
-        method: 'DELETE',
-        headers: operator,
-        url: `/v1/alerts/rules/${id}?environment=production`,
-      });
-      expect(response.statusCode).toBe(200);
-    }
-  });
+      for (const id of rules.values()) {
+        const response = await inject(query, {
+          method: 'DELETE',
+          headers: operator,
+          url: `/v1/alerts/rules/${id}?environment=production`,
+        });
+        expect(response.statusCode).toBe(200);
+      }
+    },
+  );
 
   it('validates webhook SSRF protection and formats webhook/feishu/dingtalk/slack payloads', () => {
     expect(() => validateAlertChannelUrl('http://127.0.0.1:8080/hook', false)).toThrow();

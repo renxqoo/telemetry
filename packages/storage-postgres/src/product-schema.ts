@@ -1,3 +1,27 @@
+export const traceHistogramBoundsMs = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
+
+function traceHistogramCounts(duration: string): string {
+  const ns = traceHistogramBoundsMs.map((ms) => ms * 1e6);
+  const ranges = ns.map((max, index) =>
+    index === 0
+      ? `${duration} <= ${max}`
+      : `${duration} > ${ns[index - 1]} AND ${duration} <= ${max}`,
+  );
+  ranges.push(`${duration} > ${ns.at(-1)}`);
+  return ranges.map((range) => `count(*) FILTER (WHERE ${range})`).join(', ');
+}
+
+const alertWindowBounds = `
+WITH rule_window AS (
+ SELECT project_id,environment,service,source,kind,event_name,
+        p_as_of - make_interval(secs => window_seconds) AS lower_bound
+ FROM telemetry.alert_rules WHERE id=p_rule_id AND enabled
+), bounds AS (
+ SELECT *, date_trunc('hour',lower_bound,'UTC') + interval '1 hour' AS lower_full,
+           date_trunc('hour',p_as_of,'UTC') AS upper_full
+ FROM rule_window
+)`;
+
 export const productSchema = `
 CREATE TABLE IF NOT EXISTS telemetry.error_issues (
  project_id text NOT NULL,
@@ -91,6 +115,7 @@ CREATE TABLE IF NOT EXISTS telemetry.daily_active_users (
  event_name text NOT NULL,
  user_hash text NOT NULL,
  retain_until timestamptz NOT NULL,
+ kind text NOT NULL CHECK (kind = 'event'),
  PRIMARY KEY (project_id, environment, day, service, event_name, user_hash)
 );
 CREATE INDEX IF NOT EXISTS dau_cohort_idx ON telemetry.daily_active_users
@@ -244,11 +269,39 @@ CREATE TABLE IF NOT EXISTS telemetry.hourly_active_users (
  event_name text NOT NULL,
  user_hash text NOT NULL,
  retain_until timestamptz NOT NULL,
+ kind text NOT NULL CHECK (kind = 'event'),
  PRIMARY KEY (project_id, environment, bucket_hour, service, event_name, user_hash)
 );
 CREATE INDEX IF NOT EXISTS hau_bucket_idx ON telemetry.hourly_active_users
  (project_id, environment, bucket_hour, service, event_name);
 CREATE INDEX IF NOT EXISTS hau_retain_idx ON telemetry.hourly_active_users USING brin (retain_until);
+
+DO $$ BEGIN
+ IF (SELECT count(*) FROM pg_attribute
+      WHERE attrelid IN ('telemetry.daily_active_users'::regclass, 'telemetry.hourly_active_users'::regclass)
+        AND attname='kind' AND NOT attisdropped) <> 2 THEN
+  LOCK TABLE telemetry.telemetry_events IN SHARE MODE;
+  TRUNCATE telemetry.daily_active_users, telemetry.hourly_active_users;
+  ALTER TABLE telemetry.daily_active_users ADD COLUMN IF NOT EXISTS kind text NOT NULL CHECK (kind='event');
+  ALTER TABLE telemetry.hourly_active_users ADD COLUMN IF NOT EXISTS kind text NOT NULL CHECK (kind='event');
+  WITH actors AS MATERIALIZED (
+   SELECT e.project_id,e.environment,e.received_at,e.service,e.name,e.retain_until,
+          md5(COALESCE(NULLIF(e.ctx_user_id,''), il.user_id, NULLIF(e.ctx_device_id,''), NULLIF(e.ctx_session_id,''))) AS user_hash
+   FROM telemetry.telemetry_events e
+   LEFT JOIN telemetry.identity_links il
+     ON il.project_id=e.project_id AND il.environment=e.environment
+    AND NULLIF(e.ctx_user_id,'') IS NULL AND il.device_id=NULLIF(e.ctx_device_id,'')
+   WHERE e.kind='event' AND e.retain_until > statement_timestamp()
+  ), inserted_hourly AS (
+   INSERT INTO telemetry.hourly_active_users (project_id,environment,bucket_hour,service,event_name,user_hash,retain_until,kind)
+   SELECT project_id,environment,date_trunc('hour',received_at,'UTC'),service,name,user_hash,max(retain_until),'event'
+   FROM actors WHERE user_hash IS NOT NULL GROUP BY 1,2,3,4,5,6
+  )
+  INSERT INTO telemetry.daily_active_users (project_id,environment,day,service,event_name,user_hash,retain_until,kind)
+  SELECT project_id,environment,(received_at AT TIME ZONE 'UTC')::date,service,name,user_hash,max(retain_until),'event'
+  FROM actors WHERE user_hash IS NOT NULL GROUP BY 1,2,3,4,5,6;
+ END IF;
+END $$;
 
 DROP TABLE IF EXISTS telemetry.session_summaries;
 
@@ -492,9 +545,9 @@ BEGIN
 
  SELECT
   COALESCE(bool_or(NULLIF(u.ctx->>'device_id','') IS NOT NULL AND NULLIF(u.ctx->>'user_id','') IS NOT NULL), false),
-  COALESCE(bool_or(COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL), false)
+  COALESCE(bool_or(u.kind='event' AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL), false)
  INTO v_has_identity, v_has_actor
- FROM unnest(p_contexts) AS u(ctx)
+ FROM unnest(p_contexts,p_kinds) AS u(ctx,kind)
  WHERE u.ctx IS NOT NULL;
 
  IF p_source = 'server' AND v_has_identity THEN
@@ -523,28 +576,32 @@ BEGIN
   WITH actors AS MATERIALIZED (
    SELECT DISTINCT u.name,
           md5(COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id',''))) AS user_hash
-   FROM unnest(p_names,p_contexts) AS u(name,ctx)
+   FROM unnest(p_names,p_contexts,p_kinds) AS u(name,ctx,kind)
    LEFT JOIN telemetry.identity_links il
      ON il.project_id=p_project_id AND il.environment=p_environment
     AND NULLIF(u.ctx->>'user_id','') IS NULL
     AND il.device_id=NULLIF(u.ctx->>'device_id','')
-   WHERE u.ctx IS NOT NULL
+   WHERE u.kind='event' AND u.ctx IS NOT NULL
      AND COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
   ),
   ins_dau AS (
    INSERT INTO telemetry.daily_active_users
-    (project_id,environment,day,service,event_name,user_hash,retain_until)
-   SELECT p_project_id,p_environment,v_day,p_service,a.name,a.user_hash,p_retain
+    (project_id,environment,day,service,event_name,user_hash,retain_until,kind)
+   SELECT p_project_id,p_environment,v_day,p_service,a.name,a.user_hash,p_retain,'event'
    FROM actors a
    ORDER BY a.name COLLATE "C", a.user_hash COLLATE "C"
-   ON CONFLICT DO NOTHING
+   ON CONFLICT (project_id,environment,day,service,event_name,user_hash)
+   DO UPDATE SET retain_until=EXCLUDED.retain_until
+   WHERE telemetry.daily_active_users.retain_until < EXCLUDED.retain_until
   )
   INSERT INTO telemetry.hourly_active_users
-   (project_id,environment,bucket_hour,service,event_name,user_hash,retain_until)
-  SELECT p_project_id,p_environment,v_bucket,p_service,a.name,a.user_hash,p_retain
+   (project_id,environment,bucket_hour,service,event_name,user_hash,retain_until,kind)
+  SELECT p_project_id,p_environment,v_bucket,p_service,a.name,a.user_hash,p_retain,'event'
   FROM actors a
   ORDER BY a.name COLLATE "C", a.user_hash COLLATE "C"
-  ON CONFLICT DO NOTHING;
+  ON CONFLICT (project_id,environment,bucket_hour,service,event_name,user_hash)
+  DO UPDATE SET retain_until=EXCLUDED.retain_until
+  WHERE telemetry.hourly_active_users.retain_until < EXCLUDED.retain_until;
  END IF;
 
  IF EXISTS (SELECT 1 FROM unnest(p_kinds,p_fingerprints) AS u(kind,fp) WHERE u.kind='error' AND u.fp IS NOT NULL) THEN
@@ -725,7 +782,7 @@ BEGIN
   (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until)
  SELECT p_project_id,p_environment,v_bucket,g.service,g.name,g.status_code,v_shard,
         g.cnt,g.err_cnt,g.dur_sum,g.dur_max,
-        ARRAY[g.b1,g.b2,g.b3,g.b4,g.b5,g.b6,g.b7,g.b8,g.b9,g.b10,g.b11,g.b12],
+        g.hist_buckets,
         p_retain
  FROM (
   SELECT
@@ -736,18 +793,7 @@ BEGIN
    (count(*) FILTER (WHERE u.status_code = 2))::bigint AS err_cnt,
    sum(u.dur)::numeric(30,0) AS dur_sum,
    max(u.dur)::numeric(20,0) AS dur_max,
-   (count(*) FILTER (WHERE u.dur <= 5000000))::bigint AS b1,
-   (count(*) FILTER (WHERE u.dur > 5000000 AND u.dur <= 10000000))::bigint AS b2,
-   (count(*) FILTER (WHERE u.dur > 10000000 AND u.dur <= 25000000))::bigint AS b3,
-   (count(*) FILTER (WHERE u.dur > 25000000 AND u.dur <= 50000000))::bigint AS b4,
-   (count(*) FILTER (WHERE u.dur > 50000000 AND u.dur <= 100000000))::bigint AS b5,
-   (count(*) FILTER (WHERE u.dur > 100000000 AND u.dur <= 250000000))::bigint AS b6,
-   (count(*) FILTER (WHERE u.dur > 250000000 AND u.dur <= 500000000))::bigint AS b7,
-   (count(*) FILTER (WHERE u.dur > 500000000 AND u.dur <= 1000000000))::bigint AS b8,
-   (count(*) FILTER (WHERE u.dur > 1000000000 AND u.dur <= 2500000000))::bigint AS b9,
-   (count(*) FILTER (WHERE u.dur > 2500000000 AND u.dur <= 5000000000))::bigint AS b10,
-   (count(*) FILTER (WHERE u.dur > 5000000000 AND u.dur <= 10000000000))::bigint AS b11,
-   (count(*) FILTER (WHERE u.dur > 10000000000))::bigint AS b12
+   ARRAY[${traceHistogramCounts('u.dur')}] AS hist_buckets
   FROM unnest(p_services,p_names,p_status_codes,p_duration_ns) AS u(service,name,status_code,dur)
   GROUP BY u.service, u.name, u.status_code
   ORDER BY u.service COLLATE "C", u.name COLLATE "C", u.status_code
@@ -1063,11 +1109,58 @@ REVOKE ALL ON telemetry.error_issues,telemetry.issue_shards,telemetry.issue_affe
  telemetry.control_settings,telemetry.control_audit,telemetry.identity_links,telemetry.user_profiles,telemetry.ingest_rejections FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA telemetry TO telemetry_worker;
+CREATE OR REPLACE FUNCTION telemetry.count_alert_window(p_rule_id uuid, p_as_of timestamptz) RETURNS bigint
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ ${alertWindowBounds}
+ SELECT COALESCE(sum(n),0)::bigint FROM (
+  SELECT r.event_count AS n
+  FROM bounds b JOIN telemetry.event_rollups_hourly r USING (project_id,environment)
+  WHERE b.kind IN ('error_threshold','event_threshold')
+    AND r.kind=CASE WHEN b.kind='error_threshold' THEN 'error' ELSE 'event' END
+    AND (b.service IS NULL OR b.service=r.service)
+    AND (b.source='all' OR b.source=r.source)
+    AND (b.event_name IS NULL OR b.event_name=r.name)
+    AND r.retain_until > p_as_of AND r.bucket_hour >= b.lower_full AND r.bucket_hour < b.upper_full
+  UNION ALL
+  SELECT count(*)
+  FROM bounds b JOIN telemetry.telemetry_events e USING (project_id,environment)
+  WHERE b.kind IN ('error_threshold','event_threshold')
+    AND e.kind=CASE WHEN b.kind='error_threshold' THEN 'error' ELSE 'event' END
+    AND (b.service IS NULL OR b.service=e.service)
+    AND (b.source='all' OR b.source=e.source)
+    AND (b.event_name IS NULL OR b.event_name=e.name)
+    AND e.retain_until > p_as_of AND e.received_at >= b.lower_bound AND e.received_at < p_as_of
+    AND (e.received_at < b.lower_full OR e.received_at >= b.upper_full)
+ ) AS counts
+ $$;
+REVOKE ALL ON FUNCTION telemetry.count_alert_window(uuid,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.count_alert_window(uuid,timestamptz) TO telemetry_worker;
+CREATE OR REPLACE FUNCTION telemetry.trace_alert_window(p_rule_id uuid, p_as_of timestamptz)
+ RETURNS TABLE(hist_buckets bigint[],max_ns numeric)
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ ${alertWindowBounds}, parts AS (
+  SELECT r.hist_buckets,r.duration_max_ns
+  FROM bounds b JOIN telemetry.trace_rollups_hourly r USING (project_id,environment)
+  WHERE b.kind='trace_latency' AND (b.service IS NULL OR b.service=r.service)
+    AND r.retain_until > p_as_of AND r.bucket_hour >= b.lower_full AND r.bucket_hour < b.upper_full
+  UNION ALL
+  SELECT ARRAY[${traceHistogramCounts('s.duration_ns')}],max(s.duration_ns)
+  FROM bounds b JOIN telemetry.trace_spans s USING (project_id,environment)
+  WHERE b.kind='trace_latency' AND (b.service IS NULL OR b.service=s.service)
+    AND s.retain_until > p_as_of AND s.received_at >= b.lower_bound AND s.received_at < p_as_of
+    AND (s.received_at < b.lower_full OR s.received_at >= b.upper_full)
+ )
+ SELECT ARRAY[${Array.from({ length: traceHistogramBoundsMs.length + 1 }, (_, i) => `COALESCE(sum(parts.hist_buckets[${i + 1}]),0)::bigint`).join(', ')}],COALESCE(max(duration_max_ns),0)
+ FROM parts
+ $$;
+REVOKE ALL ON FUNCTION telemetry.trace_alert_window(uuid,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.trace_alert_window(uuid,timestamptz) TO telemetry_worker;
 GRANT EXECUTE ON FUNCTION telemetry.sync_replica_available() TO telemetry_worker;
 GRANT SELECT ON telemetry.schema_version TO telemetry_worker;
 
 GRANT SELECT,INSERT,UPDATE ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.identity_links,telemetry.user_profiles TO telemetry_collector;
 GRANT SELECT,INSERT ON telemetry.issue_affected_users,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.alert_outbox,telemetry.ingest_rejections TO telemetry_collector;
+GRANT UPDATE (retain_until) ON telemetry.daily_active_users,telemetry.hourly_active_users TO telemetry_collector;
 GRANT SELECT ON telemetry.control_settings TO telemetry_collector, telemetry_worker;
 
 GRANT SELECT,UPDATE ON telemetry.error_issues TO telemetry_query;

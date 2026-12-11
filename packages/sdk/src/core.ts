@@ -13,7 +13,7 @@ import type {
 } from '../../protocol/src/types.js';
 import { maximumTimerDelayMs, type Configuration } from './config.js';
 import { normalizeContext, normalizeError, read, safeProperties } from './normalize.js';
-import { sendAttempt, type AttemptResult } from './transport.js';
+import { ingestRequestEndpoint, sendAttempt, type AttemptResult } from './transport.js';
 import type {
   CaptureContext,
   FlushOptions,
@@ -245,9 +245,11 @@ export function createClient(
         (left, right) => Number(right.event.kind === 'error') - Number(left.event.kind === 'error'),
       );
     const selected: Entry[] = [];
+    const selectedIds = new Set<string>();
     let batchLimit = config.limits.batchSize;
     let batchBytes = envelopeOverhead;
     for (const entry of eligible) {
+      if (selectedIds.has(entry.event.id)) continue;
       const limit = Math.min(batchLimit, entry.batchLimit);
       if (selected.length >= limit) break;
       const candidateBytes = batchBytes + entry.bytes + (selected.length > 0 ? 1 : 0);
@@ -256,6 +258,7 @@ export function createClient(
         continue;
       }
       selected.push(entry);
+      selectedIds.add(entry.event.id);
       batchBytes = candidateBytes;
       batchLimit = limit;
     }
@@ -341,6 +344,7 @@ export function createClient(
       }
     };
     if (result.dryRun) {
+      expectedProject ??= result.dryRun.projectId;
       if (result.dryRun.valid) {
         debugLog('debug', `dry_run accepted ${result.dryRun.acceptedCount} event(s)`);
         for (const entry of entries) {
@@ -954,7 +958,10 @@ export function createClient(
         const entries = select(true);
         if (
           entries.length === 0 ||
-          !send(config.endpoints[endpoint], canonicalize(envelope(entries)))
+          !send(
+            ingestRequestEndpoint(config.endpoints[endpoint], config.debug === 'dry_run'),
+            canonicalize(envelope(entries)),
+          )
         )
           return;
         for (const entry of entries) {

@@ -125,11 +125,20 @@ export function createTracer(input: TracerOptions): Tracer {
   function count(key: string, amount = 1) {
     if (amount) counts[key] = (counts[key] ?? 0) + amount;
   }
-  const als = new AsyncLocalStorage<SpanContext>();
+  const als = new AsyncLocalStorage<{ context: SpanContext; generation: number }>();
+  const activeSpans = new Set<WeakRef<() => void>>();
+  let enabled = true;
+  let generation = 0;
   let active = 0,
     recording = 0,
     contexts = 0,
     closed = false;
+  function releaseActiveSpans() {
+    for (const reference of activeSpans) reference.deref()?.();
+    activeSpans.clear();
+    active = 0;
+    recording = 0;
+  }
   function safeText(value: string, max: number) {
     if (
       typeof value !== 'string' ||
@@ -289,10 +298,15 @@ export function createTracer(input: TracerOptions): Tracer {
   if (Buffer.byteLength(JSON.stringify({ resourceAttributes, scope })) > limits.resourceBytes)
     throw new Error('Resource budget exceeded');
   const exporter = createExporter(options, limits, count);
+  function currentContext(): SpanContext | undefined {
+    const store = als.getStore();
+    return enabled && store?.generation === generation ? store.context : undefined;
+  }
   function startSpan(start: StartSpanOptions): SpanHandle {
+    const spanGeneration = generation;
     let parent: SpanContext | undefined;
     try {
-      const candidate = start.parent === undefined ? als.getStore() : start.parent;
+      const candidate = start.parent === undefined ? currentContext() : start.parent;
       if (candidate) parent = validateContext(candidate, options.traceStateRules);
     } catch {
       count('invalid_parent');
@@ -309,9 +323,11 @@ export function createTracer(input: TracerOptions): Tracer {
     let span: SpanData | undefined,
       charged = 0,
       ended = false;
+    let reference: WeakRef<() => void> | undefined;
     const monotonic = process.hrtime.bigint(),
       anchor = BigInt(Date.now()) * 1000000n;
     function release() {
+      if (reference) activeSpans.delete(reference);
       if (charged) {
         recording -= charged;
         active--;
@@ -320,6 +336,7 @@ export function createTracer(input: TracerOptions): Tracer {
       span = undefined;
     }
     function commit(next: SpanData): boolean {
+      if (closed || !enabled || spanGeneration !== generation) return false;
       if (spanNodes(next) > limits.maxValueNodes) {
         count('recording_nodes');
         return false;
@@ -336,6 +353,7 @@ export function createTracer(input: TracerOptions): Tracer {
     }
     if (
       !closed &&
+      enabled &&
       !exporter.isAuthorizationFailed() &&
       flags & 1 &&
       active < limits.maxActiveSpans
@@ -424,7 +442,11 @@ export function createTracer(input: TracerOptions): Tracer {
               next.dropped_links_count = Math.min(4294967295, next.dropped_links_count + 1);
               count('invalid_links');
             }
-        if (commit(next)) active++;
+        if (commit(next)) {
+          active++;
+          reference = new WeakRef(release);
+          activeSpans.add(reference);
+        }
       } catch {
         count('invalid_span');
       }
@@ -432,11 +454,13 @@ export function createTracer(input: TracerOptions): Tracer {
       count(
         closed
           ? 'closing'
-          : exporter.isAuthorizationFailed()
-            ? 'authorization'
-            : !(flags & 1)
-              ? 'sampled_out'
-              : 'active_limit',
+          : !enabled
+            ? 'disabled'
+            : exporter.isAuthorizationFailed()
+              ? 'authorization'
+              : !(flags & 1)
+                ? 'sampled_out'
+                : 'active_limit',
       );
     function update(
       work: (value: SpanData) => void,
@@ -451,7 +475,7 @@ export function createTracer(input: TracerOptions): Tracer {
       try {
         const next = { ...span };
         work(next);
-        if (!commit(next) && drop) {
+        if (!commit(next) && drop && span) {
           const fallback = { ...span, [drop]: Math.min(4294967295, span[drop] + 1) };
           const size = Buffer.byteLength(JSON.stringify(fallback));
           if (size <= limits.maxSpanBytes && recording - charged + size <= limits.recordingBytes) {
@@ -563,7 +587,7 @@ export function createTracer(input: TracerOptions): Tracer {
           if (closed && contexts === 0) als.disable();
         }
       }
-      return als.run(span.context, () => {
+      return als.run({ context: span.context, generation }, () => {
         let asynchronous = false;
         try {
           const result = callback(span);
@@ -586,11 +610,21 @@ export function createTracer(input: TracerOptions): Tracer {
         }
       });
     },
-    currentContext: () => als.getStore(),
+    currentContext,
+    setEnabled(next) {
+      if (closed || enabled === next) return;
+      enabled = next;
+      if (!enabled) {
+        generation++;
+        releaseActiveSpans();
+        exporter.discard();
+      }
+    },
     flush: (options) => exporter.flush(options),
     close(options) {
       const promise = exporter.close(options);
       closed = true;
+      releaseActiveSpans();
       if (contexts === 0) als.disable();
       return promise;
     },

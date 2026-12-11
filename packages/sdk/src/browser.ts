@@ -147,29 +147,24 @@ function listen(
   };
 }
 
-function stableStorageKey(parts: readonly (string | undefined)[]): string {
-  const joined = parts.filter(Boolean).join(':');
-  let hash = 5381;
-  for (let i = 0; i < joined.length; i += 1) {
-    hash = ((hash << 5) + hash + joined.charCodeAt(i)) >>> 0;
-  }
-  return hash.toString(36);
-}
-
 export function createBrowserClient(options: BrowserOptions): BrowserClient {
   const config = configuration(options, 'browser');
   const persistence: BrowserPersistence =
     options.persistence ?? (config.mode === 'standard' ? 'localStorage' : 'memory');
   const useOfflineQueue =
     options.offlineQueue === true &&
+    config.debug !== 'dry_run' &&
     persistence === 'localStorage' &&
     typeof window !== 'undefined';
   const queuePersistence = useOfflineQueue
     ? createLocalQueueStorage(
-        stableStorageKey([
+        JSON.stringify([
           config.envelope.project_key,
           config.envelope.environment,
           config.envelope.service,
+          config.envelope.release,
+          config.envelope.build_id,
+          config.mode,
         ]),
       )
     : undefined;
@@ -281,11 +276,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
 export function createBrowserTelemetry(options: BrowserOptions): BrowserClient {
   return createBrowserClient({
     mode: 'standard',
-    captureStackFrames: true,
-    captureSafeMessage: true,
-    autoContext: true,
-    persistence: 'localStorage',
-    offlineQueue: true,
+    offlineQueue: options.mode !== 'strict',
     ...options,
   });
 }

@@ -10,6 +10,8 @@ import type { ServerClient, ServerOptions, TrackProperties } from './types.js';
 export function createServerClient(options: ServerOptions): ServerClient {
   const config = configuration(options, 'server');
   const internal = createClient(config);
+  let profileLifetime = new AbortController();
+  internal.onClose(() => profileLifetime.abort());
 
   async function mutateProfile(
     userId: string,
@@ -37,6 +39,7 @@ export function createServerClient(options: ServerOptions): ServerClient {
       mutation,
       config.token,
       config.limits.requestTimeoutMs,
+      profileLifetime.signal,
       config.debug === 'dry_run',
       config.compression,
     );
@@ -55,7 +58,11 @@ export function createServerClient(options: ServerOptions): ServerClient {
     flush: internal.flush,
     close: internal.close,
     getDiagnostics: internal.getDiagnostics,
-    setEnabled: internal.setEnabled,
+    setEnabled(enabled) {
+      internal.setEnabled(enabled);
+      if (!internal.isEnabled()) profileLifetime.abort();
+      else if (profileLifetime.signal.aborted) profileLifetime = new AbortController();
+    },
     isEnabled: internal.isEnabled,
     async profileSet(userId: string, properties: TrackProperties): Promise<boolean> {
       const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);

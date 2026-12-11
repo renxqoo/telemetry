@@ -370,29 +370,31 @@ type Client struct {
 	httpClient         *http.Client
 	envelopeBaseLen    int
 
-	mu             sync.Mutex
-	queue          []*eventEntry
-	queuedBytes    int
-	dropped        map[string]int
-	totalDropped   int
-	state          string
-	inFlightBatch  bool
-	endpointIndex  int
-	cooldownUntil  time.Time
-	expectedProj   string
-	authFailed     bool
-	dedupe         map[any]dedupeRecord
-	observers      map[*eventObserver]struct{}
-	superProps     map[string]any
-	timers         map[string]goTimerState
-	cancelInFlight context.CancelFunc
-	closeStarted   bool
-	closeDone      chan struct{}
-	closeResult    FlushResult
-	wake           chan struct{}
-	done           chan struct{}
-	filterMu       sync.Mutex
-	filterGIDs     map[uint64]struct{}
+	mu              sync.Mutex
+	queue           []*eventEntry
+	queuedBytes     int
+	dropped         map[string]int
+	totalDropped    int
+	state           string
+	inFlightBatch   bool
+	endpointIndex   int
+	cooldownUntil   time.Time
+	expectedProj    string
+	authFailed      bool
+	dedupe          map[any]dedupeRecord
+	observers       map[*eventObserver]struct{}
+	superProps      map[string]any
+	timers          map[string]goTimerState
+	cancelInFlight  context.CancelFunc
+	profileLifetime context.Context
+	cancelProfiles  context.CancelFunc
+	closeStarted    bool
+	closeDone       chan struct{}
+	closeResult     FlushResult
+	wake            chan struct{}
+	done            chan struct{}
+	filterMu        sync.Mutex
+	filterGIDs      map[uint64]struct{}
 }
 
 func defaultLimits(input Limits) (Limits, error) {
@@ -718,6 +720,7 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	profileLifetime, cancelProfiles := context.WithCancel(context.Background())
 	client := &Client{
 		endpoints:          endpoints,
 		writeToken:         options.WriteToken,
@@ -746,6 +749,8 @@ func NewClient(options ClientOptions) (*Client, error) {
 		observers:          make(map[*eventObserver]struct{}),
 		superProps:         make(map[string]any),
 		timers:             make(map[string]goTimerState),
+		profileLifetime:    profileLifetime,
+		cancelProfiles:     cancelProfiles,
 		closeDone:          make(chan struct{}),
 		wake:               make(chan struct{}, 1),
 		done:               make(chan struct{}),
@@ -1838,6 +1843,7 @@ func (c *Client) Close(ctx context.Context) FlushResult {
 	}
 	c.closeStarted = true
 	c.state = "closing"
+	c.cancelProfiles()
 	clear(c.dedupe)
 	now := time.Now()
 	tracked := make(map[string]struct{}, len(c.queue))
@@ -2109,9 +2115,13 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 		return 1
 	})
 	selected := make([]*eventEntry, 0, c.limits.BatchSize)
+	selectedIDs := make(map[string]struct{}, c.limits.BatchSize)
 	batchLimit := c.limits.BatchSize
 	batchBytes := c.envelopeBaseLen
 	for _, item := range eligible {
+		if _, exists := selectedIDs[item.event.ID]; exists {
+			continue
+		}
 		limit := batchLimit
 		if item.batchLimit < limit {
 			limit = item.batchLimit
@@ -2130,6 +2140,7 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 			continue
 		}
 		selected = append(selected, item)
+		selectedIDs[item.event.ID] = struct{}{}
 		batchBytes = candidateBytes
 		batchLimit = limit
 	}
@@ -2696,12 +2707,22 @@ func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancelOperation := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.profileLifetime, cancelOperation)
+	defer cancelOperation()
+	defer stop()
 	wireBody, encoding := body, ""
 	if !c.disableGzip {
 		wireBody, encoding = maybeGzipPayload(body)
 	}
 	var lastErr error
 	for _, ep := range c.endpoints {
+		if err := c.profileLifetime.Err(); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !strings.HasSuffix(ep, "/v1/ingest/server") {
 			continue
 		}
@@ -2721,17 +2742,20 @@ func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) 
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
 			cancel()
-			lastErr = doErr
-			continue
+			return doErr
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+		raw, readErr := readBounded(reqCtx, resp.Body, maxResponseBytes)
 		_ = resp.Body.Close()
 		cancel()
+		if err := c.profileLifetime.Err(); err != nil {
+			return err
+		}
 		if resp.StatusCode == http.StatusOK {
 			return nil
 		}
 		lastErr = errors.New("profile request failed")
-		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		apiErr, valid := parseIngestError(raw, nil)
+		if resp.StatusCode < 500 || readErr != nil || !valid || !*apiErr.Error.Retryable || apiErr.Error.Outcome != "not_committed" {
 			return lastErr
 		}
 	}

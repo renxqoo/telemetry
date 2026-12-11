@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readBoundedBytes } from '../../../protocol/src/index.js';
 import type { IngestResponse } from '../../../protocol/src/types.js';
 import { captureAdapted } from '../adapters.js';
-import { createBrowserClient, telemetry } from '../browser.js';
+import { createBrowserClient, createBrowserTelemetry, telemetry } from '../browser.js';
 import { installExposurePlugin } from '../browser/plugins.js';
 import { maximumTimerDelayMs } from '../config.js';
 import { createServerClient, createTelemetry } from '../server.js';
@@ -32,12 +32,158 @@ function ackResponse(body: string) {
   });
 }
 
+function requestUrl(value: Request | URL | string): string {
+  return typeof value === 'string' ? value : value instanceof URL ? value.href : value.url;
+}
+
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
 describe('event SDK property invariants and bug regressions', () => {
+  it('property: unified strict clients never read unregistered error text or frames by default', async () => {
+    for (const source of ['browser', 'server'] as const) {
+      let reads = 0;
+      const submitted: string[] = [];
+      const error = new Error();
+      Object.defineProperties(error, {
+        message: {
+          get() {
+            reads += 1;
+            return 'private_message';
+          },
+        },
+        stack: {
+          get() {
+            reads += 1;
+            return 'Error: private_message\n    at f (/private_frame.js:1:1)';
+          },
+        },
+      });
+      reads = 0;
+      const options = {
+        mode: 'strict' as const,
+        endpoint: 'https://collector.example',
+        environment: 'production',
+        service: 'web',
+        release: '1',
+        buildId: 'b1',
+        transport: (async (_url, init) => {
+          const raw = decodeWireBody(init);
+          submitted.push(raw);
+          return ackResponse(raw);
+        }) as typeof fetch,
+      };
+      const client =
+        source === 'browser'
+          ? createBrowserTelemetry({ ...options, projectKey: 'pub_strict' })
+          : createTelemetry({
+              ...options,
+              writeToken: `writer.${'s'.repeat(32)}`,
+              enableTracing: false,
+            });
+      try {
+        expect(client.captureError(error)).toBeTruthy();
+        await client.flush();
+        expect(submitted).toHaveLength(1);
+        expect(reads).toBe(0);
+        expect(submitted[0]).not.toMatch(/private_message|private_frame/);
+      } finally {
+        await client.close();
+      }
+    }
+  });
+
+  it('property: dry-run and consent withdrawal cannot send queued or still-recording spans', async () => {
+    for (const debug of [undefined, 'dry_run'] as const) {
+      const sent: string[] = [];
+      const client = createTelemetry({
+        endpoint: 'https://collector.example',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        environment: 'production',
+        service: 'api',
+        release: '1',
+        buildId: 'b1',
+        traceSampleRate: 1,
+        ...(debug ? { debug } : {}),
+        transport: async (url, init) => {
+          expect(new URL(requestUrl(url)).pathname).toBe('/v1/traces');
+          sent.push(decodeWireBody(init));
+          return Response.json({});
+        },
+      });
+      try {
+        client.startSpan({ name: 'queued-before' }).end();
+        const active = client.startSpan({ name: 'active-before' });
+        client.client.setEnabled(false);
+        client.tracer?.setEnabled(true);
+        client.tracer?.startSpan({ name: 'direct-disabled' }).end();
+        await client.flush();
+        expect(sent).toEqual([]);
+        client.setEnabled(true);
+        active.end();
+        client.startSpan({ name: 'new-after' }).end();
+        await client.flush();
+        expect(sent.join('')).not.toMatch(/queued-before|active-before|direct-disabled/);
+        expect(sent.join('').includes('new-after')).toBe(debug === undefined);
+        const beforeClose = client.startSpan({ name: 'active-at-close' });
+        await client.client.close();
+        beforeClose.end();
+        client.tracer?.startSpan({ name: 'direct-after-close' }).end();
+        await client.flush();
+        expect(sent.join('')).not.toMatch(/active-at-close|direct-after-close/);
+      } finally {
+        await client.close();
+      }
+    }
+  });
+
+  it('property: queued replays of one event ID never invalidate the whole batch', async () => {
+    await forAllAsync(
+      arb.record({ id: arb.uuidV4(), copies: arb.int(2, 6), batchSize: arb.int(3, 8) }),
+      async ({ id, copies, batchSize }) => {
+        const submitted: string[][] = [];
+        const client = createServerClient({
+          endpoints: ['https://collector.example/v1/ingest/server'],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          events: { action: {} },
+          limits: { batchSize, maxAttempts: 1, flushIntervalMs: 10000 },
+          transport: async (_url, init) => {
+            const raw = decodeWireBody(init);
+            const { events } = JSON.parse(raw) as { events: { id: string }[] };
+            const ids = events.map((event) => event.id);
+            submitted.push(ids);
+            return new Set(ids).size === ids.length
+              ? ackResponse(raw)
+              : new Response(null, { status: 400 });
+          },
+        });
+        try {
+          for (let i = 0; i < copies; i += 1) {
+            expect(
+              client.track('action', {}, { eventId: id, occurredAt: '2026-11-01T00:00:00Z' }),
+            ).toBe(id);
+          }
+          const other = client.track('action');
+          const flushed = await client.flush();
+          expect(submitted.every((ids) => new Set(ids).size === ids.length)).toBe(true);
+          expect(submitted.flat().filter((value) => value === id)).toHaveLength(copies);
+          expect(flushed.acknowledgedIds).toEqual(expect.arrayContaining([id, other]));
+          expect(flushed.pendingIds).toEqual([]);
+          expect(client.getDiagnostics().dropped.invalid_event ?? 0).toBe(0);
+        } finally {
+          await client.close();
+        }
+      },
+      { seed: 366, runs: 14 },
+    );
+  });
+
   it('property: acknowledgements preserve exact batch identity, scope and the first confirmed project', async () => {
     await forAllAsync(
       arb.record({
@@ -540,8 +686,8 @@ describe('event SDK property invariants and bug regressions', () => {
 
   it('property: browser unload uses keepalive+omit on same-origin and supplements an in-flight batch at most once per attempt', async () => {
     await forAllAsync(
-      arb.int(2, 5),
-      async (repeatCount) => {
+      arb.record({ repeatCount: arb.int(2, 5), dryRun: arb.constantFrom(true, false) }),
+      async ({ repeatCount, dryRun }) => {
         const listeners = new Map<string, Set<() => void>>();
         vi.stubGlobal('window', {
           addEventListener(type: string, fn: () => void) {
@@ -566,6 +712,7 @@ describe('event SDK property invariants and bug regressions', () => {
         });
         vi.stubGlobal('location', { origin: 'https://same.example' });
         let keepaliveCount = 0;
+        const keepaliveUrls: string[] = [];
         let resolveFirst!: (res: Response) => void;
         let resolveFirstStarted!: () => void;
         const firstStarted = new Promise<void>((resolve) => {
@@ -579,11 +726,13 @@ describe('event SDK property invariants and bug regressions', () => {
           release: '1',
           buildId: 'b1',
           events: { e: {} },
+          ...(dryRun ? { debug: 'dry_run' as const } : {}),
           limits: { flushIntervalMs: 60000 },
-          transport: (_url, init) => {
+          transport: (url, init) => {
             if (init?.keepalive) {
               expect(init.credentials).toBe('omit');
               keepaliveCount += 1;
+              keepaliveUrls.push(requestUrl(url));
               return Promise.resolve(new Response(null, { status: 200 }));
             }
             resolveFirstStarted();
@@ -610,6 +759,9 @@ describe('event SDK property invariants and bug regressions', () => {
             for (const fn of listeners.get('visibilitychange') ?? []) fn();
           }
           expect(keepaliveCount).toBe(1);
+          expect(
+            new URL(keepaliveUrls[0]!, 'https://same.example').searchParams.has('dry_run'),
+          ).toBe(dryRun);
           resolveFirst(new Response('err', { status: 503 }));
           await pendingFlush;
         } finally {
@@ -619,6 +771,131 @@ describe('event SDK property invariants and bug regressions', () => {
       },
       { seed: 308, runs: 10 },
     );
+  });
+
+  it('property: offline queues never replay across dry-run and sending clients', async () => {
+    for (const dryRunFirst of [true, false]) {
+      const data = new Map<string, string>();
+      vi.stubGlobal('window', {
+        localStorage: {
+          getItem: (key: string) => data.get(key) ?? null,
+          setItem: (key: string, value: string) => data.set(key, value),
+          removeItem: (key: string) => data.delete(key),
+        },
+        addEventListener() {},
+        removeEventListener() {},
+      });
+      const options = {
+        endpoints: ['https://collector.example/v1/ingest/browser'],
+        projectKey: 'pub_same',
+        environment: 'production',
+        service: 'web',
+        release: '1',
+        buildId: 'b1',
+        offlineQueue: true,
+        persistence: 'localStorage' as const,
+        limits: { flushIntervalMs: 60000, maxAttempts: 1 },
+        events: { e: {} },
+      };
+      const offline = createBrowserClient({
+        ...options,
+        ...(dryRunFirst ? { debug: 'dry_run' as const } : {}),
+        transport: async () => new Response(null, { status: 503 }),
+      });
+      const calls: string[] = [];
+      expect(offline.track('e')).toBeTruthy();
+      const online = createBrowserClient({
+        ...options,
+        ...(dryRunFirst ? {} : { debug: 'dry_run' as const }),
+        transport: async (url, init) => {
+          calls.push(requestUrl(url));
+          return ackResponse(decodeWireBody(init));
+        },
+      });
+      try {
+        await online.flush();
+        expect(calls).toEqual([]);
+      } finally {
+        await online.close();
+        await offline.close();
+        vi.unstubAllGlobals();
+      }
+    }
+  });
+
+  it('property: profile mutations never replay an ambiguous result at another endpoint', async () => {
+    for (const outcome of ['disconnect', 'proxy', 'unknown', 'not_committed'] as const) {
+      const calls: string[] = [];
+      const client = createServerClient({
+        endpoints: ['https://one.example/v1/ingest/server', 'https://two.example/v1/ingest/server'],
+        writeToken: `writer.${'s'.repeat(32)}`,
+        environment: 'production',
+        service: 'web',
+        release: '1',
+        buildId: 'b1',
+        transport: async (url) => {
+          calls.push(new URL(requestUrl(url)).hostname);
+          if (calls.length > 1) return new Response(null, { status: 200 });
+          if (outcome === 'disconnect') throw new TypeError('connection lost');
+          if (outcome === 'proxy') return new Response(null, { status: 502 });
+          return Response.json(
+            {
+              request_id: '00000000-0000-4000-8000-000000000001',
+              error: {
+                code: 'storage_unavailable',
+                message: 'Unavailable',
+                retryable: true,
+                outcome,
+              },
+            },
+            { status: 503 },
+          );
+        },
+      });
+      try {
+        const retry = outcome === 'not_committed';
+        expect(await client.profileIncrement('person', { visits: 1 })).toBe(retry);
+        expect(calls).toEqual(retry ? ['one.example', 'two.example'] : ['one.example']);
+      } finally {
+        await client.close();
+      }
+    }
+  });
+
+  it('property: closing or disabling the SDK cancels an outstanding profile write', async () => {
+    for (const action of ['disable', 'close'] as const) {
+      let finish!: (value: Response) => void;
+      let start!: (signal: AbortSignal | null | undefined) => void;
+      const started = new Promise<AbortSignal | null | undefined>((resolve) => {
+        start = resolve;
+      });
+      const client = createServerClient({
+        endpoint: 'https://collector.example',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        environment: 'production',
+        service: 'web',
+        release: '1',
+        buildId: 'b1',
+        transport: (_url, init) => {
+          start(init?.signal);
+          return new Promise<Response>((resolve) => {
+            finish = resolve;
+          });
+        },
+      });
+      const profile = client.profileSet('person', { plan: 'pro' });
+      try {
+        const signal = await started;
+        if (action === 'disable') client.setEnabled(false);
+        else await client.close();
+        expect(signal?.aborted).toBe(true);
+        expect(await profile).toBe(false);
+      } finally {
+        finish(new Response(null, { status: 200 }));
+        await profile;
+        await client.close();
+      }
+    }
   });
 
   it('property: occurredAt rejects non-existent calendar dates that Date.parse rolls over and accepts valid leap days', async () => {

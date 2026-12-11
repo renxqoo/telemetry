@@ -69,6 +69,34 @@
 
 历史依据见 [审查修复](REPAIR.md)、[SDK 修复](SDK-REPAIRS.md)、[SDK 边界修复](SDK-BOUNDARY-REPAIRS.md)、[产品修复](PRODUCT-HARDENING.md)、[链路交付](TRACES.md) 和 [生产 HA](PRODUCTION-HA.md)。
 
+### Git 历史与现行验证入口
+
+以 `bd6f61a` 至 `4f6c8a8` 的 32 个可见提交为历史范围。下表补足较晚修复的入口。归档中已存在性质的早期修复沿用上表。固定协议样本、性能计划和部署验收保留其实际证据类型。
+
+| 提交                                       | 现行可执行证据                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `8fd8f37`、`e1bb8a3`、`47777e5`            | 上表的协议、SDK、存储、应用与 CLI 性质，以及 [架构导入形式](../../scripts/__test__/check-architecture.test.ts)                                                                                                                                                                                   |
+| `2a3fbed`、`c808822`、`f6f5550`、`4b2b682` | [真实库冷统计、热点锁、RLS 索引、会话窗和路径执行计划](../../packages/storage-postgres/src/__test__/performance.integration.test.ts)                                                                                                                                                             |
+| `3b57c7b`、`c99e31a`                       | [TLS 多节点矩阵](../../packages/storage-postgres/src/__test__/ha-admission.integration.test.ts)、[同步确认探针](../../tests/system/synchronous-confirmation.test.ts)、[运行时状态](../../packages/application/src/__test__/runtime.test.ts)、[Go 性质](../../sdk/go/regression_property_test.go) |
+| `7039b95`、`222e30f`、`1b9a7ce`            | [实际 HTTP 请求体、gzip、连接期限](../../packages/application/src/__test__/http.test.ts) 与 [浏览器运行冒烟](../../e2e/telemetry.spec.ts)                                                                                                                                                        |
+| `1af0fe8`                                  | 本页末尾的生产路径性质，并保留跨项目、权限、生命周期和守恒的固定反例                                                                                                                                                                                                                             |
+| `254d31a`                                  | [真实 PostgreSQL 启动与准入](../../packages/storage-postgres/src/__test__/postgres.integration.test.ts)、[查询角色与迁移](../../packages/storage-postgres/src/__test__/product.integration.test.ts)、[生成配置](../../ops/__test__/render.test.ts)                                               |
+| `8dc2eac`、`7835d40`、`fcc6402`            | [两份 Compose 的维护进程和持久卷约束](../../ops/__test__/compose.test.ts)、[库存和 PostgreSQL 配置性质](../../ops/__test__/ops.property.test.ts)                                                                                                                                                 |
+| `61138e8`、`4de15cc`                       | [画像、告警来源与到达次序](../../packages/application/src/__test__/product.integration.test.ts)、[SDK 隐私模式](../../packages/sdk/src/__test__/sdk.property.test.ts)、[Smoke 查询不存在](../../e2e/telemetry.spec.ts)                                                                           |
+| `4f6c8a8`                                  | [升级、回退和首装](../DEPLOY-SINGLE-HOST.md)使用隔离 Linux 容器和 PostgreSQL 实际演练，包括 Worker 停止、积压恢复和备份还原。                                                                                                                                                                    |
+
+### 当前审查的反例与证明范围
+
+- **批次 ID 唯一。** 空批的 ID 集为空。每步仅在 `id ∉ selectedIds` 时追加，并立即令 `selectedIds := selectedIds ∪ {id}`。归纳得到每个批次的 ID 唯一，跳过的队列项仍可在后续批次进入收据流程。Bun 与 Go 基线都观测到同一批次重复 ID。固定触发输入和生成不同批大小、重复次数的用例覆盖正常 Track 入口。 [TS](../../packages/sdk/src/__test__/sdk.property.test.ts) · [Go](../../sdk/go/regression_property_test.go)
+- **成功确认与计数。** 设提交的 ID 集为 (E)。先核对来源、服务、环境、已知项目和长度，再对每个收据从 (E) 删除一次。重复或未知 ID 无法删除，由此成功时收据 IDs 与 (E) 双射，且 `stored + already_present = |E|`。CLI 基线在收据为空时退出成功。干跑单独核对结果和投影 ID，参数无效时请求数量为零。 [CLI 性质](../../packages/cli/src/__test__/cli.property.test.ts) · [响应契约](../../packages/protocol/src/ingest-response.ts)
+- **干跑与同意状态。** 事件发送路径和离页路径共用干跑地址构造。干跑不持久化，发送队列按构建身份和隐私模式隔离。旧本地队列没有模式和构建信息，无法安全判别，升级后不会从旧键重放，也不会删除旧键。统一 SDK 的干跑不会创建 trace 导出器。停用时清除未发送的 trace、释放仍在录制的 span，并取消正在发送的请求。旧异步上下文的 generation 不再匹配，重新启用也不会恢复旧 span。已发送且没有收到终态的请求只能报告未知。 [SDK 性质](../../packages/sdk/src/__test__/sdk.property.test.ts)
+- **画像变更自动重试。** 对同一次调用，任意第 (i>1) 次网络尝试的前置条件是第 (i-1) 次收到可重试且明确 `not_committed` 的 Collector 响应。归纳得此前没有已提交增量。基线模拟提交后断线，一次调用在两个入口各执行一次增量。关闭时 TS 和 Go 均取消活动请求。TS 停用也会取消。调用方主动重新提交未知结果属于另一笔操作。 [TS 性质](../../packages/sdk/src/__test__/sdk.property.test.ts) · [Go 性质](../../sdk/go/regression_property_test.go)
+- **事件活跃用户隔离。** 写入集合仅由 `kind=event` 的行生成，唯一键使同一桶与身份至多出现一次，保留截止用最大值合并。迁移在同一事务内用尚未到期的原始事件重建。基线把一个仅上报过错误的身份计成事件活跃用户，真实 PostgreSQL 性质检查正常采集、模拟旧聚合、迁移重跑、UV、留存和 SQL 读回。重建时匿名设备按当时的业务关联换算。同一留存查询使用同一语句的队列集合 Q，任一偏移日的返回身份集合是 Q 的子集，分子不超过分母。分两次读时，先数到两人返回再遇到其中一人的记录到期，会得到 2/1 的反例。 [真实库回归](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
+- **告警时间窗。** 设接收时间窗为 [a,b)，H 为完全落在窗口内且起点严格晚于 a 的 UTC 小时并集，P 为窗口减去 H 的余集。H 读取小时汇总，P 读取原始事件或 span，两者不相交且覆盖时间窗。起始小时从明细读取，即使 a 恰好对齐小时，也会剔除在 b 到期的记录。原始行与汇总在同一事务内提交。规则和观察值在同一数据库语句读取，Worker 用返回的规则选择阈值、冷却时间和投递渠道。事件降幅比较已完结的相邻 UTC 小时。 [真实库回归](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
+- **分析结果完整性。** 对符合条件的 (N) 行，扫描集合大小为 `min(N,L+1)`。当 (N\leq L) 时，候选即完整集合。当 (N>L) 时，检测到额外一行并拒绝请求。无序扫描的选择只影响超限时扫描到的候选，无法产生部分成功响应。基线漏斗对 200,001 条明细返回了成功。科学计数法的数值比较使用 PostgreSQL 数值表达式，不依赖 JSONB 输出的十进制文本。 [真实库回归](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
+
+这些证明针对列出的状态和前置条件。Git 初始提交前的修复只能追溯到归档。真实三区的 fencing、长时间容量和外部投递副作用仍依赖现场证据，不能由测试样本推出全系统所有状态均正确。
+
 ## Hono 与 Bun 运行边界
 
 **请求归属与唯一终态。** 对每次分派定义状态 \((r,p)\)。\(r\) 表示响应已经选定，初值为 0，\(p\) 表示正在执行的存储或解码操作数，初值为 0。每次进入操作先检查取消信号，再令 \(p\) 加一，操作通过 `finally` 令 \(p\) 减一。正常响应、请求截止、正文截止、断连和强制关停仅在 \(r=0\) 时将其置为 1。释放准入槽的条件为 \(r=1 \land p=0\)，释放标记只置位一次。按上述转移归纳，槽位不会在待处理操作离开前释放，也不会重复释放。相同的输入 Request 再次分派时创建新的 Request 对象，每次关联独立 ID、取消状态和响应竞争。HEAD 在出口去掉正文。JavaScript 计时论证以事件循环能执行计时回调为前提，不能提供实时调度上界。[HTTP 属性测试](../../packages/application/src/__test__/http.test.ts) · [解压准入](../../packages/application/src/__test__/trace-admission.test.ts)

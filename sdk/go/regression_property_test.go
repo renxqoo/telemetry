@@ -9,12 +9,151 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestPropertyQueuedReplaysDoNotInvalidateBatch(t *testing.T) {
+	for _, copies := range []int{2, 3, 7} {
+		for _, batchSize := range []int{2, 5} {
+			t.Run(fmt.Sprintf("copies=%d/batch=%d", copies, batchSize), func(t *testing.T) {
+				var invalid, matches atomic.Int32
+				id := DeterministicEventID(t.Name())
+				server := httptest.NewServer(makeAckHandler(t, newUUIDv4(), func(env wireEnvelope, _ http.Header) {
+					seen := make(map[string]bool)
+					for _, item := range env.Events {
+						if seen[item.ID] {
+							invalid.Add(1)
+						}
+						seen[item.ID] = true
+						if item.ID == id {
+							matches.Add(1)
+						}
+					}
+				}))
+				t.Cleanup(server.Close)
+				options := baseClientOpts(server.URL)
+				options.Limits.FlushInterval = time.Minute
+				options.Limits.BatchSize = batchSize
+				client, err := NewClient(options)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				t.Cleanup(func() { client.Close(context.Background()) })
+				capture := &CaptureContext{EventID: id, OccurredAt: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}
+				for range copies {
+					if got := client.Track(ctx, "order.created", nil, capture); got != id {
+						t.Fatalf("Track returned %q, want %q", got, id)
+					}
+				}
+				other := client.Track(ctx, "order.created", nil, nil)
+				result := client.Flush(ctx)
+				if invalid.Load() != 0 || matches.Load() != int32(copies) || result.TimedOut ||
+					!slices.Contains(result.AcknowledgedIDs, id) || !slices.Contains(result.AcknowledgedIDs, other) {
+					t.Fatalf("invalid IDs on wire %d, copies %d, flush %+v", invalid.Load(), matches.Load(), result)
+				}
+			})
+		}
+	}
+}
+
+func TestPropertyProfileMutationDoesNotReplayUnknownOutcome(t *testing.T) {
+	for _, outcome := range []string{"disconnect", "proxy", "unknown", "not_committed"} {
+		t.Run(outcome, func(t *testing.T) {
+			var firstCalls, nextCalls atomic.Int32
+			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				firstCalls.Add(1)
+				if outcome == "disconnect" {
+					panic(http.ErrAbortHandler)
+				}
+				if outcome == "proxy" {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprintf(w, `{"request_id":"00000000-0000-4000-8000-000000000001","error":{"code":"storage_unavailable","message":"Unavailable","retryable":true,"outcome":%q}}`, outcome)
+			}))
+			defer first.Close()
+			next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				nextCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer next.Close()
+			options := baseClientOpts(first.URL)
+			options.Endpoints = append(options.Endpoints, next.URL)
+			client, err := NewClient(options)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(context.Background())
+			err = client.ProfileIncrement(context.Background(), "person", map[string]float64{"visits": 1})
+			wantNext := int32(0)
+			if outcome == "not_committed" {
+				wantNext = 1
+			}
+			if firstCalls.Load() != 1 || nextCalls.Load() != wantNext || (err == nil) != (wantNext == 1) {
+				t.Fatalf("first calls %d, next calls %d, error %v", firstCalls.Load(), nextCalls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestPropertyClosingCancelsProfileRequests(t *testing.T) {
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	var nextCalls atomic.Int32
+	first := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		_, _ = readTestRequestBody(r)
+		started <- struct{}{}
+		<-r.Context().Done()
+		canceled <- struct{}{}
+	}))
+	defer first.Close()
+	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		nextCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer next.Close()
+	options := baseClientOpts(first.URL)
+	options.Endpoints = append(options.Endpoints, next.URL)
+	client, err := NewClient(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	defer first.CloseClientConnections()
+	result := make(chan error, 1)
+	go func() {
+		result <- client.ProfileIncrement(context.Background(), "person", map[string]float64{"visits": 1})
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("profile request did not start")
+	}
+	client.Close(ctx)
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("closing did not cancel the active request")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || nextCalls.Load() != 0 {
+			t.Fatalf("profile error %v, follow-up calls %d", err, nextCalls.Load())
+		}
+	case <-ctx.Done():
+		t.Fatal("canceled profile call did not exit")
+	}
+}
 
 func TestPropertyConcurrentCaptureOfSameErrorHasOneIdentity(t *testing.T) {
 	for _, count := range []int{2, 3, 8, 17} {
@@ -656,8 +795,8 @@ func TestPropertyConcurrentProfileMutationsAndCloseRaceFree(t *testing.T) {
 
 	for run := range 6 {
 		opts := baseClientOpts(srv.URL)
-	opts.Mode = PolicyStandard
-	client, err := NewClient(opts)
+		opts.Mode = PolicyStandard
+		client, err := NewClient(opts)
 		if err != nil {
 			t.Fatal(err)
 		}

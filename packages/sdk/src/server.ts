@@ -151,12 +151,12 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
   const parsedDsn = options.dsn !== undefined ? parseDsn(options.dsn) : undefined;
   const eventClient = createServerClient({
     mode: 'standard',
-    captureStackFrames: true,
-    captureSafeMessage: true,
     ...options,
   });
+  const closeEventClient = eventClient.close;
+  const traceDryRun = options.debug === 'dry_run';
   let tracer: Tracer | undefined;
-  if (options.enableTracing !== false) {
+  if (options.enableTracing !== false && !traceDryRun) {
     const rawEndpoints = options.endpoints
       ? options.endpoints.map(toRootOrigin)
       : options.endpoint !== undefined
@@ -176,6 +176,18 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
       limits: options.traceLimits,
       transport: options.transport,
     });
+    const setEventEnabled = eventClient.setEnabled;
+    const traceClient = tracer;
+    const setTraceEnabled = traceClient.setEnabled;
+    traceClient.setEnabled = (enabled) => setTraceEnabled(enabled && eventClient.isEnabled());
+    eventClient.setEnabled = (enabled) => {
+      setEventEnabled(enabled);
+      traceClient.setEnabled(eventClient.isEnabled());
+    };
+    eventClient.close = (closeOptions) => {
+      traceClient.setEnabled(false);
+      return closeEventClient(closeOptions);
+    };
   }
 
   function mergeTraceContext(context?: CaptureContext): CaptureContext | undefined {
@@ -214,11 +226,13 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
     profileIncrement: eventClient.profileIncrement,
     profileUnset: eventClient.profileUnset,
     startSpan(spanOptions) {
+      if (traceDryRun && options.enableTracing !== false) return disabledSpanHandle;
       if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
       if (!eventClient.isEnabled()) return disabledSpanHandle;
       return tracer.startSpan(spanOptions);
     },
     withSpan(spanOptions, callback) {
+      if (traceDryRun && options.enableTracing !== false) return callback(disabledSpanHandle);
       if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
       if (!eventClient.isEnabled()) return callback(disabledSpanHandle);
       return tracer.withSpan(spanOptions, callback);
@@ -227,9 +241,7 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
       if (!eventClient.isEnabled()) return undefined;
       return tracer?.currentContext();
     },
-    setEnabled(enabled) {
-      eventClient.setEnabled(enabled);
-    },
+    setEnabled: eventClient.setEnabled,
     isEnabled() {
       return eventClient.isEnabled();
     },
@@ -242,7 +254,7 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
     },
     async close(closeOptions) {
       const [events, traces] = await Promise.all([
-        eventClient.close(closeOptions),
+        closeEventClient(closeOptions),
         tracer ? tracer.close(closeOptions) : Promise.resolve(undefined),
       ]);
       return traces ? { events, traces } : { events };

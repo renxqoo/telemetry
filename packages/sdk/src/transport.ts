@@ -1,6 +1,10 @@
 import * as z from 'zod/mini';
 import { canonicalize, readBoundedBytes, utf8Bytes } from '../../protocol/src/index.js';
-import { projectIdSchema, timestampSchema, uuidSchema } from '../../protocol/src/schema.js';
+import {
+  parseIngestAcknowledgement,
+  parseIngestDryRun,
+} from '../../protocol/src/ingest-response.js';
+import { uuidSchema } from '../../protocol/src/schema.js';
 import type {
   ApiErrorBody,
   Envelope,
@@ -50,22 +54,6 @@ async function compressGzip(serialized: string): Promise<Uint8Array<ArrayBuffer>
   }
 }
 
-const acknowledgementSchema = z
-  .strictObject({
-    id: uuidSchema,
-    status: z.enum(['stored', 'already_present']),
-    received_at: timestampSchema,
-    retain_until: timestampSchema,
-  })
-  .check(z.refine((value) => value.retain_until > value.received_at));
-const responseSchema = z.strictObject({
-  request_id: uuidSchema,
-  project_id: projectIdSchema,
-  environment: z.string(),
-  source: z.enum(['browser', 'server']),
-  service: z.string(),
-  acknowledged: z.array(acknowledgementSchema).check(z.maxLength(20)),
-});
 const errorSchema = z.strictObject({
   request_id: uuidSchema,
   error: z.strictObject({
@@ -88,6 +76,7 @@ const errorSchema = z.strictObject({
   }),
 });
 export interface DryRunResult {
+  projectId: string;
   valid: boolean;
   acceptedCount: number;
   rejectedCount: number;
@@ -117,6 +106,10 @@ async function readBody(response: Response, signal: AbortSignal): Promise<unknow
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
+export function ingestRequestEndpoint(endpoint: string, dryRun: boolean): string {
+  return dryRun ? `${endpoint}?dry_run=true` : endpoint;
+}
+
 export async function sendAttempt(
   transport: typeof fetch,
   endpoint: string,
@@ -129,7 +122,7 @@ export async function sendAttempt(
   dryRun = false,
   compression: Compression = 'gzip',
 ): Promise<AttemptResult> {
-  const targetUrl = dryRun ? `${endpoint}?dry_run=true` : endpoint;
+  const targetUrl = ingestRequestEndpoint(endpoint, dryRun);
   const serialized = canonicalize(envelope);
   const compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
   const response = await transport(targetUrl, {
@@ -158,44 +151,22 @@ export async function sendAttempt(
     throw error;
   }
   if (response.status === 200) {
-    if (
-      dryRun &&
-      typeof payload === 'object' &&
-      payload !== null &&
-      (payload as { dry_run?: unknown }).dry_run === true
-    ) {
-      const p = payload as {
-        valid?: unknown;
-        accepted_count?: unknown;
-        rejected_count?: unknown;
-        errors?: { index: number; id?: string; reason: string }[];
-      };
+    if (dryRun) {
+      const p = parseIngestDryRun(payload, envelope, source, projectId);
+      if (!p) return { status: 0 };
       return {
         status: 200,
         dryRun: {
-          valid: Boolean(p.valid),
-          acceptedCount: Number(p.accepted_count ?? 0),
-          rejectedCount: Number(p.rejected_count ?? 0),
-          errors: Array.isArray(p.errors) ? p.errors : [],
+          projectId: p.project_id,
+          valid: p.valid,
+          acceptedCount: p.accepted_count,
+          rejectedCount: p.rejected_count,
+          errors: p.errors,
         },
       };
     }
-    const result = responseSchema.safeParse(payload);
-    if (!result.success) return { status: 0 };
-    const data = result.data;
-    const ids = new Set(envelope.events.map((event) => event.id));
-    if (
-      data.environment !== envelope.environment ||
-      data.service !== envelope.service ||
-      data.source !== source ||
-      (projectId !== undefined && data.project_id !== projectId) ||
-      data.acknowledged.length !== ids.size
-    )
-      return { status: 0 };
-    for (const item of data.acknowledged) {
-      if (!ids.delete(item.id)) return { status: 0 };
-    }
-    return { status: 200, acknowledgement: data };
+    const acknowledgement = parseIngestAcknowledgement(payload, envelope, source, projectId);
+    return acknowledgement ? { status: 200, acknowledgement } : { status: 0 };
   }
   const result = errorSchema.safeParse(payload);
   if (!result.success) {
@@ -222,6 +193,7 @@ export async function sendProfileMutation(
   mutation: ProfileMutationRequest,
   token: string | undefined,
   timeoutMs: number,
+  lifetime: AbortSignal,
   dryRun = false,
   compression: Compression = 'gzip',
 ): Promise<boolean> {
@@ -229,11 +201,18 @@ export async function sendProfileMutation(
   const serialized = canonicalize(mutation);
   const compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
   for (const endpoint of endpoints) {
+    if (lifetime.aborted) return false;
     const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, lifetime]);
     const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
     if (typeof timer === 'object' && 'unref' in timer) timer.unref();
+    let onAbort!: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
     try {
-      const response = await transport(dryRun ? `${endpoint}?dry_run=true` : endpoint, {
+      const pending = transport(ingestRequestEndpoint(endpoint, dryRun), {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -241,18 +220,36 @@ export async function sendProfileMutation(
           ...(token ? { authorization: `Bearer ${token}` } : {}),
         },
         body: compressed ?? serialized,
-        signal: controller.signal,
+        signal,
         credentials: 'omit',
         redirect: 'error',
         cache: 'no-store',
+      }).then((response) => {
+        if (signal.aborted) void response.body?.cancel().catch(() => undefined);
+        return response;
       });
-      await response.body?.cancel?.().catch(() => undefined);
+      const response = await Promise.race([pending, aborted]);
+      if (signal.aborted) return false;
+      if (!dryRun && response.status >= 500) {
+        const parsed = errorSchema.safeParse(
+          await Promise.race([readBody(response, signal), aborted]),
+        );
+        if (
+          !parsed.success ||
+          !parsed.data.error.retryable ||
+          parsed.data.error.outcome !== 'not_committed'
+        )
+          return false;
+        continue;
+      }
+      void response.body?.cancel().catch(() => undefined);
       if (response.status === 200) return true;
-      if (response.status >= 400 && response.status < 500) return false;
+      if (!dryRun || (response.status >= 400 && response.status < 500)) return false;
     } catch {
-      continue;
+      if (!dryRun) return false;
     } finally {
       clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
     }
   }
   return false;

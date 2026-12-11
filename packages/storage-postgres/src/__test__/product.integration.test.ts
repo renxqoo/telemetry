@@ -56,6 +56,348 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL product storage capabilities', () => {
+  it('property: bounded funnel, path and interval do not return partial results as complete', async () => {
+    const query = makeStore('query');
+    const projectId = randomUUID();
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    try {
+      await admin.query(
+        `INSERT INTO telemetry.telemetry_events
+        (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,policy_version,retain_until)
+        SELECT $1,'production','web','server',statement_timestamp(),gen_random_uuid()::text,'event',
+          statement_timestamp() + make_interval(secs => n / 1000.0),'r1','b1',
+          CASE WHEN n%2=0 THEN 'start' ELSE 'finish' END,'{}','{"user_id":"actor"}','1',
+          statement_timestamp() + interval '1 day'
+        FROM generate_series(1,200001) AS n`,
+        [projectId],
+      );
+      const range = {
+        from: new Date(Date.now() - 60000).toISOString(),
+        to: new Date(Date.now() + 60000).toISOString(),
+      };
+      const account = access(projectId);
+      await expect(
+        query.analytics!.funnel(
+          { ...range, window_seconds: 300, steps: [{ name: 'start' }, { name: 'finish' }] },
+          account,
+          operation(),
+        ),
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+      await expect(
+        query.analytics!.path(
+          {
+            ...range,
+            mode: 'event',
+            direction: 'forward',
+            anchor_event: 'start',
+            max_steps: 3,
+            session_gap_seconds: 1800,
+            limit: 10,
+          },
+          account,
+          operation(),
+        ),
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+      await expect(
+        query.analytics!.interval(
+          { ...range, start_event: 'start', end_event: 'finish', window_seconds: 300 },
+          account,
+          operation(),
+        ),
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+    } finally {
+      await admin.end();
+    }
+  });
+
+  it('property: alert thresholds exclude old and future rows from the cutoff hour', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const worker = makeStore('worker');
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    try {
+      for (const kind of ['event', 'error'] as const) {
+        const projectId = randomUUID();
+        const older = randomUUID();
+        const future = randomUUID();
+        await collector.writer.appendBatch(
+          {
+            scope: {
+              projectId,
+              environment: 'production',
+              service: 'web',
+              source: 'server',
+              release: '1',
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
+            },
+            events: [older, randomUUID(), future].map((id) => ({
+              payload: {
+                id,
+                occurred_at: new Date().toISOString(),
+                kind,
+                name: 'measurement',
+                properties: {},
+                ...(kind === 'error'
+                  ? {
+                      error: {
+                        type: 'Error',
+                        handled: true,
+                        mechanism: 'manual' as const,
+                        frames: [],
+                      },
+                    }
+                  : {}),
+              },
+              digest: 'a'.repeat(64),
+            })),
+          },
+          operation(),
+        );
+        const rule = await query.alerts!.createRule(
+          {
+            name: 'Window threshold',
+            enabled: true,
+            kind: kind === 'error' ? 'error_threshold' : 'event_threshold',
+            service: 'web',
+            threshold_value: 2,
+            window_seconds: 60,
+            cooldown_seconds: 300,
+            channels: [{ type: 'webhook', url: 'https://hooks.example.com/window' }],
+          },
+          access(projectId),
+          operation(),
+        );
+        await admin.query(
+          `UPDATE telemetry.telemetry_events
+          SET received_at=GREATEST(date_trunc('day', statement_timestamp(), 'UTC') + interval '1 second', statement_timestamp() - interval '2 minutes')
+          WHERE project_id=$1 AND event_id=$2`,
+          [projectId, older],
+        );
+        await admin.query(
+          `UPDATE telemetry.telemetry_events SET received_at=statement_timestamp() + interval '30 seconds'
+          WHERE project_id=$1 AND event_id=$2`,
+          [projectId, future],
+        );
+        const past = await admin.query(
+          "SELECT received_at < statement_timestamp() - interval '1 minute' AS outside FROM telemetry.telemetry_events WHERE project_id=$1 AND event_id=$2",
+          [projectId, older],
+        );
+        const result = await worker.alerts!.evaluateThresholdRule(rule, operation());
+        const expected = past.rows[0].outside ? 1 : 2;
+        expect(result).toMatchObject({ observed_value: expected, breached: expected === 2 });
+        const changed = await query.alerts!.updateRule(
+          rule.id,
+          { threshold_value: 1, name: 'Updated window' },
+          access(projectId),
+          operation(),
+        );
+        expect(changed).not.toBeNull();
+        expect(await worker.alerts!.evaluateThresholdRule(rule, operation())).toMatchObject({
+          rule: { threshold_value: 1, name: 'Updated window' },
+          observed_value: expected,
+          breached: true,
+        });
+        await query.alerts!.updateRule(rule.id, { enabled: false }, access(projectId), operation());
+        expect(await worker.alerts!.evaluateThresholdRule(rule, operation())).toMatchObject({
+          observed_value: 0,
+          breached: false,
+        });
+      }
+    } finally {
+      await admin.end();
+    }
+  });
+
+  it('property: errors do not contribute event UV or retention, including after the legacy aggregate rebuild', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const projectId = randomUUID();
+    const from = new Date(Date.now() - 60000).toISOString();
+    for (const source of ['browser', 'server'] as const) {
+      await collector.writer.appendBatch(
+        {
+          scope: {
+            projectId,
+            environment: 'production',
+            service: 'web',
+            source,
+            release: '1',
+            buildId: 'b1',
+            policyVersion: '1',
+            retentionDays: 30,
+            receiptDays: 7,
+          },
+          events: [
+            { kind: 'event' as const, name: 'cohort', user_id: 'counted' },
+            { kind: 'error' as const, name: 'cohort', user_id: 'error-only' },
+            { kind: 'error' as const, name: 'returned', user_id: 'counted' },
+          ].map(({ kind, name, user_id }) => ({
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date().toISOString(),
+              kind,
+              name,
+              properties: {},
+              context: { user_id },
+              ...(kind === 'error'
+                ? {
+                    error: {
+                      type: 'Error',
+                      handled: true,
+                      mechanism: 'manual' as const,
+                      frames: [],
+                    },
+                  }
+                : {}),
+            },
+            digest: 'a'.repeat(64),
+          })),
+        },
+        operation(),
+      );
+    }
+    const to = new Date(Date.now() + 60000).toISOString();
+    const eventAccess = { ...access(projectId), allowedKinds: ['event'] as const };
+    async function verify() {
+      for (const granularity of ['hour', 'day'] as const) {
+        const result = await query.analytics!.timeseries(
+          { from, to, granularity, event_name: 'cohort' },
+          eventAccess,
+          operation(),
+        );
+        expect(result.points.map((point) => point.unique_users)).toEqual([1]);
+      }
+      const { cohorts } = await query.analytics!.retention(
+        { from, to, cohort_event: 'cohort', return_event: 'returned', periods: 1 },
+        eventAccess,
+        operation(),
+      );
+      expect(cohorts).toEqual([expect.objectContaining({ cohort_size: 1, retained: [0, 0] })]);
+      for (const table of ['daily_active_users', 'hourly_active_users']) {
+        const result = await query.analytics!.sql(
+          { sql: `SELECT count(*)::integer AS count FROM ${table}`, limit: 1, allowTraces: false },
+          eventAccess,
+          operation(),
+        );
+        expect(result.rows).toEqual([{ count: 1 }]);
+      }
+    }
+    await verify();
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    try {
+      await admin.query(`ALTER TABLE telemetry.daily_active_users DROP COLUMN kind;
+        ALTER TABLE telemetry.hourly_active_users DROP COLUMN kind`);
+      await admin.query(
+        `INSERT INTO telemetry.daily_active_users
+         SELECT project_id,environment,day,service,event_name,md5('legacy-error'),retain_until
+         FROM telemetry.daily_active_users WHERE project_id=$1`,
+        [projectId],
+      );
+      await admin.query(
+        `INSERT INTO telemetry.hourly_active_users
+         SELECT project_id,environment,bucket_hour,service,event_name,md5('legacy-error'),retain_until
+         FROM telemetry.hourly_active_users WHERE project_id=$1`,
+        [projectId],
+      );
+    } finally {
+      await admin.end();
+      await migrate(connectionString!);
+    }
+    await verify();
+    await migrate(connectionString!);
+    await verify();
+  });
+
+  it('property: analytics filters and maxima respect finite scientific-notation values', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    for (const [small, large] of [
+      [1e-7, Number.MAX_SAFE_INTEGER],
+      [1e-100, Number.MAX_SAFE_INTEGER - 2],
+      [Number.MIN_VALUE, Number.MAX_SAFE_INTEGER - 7],
+    ] as const) {
+      const projectId = randomUUID();
+      const start = Date.now() - 60000;
+      await collector.writer.appendBatch(
+        {
+          scope: {
+            projectId,
+            environment: 'production',
+            service: 'web',
+            source: 'server',
+            release: '1',
+            buildId: 'b1',
+            policyVersion: '1',
+            retentionDays: 30,
+            receiptDays: 7,
+          },
+          events: [0, small, large].map((value) => ({
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date().toISOString(),
+              kind: 'event',
+              name: 'measurement',
+              properties: { value },
+            },
+            digest: 'a'.repeat(64),
+          })),
+        },
+        operation(),
+      );
+      const range = {
+        from: new Date(start).toISOString(),
+        to: new Date(Date.now() + 60000).toISOString(),
+        limit: 5,
+      };
+      for (const [op, value, expected] of [
+        ['eq', small, 1],
+        ['neq', small, 2],
+        ['in', [0, small], 2],
+        ['gt', small, 1],
+        ['lte', small, 2],
+      ] as const) {
+        const result = await query.analytics!.query(
+          {
+            ...range,
+            metric: 'count',
+            filters: [
+              { field: 'prop.value', op, value: typeof value === 'number' ? value : [...value] },
+            ],
+          },
+          access(projectId),
+          operation(),
+        );
+        expect(result.rows[0]?.value).toBe(expected);
+      }
+      const max = await query.analytics!.query(
+        { ...range, metric: 'max', metric_property: 'value' },
+        access(projectId),
+        operation(),
+      );
+      expect(max.rows[0]?.value).toBe(large);
+      const filters = [{ field: 'prop.value', op: 'lte' as const, value: small }];
+      const avg = await query.analytics!.query(
+        { ...range, metric: 'avg', metric_property: 'value', filters },
+        access(projectId),
+        operation(),
+      );
+      expect(avg.rows[0]?.value).toBe(0);
+      const distribution = await query.analytics!.distribution(
+        { ...range, event_name: 'measurement', mode: 'property', property: 'value', filters },
+        access(projectId),
+        operation(),
+      );
+      expect(distribution).toMatchObject({ total_samples: 2, avg: 0, p50: 0 });
+      expect(distribution.buckets.reduce((count, bucket) => count + bucket.count, 0)).toBe(2);
+    }
+  });
+
   it('regression: browser event identity stays on the event and cannot create a stored device link', async () => {
     const collector = makeStore('collector');
     const query = makeStore('query');

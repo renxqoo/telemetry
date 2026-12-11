@@ -14,6 +14,10 @@ import {
   validateEndpointUrl,
   validateEvent,
 } from '../../protocol/src/index.js';
+import {
+  parseIngestAcknowledgement,
+  parseIngestDryRun,
+} from '../../protocol/src/ingest-response.js';
 import type { SpanPage } from '../../protocol/src/traces/types.js';
 import type { EventPage, StoredEvent } from '../../protocol/src/types.js';
 import { withBuildArtifacts } from './artifacts.js';
@@ -259,12 +263,8 @@ async function requestRawText(
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      if (
-        retryable &&
-        (response.status >= 500 || (opts.retry === true && response.status === 429)) &&
-        attempt + 1 < maxAttempts
-      ) {
-        if (response.status !== 429) index = (index + 1) % auth.endpoints.length;
+      if (retryable && response.status >= 500 && attempt + 1 < maxAttempts) {
+        index = (index + 1) % auth.endpoints.length;
         continue;
       }
       throw new CliError(`Request failed with HTTP ${response.status}.`);
@@ -506,6 +506,8 @@ async function importEvents(
   const filePath = resolve(options.file!);
   const release = options.release ?? 'import';
   const buildId = options.build_id ?? 'import';
+  if (options.dry_run !== undefined && !['true', 'false'].includes(options.dry_run))
+    throw new CliError('Invalid --dry_run (true or false).', 2);
   const dryRun = options.dry_run === 'true';
   const batchSize = options.batch_size ? Number(options.batch_size) : 20;
   if (!Number.isInteger(batchSize) || batchSize < 1 || batchSize > 20)
@@ -599,31 +601,34 @@ async function importEvents(
   let accepted = 0;
   let duplicate = 0;
   let rejected = 0;
+  let projectId: string | undefined;
   for (const batch of batches) {
-    const res = (await request(route, auth, io, {
+    const body = {
+      schema_version: '1',
+      environment: options.environment!,
+      service: options.service!,
+      release,
+      build_id: buildId,
+      events: batch,
+    };
+    const res = await request(route, auth, io, {
       method: 'POST',
       retry: true,
-      body: {
-        schema_version: '1',
-        environment: options.environment,
-        service: options.service,
-        release,
-        build_id: buildId,
-        events: batch,
-      },
-    })) as Record<string, unknown>;
+      body,
+    });
     if (dryRun) {
-      accepted += Number(res.accepted_count ?? 0);
-      rejected += Number(res.rejected_count ?? 0);
+      const result = parseIngestDryRun(res, body, 'server', projectId);
+      if (!result) throw new CliError('Endpoint returned an invalid ingest response.');
+      projectId = result.project_id;
+      accepted += result.accepted_count;
+      rejected += result.rejected_count;
     } else {
-      const acks = Array.isArray(res.acknowledged)
-        ? (res.acknowledged as Array<{ status?: unknown }>)
-        : null;
-      if (!acks) throw new CliError('Endpoint returned an invalid ingest response.');
-      for (const ack of acks) {
-        if (ack?.status === 'already_present') duplicate += 1;
-        else if (ack?.status === 'stored') accepted += 1;
-        else throw new CliError('Endpoint returned an invalid ingest response.');
+      const result = parseIngestAcknowledgement(res, body, 'server', projectId);
+      if (!result) throw new CliError('Endpoint returned an invalid ingest response.');
+      projectId = result.project_id;
+      for (const ack of result.acknowledged) {
+        if (ack.status === 'already_present') duplicate += 1;
+        else accepted += 1;
       }
     }
   }

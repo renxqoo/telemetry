@@ -38,12 +38,16 @@ const promotedContextColumns = new Set([
 
 export const safeNumericRegex = '^-?[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]{1,2})?$';
 
-export function safeNumericSqlExpr(expr: string): string {
-  return `CASE WHEN ${expr} IS NOT NULL AND char_length(${expr}) <= 64 AND ${expr} ~ '${safeNumericRegex}' THEN (${expr})::double precision ELSE NULL END`;
+export function safeNumericSqlExpr(expr: string, jsonExpr?: string): string {
+  const number = jsonExpr
+    ? `WHEN jsonb_typeof(${jsonExpr}) = 'number' THEN (${expr})::numeric `
+    : '';
+  return `CASE ${number}WHEN char_length(${expr}) <= 64 AND ${expr} ~ '${safeNumericRegex}' THEN (${expr})::numeric END`;
 }
 
 export interface ResolvedField {
   expr: string;
+  jsonExpr?: string;
   needsProfile: boolean;
 }
 
@@ -66,13 +70,21 @@ export function resolveFieldExpr(field: string, params: unknown[]): ResolvedFiel
     const key = field.slice(5);
     if (!keyPattern.test(key)) throw new StoreError('invalid_request');
     params.push(key);
-    return { expr: `e.properties->>$${params.length}`, needsProfile: false };
+    return {
+      expr: `e.properties->>$${params.length}`,
+      jsonExpr: `e.properties->$${params.length}`,
+      needsProfile: false,
+    };
   }
   if (field.startsWith('user.')) {
     const key = field.slice(5);
     if (!keyPattern.test(key)) throw new StoreError('invalid_request');
     params.push(key);
-    return { expr: `up.properties->>$${params.length}`, needsProfile: true };
+    return {
+      expr: `up.properties->>$${params.length}`,
+      jsonExpr: `up.properties->$${params.length}`,
+      needsProfile: true,
+    };
   }
   throw new StoreError('invalid_request');
 }
@@ -88,31 +100,31 @@ export function buildFilterClauses(
   for (const filter of filters) {
     const resolved = resolveFieldExpr(filter.field, params);
     needsProfile ||= resolved.needsProfile;
-    const expr = resolved.expr;
+    const { expr, jsonExpr } = resolved;
+    const jsonNumber = jsonExpr
+      ? `(CASE WHEN jsonb_typeof(${jsonExpr}) = 'number' THEN (${expr})::numeric END)`
+      : undefined;
     if (filter.op === 'exists') {
       clauses.push(`(${expr} IS NOT NULL AND ${expr} <> '')`);
-    } else if (filter.op === 'eq') {
+    } else if (filter.op === 'eq' || filter.op === 'neq') {
       if (filter.value === null) {
-        clauses.push(`(${expr} IS NULL)`);
+        clauses.push(`(${expr} IS ${filter.op === 'neq' ? 'NOT ' : ''}NULL)`);
       } else if (Array.isArray(filter.value) || filter.value === undefined) {
         throw new StoreError('invalid_request');
       } else {
         params.push(String(filter.value));
-        clauses.push(`(${expr} = $${params.length})`);
-      }
-    } else if (filter.op === 'neq') {
-      if (filter.value === null) {
-        clauses.push(`(${expr} IS NOT NULL)`);
-      } else if (Array.isArray(filter.value) || filter.value === undefined) {
-        throw new StoreError('invalid_request');
-      } else {
-        params.push(String(filter.value));
-        clauses.push(`(${expr} IS DISTINCT FROM $${params.length})`);
+        const param = `$${params.length}::text`;
+        const matches =
+          typeof filter.value === 'number' && jsonNumber
+            ? `(${expr} = ${param} OR ${jsonNumber} = (${param})::numeric)`
+            : `(${expr} = ${param})`;
+        clauses.push(filter.op === 'neq' ? `(${matches} IS NOT TRUE)` : matches);
       }
     } else if (filter.op === 'in') {
       if (!Array.isArray(filter.value) || filter.value.length === 0 || filter.value.length > 64)
         throw new StoreError('invalid_request');
       const nonNull: string[] = [];
+      const numbers: number[] = [];
       let hasNull = false;
       for (const item of filter.value) {
         if (item === null) {
@@ -123,19 +135,22 @@ export function buildFilterClauses(
           typeof item === 'boolean'
         ) {
           nonNull.push(String(item));
+          if (typeof item === 'number') numbers.push(item);
         } else {
           throw new StoreError('invalid_request');
         }
       }
-      if (nonNull.length > 0 && hasNull) {
+      const matches: string[] = [];
+      if (hasNull) matches.push(`${expr} IS NULL`);
+      if (nonNull.length > 0) {
         params.push(nonNull);
-        clauses.push(`(${expr} IS NULL OR ${expr} = ANY($${params.length}::text[]))`);
-      } else if (nonNull.length > 0) {
-        params.push(nonNull);
-        clauses.push(`(${expr} = ANY($${params.length}::text[]))`);
-      } else {
-        clauses.push(`(${expr} IS NULL)`);
+        matches.push(`${expr} = ANY($${params.length}::text[])`);
       }
+      if (jsonNumber && numbers.length) {
+        params.push(numbers);
+        matches.push(`${jsonNumber} = ANY($${params.length}::numeric[])`);
+      }
+      clauses.push(`(${matches.join(' OR ')})`);
     } else if (filter.op === 'contains') {
       if (typeof filter.value !== 'string' || !filter.value)
         throw new StoreError('invalid_request');
@@ -152,9 +167,7 @@ export function buildFilterClauses(
       const opSql =
         filter.op === 'gt' ? '>' : filter.op === 'gte' ? '>=' : filter.op === 'lt' ? '<' : '<=';
       params.push(filter.value);
-      clauses.push(
-        `(${expr} IS NOT NULL AND char_length(${expr}) <= 64 AND ${expr} ~ '${safeNumericRegex}' AND (${expr})::double precision ${opSql} $${params.length}::double precision)`,
-      );
+      clauses.push(`(${safeNumericSqlExpr(expr, jsonExpr)} ${opSql} $${params.length}::numeric)`);
     } else {
       throw new StoreError('invalid_request');
     }

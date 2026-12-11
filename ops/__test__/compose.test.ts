@@ -17,6 +17,13 @@ test('regression: Compose persists PostgreSQL data in a named volume', () => {
   );
 });
 
-test('regression: Compose startup does not wait for an HTTP probe on the maintenance process', () => {
-  expect(compose.services.maintainer.healthcheck?.disable).toBe(true);
-});
+test.each(['docker-compose.yml', 'ops/production/compose.yml'])(
+  'property: %s does not apply the image HTTP check to the maintenance loop',
+  async (file) => {
+    const { services } = bun.YAML.parse(await readFile(file, 'utf8')) as {
+      services: { maintainer: { command: string[]; healthcheck?: { disable: boolean } } };
+    };
+    expect(services.maintainer.command.join(' ')).toContain('maintain');
+    expect(services.maintainer.healthcheck?.disable).toBe(true);
+  },
+);

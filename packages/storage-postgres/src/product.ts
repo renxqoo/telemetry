@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { traceHistogramBoundsMs } from './product-schema.js';
 import type {
   AlertChannel,
   AlertDelivery,
@@ -107,9 +108,16 @@ export interface ProductStoreRuntime {
   }>;
 }
 
-const bucketBoundsMs = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 const defaultIntervalBucketsMs = [0, 1000, 10000, 60000, 300000, 3600000, 86400000];
 const defaultFrequencyBuckets = [1, 2, 3, 6, 11, 26, 51];
+const analyticsInputLimit = 200000;
+const analyticsInputExceeded = '(SELECT exceeded FROM input_budget) AS input_exceeded';
+
+function boundedAnalyticsInput(name: 'matched' | 'recent', selection: string): string {
+  return `WITH candidates AS MATERIALIZED (${selection} LIMIT ${analyticsInputLimit + 1}),
+ input_budget AS MATERIALIZED (SELECT count(*) > ${analyticsInputLimit} AS exceeded FROM candidates),
+ ${name} AS (SELECT * FROM candidates WHERE NOT (SELECT exceeded FROM input_budget))`;
+}
 const histBucketSelectSql = `COALESCE(sum(hist_buckets[1]),0)::bigint AS b1, COALESCE(sum(hist_buckets[2]),0)::bigint AS b2,
   COALESCE(sum(hist_buckets[3]),0)::bigint AS b3, COALESCE(sum(hist_buckets[4]),0)::bigint AS b4,
   COALESCE(sum(hist_buckets[5]),0)::bigint AS b5, COALESCE(sum(hist_buckets[6]),0)::bigint AS b6,
@@ -177,7 +185,11 @@ function round2(value: number): number {
 }
 
 function round4(value: number): number {
-  return Math.round(value * 10000) / 10000;
+  return Math.abs(value) >= 1e12 ? value : Math.round(value * 10000) / 10000;
+}
+
+function percentileInput(expr: string): string {
+  return `(CASE WHEN abs(${expr}) < 1e-308 THEN 0 ELSE ${expr} END)::double precision`;
 }
 
 function buildFunnelStepResults(
@@ -208,13 +220,13 @@ export function estimateQuantileMs(
   if (total <= 0) return null;
   const target = total * quantile;
   let cumulative = 0;
-  for (let i = 0; i < bucketBoundsMs.length; i++) {
+  for (let i = 0; i < traceHistogramBoundsMs.length; i++) {
     const count = buckets[i] ?? 0;
     const prev = cumulative;
     cumulative += count;
     if (cumulative >= target && count > 0) {
-      const lower = i === 0 ? 0 : bucketBoundsMs[i - 1]!;
-      const upper = bucketBoundsMs[i]!;
+      const lower = i === 0 ? 0 : traceHistogramBoundsMs[i - 1]!;
+      const upper = traceHistogramBoundsMs[i]!;
       const fraction = Math.min(1, Math.max(0, (target - prev) / count));
       return Math.round((lower + (upper - lower) * fraction) * 100) / 100;
     }
@@ -968,36 +980,30 @@ RETURNING o.*`,
     },
 
     async evaluateThresholdRule(
-      rule: AlertRule,
+      candidate: AlertRule,
       operation: OperationOptions,
     ): Promise<ThresholdRuleEvaluation> {
       if (runtime.role !== 'worker') throw new StoreError('forbidden');
       return transaction(operation, null, async (connection, value) => {
+        const current = await query(
+          connection,
+          `SELECT r.*,
+ CASE WHEN r.kind IN ('error_threshold','event_threshold') THEN telemetry.count_alert_window(r.id,statement_timestamp()) END AS window_count,
+ CASE WHEN r.kind='trace_latency' THEN (SELECT to_jsonb(w) FROM telemetry.trace_alert_window(r.id,statement_timestamp()) w) END AS trace_window
+ FROM telemetry.alert_rules r WHERE r.enabled AND r.id=$1`,
+          [candidate.id],
+          value,
+        );
+        const row = current.rows[0];
+        if (!row)
+          return {
+            verified: false,
+            result: { rule: candidate, observed_value: 0, breached: false },
+          };
+        const rule = mapAlertRuleRow(row);
         const threshold = rule.threshold_value ?? 0;
         if (rule.kind === 'error_threshold' || rule.kind === 'event_threshold') {
-          const targetKind = rule.kind === 'error_threshold' ? 'error' : 'event';
-          const res = await query(
-            connection,
-            `SELECT COALESCE(sum(event_count),0)::bigint AS total
- FROM telemetry.event_rollups_hourly
- WHERE project_id=$1 AND environment=$2 AND kind=$3
-   AND retain_until > statement_timestamp()
-   AND bucket_hour >= date_trunc('hour', (clock_timestamp() - make_interval(secs => $4)) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-   AND ($5::text IS NULL OR service=$5)
-   AND ($6::text IS NULL OR name=$6)
-   AND ($7::text='all' OR source=$7)`,
-            [
-              rule.project_id,
-              rule.environment,
-              targetKind,
-              rule.window_seconds,
-              rule.service ?? null,
-              rule.event_name ?? null,
-              rule.source,
-            ],
-            value,
-          );
-          const observed = Number(res.rows[0]?.total ?? 0);
+          const observed = Number(row.window_count ?? 0);
           return {
             verified: false,
             result: {
@@ -1057,21 +1063,13 @@ SELECT
             },
           };
         }
-        const res = await query(
-          connection,
-          `SELECT ${histBucketSelectSql}
- FROM telemetry.trace_rollups_hourly
- WHERE project_id=$1 AND environment=$2
-   AND retain_until > statement_timestamp()
-   AND bucket_hour >= date_trunc('hour', (clock_timestamp() - make_interval(secs => $3)) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-   AND ($4::text IS NULL OR service=$4)`,
-          [rule.project_id, rule.environment, rule.window_seconds, rule.service ?? null],
-          value,
-        );
-        const row = res.rows[0] ?? {};
+        const traceWindow = row.trace_window;
         const p95 =
-          estimateQuantileMs(extractHistogramBuckets(row), 0.95, Number(row.max_ns ?? 0) / 1e6) ??
-          0;
+          estimateQuantileMs(
+            traceWindow?.hist_buckets?.map(Number) ?? [],
+            0.95,
+            Number(traceWindow?.max_ns ?? 0) / 1e6,
+          ) ?? 0;
         return {
           verified: false,
           result: { rule, observed_value: p95, breached: p95 >= threshold && threshold > 0 },
@@ -1600,15 +1598,17 @@ SELECT
   ORDER BY s_0 DESC, grp ASC
   LIMIT 50
  )
- SELECT * FROM overall
+ SELECT *, ${analyticsInputExceeded} FROM overall
  UNION ALL
- SELECT * FROM grouped`
+ SELECT *, ${analyticsInputExceeded} FROM grouped`
           : `
- SELECT true AS is_overall, NULL::text AS grp, ${stepCountCols} FROM per_actor`;
+ SELECT true AS is_overall, NULL::text AS grp, ${stepCountCols}, ${analyticsInputExceeded} FROM per_actor`;
 
         const res = await query(
           connection,
-          `WITH matched AS (
+          `${boundedAnalyticsInput(
+            'matched',
+            `
  SELECT ${actorExprSql} AS actor,
         (${bitTerms.join(' | ')})::integer AS step_mask,
         (EXTRACT(EPOCH FROM e.occurred_at) * 1000)::double precision AS ts_ms,
@@ -1623,13 +1623,13 @@ SELECT
    AND e.name = ANY($6::text[])
    AND e.context IS NOT NULL
    AND ${actorExprSql} IS NOT NULL
-   AND (${stepConds.join(' OR ')})${joinWhere}${extraWhere}
- LIMIT 200000
-),
+   AND (${stepConds.join(' OR ')})${joinWhere}${extraWhere}`,
+          )},
 ${perActorCte}${finalSql}`,
           params,
           value,
         );
+        if (res.rows[0]?.input_exceeded) throw new StoreError('invalid_request');
         const readCounts = (row: Record<string, any> | undefined): number[] =>
           input.steps.map((_, idx) => Number(row?.[`s_${idx}`] ?? 0));
         const overallRow = res.rows.find((r) => Boolean(r.is_overall));
@@ -1686,14 +1686,18 @@ returns AS (
    AND day >= ($5::timestamptz AT TIME ZONE 'UTC')::date
    AND day <= ((($6::timestamptz - interval '1 microsecond') AT TIME ZONE 'UTC')::date + $9::integer)
    AND ($7::text IS NULL OR service=$7)
+), totals AS (
+ SELECT cohort_day, count(*)::bigint AS total FROM cohort GROUP BY cohort_day
+), retained AS (
+ SELECT c.cohort_day, (r.return_day - c.cohort_day)::integer AS offset_day,
+        count(*)::bigint AS users
+ FROM cohort c JOIN returns r ON r.user_hash = c.user_hash
+  AND r.return_day BETWEEN c.cohort_day AND c.cohort_day + $9::integer
+ GROUP BY 1, 2
 )
-SELECT c.cohort_day::text AS cohort_day,
- (r.return_day - c.cohort_day)::integer AS offset_day,
- count(DISTINCT c.user_hash)::bigint AS users
-FROM cohort c
-LEFT JOIN returns r ON r.user_hash = c.user_hash AND r.return_day >= c.cohort_day AND r.return_day <= c.cohort_day + $9::integer
-GROUP BY 1, 2
-ORDER BY 1 ASC, 2 ASC`,
+SELECT t.cohort_day::text AS cohort_day,t.total,r.offset_day,r.users
+FROM totals t LEFT JOIN retained r USING (cohort_day)
+ORDER BY t.cohort_day ASC,r.offset_day ASC`,
           [
             access.projectId,
             access.environment,
@@ -1707,38 +1711,15 @@ ORDER BY 1 ASC, 2 ASC`,
           ],
           value,
         );
-        const cohortTotals = await query(
-          connection,
-          `SELECT day::text AS cohort_day, count(DISTINCT user_hash)::bigint AS total
- FROM telemetry.daily_active_users
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
-   AND retain_until > statement_timestamp()
-   AND event_name=$4
-   AND day >= ($5::timestamptz AT TIME ZONE 'UTC')::date
-   AND day <= (($6::timestamptz - interval '1 microsecond') AT TIME ZONE 'UTC')::date
-   AND ($7::text IS NULL OR service=$7)
- GROUP BY 1 ORDER BY 1 ASC`,
-          [
-            access.projectId,
-            access.environment,
-            access.allowedServices,
-            input.cohort_event,
-            input.from,
-            input.to,
-            input.service ?? null,
-          ],
-          value,
-        );
         const map = new Map<string, { size: number; retained: number[] }>();
-        for (const r of cohortTotals.rows) {
-          map.set(String(r.cohort_day), {
-            size: Number(r.total ?? 0),
-            retained: Array.from({ length: periods + 1 }, () => 0),
-          });
-        }
         for (const r of res.rows) {
-          const entry = map.get(String(r.cohort_day));
-          if (!entry || r.offset_day === null || r.offset_day === undefined) continue;
+          const day = String(r.cohort_day);
+          let entry = map.get(day);
+          if (!entry) {
+            entry = { size: Number(r.total), retained: Array<number>(periods + 1).fill(0) };
+            map.set(day, entry);
+          }
+          if (r.offset_day == null) continue;
           const offset = Number(r.offset_day);
           if (offset >= 0 && offset <= periods) entry.retained[offset] = Number(r.users ?? 0);
         }
@@ -1970,25 +1951,23 @@ LIMIT $10`,
               : `prop.${input.metric_property}`;
             const resolved = resolveFieldExpr(mp, params);
             needsProfile ||= resolved.needsProfile;
-            const numExpr = safeNumericSqlExpr(resolved.expr);
+            const numExpr = safeNumericSqlExpr(resolved.expr, resolved.jsonExpr);
             if (input.metric === 'sum') {
-              innerExtra = `, sum(${numExpr})::double precision AS m_sum`;
-              outerMetricSqlDeferred = 'COALESCE(sum(r.m_sum), 0)::double precision';
-              outerMetricSqlDirect = 'COALESCE(sum(m_sum), 0)::double precision';
+              innerExtra = `, sum(${numExpr}) AS m_sum`;
+              outerMetricSqlDeferred = 'COALESCE(sum(r.m_sum), 0)';
+              outerMetricSqlDirect = 'COALESCE(sum(m_sum), 0)';
             } else if (input.metric === 'avg') {
-              innerExtra = `, sum(${numExpr})::double precision AS m_sum, count(${numExpr})::bigint AS m_cnt`;
-              outerMetricSqlDeferred =
-                'CASE WHEN COALESCE(sum(r.m_cnt), 0) > 0 THEN sum(r.m_sum)::double precision / sum(r.m_cnt)::double precision ELSE NULL END';
-              outerMetricSqlDirect =
-                'CASE WHEN COALESCE(sum(m_cnt), 0) > 0 THEN sum(m_sum)::double precision / sum(m_cnt)::double precision ELSE NULL END';
+              innerExtra = `, sum(${numExpr}) AS m_sum, count(${numExpr})::bigint AS m_cnt`;
+              outerMetricSqlDeferred = 'sum(r.m_sum) / NULLIF(sum(r.m_cnt), 0)';
+              outerMetricSqlDirect = 'sum(m_sum) / NULLIF(sum(m_cnt), 0)';
             } else if (input.metric === 'min') {
-              innerExtra = `, min(${numExpr})::double precision AS m_min`;
-              outerMetricSqlDeferred = 'min(r.m_min)::double precision';
-              outerMetricSqlDirect = 'min(m_min)::double precision';
+              innerExtra = `, min(${numExpr}) AS m_min`;
+              outerMetricSqlDeferred = 'min(r.m_min)';
+              outerMetricSqlDirect = 'min(m_min)';
             } else {
-              innerExtra = `, max(${numExpr})::double precision AS m_max`;
-              outerMetricSqlDeferred = 'max(r.m_max)::double precision';
-              outerMetricSqlDirect = 'max(m_max)::double precision';
+              innerExtra = `, max(${numExpr}) AS m_max`;
+              outerMetricSqlDeferred = 'max(r.m_max)';
+              outerMetricSqlDirect = 'max(m_max)';
             }
           }
           const outerGroupClause = groupCols.length ? `GROUP BY ${groupCols.join(', ')}` : '';
@@ -2058,9 +2037,9 @@ LIMIT $${params.length}`;
           if (input.metric === 'distinct_count') {
             metricSql = `count(DISTINCT NULLIF(${resolved.expr},''))::double precision`;
           } else {
-            const numExpr = safeNumericSqlExpr(resolved.expr);
+            const numExpr = safeNumericSqlExpr(resolved.expr, resolved.jsonExpr);
             const q = input.metric === 'p50' ? '0.5' : input.metric === 'p95' ? '0.95' : '0.99';
-            metricSql = `percentile_cont(${q}) WITHIN GROUP (ORDER BY ${numExpr})::double precision`;
+            metricSql = `percentile_cont(${q}) WITHIN GROUP (ORDER BY ${percentileInput(numExpr)})`;
           }
           const selectCols = [
             ...innerGroupSelects,
@@ -2085,11 +2064,8 @@ LIMIT $${params.length}`;
         const rows: AnalyticsQueryRow[] = res.rows.map((row) => {
           const group: Record<string, string> = {};
           for (const g of groupAliases) group[g.field] = String(row[g.alias] ?? 'unknown');
-          const rawVal = row.metric_value;
-          const numericVal =
-            rawVal === null || rawVal === undefined
-              ? null
-              : Math.round(Number(rawVal) * 10000) / 10000;
+          const rawVal = row.metric_value == null ? Number.NaN : Number(row.metric_value);
+          const numericVal = Number.isFinite(rawVal) ? round4(rawVal) : null;
           return {
             ...(input.granularity && row.bucket
               ? { bucket: new Date(row.bucket).toISOString() }
@@ -2260,7 +2236,9 @@ LIMIT $${params.length}`;
 
         const res = await query(
           connection,
-          `WITH recent AS (
+          `${boundedAnalyticsInput(
+            'recent',
+            `
  SELECT ${actorExprSql} AS actor,
         e.name${routeSelect},
         (EXTRACT(EPOCH FROM e.occurred_at) * 1000)::double precision AS ts_ms,
@@ -2269,9 +2247,8 @@ LIMIT $${params.length}`;
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
  ${profileJoin}
- WHERE ${whereParts.join(' AND ')}
- LIMIT 200000
-),
+ WHERE ${whereParts.join(' AND ')}`,
+          )},
 actor_streams AS (
  SELECT actor,
         array_agg(name ORDER BY ts_ms ASC, recv_ts ASC, eid ASC) AS names,
@@ -2314,6 +2291,7 @@ edge_rows AS (
  LIMIT $${edgeLimitIdx}
 )
 SELECT
+ ${analyticsInputExceeded},
  COALESCE((SELECT count(DISTINCT actor)::bigint FROM paths), 0)::bigint AS total_actors,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('path', tp.seq, 'count', tp.cnt, 'unique_users', tp.unique_users) ORDER BY tp.cnt DESC, tp.unique_users DESC) FROM top_paths tp), '[]'::jsonb) AS top_paths_json,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('step', er.step, 'from', er.from_node, 'to', er.to_node, 'count', er.cnt, 'unique_users', er.unique_users) ORDER BY er.step ASC, er.cnt DESC, er.from_node ASC) FROM edge_rows er), '[]'::jsonb) AS edges_json`,
@@ -2321,6 +2299,7 @@ SELECT
           value,
         );
         const row = res.rows[0];
+        if (row?.input_exceeded) throw new StoreError('invalid_request');
         const rawEdges = Array.isArray(row?.edges_json) ? row.edges_json : [];
         const rawTopPaths = Array.isArray(row?.top_paths_json) ? row.top_paths_json : [];
         const edges: AnalyticsPathEdge[] = rawEdges.map((e: Record<string, any>) => ({
@@ -2500,7 +2479,7 @@ LIMIT $8`,
           if (input.mode === 'frequency') {
             const profileJoin = needsProfile ? profileJoinSql : '';
             samplesCte = `samples AS MATERIALIZED (
- SELECT count(*)::double precision AS val
+ SELECT count(*)::numeric AS val
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
  ${profileJoin}
@@ -2520,7 +2499,7 @@ LIMIT $8`,
             samplesCte = `samples AS MATERIALIZED (
  SELECT v AS val
  FROM (
-  SELECT ${safeNumericSqlExpr(resolvedProp.expr)} AS v
+  SELECT ${safeNumericSqlExpr(resolvedProp.expr, resolvedProp.jsonExpr)} AS v
   FROM telemetry.telemetry_events e
   ${idJoin}
   ${profileJoin}
@@ -2545,13 +2524,13 @@ LIMIT $8`,
           if (fixedEdges) {
             params.push(fixedEdges);
             edgeArrCte = `edge_arr AS (
- SELECT $${params.length}::double precision[] AS arr
+ SELECT $${params.length}::numeric[] AS arr
 )`;
           } else {
             edgeArrCte = `edge_arr AS (
  SELECT
   CASE
-   WHEN s.n = 0 THEN ARRAY[]::double precision[]
+   WHEN s.n = 0 THEN ARRAY[]::numeric[]
    WHEN s.max_val <= s.min_val THEN ARRAY[s.min_val, s.min_val + 1]
    ELSE (
     SELECT array_agg(DISTINCT v ORDER BY v)
@@ -2559,7 +2538,7 @@ LIMIT $8`,
      SELECT
       CASE
        WHEN i = 0 THEN s.min_val
-       ELSE round(((s.min_val + ((s.max_val - s.min_val) / 6.0) * i)::numeric), 2)::double precision
+       ELSE round(s.min_val + (s.max_val - s.min_val) / 6.0 * i, 2)
       END AS v
      FROM generate_series(0, 5) AS i
     ) t
@@ -2575,10 +2554,10 @@ LIMIT $8`,
 summary AS (
  SELECT
   count(*)::bigint AS n,
-  min(val)::double precision AS min_val,
-  max(val)::double precision AS max_val,
-  avg(val)::double precision AS avg_val,
-  percentile_cont(ARRAY[0.5, 0.95, 0.99]) WITHIN GROUP (ORDER BY val) AS pcts
+  min(val) AS min_val,
+  max(val) AS max_val,
+  avg(val) AS avg_val,
+  percentile_cont(ARRAY[0.5, 0.95, 0.99]) WITHIN GROUP (ORDER BY ${percentileInput('val')}) AS pcts
  FROM samples
 ),
 ${edgeArrCte},
@@ -2729,7 +2708,9 @@ CROSS JOIN edge_arr ea`,
 
           const res = await query(
             connection,
-            `WITH matched AS (
+            `${boundedAnalyticsInput(
+              'matched',
+              `
  SELECT ${actorExprSql} AS actor,
         (${startCond}) AS is_start,
         (${endCond}) AS is_end,
@@ -2745,9 +2726,8 @@ CROSS JOIN edge_arr ea`,
    AND e.name = ANY($6::text[])
    AND e.context IS NOT NULL
    AND ${actorExprSql} IS NOT NULL
-   AND ((${startCond}) OR (${endCond}))${joinWhere}${serviceClause}
- LIMIT 200000
-),
+   AND ((${startCond}) OR (${endCond}))${joinWhere}${serviceClause}`,
+            )},
 streams AS (
  SELECT actor,
         array_agg(is_start ORDER BY ts_ms ASC, recv_ts ASC, eid ASC) AS starts,
@@ -2776,13 +2756,14 @@ bcounts AS (
  FROM dur
  GROUP BY 1
 )
-SELECT s.*,
+SELECT s.*, ${analyticsInputExceeded},
        COALESCE((SELECT jsonb_object_agg(b::text, cnt) FROM bcounts), '{}'::jsonb) AS bucket_map
 FROM summary s`,
             params,
             value,
           );
           const row = res.rows[0];
+          if (row?.input_exceeded) throw new StoreError('invalid_request');
           const matchedPairs = Number(row?.matched_pairs ?? 0);
           if (matchedPairs === 0) {
             return {
