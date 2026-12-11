@@ -35,6 +35,7 @@ REV=$(git rev-parse --short=12 HEAD)
 SOURCE=$(git rev-parse HEAD)
 IMAGE="oneaster-telemetry:1.4.5-$REV"
 OUT="$PWD/artifacts/release-$REV"
+mkdir -p "$PWD/artifacts"
 mkdir "$OUT"
 docker build --platform linux/amd64 --tag "$IMAGE" .
 docker run --rm --network none --platform linux/amd64 --entrypoint sh "$IMAGE" -ec '
@@ -65,7 +66,7 @@ sed "s|1.4.5-RELEASE|1.4.5-$REV|" "$OUT/config-examples/release.env.example" > "
 )
 ```
 
-本地验收使用这份镜像和生产 Compose，数据库在 Docker 之外。至少核对 PostgreSQL 初始化、迁移重跑、四容器启动、匿名请求拒绝、带凭据写入后按同一 ID 查回、维护、应用回退与备份恢复。Apple Silicon 上的 Linux amd64 Docker 验收覆盖工件兼容性，生产资源以 Linux x86_64 实测为准。
+预发验收使用这份镜像和生产 Compose，并连接独立 PostgreSQL 实例。至少核对数据库初始化、迁移重跑、四容器启动、匿名请求拒绝、带凭据写入后按同一 ID 查回、同一服务的浏览器和服务端告警来源、维护、应用回退与备份恢复。Apple Silicon 上的 Linux amd64 Docker 验收覆盖工件兼容性，生产资源以 Linux x86_64 实测为准。
 
 ## 3. 目标机预检
 
@@ -232,7 +233,28 @@ done
 
 实际改端口时，验收命令同步使用配置值。Collector、Query API 和 Worker 的 /ready 必须返回 200。Maintainer 每小时运行一次，日志应有 `"acquired":true`。可用 `docker stats --no-stream` 核对四个容器的资源占用，并复查同机原服务状态。
 
-下一次有数据库变更时，先备份，再临时授权迁移账号并用候选镜像显式执行 `dist/scripts/migrate.js`。使用与 bootstrap 相同的 Docker 参数和 `db-admin.env`。迁移完成后执行 `ALTER ROLE telemetry_migration_login NOLOGIN PASSWORD NULL`。普通启动不会执行迁移。
+### 升级已有实例
+
+先按第 7 节备份数据库并验证预发回退。盘点既有告警规则，确定哪些需要接收 `browser` 或 `all` 来源。进入升级窗口后，从正在运行的发布目录停止旧 Worker。以下命令使用 `release.env`，若现场使用 `release.local.env`，同一发布目录的全部命令都使用该文件。
+
+```sh
+set -eu
+docker compose --env-file release.env -f compose.yml stop worker
+running_worker=$(docker compose --env-file release.env -f compose.yml ps --status running -q worker)
+test -z "$running_worker"
+```
+
+确认所有旧 Worker 均已停止，再进入候选发布目录。临时授权迁移账号后执行候选镜像内的 `dist/scripts/migrate.js`。迁移完成后执行 `ALTER ROLE telemetry_migration_login NOLOGIN PASSWORD NULL` 并移除迁移配置工作副本。普通启动不会执行迁移。
+
+```sh
+set -eu
+. ./release.env
+docker run --rm --pull never --platform linux/amd64 --network host --log-driver none \
+  --env-file "$TELEMETRY_CONFIG_DIR/db-admin.env" "$TELEMETRY_IMAGE" \
+  bun --no-install --no-env-file dist/scripts/migrate.js
+```
+
+随后用候选目录的四服务启动命令更新容器。核对 Worker 运行的镜像与本次清单一致。既有规则的来源默认是 `server`，按升级前的盘点将需要浏览器信号的规则显式改为 `browser` 或 `all`。旧待投递记录原样保留，其中来源未知的记录只能匹配 `all`。用同一服务上的两类测试错误核对来源隔离、服务端投递和显式浏览器投递，检查队列积压和投递失败数。
 
 ## 6. 入口和上线验收
 
@@ -293,6 +315,20 @@ sudo -u telemetrypg "$PG_BIN/pg_restore" --exit-on-error --single-transaction \
 
 重新设置登录密码，按第 5 节分配数据库 CONNECT 权限，撤回 PUBLIC 的数据库访问，然后用应用读回已知事件。角色备份已排除密码，密码从秘密管理系统取回。
 
-首次发布失败时，撤回 Telemetry 的入口配置，停止本项目容器，保留数据库、日志和工件。后续升级失败且数据库模式仍兼容时，在上一版本目录执行 `docker compose --env-file release.env -f compose.yml up -d --no-build --pull never --wait --wait-timeout 90`。同一个 Compose 项目名使旧镜像替换当前容器。回退后重新验证就绪、授权查询和既有站点。有模式不兼容或数据损伤时先停流，在独立实例恢复并核对缺失事件，再决定迁移或切回。
+首次发布失败时，撤回 Telemetry 的入口配置，停止本项目容器，保留数据库、日志和工件。
+
+升级失败且上一版本的 Collector、Query API 和 Maintainer 已验证兼容当前数据库时，保留已应用的数据库迁移和入口限制。先在候选目录停止 Worker，再在上一版本目录仅启动这三个服务。将 `PREVIOUS_RELEASE_DIR` 设置为上一版本的发布目录。沿用每个目录实际使用的 env 文件。
+
+```sh
+set -eu
+docker compose --env-file release.env -f compose.yml stop worker
+cd "$PREVIOUS_RELEASE_DIR"
+docker compose --env-file release.env -f compose.yml up -d --no-build --pull never \
+  --wait --wait-timeout 90 collector query-api maintainer
+running_worker=$(docker compose --env-file release.env -f compose.yml ps --status running -q worker)
+test -z "$running_worker"
+```
+
+回退后重新验证就绪、授权写入与查询和既有站点。事件触发型告警继续进入数据库队列，投递与阈值评估暂停。待具备来源隔离的版本就绪后，按升级流程恢复 Worker，核对来源隔离、投递失败数和队列积压。有模式不兼容或数据损伤时先停流，在独立实例恢复并核对缺失事件，再决定迁移或切回。
 
 同机操作只针对 `oneaster-telemetry` 项目、专用 PostgreSQL 单元和专用代理站点。保留至少上一版镜像和配置。避免全局 Docker 清理、重启共享数据库或把整个备份覆盖回现有库。
