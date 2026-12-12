@@ -73,6 +73,8 @@ async function launch(
     project.service_accounts[1]!.permissions.push('read:replays', 'delete:replays');
   }
   if (limitedBrowser) project.browser_ip_quota = { events_per_second: 1, burst: 1 };
+  project.trace_policy.span['order.tag'] = { type: 'string', max_bytes: 32 };
+  project.events.cart_added = {};
   project.events.order_paid = {
     cents: { type: 'number', nullable: false, required: true, min: 0 },
     returning: { type: 'boolean', nullable: false },
@@ -84,12 +86,26 @@ async function launch(
     env: { ...environment, TELEMETRY_MIGRATION_DATABASE_URL: postgres.url },
     timeout: 20000,
   });
-  const sql = new Client({ connectionString: postgres.url, statement_timeout: 5000 });
-  await sql.connect();
-  cleanup.defer(() => sql.end());
-  await sql.query('SET default_transaction_read_only = on');
-  async function start(name: 'collector' | 'query-api' | 'worker', instanceId = 'report-' + name) {
-    const port = await freePort();
+  async function reader() {
+    const client = new Client({ connectionString: postgres.url, statement_timeout: 5000 });
+    await client.connect();
+    let closed = false;
+    async function close() {
+      if (closed) return;
+      closed = true;
+      await client.end();
+    }
+    cleanup.defer(close);
+    await client.query('SET default_transaction_read_only = on');
+    return { client, close };
+  }
+  let connection = await reader();
+  async function start(
+    name: 'collector' | 'query-api' | 'worker',
+    instanceId = 'report-' + name,
+    reusePort?: number,
+  ) {
+    const port = reusePort ?? (await freePort());
     const url = 'http://' + host + ':' + port;
     const child = spawn('bun', [...bunFlags, 'dist/apps/' + name + '/src/main.js'], {
       stdio: 'inherit',
@@ -108,7 +124,7 @@ async function launch(
       },
     });
     const exit = once(child, 'exit');
-    cleanup.defer(async () => {
+    async function shutdown() {
       const stopped = child.kill('SIGTERM');
       const timer = setTimeout(() => child.kill('SIGKILL'), 18000);
       try {
@@ -117,7 +133,12 @@ async function launch(
       } finally {
         clearTimeout(timer);
       }
-    });
+    }
+    let stopping: Promise<void> | undefined;
+    function stop() {
+      return (stopping ??= shutdown());
+    }
+    cleanup.defer(stop);
     await expect
       .poll(
         async () => {
@@ -134,11 +155,42 @@ async function launch(
         { message: name + ' readiness', timeout: 10000 },
       )
       .toBe(true);
-    return url;
+    return { url, stop, port };
   }
-  const collector = await start('collector');
-  const query = await start('query-api');
+  let receiver = await start('collector');
+  const collector = receiver.url;
+  const { url: query } = await start('query-api');
   await start('worker');
+  async function duringOutage(
+    target: 'collector' | 'postgres' | 'receipt lock',
+    task: () => Promise<void>,
+  ) {
+    if (target === 'collector') {
+      await receiver.stop();
+      await task();
+      receiver = await start('collector', 'report-collector', receiver.port);
+    } else if (target === 'receipt lock') {
+      const blocker = new Client({ connectionString: postgres.url, statement_timeout: 5000 });
+      await blocker.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query(
+          'LOCK TABLE telemetry.ingest_receipts, telemetry.span_receipts IN SHARE MODE',
+        );
+        await task();
+      } finally {
+        try {
+          await blocker.query('ROLLBACK');
+        } finally {
+          await blocker.end();
+        }
+      }
+    } else {
+      await connection.close();
+      await postgres.whileStopped(task);
+      connection = await reader();
+    }
+  }
 
   async function api<T>(
     path: string,
@@ -178,13 +230,17 @@ async function launch(
     };
   }
   async function secondWriter() {
-    return cliFor(await start('collector', 'report-second'));
+    return cliFor((await start('collector', 'report-second')).url);
   }
   return {
     origin,
     fixture,
     collector,
-    sql,
+    query,
+    duringOutage,
+    get sql() {
+      return connection.client;
+    },
     api,
     cli: cliFor(collector),
     secondWriter,

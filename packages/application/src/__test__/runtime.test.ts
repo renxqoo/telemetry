@@ -353,7 +353,8 @@ it('regression: graceful shutdown with active keep-alive request completes promp
 });
 
 it('regression: runtime wires onIncident to structured JSON logs and metrics, rejects symlinked secrets, and refuses profile changes on reload', async () => {
-  const { factory, env, configuration, configPath, secretsPath } = await fixture();
+  const { factory, env, configuration, configPath, secretsPath, store } = await fixture();
+  store.pendingCleanup = () => new Map([['node-a', 2]]);
   const linkPath = `${secretsPath}.link`;
   await symlink(secretsPath, linkPath);
   await expect(
@@ -399,4 +400,34 @@ it('regression: runtime wires onIncident to structured JSON logs and metrics, re
       }
     }),
   ).toBe(true);
+});
+
+it('property: pending cleanup can fall to zero independently per node without erasing historical incidents', async () => {
+  const { factory, env, store } = await fixture();
+  const current = new Map([
+    ['node-a', 2],
+    ['node-b', 1],
+  ]);
+  store.pendingCleanup = () => current;
+  vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+  services.push(await startService('collector', factory, env));
+  for (const [nodeId, pending] of current)
+    factory.mock.calls[0]![0].onIncident?.({ code: 'backend_cleanup_failed', nodeId, pending });
+  await forAllAsync(
+    arb.int(0, 8),
+    async (other) => {
+      current.set('node-a', 0);
+      current.set('node-b', other);
+      const text = await (await fetch(`http://127.0.0.1:${env.PORT}/metrics`)).text();
+      const lines = text.split('\n');
+      expect(lines).toContain('telemetry_storage_pending_cleanup{node="node-a"} 0');
+      expect(lines).toContain(`telemetry_storage_pending_cleanup{node="node-b"} ${other}`);
+      for (const node of current.keys()) {
+        expect(lines).toContain(
+          `telemetry_storage_incidents_total{code="backend_cleanup_failed",node="${node}"} 1`,
+        );
+      }
+    },
+    { runs: 12 },
+  );
 });

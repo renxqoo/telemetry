@@ -26,6 +26,22 @@
 
 代码路径见 [事件驱动](../../packages/storage-postgres/src/index.ts)、[链路驱动](../../packages/storage-postgres/src/traces.ts)、[数据库约束](../../packages/storage-postgres/src/schema.ts)、[链路约束](../../packages/storage-postgres/src/trace-schema.ts) 与 [Go 并发属性测试](../../sdk/go/regression_property_test.go)。结论依赖 PostgreSQL 事务、锁及主键的语义，游标完整性另依赖 HMAC 的密钥保密。属性测试检查实现与模型的对应关系。生产故障域、容量和长期 SLO 还需要真实环境的观测。
 
+### 数据库重启后的清理指标
+
+在 `95553c0` 上停止本机 PostgreSQL 再启动，Collector 已恢复就绪并接受事件，连续 6 秒抓取的 `telemetry_storage_pending_cleanup` 仍为 2。故障通知只在失败时更新缓存，清理成功不会发出相应通知。另在启动时分别保留 2、3、5 个前代会话，将新实例的连接上限设为 1，三次超额通知都在登记待清理项之前发出，均误报 0。启动扫描应先登记当前节点的前代会话并核销待确认记录，再发出通知。[启动属性](../../packages/storage-postgres/src/__test__/postgres.integration.test.ts)
+
+令 \(P_n\) 为驱动中归属节点 \(n\) 的待清理后端记录，\(U_n\) 为归属该节点、身份尚待确认的连接尝试。每次抓取在同一同步调用内分别遍历两个集合，按节点各计一次，因此读数 \(G_n=|P_n|+|U_n|\) 与连接池准入检查采用同一口径。两集合清空后，下一次抓取必为零。故障计数仅随通知增加，抓取与成功清理不改变该计数。该性质描述本进程追踪的记录，无法据此断言所有物理会话已关闭或推导清理完成的时间上界。[运行时属性](../../packages/application/src/__test__/runtime.test.ts) · [实际重启](../../tests/reporting/recovery.spec.ts) · [连接池](../../packages/storage-postgres/src/connections.ts)
+
+### 上报确认与业务计数
+
+HTTP 503 可能发生在提交前，也可能发生在提交之后。混合负载中曾观察到 59,980 条 span 获得确认而实际存有 60,000 条。服务端返回的成功确认数不能直接充当持久化记录数。[重试用例](../../tests/reporting/recovery.spec.ts)在提交后逐个核对收据身份和时间，再核对事件及 span 计数。收据有效期内的重放受摘要与唯一键约束，重复确认不增加业务金额。
+
+在[结账样本](../../tests/reporting/ledger.spec.ts)中，每个请求产生一个独立事件 ID 和一条根 span。输入与读取侧分别检查唯一性和数量，逐个读取键在预期集合中必须有匹配，同一匹配从未核对集合中移除一次。有限集合等势且一侧到另一侧为单射，因此没有遗漏。这个结论依赖固定样本、停止写入后的完整分页和核对期间记录未到期，不保证并发写入期间各页来自同一数据库快照。
+
+**入队不保证落库。** [默认队列满载](../../tests/reporting/recovery.spec.ts)给出了反例。无在途确认、字节预算充足时，180 笔普通事件中只有 150 笔能入队。随后 60 条不同错误首先占满 50 个预留位置，再挤出 10 笔普通事件。解锁后逐一核对剩下的 200 个 ID。只看最终一次 `flush` 的丢弃数会漏掉等待开始前已经发生的 40 次拒绝和淘汰。
+
+**持续负载有独立的失败条件。** 2026-12-12 在 PostgreSQL 17.12、Bun 1.4.6 的临时单库上，使用 `bun run test:load --duration-ms 600000 --rate 200 --trace-rate 100 --query-rate 10 --trace-query-rate 10 --out artifacts/load.json`。三轮均有 503。最后一轮与本项目构建、其他用例及数据库采样错开，120,000 条事件中确认、落库且唯一 119,520 条，60,000 条 span 中确认并落库 59,840 条。两种查询分别有 4 次和 6 次失败。结束后在同一只读事务内比对收据、小时汇总、Issue、时长与审计，已写入记录的计数一致。数据库日志有锁和语句超时，失败发生在首次检查点之前，现有证据不能将全部失败归于检查点。单次直发的零失败条件未通过。驱动的单锁等待上限与事务重试范围见[运行约束](../OPERATIONS.md#5-超时重试连接与背压)。
+
 ## 真实 PostgreSQL TLS 的命题
 
 每个用例启动独立的 PostgreSQL 三节点 TLS 夹具。种子 `0x544c5331` 固定每组的启动延迟、COMMIT 截止和取消对象。有限域完全枚举两个提升目标和连接容量 2、3、4 的笛卡尔积。六组逐组执行同一套 12 项性质，启动、等待切入点、断连和恢复均由测试观测。TCP gate 读取当前阻塞 socket 集合。PostgreSQL 的锁、WAL、复制状态、审计及最终行集是独立观测。定位任一组合可按 `promote=N writers=N` 筛选测试名。[属性入口](../../packages/storage-postgres/src/__test__/ha-admission.integration.test.ts) · [三节点夹具](../../packages/storage-postgres/probes/tls-cluster.ts)

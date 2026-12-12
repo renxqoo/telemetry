@@ -5,6 +5,9 @@ import { range, reconcile } from './reconcile.js';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type {
+  AnalyticsFunnelResponse,
+  AnalyticsPathResponse,
+  AnalyticsRetentionResponse,
   AnalyticsQueryResponse,
   AnalyticsTimeseriesResponse,
   IngestRejectionsResponse,
@@ -86,17 +89,32 @@ test('multi-page CLI imports, duplicate races and rejected batches conserve orde
     expect(events.get(order.id)).toMatchObject(order);
   }
   const period = range();
-  const sum = await api<AnalyticsQueryResponse>('/v1/analytics/query', {
-    body: {
-      environment: 'test',
-      ...period,
-      kind: 'event',
-      event_name: 'order_paid',
-      metric: 'sum',
-      metric_property: 'prop.cents',
-    },
-  });
+  const metric = (metric: 'sum' | 'p95', group_by?: string[]) =>
+    api<AnalyticsQueryResponse>('/v1/analytics/query', {
+      body: {
+        environment: 'test',
+        ...period,
+        kind: 'event',
+        event_name: 'order_paid',
+        metric,
+        metric_property: 'prop.cents',
+        group_by,
+      },
+    });
+  const sum = await metric('sum');
   expect(sum.rows).toEqual([{ group: {}, value: 136503, event_count: 523, unique_users: 17 }]);
+  const percentile = await metric('p95');
+  expect(percentile.rows).toEqual([
+    { group: {}, value: 495.9, event_count: 523, unique_users: 17 },
+  ]);
+  const segments = await metric('sum', ['prop.returning']);
+  expect(segments.rows).toHaveLength(2);
+  expect(segments.rows).toEqual(
+    expect.arrayContaining([
+      { group: { 'prop.returning': 'true' }, value: 68382, event_count: 262, unique_users: 17 },
+      { group: { 'prop.returning': 'false' }, value: 68121, event_count: 261, unique_users: 17 },
+    ]),
+  );
   const query = new URLSearchParams({ environment: 'test', ...period });
   const top = await api<{ items: unknown[] }>('/v1/analytics/top?' + query);
   expect(top.items).toMatchObject([{ key: 'order_paid', service: 'api', count: 523 }]);
@@ -152,5 +170,77 @@ test('server SDK salvages valid neighbors of rejected and conflicting events wit
   );
   expect(rejects.items).toMatchObject([
     { event_name: 'order_paid', reason: 'missing_required_property', source: 'server' },
+  ]);
+});
+
+test('out-of-order checkout separates funnel conversion, path counts, UV and same-day retention', async ({
+  stack,
+}) => {
+  const { createServerClient } = await serverSdk();
+  const sdk = createServerClient({
+    endpoint: stack.collector,
+    environment: 'test',
+    service: 'api',
+    projectId: stack.fixture.projectId,
+    writeToken: stack.fixture.writeToken,
+    events: {
+      smoke_event: { action: { type: 'string' } },
+      cart_added: {},
+      order_paid: { cents: { type: 'number' } },
+    },
+  });
+  const base = Date.now() - 180000;
+  const view = 'smoke_event',
+    cart = 'cart_added',
+    paid = 'order_paid';
+  function send(userId: string, step: string, second: number) {
+    const props = step === view ? { action: 'visit' } : step === paid ? { cents: 250 } : {};
+    const id = sdk.track(step, props, { userId, occurredAt: new Date(base + second * 1000) });
+    expect(id).toBeTruthy();
+    return id!;
+  }
+  const ids: string[] = [];
+  try {
+    ids.push(send('ordered', paid, 40), send('ordered', cart, 10), send('ordered', view, 0));
+    ids.push(send('direct', view, 0), send('direct', paid, 20));
+    ids.push(send('abandoned', cart, 10), send('abandoned', view, 0));
+    ids.push(send('late', view, 0), send('late', cart, 15), send('late', paid, 61));
+    ids.push(send('other', paid, 5));
+    expect((await sdk.flush()).acknowledgedIds.sort()).toEqual(ids.sort());
+  } finally {
+    await sdk.close();
+  }
+  const period = range();
+  const events = await reconcile(stack, 11, period);
+  const days = new Set([...events.values()].map((event) => event.received_at.slice(0, 10)));
+  expect(days.size).toBe(1);
+  const scope = { environment: 'test', ...period };
+  const funnel = await stack.api<AnalyticsFunnelResponse>('/v1/analytics/funnel', {
+    body: { ...scope, window_seconds: 60, steps: [view, cart, paid].map((name) => ({ name })) },
+  });
+  expect(funnel.steps.map((step) => step.users)).toEqual([4, 3, 1]);
+  expect(funnel.steps[2].conversion_from_start).toBe(0.25);
+  const path = await stack.api<AnalyticsPathResponse>('/v1/analytics/path', {
+    body: { ...scope, anchor_event: view, max_steps: 3, session_gap_seconds: 300 },
+  });
+  expect(path.total_actors).toBe(4);
+  expect(path.top_paths).toHaveLength(3);
+  expect(path.top_paths).toEqual(
+    expect.arrayContaining([
+      { path: [view, cart, paid], count: 2, unique_users: 2 },
+      { path: [view, paid], count: 1, unique_users: 1 },
+      { path: [view, cart], count: 1, unique_users: 1 },
+    ]),
+  );
+  const series = await stack.api<AnalyticsTimeseriesResponse>(
+    '/v1/analytics/timeseries?' + new URLSearchParams({ ...scope, granularity: 'day' }),
+  );
+  expect(series.points).toMatchObject([{ event_count: 11, unique_users: 5 }]);
+  const retention = await stack.api<AnalyticsRetentionResponse>(
+    '/v1/analytics/retention?' +
+      new URLSearchParams({ ...scope, cohort_event: view, return_event: paid, periods: '1' }),
+  );
+  expect(retention.cohorts).toEqual([
+    { cohort_day: [...days][0], cohort_size: 4, retained: [3, 0], rates: [0.75, 0] },
   ]);
 });

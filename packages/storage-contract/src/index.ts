@@ -192,6 +192,7 @@ export interface TelemetryStore {
   accounts?: import('./accounts.js').AccountStore;
   replays?: ReplayStore;
   diagnostics?: DiagnosticsStore;
+  pendingCleanup?(): ReadonlyMap<string, number>;
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
 }

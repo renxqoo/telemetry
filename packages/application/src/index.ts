@@ -270,7 +270,6 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   const traceMetrics = new Map<TraceMetric, number>();
   const logMetrics = new Map<LogOutcome, number>();
   const storageIncidents = new Map<string, number>();
-  const pendingCleanup = new Map<string, number>();
   let reloadFailures = 0;
 
   function release(context: Context) {
@@ -635,7 +634,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       lines.push(`telemetry_rejections_total{code="${code}"} ${count}`);
     for (const [labels, count] of storageIncidents)
       lines.push(`telemetry_storage_incidents_total{${labels}} ${count}`);
-    for (const [nodeId, pending] of pendingCleanup)
+    for (const [nodeId, pending] of options.store.pendingCleanup?.() ?? [])
       lines.push(`telemetry_storage_pending_cleanup{node=${JSON.stringify(nodeId)}} ${pending}`);
     for (const [outcome, count] of logMetrics)
       lines.push(`telemetry_logs_total{outcome="${outcome}"} ${count}`);
@@ -755,7 +754,6 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     recordIncident(incident) {
       const incidentKey = `code=${JSON.stringify(incident.code)},node=${JSON.stringify(incident.nodeId)}`;
       storageIncidents.set(incidentKey, (storageIncidents.get(incidentKey) ?? 0) + 1);
-      pendingCleanup.set(incident.nodeId, Math.max(0, incident.pending));
     },
     recordReloadFailure() {
       reloadFailures += 1;
