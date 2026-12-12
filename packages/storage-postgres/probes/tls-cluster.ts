@@ -676,8 +676,26 @@ export async function runTlsClusterProbe(
         gate.hold();
         const ready = interrupted.readiness(operation());
         await waitFor(async () => gate.held() > 0, 'startup after predecessor discovery');
+        const backlog = interrupted.pendingCleanup?.();
+        assert.deepEqual(
+          backlog,
+          new Map([
+            ['node0', 1],
+            ['node1', 0],
+            ['node2', 0],
+          ]),
+        );
         await interrupted.close(operation(3000));
         assert.equal((await ready).ready, false);
+        assert.deepEqual(
+          interrupted.pendingCleanup?.(),
+          new Map([
+            ['node0', 0],
+            ['node1', 0],
+            ['node2', 0],
+          ]),
+        );
+        assert.equal(backlog?.get('node0'), 1);
         assert.equal(
           (
             await sql(

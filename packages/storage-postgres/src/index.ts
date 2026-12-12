@@ -882,6 +882,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     control: productStores.control,
     profiles: productStores.profiles,
     diagnostics: productStores.diagnostics,
+    pendingCleanup: connections.pendingCleanup,
     readiness: async (operation) => {
       try {
         const value = budget(operation);

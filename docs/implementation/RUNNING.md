@@ -29,7 +29,7 @@ CLI 使用 `bun dist/packages/cli/src/main.js`。认证通过 `TELEMETRY_TOKEN`�
 
 ## 性能与故障装置
 
-`bun run test:load --duration-ms 600000 --rate 500 --query-rate 10 [--trace-rate 500 --trace-query-rate 10] --out artifacts/load.json` 启动隔离 PostgreSQL 和真实 API，以有界并发生成 95% 事件与 5% 错误（可选同时生成 OTLP spans 与 `/v1/spans` 查询），记录吞吐、失败、p50/p95/p99、内存和已确认与实际唯一事件/span 数。这个入口测试本机单节点与当前实现。生产验收仍需要跨故障域 N-1 负载。测量开始前执行与服务启动相同的存储 readiness，失败时不开始计时。报告同时记录客户端事件循环延迟与有界失败时间样本。
+`bun run test:load --duration-ms 600000 --rate 500 --query-rate 10 [--trace-rate 500 --trace-query-rate 10] --out artifacts/load.json` 启动隔离 PostgreSQL 和真实 API，以有界并发生成 95% 事件与 5% 错误（可选同时生成 OTLP spans 与 `/v1/spans` 查询），记录吞吐、失败、p50/p95/p99、内存、事件确认数与落库去重数、span 确认数与落库行数。这个入口测试本机单节点与当前实现。生产验收仍需要跨故障域 N-1 负载。测量开始前执行与服务启动相同的存储 readiness，失败时不开始计时。报告同时记录客户端事件循环延迟与有界失败时间样本。脚本直接发送 HTTP 请求，每批只发送一次，503 可能对应已提交但未确认的批次。应同时检查失败列表、计划数、确认数与落库数。SDK 重试与逐条校验见[上报对账](../DELIVERY.md#上报对账)。
 
 `TELEMETRY_LOAD_DATABASE_URL` 未设置、为空或仅含空白字符时，脚本创建临时 PostgreSQL 实例，在正常结束或执行抛错时关闭并移除。注入非空连接地址时，脚本使用调用方管理的隔离 PostgreSQL 测试库，可在目标 Linux 镜像和独立数据卷中测量。该库必须为空的可销毁测试库，入口会迁移并写入真实样本，调用方负责清理外部库。
 

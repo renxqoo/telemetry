@@ -880,39 +880,47 @@ describe('PostgreSQL storage public contract', () => {
     }
   });
 
-  it('startup cleans excess prior-generation backends before admitting a reduced connection budget', async () => {
-    const instanceId = `reduced${++instance}`;
-    const residues: Client[] = [];
-    const incidents: string[] = [];
-    try {
-      for (let index = 0; index < 2; index++) {
-        const client = new Client({
-          connectionString,
-          application_name: `telemetry:${instanceId}:old:nonce${index}`,
+  it.each([2, 3, 5])(
+    'property: startup reports all %i excess prior-generation backends before clearing the backlog',
+    async (count) => {
+      const instanceId = `reduced${++instance}`;
+      const residues: Client[] = [];
+      const onIncident = vi.fn();
+      try {
+        for (let index = 0; index < count; index++) {
+          const client = new Client({
+            connectionString,
+            application_name: `telemetry:${instanceId}:old:nonce${index}`,
+          });
+          client.on('error', () => undefined);
+          await client.connect();
+          residues.push(client);
+        }
+        const restarted = store('collector', {
+          instanceId,
+          maxConnections: 1,
+          onIncident,
         });
-        client.on('error', () => undefined);
-        await client.connect();
-        residues.push(client);
+        expect(await restarted.readiness(operation())).toEqual({ ready: true });
+        expect(onIncident).toHaveBeenCalledWith({
+          code: 'startup_backend_budget_exceeded',
+          nodeId: 'test-node',
+          pending: count,
+        });
+        expect(restarted.pendingCleanup?.().get('test-node')).toBe(0);
+        expect(
+          (
+            await admin.query(
+              'SELECT count(*)::int AS count FROM pg_stat_activity WHERE application_name LIKE $1',
+              [`telemetry:${instanceId}:old:%`],
+            )
+          ).rows[0].count,
+        ).toBe(0);
+      } finally {
+        await Promise.all(residues.map((client) => client.end().catch(() => undefined)));
       }
-      const restarted = store('collector', {
-        instanceId,
-        maxConnections: 1,
-        onIncident: (incident: { code: string }) => incidents.push(incident.code),
-      });
-      expect(await restarted.readiness(operation())).toEqual({ ready: true });
-      expect(incidents).toContain('startup_backend_budget_exceeded');
-      expect(
-        (
-          await admin.query(
-            'SELECT count(*)::int AS count FROM pg_stat_activity WHERE application_name LIKE $1',
-            [`telemetry:${instanceId}:old:%`],
-          )
-        ).rows[0].count,
-      ).toBe(0);
-    } finally {
-      await Promise.all(residues.map((client) => client.end().catch(() => undefined)));
-    }
-  });
+    },
+  );
 
   it('an underscore instance slot preserves adjacent live sessions while reclaiming its own prior generation', async () => {
     const suffix = ++instance;

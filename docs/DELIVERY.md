@@ -86,17 +86,22 @@ M0–M6 已有实现及本地验证，M7 已提供部署工件，M8 仍受生产
 
 ### 上报对账
 
-在仓库根目录运行 `bun run test:reporting`。首次使用先执行 `bun x playwright install chromium`，并准备能运行 `go test -race` 的 Go 工具链。使用普通用户运行，确保 PATH 含 `initdb`、`pg_ctl`，或将 `TELEMETRY_PG_BIN` 指向所选版本的 bin 目录。命令会重建 `dist`，请与其他构建错开。已构建时可用 `bun run test:e2e --config tests/reporting/playwright.config.ts -g "multi-page"` 单独复跑订单场景。该套件独立于默认的 `bun run test`。
+在仓库根目录运行 `bun run test:reporting`。首次使用先执行 `bun x playwright install chromium`，并准备能运行 `go test -race` 的 Go 工具链。使用普通用户运行，确保 PATH 含 `initdb`、`pg_ctl`，或将 `TELEMETRY_PG_BIN` 指向所选版本的 bin 目录。命令会重建 `dist`，请与其他构建错开。已构建时可用 `bun run test:e2e --config tests/reporting/playwright.config.ts -g "checkout ledger"` 复跑 3 万次调用，或改用 `-g "temporary .* outage|503 after commit"` 复跑故障场景。该套件独立于默认的 `bun run test`。
 
 [启动脚本](../tests/reporting/runtime.ts)为每个场景创建临时库与测试项目，执行迁移，通过回环地址启动 Collector、Query API 和 Worker，等三个进程的 `/ready` 都通过后再发数据。订单并发场景启动第二个 Collector。数据库对账连接只读。Webhook 发往本机 HTTP 接收器。场景结束时按逆序关闭进程、连接与监听器，清理本次临时目录。
 
 | 场景 | 通过依据 |
 | --- | --- |
 | [浏览器、画像与订单](../tests/reporting/browser.spec.ts) | 设备关联和改绑时，匿名记录按当前关联归属，显式用户保持不变。核对画像并发累加和跨服务漏斗。Chromium 断网关页后恢复队列，Playwright 在真实写入后截断一次响应，重试收据保持原接收时间和到期时间。另用真实配额触发 429 后恢复。 |
-| [批量订单](../tests/reporting/orders.spec.ts) | 523 笔订单预检零写入，两个进程向不同 Collector 导入同一批数据，共 523 次首次写入和 523 次重复确认。17 位买家，金额 0 至 522 分，共 136,503 分。拒绝的批次无部分提交，SDK 重组保留合法项的原始 ID。 |
-| [错误、告警与跨语言链路](../tests/reporting/errors-traces.spec.ts) | 核对 Issue 聚合、旧发布迟到、修复版本回归、Worker 投递记录与收到的 HTTP 请求。核对 TypeScript 到 Go 的父子 span、纳秒时长、业务事件和错误关联。 |
+| [订单与转化](../tests/reporting/orders.spec.ts) | 523 笔订单预检零写入，两个进程向不同 Collector 导入同一批数据，共 523 次首次写入和 523 次重复确认。17 位买家，金额 0 至 522 分，共 136,503 分，P95 为 495.9 分。按回头客标记核对金额。拒绝的批次无部分提交，SDK 重组保留合法项的原始 ID。另用乱序事件核对 60 秒漏斗、路径、日 UV 与同日留存。 |
+| [错误、告警与跨语言链路](../tests/reporting/errors-traces.spec.ts) | 核对 Issue 聚合、旧发布迟到、修复版本回归、Worker 投递记录与收到的 HTTP 请求。核对 TypeScript 到 Go 的父子 span、纳秒时长、业务事件和错误关联。另以 18 条 5 毫秒、1 条 25 毫秒和 1 条 1 秒的 OTLP 样本核对直方图 P95。 |
+| [结账请求逐笔对账](../tests/reporting/ledger.spec.ts) | 本机 HTTP 服务通过 TypeScript SDK 上报 30,000 次请求，20 并发，每 100 次刷新队列并回查本批 ID 和字段。最终核对 28,500 笔支付、1,500 次预设业务失败、30,000 条 span、137 位买家和 427,500,000 分。核对按小时聚合的事件、错误、span 数量、时长、直方图样本总数与查询审计行数。Playwright 附件 `checkout.json` 记录汇总。 |
+| [中断与重试](../tests/reporting/recovery.spec.ts) | 在 SDK 进程存活时分别停止 Collector 和 PostgreSQL，核对中断时的待发送项、重启后的逐条关联、数据库待清理数和历史故障计数。停库期间预期出现 `storage_incident`。对两张收据表加锁，验证锁等待超时后两条写入路径都返回 503，解锁后 SDK 自动重试。另在服务返回成功且已读到收据后，将事件和链路首次响应在 SDK 传输层替换为 503，核对重试后的收据时间、唯一记录与分析计数。 |
+| [队列满载](../tests/reporting/recovery.spec.ts) | 收据写入受阻时向默认服务端队列提交 180 笔订单和 60 条错误。核对 30 笔入队被拒、10 笔被淘汰，解锁后逐笔核对 140 笔订单和 60 条错误。 |
 
-[对账逻辑](../tests/reporting/reconcile.ts)在写入结束后用 43 条一页的 API 和 37 条一页的 CLI 读取同一接收时间段。检查每个 ID 对应的明细、收据、业务字段、时间和保留期，比较完整导出与 API 的内容、顺序及清单计数。任一断言失败时命令以非零状态退出。上述样本使用本机单库和生成的业务数据，生产容灾、持续负载、真实业务数据及第三方通知送达需另外验收。
+[对账逻辑](../tests/reporting/reconcile.ts)在写入结束后用不同页长读取同一接收时间段。事件 API 和 CLI 的页长上限分别为 43 和 37，超过 1,000 条时分别为 500 和 379。span API 每页最多 500 条。每个场景生成的事件 ID 和链路标识在测试项目中唯一。事件按 ID、span 按 trace ID 与 span ID 配对。逐条核对 PostgreSQL 明细、收据、时间、保留期与墓碑期限，并比较事件导出和 API 的内容、顺序及清单计数。任一断言失败时命令以非零状态退出。
+
+此套件使用本机单库和生成的业务数据。持续压力与请求失败由[负载脚本](implementation/RUNNING.md#性能与故障装置)单独测量。生产容灾、业务系统实际流量与第三方通知送达需另外验收。
 
 ## 5. 发布、接入与迁移边界
 

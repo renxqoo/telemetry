@@ -164,6 +164,7 @@ export interface TelemetryStore {
   control?: ControlStore;
   profiles?: ProfileStore;
   diagnostics?: DiagnosticsStore;
+  pendingCleanup?(): ReadonlyMap<string, number>;
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
 }

@@ -12,6 +12,8 @@ Concurrent pool expansion shares one bounded primary discovery. Each waiter keep
 
 After successful startup reconciliation, an unidentified failed connection is retained against its physical node. It does not force a new all-node startup scan or block a healthy primary on another node. Before expanding on a node with unresolved identities, the driver inspects the exact recorded application nonces on that node, transfers matching sessions to bounded backend cleanup, and keeps their connection budget until cleanup is confirmed. Store shutdown rejects late admission and closes data connections still being established. It waits for initialization and discovery, then drains cleanup tasks and takes over identified pending sessions in bounded batches. Each backend receives at most one attempt during that close, within the shutdown deadline; failed physical cleanup retains its debt.
 
+The store’s `pendingCleanup()` method returns a new snapshot of the connection budget awaiting cleanup, keyed by physical node ID. Each count includes identified backends and unresolved connection attempts for that node. A successful cleanup removes the corresponding entry from subsequent counts. The `pending` field in an incident callback uses the same per-node definition at the time of the incident.
+
 | Option                    | Default                     | Meaning                                                                    |
 | ------------------------- | --------------------------- | -------------------------------------------------------------------------- |
 | `maxConnections`          | collector 10, query 5       | Data plus unconfirmed backend budget per physical node                     |

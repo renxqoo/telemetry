@@ -33,6 +33,7 @@ export async function startPostgres(): Promise<{
   directory: string;
   bin: string;
   stop: () => Promise<void>;
+  whileStopped: (task: () => Promise<void>) => Promise<void>;
 }> {
   const bin = await postgresBinaries();
   const directory = await mkdtemp(join(tmpdir(), 'oneaster-postgres-'));
@@ -54,29 +55,41 @@ export async function startPostgres(): Promise<{
       '-E',
       'UTF8',
     ]);
-    run('pg_ctl', [
-      '-D',
-      data,
-      '-l',
-      join(directory, 'postgres.log'),
-      '-o',
-      `-h 127.0.0.1 -p ${port} -k ${directory} -c max_connections=100`,
-      '-w',
-      'start',
-    ]);
-    started = true;
+    function startInstance() {
+      run('pg_ctl', [
+        '-D',
+        data,
+        '-l',
+        join(directory, 'postgres.log'),
+        '-o',
+        `-h 127.0.0.1 -p ${port} -k ${directory} -c max_connections=100`,
+        '-w',
+        'start',
+      ]);
+      started = true;
+    }
+    startInstance();
     const stopInstance = () => {
       const fast = spawnSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'fast', '-w', 'stop'], {
         encoding: 'utf8',
       });
       if (fast.status !== 0) run('pg_ctl', ['-D', data, '-m', 'immediate', '-w', 'stop']);
+      started = false;
     };
     return {
       url: `postgresql://telemetry_test_admin@127.0.0.1:${port}/postgres`,
       directory,
       bin,
-      stop: async () => {
+      async whileStopped(task) {
         stopInstance();
+        try {
+          await task();
+        } finally {
+          startInstance();
+        }
+      },
+      stop: async () => {
+        if (started) stopInstance();
         await rm(directory, { recursive: true, force: true });
       },
     };

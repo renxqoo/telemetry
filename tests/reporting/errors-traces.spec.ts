@@ -1,7 +1,7 @@
 import { expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { test, serverSdk } from './runtime.js';
-import { range, reconcile } from './reconcile.js';
+import { range, reconcile, reconcileSpans } from './reconcile.js';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runGoCheckout } from '../support/go-checkout.js';
@@ -135,7 +135,7 @@ test('server errors group across releases and only the fixed release triggers a 
 test('published TS tracer to Go checkout and panic preserves parentage, nanoseconds and error links', async ({
   stack,
 }) => {
-  const { api, collector, fixture, sql, cli } = stack;
+  const { api, collector, fixture, cli } = stack;
   const tracingPath = pathToFileURL(resolve('dist/telemetry-sdk/tracing/server.js')).href;
   const {
     createTracer,
@@ -178,28 +178,8 @@ test('published TS tracer to Go checkout and panic preserves parentage, nanoseco
   expect(db.parent_span_id).toBe(checkout.span_id);
   const panic = spans.get('GET /go/panic')!;
   expect(panic).toMatchObject({ parent_span_id: spanId, status: { code: 2, message: 'panic' } });
-  const rows = await sql.query(`SELECT s.*,r.first_received_at,r.retain_until AS receipt_expiry
-    FROM telemetry.trace_spans s FULL JOIN telemetry.span_receipts r USING(project_id,environment,service,trace_id,span_id)`);
-  expect(rows.rows).toHaveLength(4);
-  for (const row of rows.rows) {
-    const span = spans.get(row.name)!;
-    expect(span).toMatchObject({
-      project_id: fixture.projectId,
-      trace_id: traceId,
-      span_id: row.span_id,
-      parent_span_id: row.parent_span_id,
-      start_time_unix_nano: row.start_ns,
-      end_time_unix_nano: row.end_ns,
-      duration_ns: row.duration_ns,
-      received_at: row.first_received_at.toISOString(),
-      retain_until: row.receipt_expiry.toISOString(),
-    });
-    expect(BigInt(span.duration_ns)).toBe(
-      BigInt(span.end_time_unix_nano) - BigInt(span.start_time_unix_nano),
-    );
-    expect(row.received_at).toEqual(row.first_received_at);
-    expect(row.retain_until).toEqual(row.receipt_expiry);
-  }
+  const stored = await reconcileSpans(stack, 4, { from, to });
+  expect(stored).toEqual(page.items);
   const exported = await cli(
     'traces',
     'get',
@@ -232,7 +212,8 @@ test('published TS tracer to Go checkout and panic preserves parentage, nanoseco
   expect(
     events.map((event) => event.error?.type ?? String(event.properties.action)).sort(),
   ).toEqual(['CheckoutError', 'PanicError', 'go_checkout']);
-  expect(JSON.stringify([rows.rows, page, events])).not.toContain('PRIVATE_');
+  const raw = await stack.sql.query('SELECT * FROM telemetry.trace_spans');
+  expect(JSON.stringify([raw.rows, stored, page, events])).not.toContain('PRIVATE_');
   const series = await api<AnalyticsTimeseriesResponse>(
     '/v1/analytics/timeseries?' + new URLSearchParams({ environment: 'test', from, to }),
   );
@@ -244,4 +225,52 @@ test('published TS tracer to Go checkout and panic preserves parentage, nanoseco
     ).toBe(totals[field]);
   }
   console.log('Traces: 4 spans, 1 checkout, 2 linked errors, 4 single-span CLI pages');
+});
+
+test('OTLP durations at histogram boundaries give a 25 ms P95 despite a one-second outlier', async ({
+  stack,
+}) => {
+  const durations = [...Array<number>(18).fill(5), 25, 1000];
+  const end = BigInt(Date.now()) * 1_000_000n;
+  const spans = durations.map((ms, i) => ({
+    traceId: randomUUID().replaceAll('-', ''),
+    spanId: (i + 1).toString(16).padStart(16, '0'),
+    name: 'ts.gateway.call',
+    kind: 1,
+    startTimeUnixNano: (end - BigInt(ms) * 1_000_000n).toString(),
+    endTimeUnixNano: end.toString(),
+    status: { code: 1 },
+  }));
+  const response = await fetch(stack.collector + '/v1/traces', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + stack.fixture.writeToken,
+      'x-oneaster-environment': 'test',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      resourceSpans: [
+        {
+          resource: {
+            attributes: [
+              { key: 'service.name', value: { stringValue: 'api' } },
+              { key: 'deployment.environment.name', value: { stringValue: 'test' } },
+            ],
+          },
+          scopeSpans: [{ scope: { name: 'oneaster.manual', version: '1' }, spans }],
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  const body = (await response.json()) as { partialSuccess?: { rejectedSpans?: string | number } };
+  expect(response.status, JSON.stringify(body)).toBe(200);
+  expect(Number(body.partialSuccess?.rejectedSpans ?? 0)).toBe(0);
+  const period = range();
+  const stored = await reconcileSpans(stack, durations.length, period);
+  expect(stored.map((s) => Number(s.duration_ns) / 1e6).sort((a, b) => a - b)).toEqual(durations);
+  const series = await stack.api<AnalyticsTimeseriesResponse>(
+    '/v1/analytics/timeseries?' + new URLSearchParams({ environment: 'test', ...period }),
+  );
+  expect(series.points).toMatchObject([{ span_count: 20, p95_ms: 25 }]);
 });

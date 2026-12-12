@@ -194,9 +194,16 @@ export function createConnections(
   let discoveryController: AbortController | undefined;
   const cleanupTasks = new Set<Promise<void>>();
 
-  function incident(code: string, nodeId = input.nodeId) {
+  function pendingForNode(nodeId: string) {
+    let count = 0;
+    for (const backend of pending.values()) if (backend.nodeId === nodeId) count++;
+    for (const id of unresolved.values()) if (id === nodeId) count++;
+    return count;
+  }
+
+  function incident(code: string, nodeId: string) {
     try {
-      input.onIncident?.({ code, nodeId, pending: pending.size + unresolved.size });
+      input.onIncident?.({ code, nodeId, pending: pendingForNode(nodeId) });
     } catch {
       return;
     }
@@ -433,8 +440,6 @@ export function createConnections(
         )
       )
         throw new StoreError('overloaded');
-      if (residues.rows.length > settings.maxConnections)
-        incident('startup_backend_budget_exceeded', node.id);
       for (const residue of residues.rows) {
         if ([...all].some((connection) => connection.backend.application === residue.application))
           continue;
@@ -445,6 +450,8 @@ export function createConnections(
       for (const [application, id] of unresolved)
         if (id === node.id) unresolved.delete(application);
       unreconciled.delete(node.id);
+      if (residues.rows.length > settings.maxConnections)
+        incident('startup_backend_budget_exceeded', node.id);
     } finally {
       await finishCleanup(client);
     }
@@ -666,9 +673,7 @@ export function createConnections(
         if (closing) throw new StoreError('overloaded');
         remaining(admission);
         if (unreconciled.has(node.id)) throw new StoreError('storage_unavailable');
-        const nodePending =
-          [...pending.values()].filter((backend) => backend.nodeId === node.id).length +
-          [...unresolved.values()].filter((nodeId) => nodeId === node.id).length;
+        const nodePending = pendingForNode(node.id);
         const nodeConnections = [...all].filter(
           (connection) => connection.backend.nodeId === node.id,
         ).length;
@@ -980,6 +985,7 @@ export function createConnections(
   }
 
   return {
+    pendingCleanup: () => new Map(nodes.map(({ id }) => [id, pendingForNode(id)])),
     prepare,
     acquire,
     release,
