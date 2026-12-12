@@ -8,6 +8,35 @@ import type { AnalysisMembers, AnalyticsTimeField } from '../../protocol/src/typ
 import { StoreError } from '../../storage-contract/src/index.js';
 import { buildAudienceSet, audienceAccountSql } from './audience.js';
 
+export async function prepareAnalyticsTime(
+  input: Pick<AnalyticsGenericQuery, 'time_zone' | 'time_field'>,
+  execute: (sql: string, params: unknown[]) => Promise<unknown>,
+  scope?: { sql: string; params: unknown[] },
+) {
+  if (
+    (input.time_field !== undefined &&
+      input.time_field !== 'received_at' &&
+      input.time_field !== 'occurred_at') ||
+    (input.time_zone !== undefined &&
+      (input.time_zone.length > 64 ||
+        !/^(?:UTC|[A-Za-z_]+(?:\/[A-Za-z_][A-Za-z0-9_+-]*)+)$/.test(input.time_zone)))
+  )
+    throw new StoreError('invalid_request');
+
+  let sql = scope?.sql ?? '';
+  const params = scope?.params ?? [];
+  if (input.time_zone && input.time_zone !== 'UTC') {
+    sql += `${scope ? ', ' : 'SELECT '}timezone($${params.push(input.time_zone)}::text, statement_timestamp())`;
+  }
+  try {
+    if (sql) await execute(sql, params);
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === '22023')
+      throw new StoreError('invalid_request');
+    throw error;
+  }
+}
+
 export function audiencePredicate(
   input: AudienceSelection & { time_field?: AnalyticsTimeField; time_zone?: string },
   access: ProductAccess,

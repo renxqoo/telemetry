@@ -1,6 +1,7 @@
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it, vi } from 'vitest';
 import { StoreError } from '../../../storage-contract/src/index.js';
-import { RequestDeadlineExceeded } from '../connections.js';
+import { RequestDeadlineExceeded, budget, remaining } from '../connections.js';
 import {
   coalesceFallback,
   createCoalescingDispatcher,
@@ -17,6 +18,49 @@ function gate() {
 }
 
 describe('coalescer property invariants', () => {
+  it('property: duplicate items cannot reorder a chain of shared issue keys across lanes', async () => {
+    await forAllAsync(
+      arb.record({ count: arb.int(3, 9), width: arb.int(1, 4), group: arb.int(2, 6) }),
+      async ({ count, width, group }) => {
+        const held = gate();
+        const actual: number[] = [];
+        const dispatcher = createCoalescingDispatcher<number, number>({
+          budget: createGlobalFlusherBudget(1),
+          maxLaneFlushers: 1,
+          maxQueuePerLane: 12,
+          maxGroupItems: 12,
+          maxGroupSize: group,
+          poolWaitMs: 2000,
+          itemCount: () => 1,
+          itemKeys: (i) => [String(Math.floor(i / 2))],
+          serialKeys: (i) => [String(i), String(i + 1)],
+          runSolo: async (i) => {
+            if (i === -1) await held.promise;
+            else actual.push(i);
+            return i;
+          },
+          runGroup: async (items) => {
+            actual.push(...items);
+            return items;
+          },
+        });
+        const order = Array.from({ length: count }, (_, i) => i);
+        const pending = Promise.all(
+          [-1, ...order].map((i) =>
+            dispatcher.enqueue(String(i % width), i, {
+              signal: new AbortController().signal,
+              deadlineAtMs: Date.now() + 5000,
+            }),
+          ),
+        );
+        held.resolve();
+        expect(await pending).toEqual([-1, ...order]);
+        expect(actual).toEqual(order);
+      },
+      { seed: 710, runs: 40 },
+    );
+  });
+
   it('a duplicate event ID must not let later writes overtake a waiting issue fingerprint', async () => {
     const held = gate();
     const batches: string[][] = [];
@@ -453,6 +497,141 @@ describe('coalescer property invariants', () => {
       { seed: 704, runs: 12 },
     );
   });
+
+  it.each(['queue', 'fallback', 'live'] as const)(
+    'property: clock rollback cannot renew a write budget during %s',
+    async (stage) => {
+      await forAllAsync(
+        arb.record({ budgetMs: arb.int(1000, 4000), rollback: arb.int(1, 60000) }),
+        async ({ budgetMs, rollback }) => {
+          const hold = gate();
+          const base = Date.now();
+          const wall = vi.spyOn(Date, 'now').mockReturnValue(base);
+          const monotone = vi.spyOn(performance, 'now').mockReturnValue(0);
+          const elapsed = stage === 'live' ? budgetMs - 20 : budgetMs;
+          function shift() {
+            monotone.mockReturnValue(elapsed);
+            wall.mockReturnValue(base - rollback);
+          }
+          const started: string[] = [];
+          const dispatcher = createCoalescingDispatcher<string, string>({
+            budget: createGlobalFlusherBudget(1),
+            maxLaneFlushers: 1,
+            maxQueuePerLane: 4,
+            maxGroupSize: 4,
+            maxGroupItems: 4,
+            poolWaitMs: 5000,
+            itemCount: () => 1,
+            itemKeys: (id) => [id],
+            runSolo: async (id, op) => {
+              started.push(id);
+              if (id === 'hold') await hold.promise;
+              if (id === 'first') shift();
+              if (id === 'late') expect(op.deadlineAtMs - Date.now()).toBe(20);
+              return id;
+            },
+            runGroup: async () => {
+              throw coalesceFallback;
+            },
+          });
+          const enqueue = (id: string) =>
+            dispatcher.enqueue('lane', id, {
+              signal: new AbortController().signal,
+              deadlineAtMs: base + budgetMs,
+            });
+          try {
+            const first = enqueue('hold');
+            const sibling = stage === 'fallback' ? enqueue('first') : undefined;
+            const late = enqueue('late');
+            const result = Promise.allSettled([first, sibling, late]);
+            if (!sibling) shift();
+            hold.resolve();
+            const outcomes = await result;
+            expect(outcomes[0]).toMatchObject({ status: 'fulfilled', value: 'hold' });
+            if (sibling) expect(outcomes[1]).toMatchObject({ status: 'fulfilled', value: 'first' });
+            if (stage === 'live')
+              expect(outcomes[2]).toEqual({ status: 'fulfilled', value: 'late' });
+            else {
+              expect(started).not.toContain('late');
+              expect(outcomes[2]).toMatchObject({
+                status: 'rejected',
+                reason: { code: 'storage_unavailable', outcome: 'not_committed' },
+              });
+            }
+          } finally {
+            hold.resolve();
+            wall.mockRestore();
+            monotone.mockRestore();
+          }
+        },
+        { seed: 709, runs: 12 },
+      );
+    },
+  );
+
+  it.each(['assembly', 'transaction'] as const)(
+    'property: wall clock rollback during %s cannot extend a grouped write past its original budget',
+    async (stage) => {
+      const offset = Date.now();
+      const wall = vi.spyOn(Date, 'now').mockReturnValue(offset);
+      const mono = vi.spyOn(performance, 'now').mockReturnValue(0);
+      const hold = gate();
+      const entered: string[] = [];
+      function jump() {
+        mono.mockReturnValue(1000);
+        wall.mockReturnValue(offset - 30000);
+      }
+      const dispatcher = createCoalescingDispatcher<string, string>({
+        budget: createGlobalFlusherBudget(1),
+        maxLaneFlushers: 1,
+        maxQueuePerLane: 4,
+        maxGroupItems: 4,
+        maxGroupSize: 4,
+        poolWaitMs: 5000,
+        itemCount: () => 1,
+        itemKeys: (id) => {
+          if (stage === 'assembly' && id === 'second') jump();
+          return [id];
+        },
+        runSolo: async (id) => {
+          if (id === 'hold') await hold.promise;
+          else entered.push(id);
+          return id;
+        },
+        runGroup: async (items, context) => {
+          if (stage === 'transaction') jump();
+          remaining(budget(context.operation));
+          entered.push(...items);
+          return items;
+        },
+      });
+      try {
+        const outcomes = Promise.allSettled(
+          ['hold', 'first', 'second'].map((id) =>
+            dispatcher.enqueue('lane', id, {
+              signal: new AbortController().signal,
+              deadlineAtMs: offset + 1000,
+            }),
+          ),
+        );
+        mono.mockReturnValue(999);
+        wall.mockReturnValue(offset + 999);
+        hold.resolve();
+        expect(await outcomes).toMatchObject([
+          { status: 'fulfilled' },
+          ...Array.from({ length: 2 }, () => ({
+            status: 'rejected',
+            reason: { code: 'storage_unavailable', outcome: 'not_committed' },
+          })),
+        ]);
+        expect(entered).toEqual([]);
+      } finally {
+        hold.resolve();
+        wall.mockRestore();
+        mono.mockRestore();
+      }
+    },
+  );
 
   it('property: an expired queued write cannot start when completion beats the delayed admission timer', async () => {
     await forAllAsync(

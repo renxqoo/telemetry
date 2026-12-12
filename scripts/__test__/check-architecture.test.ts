@@ -1,7 +1,7 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { arb, forAllAsync } from '../../tests/support/property.js';
@@ -172,15 +172,31 @@ it('property: every browser SDK entry rejects bare builtins and relative or expo
     `${names.sdk}/next/server`,
     `${names.sdk}/tracing/server`,
   ];
-  for (const file of ['browser.ts', 'react.tsx', 'next/client.ts']) {
-    const referencesFromFile = references.map((reference) =>
-      file.includes('/') && reference.startsWith('./') ? `../${reference.slice(2)}` : reference,
-    );
+  const manifest = JSON.parse(
+    await readFile(new URL('../../packages/sdk/package.json', import.meta.url), 'utf8'),
+  ) as {
+    exports: Record<string, string>;
+  };
+  const browserEntries = Object.entries(manifest.exports).filter(
+    ([entry]) => !entry.endsWith('/server'),
+  );
+  expect(browserEntries.map(([name]) => name)).toEqual(
+    expect.arrayContaining(['./browser', './react', './next/client']),
+  );
+  for (const [, target] of browserEntries) {
+    const file = relative('src', target);
+    const referencesFromFile = references.map((reference) => {
+      if (!reference.startsWith('./')) return reference;
+      const path = relative(dirname(file), reference);
+      return path.startsWith('.') ? path : './' + path;
+    });
     const source = referencesFromFile.map((reference) => `import ${JSON.stringify(reference)};`);
     const result = await check('sdk', source.join('\n'), file);
     expect(result.status).not.toBe(0);
     for (const reference of referencesFromFile)
-      expect(result.stderr).toContain(`imports ${reference}`);
+      expect(result.stderr).toContain(
+        `${join('packages/sdk/src', file)}: SDK browser graph imports ${reference}`,
+      );
   }
 });
 

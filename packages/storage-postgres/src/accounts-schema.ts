@@ -148,7 +148,7 @@ BEGIN
  IF n>0 THEN RETURN expired+n; END IF;
  WITH doomed AS (
   SELECT ctid FROM telemetry.issue_affected_users WHERE project_id=job.project_id AND environment=job.environment
-  AND user_hash IN (SELECT md5(u) FROM unnest(job.users) AS parsed(u)) LIMIT batch_size
+  AND user_hash IN (SELECT 'u:' || md5(u) FROM unnest(job.users) AS parsed(u)) LIMIT batch_size
  )
  DELETE FROM telemetry.issue_affected_users t USING doomed d WHERE d.ctid=t.ctid;
  GET DIAGNOSTICS n=ROW_COUNT;

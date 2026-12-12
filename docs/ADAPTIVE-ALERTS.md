@@ -59,6 +59,8 @@ telemetry alerts create --environment production --service api --kind log_thresh
 
 ## 关联与投递
 
+Worker 按渠道判断是否投递成功。通用 Webhook 和 Slack 收到 HTTP 2xx 即记为 `sent`。[钉钉](https://help.aliyun.com/zh/iot-studio/user-guide/dingtalk-chatbot) 的 Markdown 请求使用 `msgtype` 字段，响应还需包含数值 `errcode: 0`。[飞书](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN) 的交互卡片响应还需包含数值 `code: 0`。两个机器人渠道都在单次请求的 5 秒内读取至多 64 KiB 的 UTF-8 JSON。错误码非零、缺少确认字段、正文不完整或超限时记为 `failed`，不启动冷却或关联抑制。投递记录保留 HTTP 状态，不保存渠道响应正文。
+
 轮询类阈值规则可设置 `correlation`，指定业务组及 1 至 86400 秒的回看时间。Worker 在现有主租约内按创建时间、规则 ID 依次评估。仅同项目、环境、服务范围、来源、组和目标渠道的其他规则近期投递成功后，才抑制本规则在该渠道上的重复通知。多渠道分别判断。独立冷却优先。被抑制的渠道保留 suppressed 记录、原因和可用的关联投递 ID。failed 与 suppressed 不建立新的抑制窗口，按原有机制重试。移除配置时以 null 清空。外部接收方成功与本地记录提交之间发生中断仍可能重发。显式分组只适用于同一故障可能产生的多个信号。
 
 投递记录保存本次投递时的规则服务范围。修改或删除规则不改变既有投递的可见性。单服务记录继续由具有该服务范围和信号权限的账号读取，跨服务记录和缺少服务快照的历史记录仅向具备项目全部服务范围和对应信号权限的账号开放。迁移不根据当前规则推测历史归属。

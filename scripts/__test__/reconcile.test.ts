@@ -1,3 +1,4 @@
+import { forAllAsync } from '../../tests/support/property.js';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -61,6 +62,58 @@ async function compare(expected: string, ack: string, ...actual: string[]) {
     expect(raw).not.toContain(secret);
   return { code: result.code, ...JSON.parse(raw) };
 }
+it('property: three-way reconciliation is invariant under row permutation and counts set differences independently of multiplicity', async () => {
+  await forAllAsync(
+    (rng) => {
+      const draw = () =>
+        rng.shuffle([0, ...Array.from({ length: rng.int(1, 16) }, () => rng.int(0, 7))]);
+      return { plan: draw(), receipts: draw(), rows: draw() };
+    },
+    async ({ plan, receipts, rows }) => {
+      const signal = (n: number) => ({ ...event, service: 'scope' + n });
+      const expected = await source('expected', plan.map(signal));
+      const ack = await source(
+        'ack',
+        receipts.map((n) => ({ ...signal(n), status: 'stored' })),
+      );
+      const actual = await source('actual', rows.map(signal));
+      const difference = (a: number[], b: number[]) =>
+        new Set(a.filter((n) => !b.includes(n))).size;
+      const repeated = (a: number[]) => a.length - new Set(a).size;
+      const report = await compare(expected, ack, actual);
+      expect(report.totals).toMatchObject({
+        expected: plan.length,
+        acknowledged: receipts.length,
+        stored: rows.length,
+        duplicate_expected: repeated(plan),
+        duplicate_ack: repeated(receipts),
+        duplicate_stored: repeated(rows),
+        missing: difference(plan, rows),
+        unconfirmed: difference(plan, receipts),
+        unexpected: difference(rows, plan),
+        unexpected_ack: difference(receipts, plan),
+        ack_without_storage: difference(receipts, rows),
+        stored_without_ack: difference(rows, receipts),
+      });
+      const distinct = [...new Set(plan)];
+      const same = [plan, receipts, rows].every(
+        (items) => items.length === distinct.length && distinct.every((n) => items.includes(n)),
+      );
+      expect(report.consistent).toBe(same);
+      const complete = await compare(
+        await source('clean-plan', distinct.map(signal)),
+        await source(
+          'clean-ack',
+          distinct.toReversed().map((n) => ({ ...signal(n), status: 'already_present' })),
+        ),
+        await source('clean-rows', distinct.toSorted((a, b) => a - b).map(signal)),
+      );
+      expect(complete).toMatchObject({ code: 0, consistent: true });
+    },
+    { seed: 814, runs: 10 },
+  );
+});
+
 it('reports duplicates and missing or extra identities separately even when streams have equal sizes', async () => {
   const a = { ...event, kind: 'error' };
   const b = { ...event, environment: 'staging' };

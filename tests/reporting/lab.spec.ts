@@ -44,6 +44,13 @@ test('lab keeps browser sessions separate and links exposures, generated artwork
   const result = await (await page.request.get(origin + '/records')).json();
   expect(result.signals).toEqual(
     expect.arrayContaining([
+      ...['lab.gateway.render', 'lab.artwork.draw'].map((name) =>
+        expect.objectContaining({
+          name,
+          trace: done.trace,
+          properties: expect.objectContaining({ status_code: 0 }),
+        }),
+      ),
       expect.objectContaining({
         name: 'lab.gateway.render',
         trace: error.trace,
@@ -92,20 +99,22 @@ test('a rejected recording leaves the lab ready to retry without showing a previ
   await record.click();
   await stop.click();
   await expect(page.locator('#play')).toBeVisible();
-  const previous = await page.locator('#play').getAttribute('href');
-  await page.route('**/v1/ingest/replay', (route) =>
-    route.fulfill({ status: 400, headers: { 'access-control-allow-origin': origin } }),
-  );
-  await record.click();
-  await expect(page.locator('#recordstate')).toContainText('录制出现异常');
-  await expect(record).toBeEnabled();
-  const updated = page.waitForResponse(origin + '/records');
-  await page.getByRole('button', { name: '刷新' }).click();
-  await updated;
-  await expect(page.locator('#play')).toBeHidden();
-  await page.unroute('**/v1/ingest/replay');
-  await record.click();
-  await stop.click();
-  await expect(page.locator('#play')).toBeVisible();
-  await expect(page.locator('#play')).not.toHaveAttribute('href', previous!);
+  for (const status of [400, 413, 422]) {
+    const previous = await page.locator('#play').getAttribute('href');
+    await page.route('**/v1/ingest/replay', (route) =>
+      route.fulfill({ status, headers: { 'access-control-allow-origin': origin } }),
+    );
+    await record.click();
+    await expect(page.locator('#recordstate')).toContainText('录制出现异常');
+    await expect(record).toBeEnabled();
+    const updated = page.waitForResponse(origin + '/records');
+    await page.getByRole('button', { name: '刷新' }).click();
+    await updated;
+    await expect(page.locator('#play')).toBeHidden();
+    await page.unroute('**/v1/ingest/replay');
+    await record.click();
+    await stop.click();
+    await expect(page.locator('#play')).toBeVisible();
+    await expect(page.locator('#play')).not.toHaveAttribute('href', previous!);
+  }
 });

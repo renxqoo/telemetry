@@ -1,3 +1,4 @@
+import { createAdmission } from '../admission.js';
 import { expect, it, vi } from 'vitest';
 import { type ApplicationMetricsSink, createCollector, createConfigManager } from '../index.js';
 import type { TelemetryStore } from '../../../storage-contract/src/index.js';
@@ -75,6 +76,61 @@ function heldCollector(waitMs = 1000, httpCapacity = 1) {
     app,
   };
 }
+
+it('exhausts four arrivals under every small HTTP, ingest and trace budget without leaking a reservation', async () => {
+  const { limits } = createTestConfiguration().configuration;
+  limits.ingest_queue = { capacity: 1, wait_ms: 1000 };
+  const kinds = ['read', 'event', 'trace'] as const;
+  for (const http of [1, 2, 3]) {
+    for (let writes = 1; writes <= http; writes++) {
+      for (let traces = 1; traces <= http; traces++) {
+        limits.max_concurrent = http;
+        limits.traces.max_concurrent = traces;
+        for (let path = 0; path < kinds.length ** 4; path++) {
+          const admission = createAdmission(writes);
+          const live: string[] = [];
+          for (let i = 0; i < 4; i++) {
+            const kind = kinds[Math.floor(path / kinds.length ** i) % kinds.length]!;
+            const candidate = [...live, kind];
+            const fits =
+              candidate.length <= http &&
+              candidate.filter((k) => k !== 'read').length <= writes &&
+              candidate.filter((k) => k === 'trace').length <= traces;
+            const cancel = new AbortController();
+            const ticket = admission.enter(
+              limits,
+              kind === 'trace',
+              cancel.signal,
+              kind !== 'read',
+            );
+            if (fits) {
+              expect(ticket).toBe(true);
+              live.push(kind);
+            } else if (kind === 'read') expect(ticket).toBe(false);
+            else {
+              expect(admission.metrics()).toContain('telemetry_ingest_waiting 1');
+              cancel.abort();
+              expect(await ticket).toBe(false);
+            }
+          }
+          for (const kind of live) admission.release(kind === 'trace', kind !== 'read');
+          expect(admission.metrics()).toEqual(
+            expect.arrayContaining([
+              'telemetry_active_trace_requests 0',
+              'telemetry_ingest_waiting 0',
+            ]),
+          );
+          const signal = new AbortController().signal;
+          for (let i = 0; i < http; i++)
+            expect(admission.enter(limits, i === 0, signal, i < writes)).toBe(true);
+          expect(admission.enter(limits, false, signal, false)).toBe(false);
+          for (let i = 0; i < http; i++) admission.release(i === 0, i < writes);
+          admission.close();
+        }
+      }
+    }
+  }
+});
 
 it('a non-ingest request cannot take the only write slot when HTTP has spare capacity', async () => {
   const service = heldCollector(100, 3);

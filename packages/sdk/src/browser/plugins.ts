@@ -107,7 +107,12 @@ export function installExposurePlugin(
   const once = options.once ?? true;
   const selector = `[${attribute}]`;
 
-  const exposed = new WeakSet<Element>();
+  const exposed = new WeakMap<Element, string>();
+  let stopped = false;
+
+  function alreadySeen(el: Element) {
+    return once && exposed.has(el) && exposed.get(el) === el.getAttribute(attribute)?.trim();
+  }
   const timers = new Map<Element, ReturnType<typeof setTimeout>>();
 
   function clearPendingTimer(el: Element): void {
@@ -131,8 +136,8 @@ export function installExposurePlugin(
 
   function emitExposure(el: Element, ratio: number): void {
     timers.delete(el);
-    if (el.isConnected === false) return;
-    if (once && exposed.has(el)) return;
+    if (stopped || document.hidden || el.isConnected === false) return;
+    if (alreadySeen(el)) return;
     if (isSensitiveElement(el)) return;
     const exposeId = el.getAttribute(attribute)?.trim();
     if (!exposeId) return;
@@ -147,7 +152,7 @@ export function installExposurePlugin(
       duration_ms: minDurationMs,
     });
     if (once) {
-      exposed.add(el);
+      exposed.set(el, exposeId);
       io.unobserve(el);
     }
   }
@@ -155,9 +160,10 @@ export function installExposurePlugin(
   const io = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
+        if (stopped || document.hidden) return;
         const el = entry.target;
         if (entry.isIntersecting && entry.intersectionRatio >= threshold) {
-          if (once && exposed.has(el)) continue;
+          if (alreadySeen(el)) continue;
           if (timers.has(el)) continue;
           if (minDurationMs === 0) {
             emitExposure(el, entry.intersectionRatio);
@@ -177,40 +183,68 @@ export function installExposurePlugin(
   function observeTree(rootNode: ParentNode): void {
     if ('matches' in rootNode && typeof rootNode.matches === 'function') {
       const el = rootNode as Element;
-      if (el.matches(selector) && (!once || !exposed.has(el))) io.observe(el);
+      if (el.matches(selector) && !alreadySeen(el)) io.observe(el);
     }
     const nodes = rootNode.querySelectorAll(selector);
     for (let i = 0; i < nodes.length; i += 1) {
       const el = nodes[i]!;
-      if (!once || !exposed.has(el)) io.observe(el);
+      if (!alreadySeen(el)) io.observe(el);
     }
   }
 
-  observeTree(document);
-
-  let mo: MutationObserver | undefined;
-  if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-    mo = new MutationObserver((mutations) => {
-      for (const mutation of mutations) {
-        for (let i = 0; i < mutation.removedNodes.length; i += 1) {
-          const node = mutation.removedNodes[i];
-          if (node && node.nodeType === 1) unobserveTree(node as Element);
-        }
-        for (let i = 0; i < mutation.addedNodes.length; i += 1) {
-          const node = mutation.addedNodes[i];
-          if (node && node.nodeType === 1) observeTree(node as Element);
-        }
-      }
-    });
-    mo.observe(document.documentElement, { childList: true, subtree: true });
-  }
-
-  return () => {
+  function visibilityChanged() {
     for (const handle of timers.values()) clearTimeout(handle);
     timers.clear();
+    io.takeRecords?.();
     io.disconnect();
+    if (!stopped && !document.hidden) observeTree(document);
+  }
+  let mo: MutationObserver | undefined;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    document.removeEventListener?.('visibilitychange', visibilityChanged);
     mo?.disconnect();
-  };
+    visibilityChanged();
+  }
+  function mutationsChanged(mutations: MutationRecord[]) {
+    if (stopped || document.hidden) return;
+    for (const mutation of mutations) {
+      if (mutation.type === 'attributes') {
+        const el = mutation.target as Element;
+        if (mutation.oldValue === el.getAttribute(attribute)) continue;
+        clearPendingTimer(el);
+        io.unobserve(el);
+        if (el.isConnected && el.matches(selector) && !alreadySeen(el)) io.observe(el);
+        continue;
+      }
+      for (let i = 0; i < mutation.removedNodes.length; i += 1) {
+        const node = mutation.removedNodes[i];
+        if (node && node.nodeType === 1) unobserveTree(node as Element);
+      }
+      for (let i = 0; i < mutation.addedNodes.length; i += 1) {
+        const node = mutation.addedNodes[i];
+        if (node && node.nodeType === 1) observeTree(node as Element);
+      }
+    }
+  }
+  try {
+    if (!document.hidden) observeTree(document);
+    document.addEventListener?.('visibilitychange', visibilityChanged);
+    if (typeof MutationObserver !== 'undefined' && document.documentElement) {
+      mo = new MutationObserver(mutationsChanged);
+      mo.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributeFilter: [attribute],
+        attributeOldValue: true,
+      });
+    }
+    return stop;
+  } catch (error) {
+    stop();
+    throw error;
+  }
 }
 
 export function installAutoClickPlugin(

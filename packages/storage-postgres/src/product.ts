@@ -1,5 +1,11 @@
 import { accountActivity } from './activity.js';
-import { audiencePredicate, memberPage, memberPageSql, comparisonRange } from './analysis-scope.js';
+import {
+  audiencePredicate,
+  memberPage,
+  memberPageSql,
+  comparisonRange,
+  prepareAnalyticsTime,
+} from './analysis-scope.js';
 import { buildModelQuery } from './behavior-models.js';
 import { calendarRetention } from './calendar-retention.js';
 import {
@@ -1278,27 +1284,11 @@ RETURNING o.*`,
     allowedKinds: string[],
     input: Pick<AnalyticsGenericQuery, 'time_zone' | 'time_field'>,
   ) {
-    if (
-      (input.time_field !== undefined &&
-        input.time_field !== 'received_at' &&
-        input.time_field !== 'occurred_at') ||
-      (input.time_zone !== undefined &&
-        (input.time_zone.length > 64 ||
-          !/^(?:UTC|[A-Za-z_]+(?:\/[A-Za-z_][A-Za-z0-9_+-]*)+)$/.test(input.time_zone)))
-    )
-      throw new StoreError('invalid_request');
-
-    const scope = setScopeSql(access, allowedKinds);
-    if (input.time_zone && input.time_zone !== 'UTC') {
-      scope.sql += `, timezone($${scope.params.push(input.time_zone)}::text, statement_timestamp())`;
-    }
-    try {
-      await query(connection, scope.sql, scope.params, value);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && error.code === '22023')
-        throw new StoreError('invalid_request');
-      throw error;
-    }
+    await prepareAnalyticsTime(
+      input,
+      (sql, params) => query(connection, sql, params, value),
+      setScopeSql(access, allowedKinds),
+    );
   }
 
   const analytics: AnalyticsStore = {
@@ -3427,7 +3417,12 @@ FROM summary s`,
        SELECT device_id FROM ${identityBindingsSql} binding
        WHERE binding.project_id=$1 AND binding.environment=$2 AND binding.user_id IN (${memberSql.replaceAll('$3', '$7')})))
      AND (${accountIdSql}=$7 OR (il.user_id IS NULL AND e.ctx_device_id=$7 AND $9::boolean AND NOT EXISTS (
-       SELECT 1 FROM telemetry.identity_history h WHERE h.project_id=$1 AND h.environment=$2 AND h.user_id=$7)))))
+       SELECT 1 FROM telemetry.identity_history h WHERE h.project_id=$1 AND h.environment=$2 AND h.user_id=$7
+       UNION ALL
+       SELECT 1 FROM telemetry.account_aliases a WHERE a.project_id=$1 AND a.environment=$2 AND a.account_id=$7
+       UNION ALL
+       SELECT 1 FROM telemetry.telemetry_events u WHERE u.project_id=$1 AND u.environment=$2
+        AND u.service=ANY($3::text[]) AND u.ctx_user_id=$7 AND u.retain_until>transaction_timestamp())))))
  ORDER BY e.occurred_at ${dir}, e.received_at ${dir}, e.event_id ${dir}
  LIMIT $8`,
           [

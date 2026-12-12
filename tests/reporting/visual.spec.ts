@@ -22,6 +22,53 @@ declare global {
   }
 }
 
+test('the built exposure plugin recognizes successive identities on one recycled browser node', async ({
+  page,
+}) => {
+  await page.route('http://telemetry.test/', (route) =>
+    route.fulfill({
+      contentType: 'text/html',
+      body: '<button data-telemetry-expose="first">Next</button><output></output>',
+    }),
+  );
+  await page.route('http://telemetry.test/plugins.js', (route) =>
+    route.fulfill({
+      path: 'dist/telemetry-sdk/browser/plugins.js',
+      contentType: 'text/javascript',
+    }),
+  );
+  await page.goto('http://telemetry.test/');
+  await page.evaluate(async () => {
+    const url = '/plugins.js';
+    const plugins: typeof import('../../packages/sdk/src/browser/plugins.js') = await import(url);
+    const output = document.querySelector('output')!;
+    const button = document.querySelector('button')!;
+    const ids = ['second', 'third'];
+    button.onclick = () => {
+      button.dataset.telemetryExpose = ids.shift();
+    };
+    const stop = plugins.installExposurePlugin(
+      {
+        track(name, props) {
+          output.value += name + '=' + String(props?.element_id) + ' ';
+          return 'id';
+        },
+      },
+      { minDurationMs: 20 },
+    );
+    window.addEventListener('pagehide', stop, { once: true });
+  });
+  const next = page.getByRole('button', { name: 'Next' });
+  const output = page.locator('output');
+  await expect(output).toHaveText('element_expose=first');
+  await next.click();
+  await expect(output).toHaveText('element_expose=first element_expose=second');
+  await next.click();
+  await expect(output).toHaveText(
+    'element_expose=first element_expose=second element_expose=third',
+  );
+});
+
 test('Chromium executes bucketed releases, excludes sensitive clicks, acknowledges ordinary interactions and stops after rollback', async ({
   page,
 }) => {

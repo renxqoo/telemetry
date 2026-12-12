@@ -81,7 +81,43 @@ function sampleTrace(projectId: string): CanonicalSpans {
   };
 }
 
-function access(projectId = project, services = ['api', 'web']): ProductAccess {
+function issueBatch(
+  projectId: string,
+  actor: string,
+  keys: readonly string[],
+  copies: number,
+): CanonicalBatch {
+  return {
+    scope: {
+      projectId,
+      environment: 'production',
+      service: 'api',
+      source: 'browser',
+      release: 'v1',
+      buildId: 'b1',
+      policyVersion: '1',
+      retentionDays: 30,
+      receiptDays: 7,
+    },
+    events: keys.flatMap((key) =>
+      Array.from({ length: copies }, () => ({
+        payload: {
+          id: randomUUID(),
+          occurred_at: new Date().toISOString(),
+          kind: 'error' as const,
+          name: 'error',
+          properties: {},
+          context: { [key]: actor },
+          error: { type: 'Failure', handled: false, mechanism: 'manual' as const, frames: [] },
+        },
+        digest: '1'.repeat(64),
+        fingerprint: 'v2:scope',
+      })),
+    ),
+  };
+}
+
+function access(projectId: string = project, services = ['api', 'web']): ProductAccess {
   return {
     projectId,
     environment: 'production',
@@ -1091,6 +1127,111 @@ describe('PostgreSQL product storage capabilities', () => {
     } finally {
       await admin.end();
     }
+  });
+
+  it('repeated migrations recover collapsed issue identities from retained errors and keep older counts', async () => {
+    const projectId = randomUUID();
+    const writer = makeStore('collector');
+    const reader = makeStore('query');
+    const mixed = randomUUID();
+    const identity = {
+      projectId: mixed,
+      environment: 'production',
+      deviceId: 'shared',
+      userId: 'old',
+    };
+    await writer.profiles!.mutate({ ...identity, set: { state: 'active' } }, operation());
+    await writer.profiles!.mutate({ ...identity, unlink: true }, operation());
+    await writer.writer.appendBatch(issueBatch(mixed, 'shared', ['device_id'], 1), operation());
+    const batch = issueBatch(projectId, 'shared', ['device_id', 'session_id', 'user_id'], 1);
+    await writer.writer.appendBatch(batch, operation());
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    try {
+      await admin.query(
+        'ALTER TABLE telemetry.issue_affected_users DROP CONSTRAINT IF EXISTS issue_actor_namespace',
+      );
+      await admin.query('DELETE FROM telemetry.issue_affected_users WHERE project_id=$1', [
+        projectId,
+      ]);
+      await admin.query(
+        `INSERT INTO telemetry.issue_affected_users(project_id,environment,fingerprint,service,user_hash,first_seen_at)
+        SELECT e.project_id,e.environment,e.fingerprint,e.service,md5(actor),min(e.received_at)
+        FROM telemetry.telemetry_events e CROSS JOIN (VALUES ('shared'),('expired')) t(actor)
+        WHERE project_id=$1 GROUP BY 1,2,3,4,5`,
+        [projectId],
+      );
+      await admin.query(
+        `INSERT INTO telemetry.issue_affected_users(project_id,environment,fingerprint,service,user_hash,first_seen_at)
+        SELECT project_id,environment,fingerprint,service,md5('shared'),first_seen_at-interval '31 days'
+        FROM telemetry.issue_affected_users WHERE project_id=$1`,
+        [mixed],
+      );
+    } finally {
+      await admin.end();
+    }
+    expect.soft((await writer.readiness(operation())).ready).toBe(false);
+    const issues = async (id: string) =>
+      (await reader.issues!.findIssues({ sort: 'count', limit: 10 }, access(id), operation()))
+        .items;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await migrate(connectionString!);
+      expect((await writer.readiness(operation())).ready).toBe(true);
+      expect(await issues(projectId)).toMatchObject([{ event_count: 3, affected_users: 4 }]);
+      expect(await issues(mixed)).toMatchObject([{ affected_users: 2 }]);
+    }
+    await reader.accounts!.manage(
+      [access(mixed)],
+      'operator',
+      { action: 'forget', account_id: 'shared' },
+      operation(),
+    );
+    await maintain(connectionString!);
+    expect(await issues(mixed)).toMatchObject([{ affected_users: 1 }]);
+    await writer.writer.appendBatch(
+      {
+        ...batch,
+        events: batch.events.map((e) => ({ ...e, payload: { ...e.payload, id: randomUUID() } })),
+      },
+      operation(),
+    );
+    expect(await issues(projectId)).toMatchObject([{ event_count: 6, affected_users: 4 }]);
+  });
+
+  it('property: same-named user, anonymous device and session do not collapse in affected users', async () => {
+    const writer = makeStore('collector');
+    const reader = makeStore('query');
+    await forAllAsync(
+      (rng) => ({
+        keys: rng.shuffle(['device_id', 'user_id', 'session_id'] as const),
+        copies: rng.int(1, 4),
+        actor: 'actor' + rng.int(1, 512),
+      }),
+      async ({ keys, copies, actor }) => {
+        const projectId = randomUUID();
+        const batch = issueBatch(projectId, actor, keys, copies);
+        const read = async () =>
+          (
+            await reader.issues!.findIssues(
+              { sort: 'count', limit: 10 },
+              access(projectId),
+              operation(),
+            )
+          ).items;
+        await writer.writer.appendBatch(batch, operation());
+        await writer.writer.appendBatch(batch, operation());
+        expect(await read()).toMatchObject([{ event_count: 3 * copies, affected_users: 3 }]);
+        await reader.accounts!.manage(
+          [access(projectId)],
+          'operator',
+          { action: 'forget', account_id: actor },
+          operation(),
+        );
+        await maintain(connectionString!);
+        expect(await read()).toMatchObject([{ event_count: 3 * copies, affected_users: 2 }]);
+      },
+      { seed: 755, runs: 4 },
+    );
   });
 
   it('aggregates issues with sharded counts, affected users, regressions, and transactional alert outbox', async () => {

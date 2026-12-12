@@ -391,6 +391,7 @@ describe('CLI property invariants and bug regressions', () => {
                   {
                     trace_id: '0'.repeat(32),
                     span_id: '0'.repeat(16),
+                    environment: 'prod',
                     service: 'web',
                     received_at: '2026-11-01T00:00:00.000Z',
                     duration_ns: '1',

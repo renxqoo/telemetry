@@ -1,5 +1,51 @@
 import { expect, it } from 'vitest';
+import { arb, forAll } from '../../tests/support/property.js';
 import { createLoadSchedule } from '../load-schedule.js';
+
+it.each([1, 20])(
+  'property: a batch limit of %i counts refused and missed launches exactly once before the exclusive deadline',
+  (limit) => {
+    forAll(
+      arb.record({
+        duration: arb.int(1, 2000),
+        rate: arb.int(0, limit === 1 ? 500 : 5000),
+        polls: arb.array(
+          arb.record({ elapsed: arb.int(0, 2000), available: arb.boolean() }),
+          1,
+          24,
+        ),
+      }),
+      ({ duration, rate, polls }) => {
+        const schedule = createLoadSchedule(duration, rate, limit);
+        const batch = Math.min(rate, limit);
+        const launches: number[] = [];
+        for (let i = 0; i * batch * 1000 < duration * rate; i++) launches.push(i * batch * 1000);
+        let attempted = 0;
+        let refused = 0;
+        for (const { elapsed, available } of polls.toSorted((a, b) => a.elapsed - b.elapsed)) {
+          const due =
+            elapsed < duration &&
+            attempted < launches.length &&
+            launches[attempted]! <= elapsed * rate;
+          expect(schedule.take(elapsed, available)).toBe(due ? batch : 0);
+          if (due) {
+            attempted++;
+            if (!available) refused++;
+          }
+        }
+        expect(schedule.take(duration, true)).toBe(0);
+        const missed = launches.length - attempted;
+        expect(schedule).toMatchObject({
+          expected: launches.length * batch,
+          scheduled: attempted * batch,
+          sent: (attempted - refused) * batch,
+          unsent: (refused + missed) * batch,
+        });
+      },
+      { seed: 811 },
+    );
+  },
+);
 
 it('fractional launch intervals do not drift into an extra batch at the exclusive deadline', () => {
   const writes = createLoadSchedule(1000, 60, 20);

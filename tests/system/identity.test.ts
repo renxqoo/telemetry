@@ -193,6 +193,91 @@ it('separate simultaneous sign-ins each get a binding even when submitted in the
   expect(await names(a, current === 'Alice' ? 'Bob' : 'Alice')).toContain('before');
 });
 
+it.each(['direct', 'alias', 'root'] as const)(
+  'does not mix a same-named device into the %s timeline without a profile',
+  async (kind) => {
+    for (const shared of ['shared', '账户-1', randomUUID()]) {
+      const a = account();
+      const local = kind === 'direct' ? shared : 'local';
+      const lookup = kind === 'alias' ? local : shared;
+      const visitor = event('visitor');
+      visitor.payload.context = { device_id: shared };
+      const identified = event('identified');
+      identified.payload.context = { user_id: local };
+      await send(a, 'browser', visitor);
+      expect(await names(a, shared)).toEqual(['visitor']);
+      if (kind !== 'direct') {
+        await reader.accounts!.manage(
+          [a],
+          'operator',
+          { action: 'merge', source: local, target: shared },
+          operation(),
+        );
+        expect.soft(await names(a, lookup)).toEqual([]);
+      }
+      await send(a, 'browser', identified);
+      expect.soft(await names(a, lookup)).toEqual(['identified']);
+    }
+  },
+);
+
+it.each(['root', 'member'] as const)(
+  'a later %s profile must not drop an inactive historical member or hide its current tags',
+  async (owner) => {
+    const a = { ...account(), allowWildcardService: true };
+    const root = 'account';
+    const mobile = 'mobile';
+    const recent = owner === 'root' ? root : 'desktop';
+    const mutate = (userId: string, plan: string) =>
+      writer.profiles!.mutate(
+        { projectId: a.projectId, environment: a.environment, userId, set: { plan } },
+        operation(),
+      );
+    await mutate(mobile, 'trial');
+    const window = range();
+    window.to = new Date(Date.now() - 1000).toISOString();
+    await admin.query(
+      "UPDATE telemetry.profile_records SET first_seen_at=$2::timestamptz-interval '1 millisecond' WHERE project_id=$1 AND user_id=$3",
+      [a.projectId, window.to, mobile],
+    );
+    await reader.accounts!.manage(
+      [a],
+      'operator',
+      {
+        action: 'bind',
+        links: (owner === 'root' ? [mobile] : [mobile, recent]).map((external_id) => ({
+          namespace: 'user',
+          external_id,
+          expected_account_id: null,
+          account_id: root,
+        })),
+      },
+      operation(),
+    );
+    const members = (user_id?: string) =>
+      reader.analytics!.audience(
+        {
+          ...window,
+          user_id,
+          definition: {
+            tags: [{ name: 'paid', kind: 'profile', property: 'plan', value: 'paid' }],
+            segments: [],
+          },
+        },
+        a,
+        operation(),
+      );
+    expect(await members()).toMatchObject({ total: 1, items: [{ user_id: root, tags: [] }] });
+    await mutate(recent, 'paid');
+    await mutate('late', 'paid');
+    for (const key of [undefined, root, mobile])
+      expect.soft(await members(key)).toMatchObject({
+        total: 1,
+        items: [{ user_id: root, tags: ['paid'], event_count: 0 }],
+      });
+  },
+);
+
 it('does not count a logged-out device as a later account with the same id', async () => {
   const a = account();
   await bind(a, 'Alice');

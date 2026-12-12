@@ -447,6 +447,8 @@ async function exportEvents(
   const format = options.format ?? 'ndjson';
   if (!['events', 'errors', 'logs'].includes(kind) || (options.level && kind !== 'logs'))
     throw new CliError('Invalid export kind.', 2);
+  const allowedKinds =
+    kind === 'events' ? ['event', 'error'] : kind === 'errors' ? ['error'] : ['log'];
   if (!['ndjson', 'csv'].includes(format)) throw new CliError('Invalid export format.', 2);
   const path = resolve(options.out!);
   const manifestPath = `${path}.manifest.json`;
@@ -482,7 +484,7 @@ async function exportEvents(
     }
     for (;;) {
       const page = eventPage(await request(`/v1/${kind}?${params}`, auth, io));
-      if (page.items.some((item) => (item.kind === 'log') !== (kind === 'logs')))
+      if (page.items.some((item) => !allowedKinds.includes(item.kind)))
         throw new CliError('Unexpected signal in export.');
       range = page.range;
       for (const event of page.items) {
@@ -673,10 +675,13 @@ async function importEvents(
   );
   return 0;
 }
-function tracePage(value: unknown): SpanPage {
-  const page = value as SpanPage;
+function tracePage(value: unknown, options: Record<string, string>): SpanPage {
+  const page = value as SpanPage & { trace_id?: unknown; completeness?: unknown };
+  const traceId = (options.id ?? options.trace_id)?.toLowerCase();
+  const spanId = options.span_id?.toLowerCase();
   if (
     !page ||
+    (options.id !== undefined && (page.trace_id !== traceId || page.completeness !== 'unknown')) ||
     !Array.isArray(page.items) ||
     page.items.length > 500 ||
     page.scope !== 'authorized_services' ||
@@ -690,11 +695,17 @@ function tracePage(value: unknown): SpanPage {
     !page.items.every(
       (item) =>
         item &&
+        typeof item.trace_id === 'string' &&
         /^[a-f0-9]{32}$/.test(item.trace_id) &&
         !/^0+$/.test(item.trace_id) &&
+        (traceId === undefined || item.trace_id === traceId) &&
+        typeof item.span_id === 'string' &&
         /^[a-f0-9]{16}$/.test(item.span_id) &&
         !/^0+$/.test(item.span_id) &&
+        (spanId === undefined || item.span_id === spanId) &&
+        item.environment === options.environment &&
         typeof item.service === 'string' &&
+        (options.service === undefined || item.service === options.service) &&
         typeof item.received_at === 'string' &&
         isValidInstant(item.received_at) &&
         typeof item.duration_ns === 'string' &&
@@ -739,7 +750,7 @@ async function traceCommand(
   const route = detail ? `/v1/traces/${options.id.toLowerCase()}` : '/v1/spans';
   if (format === 'json') {
     await io.stdout(
-      `${JSON.stringify(tracePage(await request(`${route}?${params}`, auth, io)))}\n`,
+      `${JSON.stringify(tracePage(await request(`${route}?${params}`, auth, io), options))}\n`,
     );
     return 0;
   }
@@ -750,7 +761,7 @@ async function traceCommand(
   const seenCursors = new Set<string>();
   try {
     for (;;) {
-      const page = tracePage(await request(`${route}?${params}`, auth, io));
+      const page = tracePage(await request(`${route}?${params}`, auth, io), options);
       for (const item of page.items) {
         const key = `${item.received_at}:${item.trace_id}:${item.span_id}`;
         if (lastKey && key >= lastKey) throw new CliError('Trace pagination did not advance.');

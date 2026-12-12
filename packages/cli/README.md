@@ -12,6 +12,8 @@ Run `bun packages/cli/src/main.ts` with one of these commands:
 
 Event and trace exports finish only when the API returns `next_cursor: null`. A missing or blank cursor stops the export with exit code 3 and `complete: false`. Only previously validated pages count toward the output.
 
+An `events` export can contain events and errors. An `errors` or `logs` export accepts only the selected signal. A single unexpected kind stops the export before any row from that page is written.
+
 Credentials come from injected `TELEMETRY_TOKEN` and comma-separated `TELEMETRY_ENDPOINTS`, or `--credentials /absolute/credentials.json` / `TELEMETRY_CREDENTIALS_FILE`. Credential files must be regular files owned by the current user with mode exactly 0600, containing `{ "token": "key_id.secret", "endpoints": ["https://telemetry.example"] }`. Injected fields override the corresponding file fields. Secrets cannot be passed as command parameters. HTTP is accepted only for loopback development endpoints; embedded URL credentials, query strings, fragments, non-root paths and redirects are rejected. Connection failures and HTTP 5xx rotate through the explicitly configured endpoints for at most one round. Unread error bodies are cancelled; HTTP 429 and other client errors do not rotate. At most eight controlled endpoints are accepted. Each attempt is bounded to 10 seconds and each JSON response to 8 MiB. Runtime failure exits 1, invalid arguments exit 2.
 
 A local build directory contains `.telemetry-build.json` with `{ "service": "web", "release": "v1", "build_id": "build-a", "files": { "/app.js": "app.js.map" } }`. All three identity fields must exactly match the input event. Manifest entries are relative paths without empty, `.` or `..` components or backslashes. The build directory, manifest, map files and entry directory components must not be symlinks. The manifest is at most 1 MiB and each map at most 16 MiB; only regular files are accepted. The reader pins the selected build directory and each directory component, then validates and reads each artifact from one file descriptor. Concurrent path replacements cannot redirect reads outside the selected build directory. No network source maps are fetched.
@@ -27,6 +29,8 @@ Trace commands require `read:traces`:
 - Both support `--format json|ndjson`. JSON returns one page; NDJSON follows signed cursors even across short byte-limited pages. `get --format ndjson --out /absolute/trace.ndjson` creates a new file exclusively with mode 0600, writes incrementally, syncs and closes it. Traversal failure exits 3 and prints `complete:false`; full traversal exits 0 and prints `complete:true` to stderr. It does not buffer the whole trace or claim a cross-page snapshot.
 
 Trace default range is the last 24 hours, maximum 7 days, filtered by received time with an exclusive upper bound. Supply explicit bounds for older traces or a recently committed span at the current millisecond. Responses are bounded to 8 MiB; invalid pages or non-advancing pagination fail. Trace credentials use the same protected inputs as event commands. Event list additionally accepts `span_id` with a valid `trace_id`.
+
+Both formats check every span against the requested environment and any specified service, trace ID and span ID. Input IDs may use either case. Returned IDs must be lowercase hexadecimal strings. A detail page must identify the requested trace and report `completeness: "unknown"`. If these checks fail, the CLI discards that page and exits 1 for JSON or 3 for NDJSON.
 
 ## Offline session replay
 

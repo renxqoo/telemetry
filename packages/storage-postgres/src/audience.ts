@@ -204,10 +204,16 @@ export function buildAudienceSet(
  ${counts.length ? ', ' + counts.join(', ') : ''}
  FROM (SELECT * FROM evidence ${spanRows}) signals ${user ? 'WHERE user_id=' + user : ''} GROUP BY user_id
 ), profile AS (
- SELECT user_id,properties,first_seen_at FROM ${liveProfilesSql}
+ SELECT user_id,properties FROM ${liveProfilesSql}
  WHERE project_id=$1 AND environment=$2 ${user ? 'AND user_id=' + user : ''}
 ), population AS (
- SELECT user_id FROM activity UNION SELECT user_id FROM profile WHERE first_seen_at < $5::timestamptz
+ SELECT user_id FROM activity
+ UNION
+ SELECT COALESCE(a.account_id,p.user_id) FROM telemetry.user_profiles p
+ LEFT JOIN telemetry.account_aliases a ON a.project_id=p.project_id AND a.environment=p.environment
+ AND a.namespace='user' AND a.external_id=p.user_id
+ WHERE p.project_id=$1 AND p.environment=$2 AND p.first_seen_at<$5::timestamptz
+ ${user ? 'AND COALESCE(a.account_id,p.user_id)=' + user : ''}
  ${frozen ? 'UNION SELECT user_id FROM frozen' : ''}
  ${ids.length ? 'UNION SELECT user_id FROM listed ' + (user ? ' WHERE user_id=' + user : '') : ''}
 ), labeled AS (

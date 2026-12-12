@@ -14,6 +14,66 @@ import { createTestConfiguration } from '../support/config.js';
 import { startPostgres } from '../support/postgres.js';
 
 const op = () => ({ signal: new AbortController().signal, deadlineAtMs: Date.now() + 5000 });
+it('never publishes an audience version for a time zone rejected by the synchronous query', async () => {
+  const db = await startPostgres();
+  const fixture = createTestConfiguration();
+  const project = fixture.configuration.projects[0]!;
+  project.audiences = {
+    tags: [{ kind: 'list', environment: 'test', user_ids: ['member'], name: 'listed' }],
+    segments: [],
+  };
+  const config = createConfigManager(fixture.configuration);
+  const reader = createPostgresStore({
+    connectionString: db.url,
+    role: 'query',
+    instanceId: 'job-time',
+    profile: 'development',
+    nodeId: 'local',
+  });
+  const api = createQueryApi({
+    config,
+    store: reader,
+    cursorKeys: [{ id: 'clock', secret: fixture.cursorSecret }],
+  });
+  try {
+    await migrate(db.url);
+    const url = await api.listen({ host: '127.0.0.1', port: 0 });
+    const headers = {
+      authorization: 'Bearer ' + fixture.readToken,
+      'content-type': 'application/json',
+    };
+    for (const time_zone of ['PST', '+08:00', 'Mars/Olympus', 'UTC', 'Asia/Singapore']) {
+      const valid = time_zone === 'UTC' || time_zone === 'Asia/Singapore';
+      const body = JSON.stringify({ environment: 'test', time_zone, tag: 'listed' });
+      const send = (suffix: string) =>
+        fetch(url + '/v1/analytics/audience' + suffix, { method: 'POST', body, headers });
+      const sync = await send('');
+      expect(sync.status).toBe(valid ? 200 : 400);
+      expect(await sync.json()).toMatchObject(
+        valid ? { items: [{ user_id: 'member' }] } : { error: { code: 'invalid_request' } },
+      );
+      const job = await send('?async=true&interval_seconds=3600');
+      expect(job.status).toBe(202);
+      const { id } = await job.json();
+      expect(await runAnalysisJob(reader, config, op().signal)).toBe(true);
+      const result = await fetch(url + '/v1/analytics/jobs/' + id + '?environment=test', {
+        headers,
+      });
+      expect
+        .soft(await result.json(), time_zone)
+        .toMatchObject(
+          valid
+            ? { state: 'scheduled', version: 1, items: [{ user_id: 'member' }] }
+            : { state: 'failed', version: 0, attempts: 1, error: 'invalid_request', result: null },
+        );
+    }
+  } finally {
+    await api.close();
+    await reader.close(op());
+    await db.stop();
+  }
+});
+
 it('publishes frozen members, changes and totals with isolated claims, cancellation and expiry', async () => {
   const db = await startPostgres();
   const sql = new Client({ connectionString: db.url });

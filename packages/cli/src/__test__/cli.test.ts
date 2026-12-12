@@ -243,6 +243,67 @@ it('rejects malformed pages rather than marking an export complete', async () =>
   expect(JSON.parse(await readFile(`${output}.manifest.json`, 'utf8')).count).toBe(0);
 });
 
+it.each([
+  ['events', 'event', 'error', true],
+  ['events', 'error', 'event', true],
+  ['errors', 'error', 'error', true],
+  ['logs', 'log', 'log', true],
+  ['errors', 'error', 'event', false],
+  ['errors', 'error', 'log', false],
+  ['logs', 'log', 'event', false],
+  ['logs', 'log', 'error', false],
+  ['events', 'event', 'log', false],
+] as const)(
+  'property: %s export after %s validates the entire next page containing %s',
+  async (kind, first, last, complete) => {
+    await forAllAsync(
+      arb.record({
+        prefix: arb.int(1, 4),
+        offset: arb.int(0, 3),
+        ids: arb.array(arb.uuidV4(), 8, 8),
+      }),
+      async ({ prefix, offset, ids }) => {
+        const item = (signal: StoredEvent['kind'], index: number) => {
+          const sample = event();
+          return {
+            ...sample,
+            id: ids[index],
+            kind: signal,
+            error: signal === 'error' ? sample.error : undefined,
+            level: signal === 'log' ? 'INFO' : undefined,
+          };
+        };
+        const initial = Array.from({ length: prefix }, (_, i) => item(first, i));
+        const final = Array.from({ length: 4 }, (_, i) =>
+          item(i === offset ? last : first, prefix + i),
+        );
+        const io = ioFixture(
+          vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json({ ...page('next', []), items: initial }))
+            .mockResolvedValueOnce(Response.json({ ...page(null, []), items: final })),
+        );
+        const file = join(await temp(), 'signals.ndjson');
+        expect(await runCli(['export', ...filters, '--kind', kind, '--out', file], io)).toBe(
+          complete ? 0 : 3,
+        );
+        const saved = (await readFile(file, 'utf8'))
+          .trim()
+          .split('\n')
+          .map((row) => JSON.parse(row).id);
+        const count = complete ? prefix + 4 : prefix;
+        expect(saved).toEqual(ids.slice(0, count));
+        expect(JSON.parse(await readFile(file + '.manifest.json', 'utf8'))).toMatchObject({
+          kind,
+          complete,
+          count,
+        });
+      },
+      { seed: 619, runs: 4 },
+    );
+  },
+);
+
 it('property: event exports report exactly the durable NDJSON prefix for every page termination', async () => {
   await forAllAsync(
     arb.record({
@@ -618,6 +679,7 @@ it('regression: CLI rejects symlink credentials and symlink symbolicate inputs, 
           {
             trace_id: 'a'.repeat(32),
             span_id: `${traceStep}`.padStart(16, '0'),
+            environment: 'production',
             service: 'api',
             received_at: ts,
             duration_ns: '10',
@@ -647,6 +709,7 @@ it('regression: CLI rejects symlink credentials and symlink symbolicate inputs, 
           {
             trace_id: 'a'.repeat(32),
             span_id: '1'.repeat(16),
+            environment: 'production',
             service: 'api',
             received_at: '2026-11-01',
             duration_ns: '10',

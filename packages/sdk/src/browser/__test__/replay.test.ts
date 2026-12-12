@@ -1,3 +1,4 @@
+import { arb, forAllAsync } from '../../../../../tests/support/property.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { replayEnvelopeSchema, type ReplayEnvelope } from '../../../../protocol/src/replay.js';
 import {
@@ -161,6 +162,49 @@ afterEach(async () => {
 });
 
 describe('optional session replay', () => {
+  it('property: upload delays and repeated acknowledgements cannot shift the replay clock or duplicate the terminal frame', async () => {
+    vi.useFakeTimers();
+    await forAllAsync(
+      arb.record({
+        elapsed: arb.int(0, 4000),
+        failures: arb.int(0, 2),
+        offset: arb.int(-86400000, 86400000),
+      }),
+      async ({ elapsed, failures, offset }) => {
+        const start = Date.UTC(2026, 10, 1) + offset;
+        vi.setSystemTime(start);
+        const { client, requests } = setup((p, i) =>
+          i <= failures ? new Response(null, { status: 503 }) : ack(p, 'already_present'),
+        );
+        const recording = startSessionReplay(client, { consent: true });
+        await vi.advanceTimersByTimeAsync(elapsed);
+        const flush = recording.flush();
+        const end = recording.stop();
+        await vi.advanceTimersByTimeAsync(100);
+        await flush;
+        expect(await end).toMatchObject({
+          state: 'stopped',
+          acknowledgedChunks: 2,
+          pendingChunks: 0,
+        });
+        expect(requests).toHaveLength(failures + 2);
+        for (const attempt of requests.slice(0, -1)) {
+          expect(attempt.payload.chunk).toMatchObject({
+            seq: 0,
+            started_at: new Date(start).toISOString(),
+            replay_id: recording.replayId,
+          });
+          expect(attempt.init.body).toEqual(requests[0]!.init.body);
+        }
+        const terminal = requests.at(-1)!.payload.chunk;
+        expect(terminal.started_at).toBeUndefined();
+        expect(terminal).toMatchObject({ seq: 1, frames: [{ type: 'end', t: elapsed }] });
+        await client.close();
+      },
+      { seed: 315, runs: 16 },
+    );
+  });
+
   it('timestamps the start of recording once rather than the later upload or a retry', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-01T06:30:01.500Z'));

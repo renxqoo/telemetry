@@ -112,7 +112,7 @@ const result = await recording.stop();
 
 - **浏览器**：`createBrowserTelemetry({ dsn })` 或全局单例 `telemetry.init({ dsn })`（`@oneaster/telemetry/browser`）
 - **可选轻量浏览器插件**（独立零 Zod/零 React 入口 `@oneaster/telemetry/browser/plugins`，按需引入、不增加核心包体积）：
-  - `installExposurePlugin`：基于 `IntersectionObserver` + `MutationObserver` 自动采集 `[data-telemetry-expose]` 元素曝光（支持 `threshold`、`minDurationMs`、`once` 与 `data-telemetry-props`）-> `element_expose`。
+  - `installExposurePlugin`：基于 `IntersectionObserver` + `MutationObserver` 自动采集 `[data-telemetry-expose]` 元素曝光（支持 `threshold`、`minDurationMs`、`once` 与 `data-telemetry-props`）-> `element_expose`。曝光需要前台连续达到可见比例与时长阈值。页面隐藏、元素移除或曝光 ID 变更会取消计时，重新可见后重新计时。默认同一节点连续使用同一曝光 ID 时只上报一次。
   - `installAutoClickPlugin`：单事件委托采集点击（默认仅采集显式 `[data-telemetry-click]`，可选 `explicitOnly: false` 覆盖 `a`/`button`/`[role="button"]`，自动跳过密码框与 `[data-telemetry-ignore]`，链接剥离 query/hash，默认不采文本）-> `element_click`。
   - `installWebVitalsPlugin`：基于 `PerformanceObserver` 采集 `LCP`、`CLS`、`INP`、`TTFB` 及 Core Web Vitals 评级 -> `web_vital`。
   - `installBrowserPlugins(client?, { exposure, autoClick, webVitals })`：组合安装并返回统一清理函数（省略 `client` 时自动绑定全局 `telemetry` 单例）。

@@ -36,9 +36,14 @@ export interface Budget {
   requestExpires: number;
 }
 
-export function budget(options: OperationOptions): Budget {
+export type ScheduledOperation = OperationOptions & { requestExpires: number };
+
+export function budget(options: OperationOptions | ScheduledOperation): Budget {
   if (!Number.isFinite(options.deadlineAtMs)) throw new StoreError('storage_unavailable');
-  const expires = performance.now() + Math.max(0, options.deadlineAtMs - Date.now());
+  const expires = Math.min(
+    performance.now() + Math.max(0, options.deadlineAtMs - Date.now()),
+    'requestExpires' in options ? options.requestExpires : Infinity,
+  );
   return { options, expires, requestExpires: expires };
 }
 

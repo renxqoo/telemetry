@@ -1,6 +1,6 @@
 import { performance } from 'node:perf_hooks';
 import { StoreError, type OperationOptions } from '../../storage-contract/src/index.js';
-import { RequestDeadlineExceeded } from './connections.js';
+import { RequestDeadlineExceeded, type ScheduledOperation } from './connections.js';
 
 export const coalesceFallback = Symbol('coalesce_fallback');
 
@@ -29,12 +29,13 @@ interface CoalesceWaiter<TInput, TResult> {
   reject: (error: unknown) => void;
   settled: boolean;
   queueExpires: number;
+  requestExpires: number;
   timer: ReturnType<typeof setTimeout>;
   onAbort: () => void;
 }
 
 export interface CoalescedGroupContext {
-  operation: OperationOptions;
+  operation: ScheduledOperation;
   markCommitStarted: () => void;
 }
 
@@ -48,7 +49,7 @@ export interface CoalescingDispatcherOptions<TInput, TResult> {
   itemCount: (input: TInput) => number;
   itemKeys: (input: TInput) => readonly string[];
   serialKeys?: (input: TInput) => readonly string[];
-  runSolo: (input: TInput, operation: OperationOptions) => Promise<TResult>;
+  runSolo: (input: TInput, operation: ScheduledOperation) => Promise<TResult>;
   runGroup: (inputs: readonly TInput[], ctx: CoalescedGroupContext) => Promise<readonly TResult[]>;
 }
 
@@ -75,6 +76,34 @@ export function createCoalescingDispatcher<TInput, TResult>(
   function cleanupWaiter(waiter: CoalesceWaiter<TInput, TResult>): void {
     clearTimeout(waiter.timer);
     waiter.operation.signal.removeEventListener('abort', waiter.onAbort);
+  }
+
+  function deadline(waiter: Waiter, wall: number, monotonic: number) {
+    return Math.min(
+      waiter.operation.deadlineAtMs,
+      wall + Math.ceil(waiter.requestExpires - monotonic),
+    );
+  }
+
+  async function runSolo(waiter: Waiter) {
+    const { signal } = waiter.operation;
+    const now = Date.now();
+    const deadlineAtMs = deadline(waiter, now, performance.now());
+    if (signal.aborted || deadlineAtMs <= now) {
+      waiter.reject(new RequestDeadlineExceeded());
+      return;
+    }
+    try {
+      waiter.resolve(
+        await options.runSolo(waiter.input, {
+          signal,
+          deadlineAtMs,
+          requestExpires: waiter.requestExpires,
+        }),
+      );
+    } catch (error) {
+      waiter.reject(error);
+    }
   }
 
   function canAdmit(waiter: Waiter, grouped?: Set<Waiter>): boolean {
@@ -150,7 +179,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
           lane.queue.splice(idx, 1);
           continue;
         }
-        const expired = waiter.operation.signal.aborted || waiter.operation.deadlineAtMs <= now;
+        const expired = waiter.operation.signal.aborted || deadline(waiter, now, admittedAt) <= now;
         if (expired || admittedAt >= waiter.queueExpires) {
           lane.queue.splice(idx, 1);
           waiter.settled = true;
@@ -193,12 +222,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
       if (group.length === 0) return;
 
       if (group.length === 1) {
-        const only = group[0]!;
-        try {
-          only.resolve(await options.runSolo(only.input, only.operation));
-        } catch (error) {
-          only.reject(error);
-        }
+        await runSolo(group[0]!);
         return;
       }
 
@@ -208,10 +232,13 @@ export function createCoalescingDispatcher<TInput, TResult>(
       let commitStarted = false;
       let minDeadline = Infinity;
       let maxDeadline = -Infinity;
+      let requestExpires = Infinity;
       for (let i = 0; i < group.length; i += 1) {
         const w = group[i]!;
-        if (w.operation.deadlineAtMs < minDeadline) minDeadline = w.operation.deadlineAtMs;
-        if (w.operation.deadlineAtMs > maxDeadline) maxDeadline = w.operation.deadlineAtMs;
+        const end = deadline(w, now, admittedAt);
+        minDeadline = Math.min(minDeadline, end);
+        maxDeadline = Math.max(maxDeadline, end);
+        requestExpires = Math.min(requestExpires, w.requestExpires);
         const fn = () => {
           aborted.add(w);
           if (!commitStarted || aborted.size === group.length) groupController.abort();
@@ -228,11 +255,16 @@ export function createCoalescingDispatcher<TInput, TResult>(
       };
 
       try {
-        if (aborted.size > 0) throw coalesceFallback;
+        if (aborted.size > 0 || performance.now() >= requestExpires || Date.now() >= minDeadline)
+          throw coalesceFallback;
         const results = await options.runGroup(
           group.map((w) => w.input),
           {
-            operation: { signal: groupController.signal, deadlineAtMs: minDeadline },
+            operation: {
+              signal: groupController.signal,
+              deadlineAtMs: minDeadline,
+              requestExpires,
+            },
             markCommitStarted: () => {
               commitStarted = true;
             },
@@ -260,24 +292,13 @@ export function createCoalescingDispatcher<TInput, TResult>(
             const w = group[i]!;
             if (aborted.has(w) || w.operation.signal.aborted) {
               w.reject(new StoreError('storage_unavailable', 'not_committed'));
-            } else if (deadlineMismatchRetry && w.operation.deadlineAtMs <= minDeadline) {
+            } else if (deadlineMismatchRetry && deadline(w, now, admittedAt) <= minDeadline) {
               w.reject(error);
             } else {
               live.push(w);
             }
           }
-          for (let i = 0; i < live.length; i += 1) {
-            const w = live[i]!;
-            if (w.operation.signal.aborted || Date.now() >= w.operation.deadlineAtMs) {
-              w.reject(new StoreError('storage_unavailable', 'not_committed'));
-              continue;
-            }
-            try {
-              w.resolve(await options.runSolo(w.input, w.operation));
-            } catch (soloError) {
-              w.reject(soloError);
-            }
-          }
+          for (const waiter of live) await runSolo(waiter);
         } else {
           for (let i = 0; i < group.length; i += 1) group[i]!.reject(error);
         }
@@ -296,8 +317,10 @@ export function createCoalescingDispatcher<TInput, TResult>(
     enqueue(laneKey: string, input: TInput, operation: OperationOptions): Promise<TResult> {
       if (closing) return Promise.reject(new StoreError('overloaded'));
       if (operation.signal.aborted) return Promise.reject(new StoreError('storage_unavailable'));
+      const entered = performance.now();
       const leftMs = operation.deadlineAtMs - Date.now();
-      if (leftMs <= 0) return Promise.reject(new StoreError('storage_unavailable'));
+      if (!Number.isFinite(leftMs) || leftMs <= 0)
+        return Promise.reject(new StoreError('storage_unavailable'));
       let lane = lanes.get(laneKey);
       if (!lane) {
         const created: Lane<TInput, TResult> = {
@@ -324,7 +347,8 @@ export function createCoalescingDispatcher<TInput, TResult>(
           resolve,
           reject,
           settled: false,
-          queueExpires: performance.now() + options.poolWaitMs,
+          queueExpires: entered + options.poolWaitMs,
+          requestExpires: entered + leftMs,
           timer: undefined as unknown as ReturnType<typeof setTimeout>,
           onAbort: () => withdraw('storage_unavailable'),
         };
@@ -342,7 +366,11 @@ export function createCoalescingDispatcher<TInput, TResult>(
         };
         waiter.timer = setTimeout(
           () =>
-            withdraw(operation.deadlineAtMs <= Date.now() ? 'storage_unavailable' : 'overloaded'),
+            withdraw(
+              operation.deadlineAtMs <= Date.now() || performance.now() >= waiter.requestExpires
+                ? 'storage_unavailable'
+                : 'overloaded',
+            ),
           Math.max(1, Math.min(options.poolWaitMs, leftMs)),
         );
         operation.signal.addEventListener('abort', waiter.onAbort, { once: true });

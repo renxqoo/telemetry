@@ -20,7 +20,7 @@ import type {
 import { StoreError } from '../../../storage-contract/src/index.js';
 import { createServerClient } from '../../../sdk/src/server.js';
 import { arb, forAllAsync } from '../../../../tests/support/property.js';
-import type { AlertRule } from '../../../protocol/src/types.js';
+import type { AlertChannelType, AlertRule } from '../../../protocol/src/types.js';
 import type { AlertDeliveryRecordInput } from '../../../storage-contract/src/index.js';
 type CallableProperties<T> = {
   [K in keyof T]: T[K] extends (...args: infer A) => infer R
@@ -1528,53 +1528,169 @@ describe('production hardening regressions', () => {
     );
   });
 
-  it.each(['request', 'DNS resolution'] as const)(
+  function thresholdAlert(types: AlertChannelType[]) {
+    const config = createConfigManager(configuration(), { now: () => now });
+    const store = storeFixture();
+    const rule: AlertRule = {
+      id,
+      project_id: config.current().value.projects[0]!.id,
+      environment: 'production',
+      name: 'Threshold test',
+      enabled: true,
+      kind: 'event_threshold',
+      source: 'server',
+      channels: types.map((type) => ({ type, url: `https://alerts.example.com/${type}` })),
+      window_seconds: 60,
+      cooldown_seconds: 0,
+      threshold_value: 1,
+      created_at: new Date(now).toISOString(),
+      updated_at: new Date(now).toISOString(),
+    };
+    const recordDelivery = vi.fn<NonNullable<TelemetryStore['alerts']>['recordDelivery']>();
+    const alerts: Partial<NonNullable<TelemetryStore['alerts']>> = {
+      claimOutbox: async () => [],
+      withLeaderLease: async (_name, work) => ({
+        acquired: true,
+        result: await work(() => Promise.resolve(true)),
+      }),
+      listEnabledThresholdRules: async () => [rule],
+      evaluateThresholdRule: async () => ({ rule, breached: true, observed_value: 2 }),
+      recordDelivery,
+    };
+    store.alerts = alerts as NonNullable<TelemetryStore['alerts']>;
+    return { config, store, recordDelivery };
+  }
+
+  it('regression: DingTalk receives the Markdown message type and content in the robot request', async () => {
+    const { config, store } = thresholdAlert(['dingtalk']);
+    const requests: unknown[] = [];
+    const worker = createAlertWorker({
+      config,
+      store,
+      resolveHost: async () => ['93.184.216.34'],
+      fetch: async (_, options) => {
+        requests.push(typeof options?.body === 'string' ? JSON.parse(options.body) : null);
+        return Response.json({ errcode: 0 });
+      },
+    });
+    try {
+      await worker.runOnce();
+      expect(requests).toMatchObject([
+        {
+          msgtype: 'markdown',
+          markdown: {
+            title: expect.stringContaining('Threshold test'),
+            text: expect.stringContaining('2 events'),
+          },
+        },
+      ]);
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it('property: HTTP 200 cannot mark rejected or malformed robot responses as sent across alert channels', async () => {
+    const { config, store, recordDelivery } = thresholdAlert([
+      'feishu',
+      'dingtalk',
+      'slack',
+      'webhook',
+    ]);
+    const fetchAlert = vi.fn<typeof fetch>();
+    const worker = createAlertWorker({
+      config,
+      store,
+      resolveHost: async () => ['93.184.216.34'],
+      fetch: fetchAlert,
+    });
+    const success = '{"errcode":0,"code":0,"msg":"成功"}';
+    const maximum = success + ' '.repeat(65536 - Buffer.byteLength(success));
+    try {
+      await forAllAsync(
+        arb.record({ error: arb.int(1, 999999), split: arb.int(1, 32) }),
+        async ({ error, split }) => {
+          const cases: [string, AlertChannelType[]][] = [
+            [JSON.stringify({ code: error, errcode: 0 }), ['dingtalk']],
+            [JSON.stringify({ errcode: error, code: 0 }), ['feishu']],
+            ['{"code":0}', ['feishu']],
+            ['{"errcode":0}', ['dingtalk']],
+            ['{"code":9499,"errcode":310000}', []],
+            ['{"code":"0","errcode":false}', []],
+            ['{}', []],
+            [success.slice(0, -1), []],
+            [maximum, ['feishu', 'dingtalk']],
+            [maximum + ' ', []],
+          ];
+          for (const [body, bots] of cases) {
+            const bytes = Buffer.from(body);
+            fetchAlert.mockImplementation(
+              async () =>
+                new Response(
+                  new ReadableStream({
+                    start(controller) {
+                      controller.enqueue(bytes.subarray(0, split));
+                      if (bytes.length > split) controller.enqueue(bytes.subarray(split));
+                      controller.close();
+                    },
+                  }),
+                ),
+            );
+            recordDelivery.mockClear();
+            const summary = await worker.runOnce();
+            expect(summary).toMatchObject({ sent: 2 + bots.length, failed: 2 - bots.length });
+            const deliveries = recordDelivery.mock.calls.map(([item]) => item);
+            expect(deliveries).toHaveLength(4);
+            expect(Object.fromEntries(deliveries.map((d) => [d.channel_type, d.status]))).toEqual({
+              slack: 'sent',
+              webhook: 'sent',
+              feishu: bots.includes('feishu') ? 'sent' : 'failed',
+              dingtalk: bots.includes('dingtalk') ? 'sent' : 'failed',
+            });
+            for (const delivery of deliveries) expect(delivery.last_http_status).toBe(200);
+          }
+        },
+        { seed: 850, runs: 6 },
+      );
+    } finally {
+      await worker.stop();
+    }
+  });
+
+  it.each(['request', 'DNS resolution', 'robot acknowledgement'] as const)(
     'regression: a cancelled webhook does not keep the worker alive during %s',
     async (stage) => {
-      const { config, store } = setup();
-      const rule: AlertRule = {
-        id,
-        project_id: config.current().value.projects[0]!.id,
-        environment: 'production',
-        name: 'Threshold test',
-        enabled: true,
-        kind: 'event_threshold',
-        source: 'server',
-        channels: [{ type: 'webhook', url: 'https://alerts.example.com/threshold' }],
-        window_seconds: 60,
-        cooldown_seconds: 0,
-        threshold_value: 1,
-        created_at: new Date(now).toISOString(),
-        updated_at: new Date(now).toISOString(),
-      };
-      const recordDelivery = vi.fn();
-      const alerts: Partial<NonNullable<TelemetryStore['alerts']>> = {
-        claimOutbox: async () => [],
-        withLeaderLease: async (_name, work) => ({
-          acquired: true,
-          result: await work(() => Promise.resolve(true)),
-        }),
-        listEnabledThresholdRules: async () => [rule],
-        evaluateThresholdRule: async () => ({ rule, breached: true, observed_value: 2 }),
-        recordDelivery,
-      };
-      store.alerts = alerts as NonNullable<TelemetryStore['alerts']>;
+      const { config, store, recordDelivery } = thresholdAlert([
+        stage === 'robot acknowledgement' ? 'feishu' : 'webhook',
+      ]);
       const entered = deferred<void>();
       const resolution = deferred<string[]>();
-      const fetchAlert: typeof fetch = (_input, options) =>
-        new Promise((_resolve, reject) => {
+      const fetchAlert: typeof fetch = async (_input, options) => {
+        if (stage === 'robot acknowledgement') {
+          return new Response(
+            new ReadableStream(
+              {
+                pull() {
+                  entered.resolve();
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
           options!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), {
             once: true,
           });
           entered.resolve();
         });
+      };
       const worker = createAlertWorker({
         config,
         store,
         fetch: fetchAlert,
         now: () => now,
         resolveHost: async () => {
-          if (stage === 'request') return ['93.184.216.34'];
+          if (stage !== 'DNS resolution') return ['93.184.216.34'];
           entered.resolve();
           return resolution.promise;
         },

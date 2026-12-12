@@ -1,13 +1,11 @@
 import { adaptiveAlertSchema } from './adaptive-alert-schema.js';
 import { actorExprSql, analyticsActorSql, identityJoinSql } from './product-analytics.js';
 
-const batchAnalyticsActorSql = analyticsActorSql(
-  "COALESCE(NULLIF(u.ctx->>'user_id',''), v_users->>(u.ctx->>'device_id'))",
-  "NULLIF(u.ctx->>'device_id','')",
-  "NULLIF(u.ctx->>'session_id','')",
-);
-const batchActorSql =
-  "COALESCE(NULLIF(u.ctx->>'user_id',''), v_users->>(u.ctx->>'device_id'), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id',''))";
+const batchUser = "COALESCE(NULLIF(u.ctx->>'user_id',''), v_users->>(u.ctx->>'device_id'))";
+const batchDevice = "NULLIF(u.ctx->>'device_id','')";
+const batchSession = "NULLIF(u.ctx->>'session_id','')";
+const batchAnalyticsActorSql = analyticsActorSql(batchUser, batchDevice, batchSession);
+const batchActorSql = `COALESCE(${batchUser},${batchDevice},${batchSession})`;
 
 export function identityEpochSql(epochs: string) {
   return `CASE WHEN ${epochs} IS NOT NULL AND NULLIF(u.context->>'user_id','') IS NULL
@@ -369,6 +367,41 @@ DO $$ BEGIN
  END IF;
 END $$;
 
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.issue_affected_users'::regclass
+                 AND conname='issue_actor_namespace') THEN
+  LOCK TABLE telemetry.telemetry_events IN SHARE MODE;
+  WITH old AS (
+   DELETE FROM telemetry.issue_affected_users WHERE length(user_hash)=32 RETURNING *
+  ), evidence AS (
+   SELECT e.project_id,e.environment,e.fingerprint,e.service,
+          CASE WHEN NULLIF(e.ctx_user_id,'') IS NOT NULL THEN 'u:' || md5(e.ctx_user_id)
+               WHEN il.user_id IS NOT NULL AND il.first_linked_at<=e.received_at THEN 'u:' || md5(il.user_id)
+               WHEN NULLIF(e.ctx_device_id,'') IS NOT NULL THEN 'd:' || md5(e.ctx_device_id)
+               ELSE 's:' || md5(NULLIF(e.ctx_session_id,'')) END AS actor
+   FROM telemetry.telemetry_events e
+   LEFT JOIN (
+     SELECT project_id,environment,device_id,identity_epoch,user_id,first_linked_at FROM telemetry.identity_links
+     UNION ALL
+     SELECT project_id,environment,device_id,identity_epoch,user_id,first_linked_at FROM telemetry.identity_history
+   ) il ON il.project_id=e.project_id AND il.environment=e.environment AND il.device_id=e.ctx_device_id
+     AND il.identity_epoch=COALESCE(e.identity_epoch,0)
+   WHERE e.kind='error' AND e.fingerprint IS NOT NULL
+     AND (COALESCE(e.identity_epoch,0)=0 OR il.user_id IS NOT NULL)
+  )
+  INSERT INTO telemetry.issue_affected_users(project_id,environment,fingerprint,service,user_hash,first_seen_at)
+  SELECT o.project_id,o.environment,o.fingerprint,o.service,
+         COALESCE(e.actor,'u:' || o.user_hash), o.first_seen_at
+  FROM old o LEFT JOIN evidence e ON e.project_id=o.project_id AND e.environment=o.environment
+   AND e.fingerprint=o.fingerprint AND e.service=o.service AND substr(e.actor,3)=o.user_hash
+  GROUP BY o.project_id,o.environment,o.fingerprint,o.service,o.user_hash,o.first_seen_at,e.actor
+  ON CONFLICT (project_id,environment,fingerprint,user_hash) DO UPDATE
+  SET first_seen_at=LEAST(telemetry.issue_affected_users.first_seen_at,EXCLUDED.first_seen_at);
+  ALTER TABLE telemetry.issue_affected_users ADD CONSTRAINT issue_actor_namespace
+   CHECK (length(user_hash)=34 AND left(user_hash,2) IN ('u:','d:','s:'));
+ END IF;
+END $$;
+
 DROP TABLE IF EXISTS telemetry.session_summaries;
 
 CREATE TABLE IF NOT EXISTS telemetry.profile_records (
@@ -706,10 +739,7 @@ BEGIN
   INSERT INTO telemetry.issue_affected_users
    (project_id,environment,fingerprint,user_hash,service,first_seen_at)
   SELECT DISTINCT p_project_id,p_environment,u.fp,
-         CASE WHEN v_epochs ? (u.ctx->>'device_id')
-                   AND NULLIF(u.ctx->>'user_id','') IS NULL AND (v_users->>(u.ctx->>'device_id')) IS NULL
-              THEN 'd:' || md5(u.ctx->>'device_id')
-              ELSE md5(${batchActorSql}) END,
+         COALESCE('u:' || md5(${batchUser}), 'd:' || md5(${batchDevice}), 's:' || md5(${batchSession})),
          p_service,p_now
   FROM unnest(p_kinds,p_fingerprints,p_contexts) AS u(kind,fp,ctx)
   WHERE u.kind='error' AND u.fp IS NOT NULL AND u.ctx IS NOT NULL

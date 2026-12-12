@@ -1,3 +1,4 @@
+import { arb, forAllAsync } from '../../../../tests/support/property.js';
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
@@ -329,6 +330,32 @@ it('failed delivery never silences the next matching rule', async () => {
   failCount = 3;
   expect(await worker.runOnce()).toMatchObject({ sent: 1, failed: 1, suppressed: 0 });
   expect(calls).toHaveLength(4);
+});
+
+it('property: baseline thresholds compare integral counts before rounding the historical mean', async () => {
+  let index = 0;
+  await forAllAsync(
+    arb.record({ history: arb.array(arb.int(1, 7), 3, 3), factor: arb.int(2, 5) }),
+    async ({ history, factor }) => {
+      const sum = history.reduce((a, b) => a + b, 0);
+      const boundary = Math.ceil((sum * factor) / history.length);
+      for (const count of [boundary - 1, boundary]) {
+        const event_name = 'mean_' + ++index;
+        const rule = await create({
+          ...base,
+          kind: 'event_threshold',
+          event_name,
+          baseline: { ...baseline, factor },
+        });
+        await samples(event_name, [count, ...history]);
+        expect(await evaluate(rule)).toMatchObject({
+          observed_value: count,
+          breached: count * history.length >= sum * factor,
+        });
+      }
+    },
+    { seed: 851, runs: 6 },
+  );
 });
 
 it('a fractional historical mean must not miss a count exactly equal to its configured multiple', async () => {

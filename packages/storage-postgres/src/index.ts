@@ -1037,6 +1037,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  AND NOT has_table_privilege('telemetry_sql_reader','telemetry.replay_recordings','SELECT')
  AND NOT has_table_privilege('telemetry_sql_reader','telemetry.replay_chunks','SELECT')
  AND (SELECT count(*)=5 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass,'telemetry.identity_links'::regclass,'telemetry.identity_history'::regclass]))
+ AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.issue_affected_users'::regclass
+             AND conname='issue_actor_namespace' AND convalidated)
  AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='telemetry.identity_links'::regclass AND tgname='archive_device_binding' AND tgenabled IN ('A','O')) AND ($1<>'query' OR (
   has_function_privilege(current_user,'telemetry.claim_analytics_job()','EXECUTE')
   AND (SELECT count(*)=6 FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid

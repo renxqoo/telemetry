@@ -7,6 +7,7 @@ import type { AnalyticsJobs, AnalysisJob } from '../../storage-contract/src/anal
 import type { ProductStoreRuntime } from './product.js';
 import { enqueueAnalysisAlert } from './analysis-alerts.js';
 import { buildAudienceSet } from './audience.js';
+import { prepareAnalyticsTime } from './analysis-scope.js';
 
 type Execute = (
   sql: string,
@@ -21,6 +22,7 @@ async function publish(
   ids: string[] | undefined,
 ) {
   const input = job.task.input;
+  if (job.task.kind === 'audience') await prepareAnalyticsTime(job.task.input, execute);
   const source =
     job.task.kind === 'audience'
       ? buildAudienceSet(job.task.input, job.access)

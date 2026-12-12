@@ -13,6 +13,7 @@ function page(id: string, time: string, next_cursor: string | null) {
         trace_id: trace,
         span_id: id.repeat(16),
         service: 'web',
+        environment: 'test',
         received_at: time,
         duration_ns: '123456789',
         attributes: [],
@@ -28,14 +29,146 @@ function page(id: string, time: string, next_cursor: string | null) {
     range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
   };
 }
+function detailPage(...args: Parameters<typeof page>) {
+  return { ...page(...args), trace_id: trace, completeness: 'unknown' };
+}
+
+it.each(['json', 'ndjson'])(
+  'property: traces get never prints a %s page that switches trace identity',
+  async (format) => {
+    await forAllAsync(
+      arb.record({ suffix: arb.hex(31), prefix: arb.int(0, 5) }),
+      async ({ suffix, prefix }) => {
+        const id = 'a' + suffix;
+        const other = 'b' + suffix;
+        const before = format === 'json' ? 0 : prefix;
+        for (const fault of ['none', 'item', 'header', 'completeness']) {
+          let calls = 0;
+          const output: string[] = [];
+          let errors = '';
+          const code = await runCli(
+            [
+              'traces',
+              'get',
+              '--id',
+              id.toUpperCase(),
+              '--environment',
+              'test',
+              '--format',
+              format,
+            ],
+            {
+              env,
+              fetch: async () => {
+                const n = calls++;
+                const last = n === before;
+                const current = detailPage(
+                  String(8 - n),
+                  '2026-11-01T00:00:00.001Z',
+                  last ? null : 'page-' + n,
+                );
+                current.trace_id = last && fault === 'header' ? other : id;
+                current.items[0]!.trace_id = id;
+                if (last) {
+                  if (fault === 'completeness') current.completeness = 'complete';
+                  current.items.push({
+                    ...current.items[0]!,
+                    received_at: '2026-11-01T00:00:00.000Z',
+                    span_id: '1'.repeat(16),
+                    trace_id: fault === 'item' ? other : id,
+                  });
+                }
+                return Response.json(current);
+              },
+              stdout: (text) => output.push(text),
+              stderr: (text) => {
+                errors += text;
+              },
+            },
+          );
+          const valid = fault === 'none';
+          expect(code, fault).toBe(valid ? 0 : format === 'json' ? 1 : 3);
+          expect(calls).toBe(before + 1);
+          if (format === 'ndjson') {
+            const count = before + (valid ? 2 : 0);
+            expect(output).toHaveLength(count);
+            expect(JSON.parse(errors.trim().split('\n').at(-1)!)).toMatchObject({
+              count,
+              complete: valid,
+            });
+          } else expect(output).toHaveLength(valid ? 1 : 0);
+          expect(output.join('')).not.toContain(other);
+        }
+      },
+      { seed: 617, runs: 8 },
+    );
+  },
+);
+
+it.each(['trace_id', 'span_id', 'service', 'environment', 'array trace', 'numeric span'] as const)(
+  'property: a trace list with mismatched or mistyped %s cannot be reported as complete',
+  async (field) => {
+    await forAllAsync(
+      arb.record({ traceSuffix: arb.hex(31), spanSuffix: arb.hex(15) }),
+      async ({ traceSuffix, spanSuffix }) => {
+        const traceId = 'a' + traceSuffix;
+        const spanId = 'b' + spanSuffix;
+        const validPage = page('1', '2026-11-01T00:00:00.000Z', null);
+        const item = { ...validPage.items[0]!, trace_id: traceId, span_id: spanId };
+        const changed = {
+          trace_id: { trace_id: 'c' + traceSuffix },
+          span_id: { span_id: 'c' + spanSuffix },
+          service: { service: 'other' },
+          environment: { environment: 'other' },
+          'array trace': { trace_id: [traceId] },
+          'numeric span': { span_id: 1111111111111111 },
+        };
+        const filters =
+          field === 'trace_id' || field === 'span_id'
+            ? ['--trace_id', traceId.toUpperCase(), '--span_id', spanId.toUpperCase()]
+            : [];
+        for (const valid of [true, false]) {
+          const output: string[] = [];
+          const code = await runCli(
+            [
+              'traces',
+              'list',
+              '--environment',
+              'test',
+              '--service',
+              'web',
+              '--format',
+              'ndjson',
+              ...filters,
+            ],
+            {
+              env,
+              fetch: async () =>
+                Response.json({
+                  ...validPage,
+                  items: [valid ? item : { ...item, ...changed[field] }],
+                }),
+              stdout: (text) => output.push(text),
+              stderr: () => {},
+            },
+          );
+          expect(code).toBe(valid ? 0 : 3);
+          expect(output).toHaveLength(valid ? 1 : 0);
+        }
+      },
+      { seed: 618, runs: 5 },
+    );
+  },
+);
+
 it('streams across short trace pages and sends the supplied exact filters without credentials in URLs', async () => {
   let output = '',
     errors = '';
   const transport = vi.fn<typeof fetch>(async (): Promise<Response> =>
     Response.json(
       transport.mock.calls.length === 1
-        ? page('2', '2026-11-01T00:00:00.001Z', 'next')
-        : page('1', '2026-11-01T00:00:00.000Z', null),
+        ? detailPage('2', '2026-11-01T00:00:00.001Z', 'next')
+        : detailPage('1', '2026-11-01T00:00:00.000Z', null),
     ),
   );
   const result = await runCli(
@@ -107,7 +240,7 @@ it('returns nonzero after a later page failure and never reports a complete part
     errors = '';
   const transport = vi.fn<typeof fetch>(async (): Promise<Response> =>
     transport.mock.calls.length === 1
-      ? Response.json(page('2', '2026-11-01T00:00:00.001Z', 'next'))
+      ? Response.json(detailPage('2', '2026-11-01T00:00:00.001Z', 'next'))
       : Response.json({ code: 14 }, { status: 503 }),
   );
   const result = await runCli(

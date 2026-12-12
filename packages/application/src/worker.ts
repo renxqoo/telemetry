@@ -1,4 +1,5 @@
 import { analysisAlert, isAnalysisKind } from '../../protocol/src/analysis-alert.js';
+import { readBoundedBytes } from '../../protocol/src/schema.js';
 import { createHash, createHmac } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -118,7 +119,7 @@ export function formatAlertPayload(
       url = `${url}${sep}timestamp=${tsMs}&sign=${sign}`;
     }
     const bodyObj = {
-      msg_type: 'markdown',
+      msgtype: 'markdown',
       markdown: {
         title,
         text: `### ${title}\n\n${summary}\n\n- Project: \`${rule.project_id}\`\n- Environment: \`${rule.environment}\`\n- Rule: ${rule.name}`,
@@ -160,6 +161,29 @@ export function formatAlertPayload(
     headers['x-telemetry-signature-256'] = `sha256=${sig}`;
   }
   return { url, headers, body };
+}
+
+const maxRobotResponseBytes = 64 * 1024;
+
+async function deliveryConfirmed(
+  type: AlertChannel['type'],
+  response: Response,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (!response.ok || type === 'webhook' || type === 'slack') {
+    void response.body?.cancel().catch(() => undefined);
+    return response.ok;
+  }
+  try {
+    const bytes = await readBoundedBytes(response, maxRobotResponseBytes, signal);
+    const body: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (!body || typeof body !== 'object') return false;
+    return type === 'dingtalk'
+      ? 'errcode' in body && body.errcode === 0
+      : 'code' in body && body.code === 0;
+  } catch {
+    return false;
+  }
 }
 
 export function createAlertWorker(options: AlertWorkerOptions) {
@@ -347,13 +371,12 @@ export function createAlertWorker(options: AlertWorkerOptions) {
               }
               const response = await fetcher(destination.href, request);
               lastStatus = response.status;
-              await response.body?.cancel().catch(() => undefined);
-              if (response.ok) {
+              if (await deliveryConfirmed(channel.type, response, signal)) {
                 status = 'sent';
                 lastError = undefined;
                 break;
               }
-              lastError = `HTTP ${response.status}`;
+              lastError = response.ok ? 'delivery_failed' : `HTTP ${response.status}`;
               if (response.status < 500 && response.status !== 429) break;
             } catch {
               lastError = 'delivery_failed';

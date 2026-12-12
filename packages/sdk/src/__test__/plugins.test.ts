@@ -1,3 +1,4 @@
+import { arb, forAll } from '../../../../tests/support/property.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   installAutoClickPlugin,
@@ -120,6 +121,145 @@ describe('browser optional plugins', () => {
     });
     Object.defineProperty(globalThis, 'performance', { value: originalPerf, configurable: true });
   });
+
+  it.each(['hidden', 'recycled', 'stopped'] as const)(
+    'property: local exposure never borrows dwell from a %s target',
+    (cause) => {
+      vi.useFakeTimers();
+      forAll(
+        arb.record({ dwell: arb.int(20, 700), part: arb.int(1, 9), once: arb.boolean() }),
+        ({ dwell, part, once }) => {
+          const attr = 'data-telemetry-expose';
+          const card = makeFakeElement('div', { [attr]: 'before' });
+          const page = Object.assign(new EventTarget(), {
+            hidden: false,
+            documentElement: {},
+            querySelectorAll: () => [card],
+          });
+          let intersect!: () => void;
+          let change!: () => void;
+          vi.stubGlobal('document', page);
+          vi.stubGlobal('window', {});
+          vi.stubGlobal(
+            'IntersectionObserver',
+            class {
+              constructor(cb: (entries: unknown[]) => void) {
+                intersect = () =>
+                  cb([{ target: card, isIntersecting: true, intersectionRatio: 1 }]);
+              }
+              observe() {}
+              unobserve() {}
+              disconnect() {}
+            },
+          );
+          vi.stubGlobal(
+            'MutationObserver',
+            class {
+              constructor(cb: (entries: unknown[]) => void) {
+                change = () =>
+                  cb([
+                    {
+                      type: 'attributes',
+                      target: card,
+                      attributeName: attr,
+                      addedNodes: [],
+                      removedNodes: [],
+                    },
+                  ]);
+              }
+              observe() {}
+              disconnect() {}
+            },
+          );
+          const seen: unknown[] = [];
+          const stop = installExposurePlugin(
+            {
+              track: (_name, props) => {
+                seen.push(props?.element_id);
+                return 'record';
+              },
+            },
+            { minDurationMs: dwell, once },
+          );
+          try {
+            intersect();
+            vi.advanceTimersByTime(Math.floor((dwell * part) / 10));
+            if (cause === 'hidden') {
+              page.hidden = true;
+              page.dispatchEvent(new Event('visibilitychange'));
+              vi.advanceTimersByTime(dwell);
+              page.hidden = false;
+              page.dispatchEvent(new Event('visibilitychange'));
+            } else if (cause === 'recycled') {
+              card.attrs[attr] = 'next';
+              change();
+            } else stop();
+            intersect();
+            vi.advanceTimersByTime(dwell - 1);
+            expect(seen).toEqual([]);
+            vi.advanceTimersByTime(1);
+            expect(seen).toEqual(
+              cause === 'stopped' ? [] : [cause === 'recycled' ? 'next' : 'before'],
+            );
+          } finally {
+            stop();
+            vi.unstubAllGlobals();
+          }
+        },
+        { seed: 314, runs: 20 },
+      );
+    },
+  );
+
+  it.each(['construction', 'registration'])(
+    'property: failed mutation observer %s leaves no live exposure callback',
+    (stage) => {
+      const page = Object.assign(new EventTarget(), {
+        documentElement: {},
+        querySelectorAll: () => [card],
+      });
+      const card = makeFakeElement('div', { 'data-telemetry-expose': 'banner' });
+      const track = vi.fn(() => 'id');
+      let visible!: () => void;
+      const unavailable = () => {
+        throw new Error('observer unavailable');
+      };
+      vi.stubGlobal('document', page);
+      vi.stubGlobal('window', {});
+      vi.stubGlobal(
+        'IntersectionObserver',
+        class {
+          constructor(callback: (entries: unknown[]) => void) {
+            visible = () =>
+              callback([{ target: card, isIntersecting: true, intersectionRatio: 1 }]);
+          }
+          observe() {}
+          disconnect() {}
+          unobserve() {}
+        },
+      );
+      vi.stubGlobal(
+        'MutationObserver',
+        class {
+          constructor() {
+            if (stage === 'construction') unavailable();
+          }
+          observe = unavailable;
+          disconnect() {}
+        },
+      );
+      try {
+        expect(() => installExposurePlugin({ track }, { minDurationMs: 0 })).toThrow(
+          'observer unavailable',
+        );
+        page.dispatchEvent(new Event('visibilitychange'));
+        visible();
+        expect(track).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it('tracks element exposure with dwell threshold, dedupe, and safe prop parsing', () => {
     vi.useFakeTimers();

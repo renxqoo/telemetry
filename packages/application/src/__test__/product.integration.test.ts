@@ -1782,12 +1782,25 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       });
     const previous = config.current().value.retention;
     expect((await patch({ ...previous, trace_days: 19 })).statusCode).toBe(200);
+    const current = { ...previous, trace_days: 19, log_days: 5 };
     expect((await patch({ log_days: 5 })).statusCode).toBe(200);
     expect((await patch({})).statusCode).toBe(400);
-    const saved = await store.control!.loadSnapshot(operation());
-    expect(saved!.config).toMatchObject({
-      retention: { ...previous, trace_days: 19, log_days: 5 },
+    expect((await store.control!.loadSnapshot(operation()))!.config).toMatchObject({
+      retention: current,
     });
+    await forAllAsync(
+      arb.record({
+        days: arb.int(1, 3660),
+        field: arb.constantFrom('trace_days' as const, 'log_days' as const),
+      }),
+      async ({ days, field }) => {
+        expect((await patch({ [field]: days })).statusCode).toBe(200);
+        current[field] = days;
+        const saved = await store.control!.loadSnapshot(operation());
+        expect(saved!.config).toMatchObject({ retention: current });
+      },
+      { seed: 853, runs: 12 },
+    );
   });
 
   it('property: a stale admin snapshot cannot overwrite a newer committed configuration', async () => {
