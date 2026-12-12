@@ -72,3 +72,7 @@ To delete a server recording, run `replays delete --environment production --ser
 ## Accounts and analytics
 
 Use [accounts query and manage](../../docs/ACCOUNTS.md) for account lookup and changes. Supply one JSON object through `--spec` or `--spec_file`. The project commands also accept `--profile_rules` and `--profile_rules_file`. See [audiences](../../docs/AUDIENCES.md), [models](../../docs/BEHAVIOR-MODELS.md), [governance](../../docs/EVENT-GOVERNANCE.md) and [jobs](../../docs/ANALYTICS-JOBS.md) for supported options and examples.
+
+## Account activity and analysis
+
+See [activity](../../docs/ACTIVITY.md) for permission requirements, time anchors and examples. Use `users timeline --signals event,error,log,trace,replay` with `--cursor` for subsequent pages. Filter `replays list` by `--account_id` to resolve device history and current aliases. Use `replays locate --error_id <uuid>`, then `replays play --error_id <uuid> --out /absolute/replay.html` to open the matched position. Include the environment and service for all replay commands. Use `analytics retention` and `analytics path` with `--drilldown` JSON and optional `--async true --save_as name` to publish a membership snapshot. Project create and update accept `--page_events` JSON or `--page_events_file`.

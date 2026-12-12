@@ -1,3 +1,4 @@
+import type { AlertOptions } from './alert-settings.js';
 export type Source = 'browser' | 'server';
 export type EventKind = 'event' | 'error' | 'log';
 export const logLevels = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'] as const;
@@ -11,6 +12,8 @@ export type AlertRuleKind =
   | 'trace_latency'
   | 'event_threshold'
   | 'event_drop'
+  | 'log_threshold'
+  | 'behavior_anomaly'
   | 'audience_change'
   | 'data_quality';
 export type AlertChannelType = 'webhook' | 'feishu' | 'dingtalk' | 'slack';
@@ -178,7 +181,7 @@ export interface AlertChannel {
   secret?: string;
   has_secret?: boolean;
 }
-export interface AlertRule {
+export interface AlertRule extends AlertOptions {
   id: string;
   project_id: string;
   environment: string;
@@ -399,6 +402,7 @@ export interface AnalyticsRetentionCohort {
   rates: number[];
 }
 export interface AnalyticsRetentionResponse {
+  members?: AnalysisMembers;
   cohort_event: string;
   return_event: string;
   periods: number;
@@ -437,6 +441,7 @@ export interface AnalyticsPathSequence {
   unique_users: number;
 }
 export interface AnalyticsPathResponse {
+  members?: AnalysisMembers;
   direction: AnalyticsPathDirection;
   mode: AnalyticsPathMode;
   anchor_event: string;

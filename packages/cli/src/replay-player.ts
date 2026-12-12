@@ -19,6 +19,8 @@ h1 { font-size:22px; line-height:1.3; letter-spacing:.04em }
 .sub { font-size:12px; color:var(--muted) }
 .meta,.legend { flex-wrap:wrap; gap:14px; color:var(--muted); font-size:13px }
 .meta strong { color:var(--ink); font-size:16px; font-weight:650; margin-right:4px }
+#fault { border-radius:8px; font-weight:600; color:#983723; background:#ffede8; padding:8px 12px; margin:0 8px 12px 0 }
+#fault:hover { background:#ffdfd6 }
 #unfinished { padding:8px 14px; margin:0 0 16px; border:1px solid #edd7ab; background:#fff6e1; color:#8c530a; border-radius:10px; font-size:13px }
 .workspace { display:grid; grid-template-columns:minmax(0,1fr) clamp(280px,24%,340px); gap:18px }
 .panel { border:1px solid #dce4eb; background:white; box-shadow:0 4px 18px #112b4810; border-radius:18px; overflow:hidden }
@@ -87,7 +89,7 @@ function digest(source: string): string {
   return createHash('sha256').update(source).digest('base64');
 }
 
-export function renderReplay(frames: ReplayFrame[], ended: boolean): string {
+export function renderReplay(frames: ReplayFrame[], ended: boolean, errorOffset?: number): string {
   const data = JSON.stringify(frames)
     .replaceAll('<', '\\u003c')
     .replaceAll('>', '\\u003e')
@@ -110,6 +112,7 @@ export function renderReplay(frames: ReplayFrame[], ended: boolean): string {
   <div class="meta"><span><strong id="pages"></strong>个页面</span><span><strong id="clicks"></strong>次点击</span><span>时长 <strong id="length"></strong></span></div>
 </header>
 ${ended ? '' : '<p id="unfinished">录制未结束。当前快照仅包含导出时已收到的操作。</p>'}
+${errorOffset !== undefined ? `<p class="sub"><button id="fault" data-offset="${errorOffset}">跳至错误发生位置 · ${errorOffset} 毫秒</button> 依据浏览器时间定位，设备时钟变化可能造成偏差。</p>` : ''}
 <div class="workspace">
   <section class="panel" aria-label="回放画面">
     <div class="row">

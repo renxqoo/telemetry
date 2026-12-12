@@ -106,6 +106,8 @@ export async function enqueueAnalysis(
     throw new HttpError('invalid_request');
   if (task.kind === 'query' && parsed.data.interval_seconds && task.input.compare === 'custom')
     throw new HttpError('invalid_request');
+  if (task.kind === 'retention' && task.input.drilldown && parsed.data.interval_seconds)
+    throw new HttpError('invalid_request');
   if (task.kind === 'audience' && task.input.after_user_id) throw new HttpError('invalid_request');
   if (!access.allowedKinds?.includes('event')) throw new HttpError('forbidden');
   access.queryDigest = hash(JSON.stringify({ task, schedule: parsed.data }));
@@ -140,9 +142,13 @@ async function compute(
     };
   if ('drilldown' in task.input && task.input.drilldown) task.input.drilldown.limit = 50001;
   const result =
-    task.kind === 'model'
-      ? await store.analytics.model(task.input, access, op)
-      : await store.analytics.funnel(task.input, access, op);
+    task.kind === 'retention'
+      ? await store.analytics.retention(task.input, access, op)
+      : task.kind === 'path'
+        ? await store.analytics.path(task.input, access, op)
+        : task.kind === 'model'
+          ? await store.analytics.model(task.input, access, op)
+          : await store.analytics.funnel(task.input, access, op);
   if (!result.members) return { result };
   if (result.members.next_after_user_id || result.members.total !== result.members.items.length)
     throw new StoreError('payload_too_large');

@@ -5,7 +5,7 @@ const scope = `project_id=(SELECT current_setting('telemetry.project_id',true))
  AND service=(SELECT current_setting('telemetry.replay_service',true))
  AND (SELECT current_setting('telemetry.kinds',true))='{replay}'`;
 
-export const clearReplayFields = `session_id=NULL,device_id=NULL,user_id=NULL,identity_epoch=NULL,received_at=NULL,
+export const clearReplayFields = `session_id=NULL,device_id=NULL,user_id=NULL,identity_epoch=NULL,received_at=NULL,started_at=NULL,
  duration_ms=0,chunk_count=0,frame_count=0,ended=false`;
 
 export function replayCleanupBatch(match: string, limit: string, skipLocked: boolean) {
@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS telemetry.replay_recordings (
         (session_id IS NULL AND device_id IS NULL AND user_id IS NULL AND identity_epoch IS NULL
           AND received_at IS NULL AND chunk_count=0 AND frame_count=0 AND duration_ms=0 AND NOT ended))
 );
+ALTER TABLE telemetry.replay_recordings ADD COLUMN IF NOT EXISTS started_at timestamptz;
 CREATE INDEX IF NOT EXISTS replay_expiry ON telemetry.replay_recordings(expires_at);
 CREATE INDEX IF NOT EXISTS replay_recent ON telemetry.replay_recordings(project_id,environment,service,received_at DESC,replay_id DESC) WHERE session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS replay_sessions ON telemetry.replay_recordings(project_id,environment,service,session_id,received_at DESC,replay_id DESC) WHERE session_id IS NOT NULL;
@@ -57,6 +58,12 @@ DO $$ DECLARE t text; BEGIN
   EXECUTE format('DROP POLICY IF EXISTS replay_reader ON telemetry.%I',t);
  END LOOP;
 END $$;
+DROP POLICY IF EXISTS replay_activity ON telemetry.replay_recordings;
+CREATE POLICY replay_activity ON telemetry.replay_recordings FOR SELECT TO telemetry_query USING (
+ project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
+ AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
+ AND 'replay'=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
+ AND session_id IS NOT NULL AND expires_at>transaction_timestamp());
 CREATE POLICY replay_reader ON telemetry.replay_recordings TO telemetry_query
  USING (${scope} AND expires_at>transaction_timestamp()) WITH CHECK (${scope} AND session_id IS NULL);
 CREATE POLICY replay_reader ON telemetry.replay_chunks TO telemetry_query
@@ -66,12 +73,13 @@ CREATE POLICY replay_reader ON telemetry.replay_chunks TO telemetry_query
 GRANT SELECT,INSERT ON telemetry.replay_recordings,telemetry.replay_chunks TO telemetry_collector;
 GRANT UPDATE(chunk_count,frame_count,duration_ms,ended) ON telemetry.replay_recordings TO telemetry_collector;
 GRANT SELECT ON telemetry.replay_recordings,telemetry.replay_chunks TO telemetry_query;
-GRANT UPDATE(session_id,user_id,device_id,identity_epoch,received_at,chunk_count,frame_count,duration_ms,ended) ON telemetry.replay_recordings TO telemetry_query;
+GRANT UPDATE(session_id,started_at,user_id,device_id,identity_epoch,received_at,chunk_count,frame_count,duration_ms,ended) ON telemetry.replay_recordings TO telemetry_query;
 GRANT DELETE ON telemetry.replay_chunks TO telemetry_query;
 
+DROP FUNCTION IF EXISTS telemetry.append_replay_tx(text,text,text,uuid,uuid,text,text,integer,jsonb,integer,boolean);
 CREATE OR REPLACE FUNCTION telemetry.append_replay_tx(
  p_project text,p_env text,p_service text,p_id uuid,p_session uuid,p_device text,p_user text,
- p_seq integer,p_frames jsonb,p_days integer,p_ha boolean
+ p_seq integer,p_frames jsonb,p_days integer,p_ha boolean,p_start timestamptz
 ) RETURNS text LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE
  rec telemetry.replay_recordings%ROWTYPE;
@@ -86,8 +94,8 @@ BEGIN
    WHERE project_id=p_project AND environment=p_env AND device_id=p_device),0) INTO v_epoch;
  END IF;
  IF p_seq=0 THEN
-  INSERT INTO telemetry.replay_recordings(project_id,environment,service,replay_id,session_id,device_id,user_id,identity_epoch,received_at,expires_at)
-  VALUES(p_project,p_env,p_service,p_id,p_session,p_device,p_user,v_epoch,statement_timestamp(),
+  INSERT INTO telemetry.replay_recordings(project_id,environment,service,replay_id,session_id,device_id,user_id,identity_epoch,started_at,received_at,expires_at)
+  VALUES(p_project,p_env,p_service,p_id,p_session,p_device,p_user,v_epoch,p_start,statement_timestamp(),
     statement_timestamp()+least(p_days,${replayLimits.retentionDays})*interval '24 hours') ON CONFLICT DO NOTHING;
  END IF;
  SELECT * INTO rec FROM telemetry.replay_recordings WHERE project_id=p_project AND environment=p_env
@@ -95,7 +103,7 @@ BEGIN
  IF NOT FOUND THEN RETURN 'event_conflict'; END IF;
  IF rec.session_id IS NULL OR rec.expires_at<=clock_timestamp() THEN RETURN 'event_expired'; END IF;
  IF rec.session_id IS DISTINCT FROM p_session OR rec.device_id IS DISTINCT FROM p_device
-  OR rec.user_id IS DISTINCT FROM p_user OR p_seq>rec.chunk_count THEN RETURN 'event_conflict'; END IF;
+  OR (p_seq=0 AND rec.started_at IS DISTINCT FROM p_start) OR rec.user_id IS DISTINCT FROM p_user OR p_seq>rec.chunk_count THEN RETURN 'event_conflict'; END IF;
  IF p_seq<rec.chunk_count THEN
   SELECT frames=p_frames INTO v_same FROM telemetry.replay_chunks WHERE project_id=p_project AND environment=p_env
    AND service=p_service AND replay_id=p_id AND seq=p_seq;
@@ -116,6 +124,6 @@ BEGIN
  PERFORM telemetry.assert_safe_session(p_ha);
  RETURN v_result;
 END $$;
-REVOKE ALL ON FUNCTION telemetry.append_replay_tx(text,text,text,uuid,uuid,text,text,integer,jsonb,integer,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.append_replay_tx(text,text,text,uuid,uuid,text,text,integer,jsonb,integer,boolean) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.append_replay_tx(text,text,text,uuid,uuid,text,text,integer,jsonb,integer,boolean,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.append_replay_tx(text,text,text,uuid,uuid,text,text,integer,jsonb,integer,boolean,timestamptz) TO telemetry_collector;
 `;

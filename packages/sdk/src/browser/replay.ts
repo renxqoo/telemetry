@@ -80,6 +80,7 @@ export function startSessionReplay(
       service: config.envelope.service,
       chunk: {
         replay_id: replayId,
+        ...(seq === 0 ? { started_at: startedAt } : {}),
         session_id: sessionId,
         seq,
         frames,
@@ -88,6 +89,7 @@ export function startSessionReplay(
       },
     };
   }
+  const startedAt = new Date().toISOString();
   const started = performance.now();
   const now = () =>
     Math.min(replayLimits.durationMs, Math.max(0, Math.floor(performance.now() - started)));
@@ -95,9 +97,7 @@ export function startSessionReplay(
   if (!replayEnvelopeSchema.safeParse(envelope(0, [initial])).success)
     throw new Error('Invalid replay identity or configuration');
   const reserved = utf8Bytes(
-    JSON.stringify(
-      envelope(replayLimits.chunks - 1, [{ type: 'end', t: replayLimits.durationMs }]),
-    ),
+    JSON.stringify(envelope(0, [{ type: 'end', t: replayLimits.durationMs }])),
   );
   let state: ReplayDiagnostics['state'] = 'recording';
   let reason: ReplayDiagnostics['reason'];

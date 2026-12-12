@@ -209,7 +209,10 @@ export interface InternalClient extends TelemetryClient {
       'limits' | 'debug' | 'endpoints' | 'transport' | 'envelope'
     >;
     notify?: (reason?: 'closed' | 'disabled') => void;
+    plugins: Map<string, () => void>;
+    track(this: void, name: string, properties: TrackProperties): string | null;
   };
+  captureInteraction(this: void, name: string, properties: TrackProperties): string | null;
   captureWithMechanism(
     this: void,
     error: unknown,

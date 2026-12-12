@@ -273,6 +273,11 @@ el('clicks').textContent = frames.filter(frame => frame.type === 'click').length
 el('length').textContent = el('total-time').textContent = format(duration);
 rows.style.height = frames.length * rowHeight + 'px';
 events.addEventListener('scroll', displayRows, { passive:true });
-update(0);
+const fault = el('fault');
+if (fault) fault.onclick = () => {
+  setPlaying(false);
+  update(Number(fault.dataset.offset));
+};
+update(fault ? Number(fault.dataset.offset) : 0);
 new ResizeObserver(() => { draw(); displayRows(); }).observe(stage);
 `;

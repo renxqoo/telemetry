@@ -5,15 +5,18 @@ import { cpus, totalmem } from 'node:os';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Client } from 'pg';
+import * as z from 'zod/mini';
 import {
   createCollector,
   createConfigManager,
   createQueryApi,
 } from '../packages/application/src/index.js';
 import { createPostgresStore, migrate } from '../packages/storage-postgres/src/index.js';
-import type { Envelope, EventPage, TelemetryEvent } from '../packages/protocol/src/types.js';
+import { timestampSchema, uuidSchema } from '../packages/protocol/src/schema.js';
+import type { Envelope, TelemetryEvent } from '../packages/protocol/src/types.js';
 import { parseIngestAcknowledgement } from '../packages/protocol/src/ingest-response.js';
 import { decodeTraceJsonResponse } from '../packages/protocol/src/traces/otlp-json.js';
+import { replayLoad } from './load-replay.js';
 import { createLoadSchedule } from './load-schedule.js';
 import { startPostgres } from '../tests/support/postgres.js';
 import { createTestConfiguration } from '../tests/support/config.js';
@@ -23,7 +26,7 @@ for (let index = 2; index < process.argv.length; index += 2) {
     value = process.argv[index + 1];
   if (!key?.startsWith('--') || !value || args.has(key))
     throw new Error(
-      'Use --duration-ms NUMBER --rate NUMBER --query-rate NUMBER [--log-rate NUMBER] [--trace-rate NUMBER] [--trace-query-rate NUMBER] [--queue-capacity NUMBER --queue-wait-ms NUMBER] [--pool-wait-ms NUMBER] [--lock-timeout-ms NUMBER] [--statement-timeout-ms NUMBER] --out PATH',
+      'Use --duration-ms NUMBER --rate NUMBER --query-rate NUMBER [--log-rate NUMBER] [--replay-rate NUMBER] [--trace-rate NUMBER] [--trace-query-rate NUMBER] [--queue-capacity NUMBER --queue-wait-ms NUMBER] [--pool-wait-ms NUMBER] [--lock-timeout-ms NUMBER] [--statement-timeout-ms NUMBER] --out PATH',
     );
   args.set(key, value);
 }
@@ -34,6 +37,7 @@ for (const key of args.keys())
       '--rate',
       '--query-rate',
       '--log-rate',
+      '--replay-rate',
       '--trace-rate',
       '--trace-query-rate',
       '--queue-capacity',
@@ -53,6 +57,7 @@ function integer(key: string, fallback: number, max: number, min = 1) {
 const duration = integer('--duration-ms', 600000, 3600000),
   rate = integer('--rate', 500, 5000),
   queryRate = integer('--query-rate', 10, 100),
+  replayRate = integer('--replay-rate', 0, 500, 0),
   logRate = integer('--log-rate', 0, 5000, 0),
   traceRate = integer('--trace-rate', 0, 5000, 0),
   traceQueryRate = integer('--trace-query-rate', 0, 100, 0);
@@ -112,7 +117,20 @@ fixture.configuration.projects[0].trace_policy.span['load.run_id'] = {
   max_bytes: 64,
 };
 fixture.configuration.limits.traces.max_concurrent = 10;
+const replayProject = fixture.configuration.projects[0]!;
+const browser = replayProject.browser_keys[0]!;
+if (replayRate) {
+  browser.allow_replay = true;
+  replayProject.service_accounts[1]!.permissions.push('read:replays');
+  for (const quota of [replayProject.browser_ip_quota, replayProject.quota]) {
+    quota.events_per_second = Math.max(quota.events_per_second, replayRate * 4);
+    quota.burst = Math.max(quota.burst, replayRate * 8);
+  }
+  replayProject.query_quota.requests_per_second += replayRate * 2;
+  replayProject.query_quota.burst += replayRate * 4;
+}
 const config = createConfigManager(fixture.configuration);
+const recordings = replayLoad(browser.origins[0]!, browser.key, fixture.readToken, failed);
 const collectorStore = createPostgresStore({
   connectionString: databaseUrl,
   profile: 'development',
@@ -138,7 +156,63 @@ const query = createQueryApi({
 });
 const admin = new Client({ connectionString: databaseUrl });
 const runId = randomUUID();
+const pageFields = {
+  query_id: uuidSchema,
+  consistency: z.literal('primary_committed'),
+  pagination: z.literal('live-pagination'),
+  range: z
+    .object({ from: timestampSchema, to: timestampSchema })
+    .check(z.refine(({ from, to }) => from < to)),
+  next_cursor: z.nullable(z.string().check(z.regex(/\S/))),
+};
+const storedFields = {
+  project_id: z.literal(fixture.projectId),
+  environment: z.literal('test'),
+  service: z.literal('api'),
+  received_at: timestampSchema,
+  retain_until: timestampSchema,
+};
+const eventPage = z.object({
+  ...pageFields,
+  items: z
+    .array(
+      z.object({
+        ...storedFields,
+        id: uuidSchema,
+        source: z.literal('server'),
+        context: z.object({ request_id: z.literal(runId) }),
+        kind: z.enum(['event', 'error']),
+        name: z.enum(['load_event', 'runtime.error']),
+        occurred_at: timestampSchema,
+      }),
+    )
+    .check(z.maxLength(100)),
+});
+const traceDurationNs = 5000n;
+const runAttribute = z.object({
+  key: z.literal('load.run_id'),
+  value: z.object({ type: z.literal('string'), value: z.literal(runId) }),
+});
+const spanPage = z.object({
+  ...pageFields,
+  scope: z.literal('authorized_services'),
+  items: z
+    .array(
+      z.object({
+        ...storedFields,
+        trace_id: z.string().check(z.regex(/^(?!0{32}$)[0-9a-f]{32}$/)),
+        span_id: z.string().check(z.regex(/^(?!0{16}$)[0-9a-f]{16}$/)),
+        name: z.literal('load.span'),
+        duration_ns: z.literal(traceDurationNs.toString()),
+        attributes: z.tuple([runAttribute]),
+        events: z.array(z.unknown()),
+        links: z.array(z.unknown()),
+      }),
+    )
+    .check(z.maxLength(100)),
+});
 const plans = {
+  replay_generator: createLoadSchedule(duration, replayRate),
   load_generator: createLoadSchedule(duration, rate, 20),
   log_load_generator: createLoadSchedule(duration, logRate, 20),
   trace_generator: createLoadSchedule(duration, traceRate, 20),
@@ -284,6 +358,7 @@ try {
         }
       });
     }
+    if (due('replay_generator')) launch(() => recordings.run(collectorUrl, queryUrl));
     if (due('query_generator')) {
       launch(async () => {
         const start = performance.now();
@@ -292,9 +367,13 @@ try {
             headers: { authorization: `Bearer ${fixture.readToken}` },
             signal: AbortSignal.timeout(5000),
           });
-          const page = (await response.json()) as EventPage;
-          if (response.status !== 200 || page.consistency !== 'primary_committed') {
+          const page: unknown = await response.json().catch(() => null);
+          if (response.status !== 200) {
             failed(`query_http_${response.status}`);
+            return;
+          }
+          if (!eventPage.safeParse(page).success) {
+            failed('query_invalid_page');
             return;
           }
           queried++;
@@ -328,7 +407,7 @@ try {
                   name: 'load.span',
                   kind: 1,
                   flags: 1,
-                  startTimeUnixNano: (nowNs - 5000n).toString(),
+                  startTimeUnixNano: (nowNs - traceDurationNs).toString(),
                   endTimeUnixNano: nowNs.toString(),
                   status: { code: 1, message: '' },
                   attributes: [{ key: 'load.run_id', value: { stringValue: runId } }],
@@ -385,9 +464,13 @@ try {
             headers: { authorization: `Bearer ${fixture.readToken}` },
             signal: AbortSignal.timeout(5000),
           });
-          const page = (await response.json()) as { consistency?: string };
-          if (response.status !== 200 || page.consistency !== 'primary_committed') {
+          const page: unknown = await response.json().catch(() => null);
+          if (response.status !== 200) {
             failed(`trace_query_http_${response.status}`);
+            return;
+          }
+          if (!spanPage.safeParse(page).success) {
+            failed('trace_query_invalid_page');
             return;
           }
           queriedSpans++;
@@ -399,6 +482,7 @@ try {
     }
     maxRss = Math.max(maxRss, process.memoryUsage().rss);
     const nextMs = Math.min(
+      plans.replay_generator.nextMs(),
       plans.load_generator.nextMs(),
       plans.log_load_generator.nextMs(),
       plans.trace_generator.nextMs(),
@@ -449,7 +533,33 @@ try {
     p99_ms: percentile(values, 0.99),
   });
   const metrics = (await (await fetch(collectorUrl + '/metrics')).text()).split('\n');
+  const replayStats = recordings.stats();
+  const storedReplay = replayRate
+    ? (
+        await admin.query(
+          `SELECT count(*)::int stored_chunks,count(DISTINCT (c.replay_id,c.seq))::int unique_chunks,
+    count(DISTINCT r.replay_id) FILTER(WHERE r.ended)::int complete_recordings
+    FROM telemetry.replay_recordings r JOIN telemetry.replay_chunks c USING(project_id,environment,service,replay_id)
+    WHERE r.project_id=$1 AND r.environment='test' AND r.service='web'`,
+          [fixture.projectId],
+        )
+      ).rows[0]
+    : undefined;
   const result = {
+    ...(replayRate
+      ? {
+          replay: {
+            target_per_second: replayRate,
+            expected_recordings: plans.replay_generator.expected,
+            sent_recordings: plans.replay_generator.sent,
+            unsent_recordings: plans.replay_generator.unsent,
+            ...replayStats,
+            ...storedReplay,
+            ingest: summary(recordings.write),
+            query: summary(recordings.read),
+          },
+        }
+      : {}),
     profile: 'development',
     collector_store_overrides: collectorStoreOverrides,
     ingest_queue: limits.ingest_queue ?? null,
@@ -526,6 +636,14 @@ try {
   if (
     abort.signal.aborted ||
     Object.keys(failures).length ||
+    (replayRate > 0 &&
+      (replayStats.acknowledged_recordings !== plans.replay_generator.expected ||
+        replayStats.verified_recordings !== plans.replay_generator.expected ||
+        replayStats.acknowledged_chunks !== storedReplay.unique_chunks ||
+        storedReplay.stored_chunks !== storedReplay.unique_chunks ||
+        storedReplay.complete_recordings !== plans.replay_generator.expected ||
+        (result.replay?.ingest.p99_ms ?? Infinity) > 1000 ||
+        (result.replay?.query.p99_ms ?? Infinity) > 2000)) ||
     events.written !== result.expected_events ||
     logs.written !== plans.log_load_generator.expected ||
     writtenSpans !== result.expected_spans ||

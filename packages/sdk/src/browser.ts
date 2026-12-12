@@ -157,7 +157,18 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
       )
     : undefined;
   const internal = createClient(config, queuePersistence);
-  const session: NonNullable<InternalClient['browserSession']> = { config };
+  const session: NonNullable<InternalClient['browserSession']> = {
+    config,
+    plugins: new Map(),
+    track(name, properties) {
+      if (internal.isEnabled()) syncIdentity(true);
+      return internal.captureInteraction(name, properties);
+    },
+  };
+  function stopPlugins() {
+    for (const stop of session.plugins.values()) stop();
+  }
+  internal.onClose(stopPlugins);
   internal.browserSession = session;
   internal.onClose(() => session.notify?.('closed'));
   const enableDeviceId = config.mode === 'standard' || options.persistence !== undefined;
@@ -212,18 +223,23 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     setEnabled(enabled) {
       const before = internal.isEnabled();
       internal.setEnabled(enabled);
-      if (!enabled) session.notify?.('disabled');
+      if (!enabled) {
+        session.notify?.('disabled');
+        stopPlugins();
+      }
       if (before !== internal.isEnabled()) refreshPageTracking();
     },
     isEnabled: internal.isEnabled,
     identify(id) {
       if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
         throw new Error('Invalid telemetry user ID');
+      if (userId !== (id ?? undefined)) stopPlugins();
       userId = id ?? undefined;
       syncIdentity(true);
     },
     reset(resetOptions?: ResetOptions) {
       userId = undefined;
+      stopPlugins();
       identityManager.rotateSession();
       if (resetOptions?.resetDevice) identityManager.rotateDevice();
       syncIdentity(false);

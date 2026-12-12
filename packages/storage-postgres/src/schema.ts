@@ -1,6 +1,7 @@
 import { replaySchema, replayCleanupBatch } from './replay-schema.js';
 import { accountSchema, accountMaintenance, accountViews } from './accounts-schema.js';
 import { Client } from 'pg';
+import { tierPlan, movePartition, validateTiers } from './tiers.js';
 import { jobsSchema } from './jobs-schema.js';
 import { traceSchema } from './trace-schema.js';
 import { identityEpochSql, productSchema } from './product-schema.js';
@@ -180,13 +181,14 @@ DO $$ BEGIN
     (kind='log' AND level IS NOT NULL AND level IN ('TRACE','DEBUG','INFO','WARN','ERROR','FATAL')
      AND error IS NULL AND fingerprint IS NULL));
  END IF;
- IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.query_audit'::regclass AND conname='query_audit_signal_check' AND pg_get_constraintdef(oid) LIKE '%replay%') THEN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.query_audit'::regclass AND conname='query_audit_signal_check' AND pg_get_constraintdef(oid) LIKE '%activity%') THEN
   ALTER TABLE telemetry.query_audit
    DROP CONSTRAINT IF EXISTS query_audit_query_kind_check,
    DROP CONSTRAINT IF EXISTS query_audit_signal_check,
    ADD CONSTRAINT query_audit_signal_check CHECK (
     (query_kind IN ('events','errors','event','error') AND NOT allowed_kinds && ARRAY['log','replay']) OR
     (query_kind IN ('replay_list','replay','replay_delete') AND allowed_kinds=ARRAY['replay']) OR
+    (query_kind='activity' AND allowed_kinds<@ARRAY['event','error','log','span','replay']) OR
     (query_kind IN ('logs','log') AND allowed_kinds=ARRAY['log']));
  END IF;
 END $$;
@@ -828,6 +830,8 @@ export async function maintain(
   connectionString: string,
   options: MaintenanceOptions = {},
 ): Promise<MaintenanceResult> {
+  const tiers = options.partitionTiers;
+  if (tiers !== undefined) validateTiers(tiers);
   const prebuildDays = positiveInteger(options.prebuildDays ?? 7, 'prebuildDays', 366);
   if (prebuildDays < 7) throw new Error('At least seven future partitions required');
   const batchSize = positiveInteger(options.batchSize ?? 1000, 'batchSize', 10000);
@@ -1256,6 +1260,27 @@ DO UPDATE SET span_count=telemetry.trace_rollups_hourly.span_count + EXCLUDED.sp
       });
     }
     if (dropLockError) throw dropLockError;
+    if (tiers) {
+      let moves: Awaited<ReturnType<typeof tierPlan>> = [];
+      const planned = await runPhase(async (_now, day) => {
+        moves = await tierPlan(client.query, tiers, day);
+        return false;
+      });
+      if (!planned) return result;
+      result.tiers = { candidates: moves.length, moved: [] };
+      if (tiers.mode !== 'preview') {
+        for (const move of moves.slice(0, tiers.maxPartitions)) {
+          if (!hasTime(1500)) break;
+          if (
+            !(await runPhase(async () => {
+              await movePartition(client.query, move);
+            }))
+          )
+            break;
+          result.tiers.moved.push(move.name);
+        }
+      }
+    }
     return result;
   } catch (error) {
     if (!connection && error instanceof StoreError && error.code === 'overloaded') return result;

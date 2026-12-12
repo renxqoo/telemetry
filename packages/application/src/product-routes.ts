@@ -1,3 +1,8 @@
+import {
+  alertOptions,
+  alertPatches,
+  validateAlertOptions,
+} from '../../protocol/src/alert-settings.js';
 import { isAnalysisKind } from '../../protocol/src/analysis-alert.js';
 import { governanceQuery, candidateProject, governanceReport } from './event-governance.js';
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
@@ -19,6 +24,7 @@ import {
 import type { AlertChannel, AlertRule } from '../../protocol/src/types.js';
 import { emptyTracePolicy } from '../../protocol/src/traces/types.js';
 import type {
+  ActivityCursor,
   IssuePageKey,
   OperationOptions,
   ProductAccess,
@@ -27,6 +33,7 @@ import type {
 import {
   accountPermissions,
   eventQuotaSchema,
+  resourceQuotas,
   logRules,
   retentionPatchSchema,
   validateConfiguration,
@@ -38,7 +45,7 @@ import { audienceDefinitionSchema, audienceQuerySchema, audienceFields } from '.
 import { cursorCodec, type CursorKey } from './cursor.js';
 import { HttpError } from './errors.js';
 import { getRequestId, jsonResponse, queryParam, requestPathWithQuery } from './http.js';
-import { authenticateAccount, hash, sha256Hex } from './security.js';
+import { authenticateAccount, compiledProjectPolicy, hash, sha256Hex } from './security.js';
 import { symbolicateStoredEvents } from './symbolicate.js';
 import { validateAlertChannelUrl } from './worker.js';
 
@@ -50,7 +57,7 @@ export interface ProductRoutesRuntime {
   adminTokenSha256?: string;
   allowPrivateWebhooks?: boolean;
   now(): number;
-  context(request: Request): { configuration: Configuration };
+  context(request: Request): { configuration: Configuration; route: string };
   readJson(request: Request, maxBytes?: number): Promise<unknown>;
   operation<T>(
     request: Request,
@@ -81,6 +88,7 @@ const alertChannelUpdateSchema = z.strictObject({
 const alertSourceSchema = z.enum(['server', 'browser', 'all']);
 
 const alertRuleCreateSchema = z.strictObject({
+  ...alertOptions,
   environment: z.string().min(1).max(32),
   name: z.string().min(1).max(128),
   enabled: z.boolean().default(true),
@@ -91,6 +99,8 @@ const alertRuleCreateSchema = z.strictObject({
     'trace_latency',
     'event_threshold',
     'event_drop',
+    'behavior_anomaly',
+    'log_threshold',
     'audience_change',
     'data_quality',
   ]),
@@ -104,6 +114,7 @@ const alertRuleCreateSchema = z.strictObject({
 });
 
 const alertRuleUpdateSchema = z.strictObject({
+  ...alertPatches,
   name: z.string().min(1).max(128).optional(),
   enabled: z.boolean().optional(),
   source: alertSourceSchema.optional(),
@@ -305,7 +316,34 @@ const analyticsSqlSchema = z.strictObject({
   format: z.enum(['json', 'csv']).default('json'),
 });
 
+const retentionDrillSchema = z.strictObject({
+  ...retentionOptions.shape,
+  environment: z.string().min(1).max(32),
+  service: z.string().min(1).max(64).optional(),
+  from: instant.optional(),
+  to: instant.optional(),
+  cohort_event: eventName,
+  return_event: eventName.optional(),
+  periods: z.int().min(1).max(30).default(7),
+  drilldown: z.strictObject({
+    ...pageFields,
+    cohort_day: z.iso.date().refine((day) => isValidInstant(day + 'T00:00:00.000Z')),
+    period: z.int().min(0).max(30),
+    status: z.enum(['cohort', 'retained', 'dropped']).default('retained'),
+  }),
+});
 const analyticsPathSchema = z.strictObject({
+  drilldown: z
+    .strictObject({
+      ...pageFields,
+      step: z.int().min(1).max(8),
+      node: z
+        .string()
+        .min(1)
+        .max(512)
+        .refine((v) => !v.includes('\0')),
+    })
+    .optional(),
   ...cohortFields,
   environment: z.string().min(1).max(32),
   from: z.string().refine(isValidInstant).optional(),
@@ -427,6 +465,19 @@ function validateAnalysisRule(
     throw new HttpError('invalid_request');
 }
 
+function validateAlertRevision(
+  identity: CompiledAccount,
+  input: Parameters<typeof validateAlertOptions>[0],
+) {
+  if (
+    (input.kind === 'log_threshold' && !identity.permissions.has('read:logs')) ||
+    (input.kind === 'behavior_anomaly' && !identity.permissions.has('read:events'))
+  )
+    throw new HttpError('forbidden');
+  if (!validateAlertOptions(input, compiledProjectPolicy(identity.project).redactKeys))
+    throw new HttpError('invalid_request');
+  if (!input.baseline) validateAlertThreshold(input.kind, input.threshold_value);
+}
 function validateAlertThreshold(
   kind: AlertRule['kind'],
   thresholdValue: number | null | undefined,
@@ -485,6 +536,7 @@ const projectCreateSchema = z.strictObject({
   ...eventCatalogFields,
   logs: logRules,
   log_quota: eventQuotaSchema.optional(),
+  resource_quotas: resourceQuotas,
   events: z.record(z.string(), z.record(z.string(), z.any())).default({}),
   error_policy: z
     .strictObject({
@@ -529,6 +581,7 @@ const projectPatchSchema = z.strictObject({
   ...eventCatalogFields,
   logs: logRules,
   log_quota: eventQuotaSchema.optional(),
+  resource_quotas: resourceQuotas,
   events: z.record(z.string(), z.record(z.string(), z.any())).optional(),
   error_policy: z
     .strictObject({
@@ -594,6 +647,7 @@ function cloneConfigMutable(configuration: Configuration): Record<string, any> {
 
 export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   const { app, store, config } = runtime;
+  const activityCursor = cursorCodec<ActivityCursor>(runtime.cursorKeys, () => runtime.now());
   const issueCursor = cursorCodec<IssuePageKey>(runtime.cursorKeys, () => runtime.now());
   let activeHeavyAnalytics = 0;
 
@@ -635,6 +689,21 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       identity.project.query_quota.requests_per_second,
       identity.project.query_quota.burst,
     );
+    const { route } = runtime.context(request);
+    const bucket = route.startsWith('/v1/analytics/')
+      ? 'analytics'
+      : (route === '/v1/replays' || route.startsWith('/v1/replays/')) && request.method !== 'DELETE'
+        ? 'replay_reads'
+        : undefined;
+    const budget = bucket && identity.project.resource_quotas?.[bucket];
+    if (budget)
+      runtime.consumeQueryQuota(
+        configuration,
+        identity.project.id + ':' + bucket,
+        1,
+        budget.per_second,
+        budget.burst,
+      );
     return { configuration, identity };
   }
 
@@ -780,9 +849,19 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   }
 
   registerAccountRoutes(runtime, authorizeAdmin, authorizeAny, buildProductAccess);
-  registerReplayRoutes(runtime, (request, environment, service, permission) => {
+  registerReplayRoutes(runtime, (request, environment, service, permission, additional) => {
     const { configuration, identity } = authorizeAny(request, [permission]);
-    return buildProductAccess(request, configuration, identity, environment, service, []);
+    if (additional && !identity.permissions.has(additional)) throw new HttpError('forbidden');
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      environment,
+      service,
+      additional === 'read:errors' ? ['error'] : [],
+    );
+    if (permission === 'read:replays') access.readReplays = true;
+    return access;
   });
 
   app.get('/v1/issues', async (c) => {
@@ -1003,6 +1082,50 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     );
     if (!removed) throw new HttpError('not_found');
     return jsonResponse({ deleted: true });
+  });
+
+  const gridSize = z
+    .string()
+    .regex(/^[1-9][0-9]{0,2}$/)
+    .transform(Number)
+    .pipe(z.int().max(100))
+    .default(20);
+  const heatmap = z.strictObject({
+    environment: z.string().min(1).max(32),
+    service: z.string().min(1).max(64),
+    page_id: z.string().regex(/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/),
+    columns: gridSize,
+    rows: gridSize,
+    from: z.string().optional(),
+    to: z.string().optional(),
+  });
+  app.get('/v1/analytics/heatmap', async (c) => {
+    const request = c.req.raw;
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const search = new URL(request.url).searchParams;
+    const raw = Object.fromEntries(search);
+    if (search.size !== Object.keys(raw).length) throw new HttpError('invalid_request');
+    const { environment, from, to, ...input } = parseBody(heatmap, raw);
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      environment,
+      input.service,
+      ['event'],
+    );
+    const range = parseTimeRange(from, to, runtime.now(), 86400000, 31 * 86400000);
+    const analytics = store.analytics;
+    if (!analytics) throw new HttpError('storage_unavailable');
+    const cells = await runHeavyAnalytics(request, configuration, (op) =>
+      analytics.heatmap({ ...input, ...range }, access, op),
+    );
+    return jsonResponse({
+      ...input,
+      range,
+      total: cells.reduce((total, cell) => total + cell.clicks, 0),
+      cells,
+    });
   });
 
   app.get('/v1/analytics/timeseries', async (c) => {
@@ -1275,13 +1398,74 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const orderRaw = queryParam(request.url, 'order') ?? 'desc';
     if (orderRaw !== 'asc' && orderRaw !== 'desc') throw new HttpError('invalid_request');
     const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 100, 1, 500);
+    const selected = queryParam(request.url, 'signals');
+    const cursor = queryParam(request.url, 'cursor');
+    if (cursor && !selected) throw new HttpError('invalid_cursor');
+    const decoded = cursor ? activityCursor.decode(cursor) : undefined;
     const { from, to } = parseTimeRange(
-      queryParam(request.url, 'from'),
-      queryParam(request.url, 'to'),
+      queryParam(request.url, 'from') ?? decoded?.from,
+      queryParam(request.url, 'to') ?? decoded?.to,
       runtime.now(),
       30 * 86400000,
       90 * 86400000,
     );
+    if (selected !== undefined) {
+      if (!store.profiles.activity) throw new HttpError('storage_unavailable');
+      const signals = parseBody(
+        z
+          .array(z.enum(['event', 'error', 'log', 'trace', 'replay']))
+          .min(1)
+          .max(5),
+        selected.split(','),
+      );
+      if (new Set(signals).size !== signals.length) throw new HttpError('invalid_request');
+      const permissions = {
+        event: 'read:events',
+        error: 'read:errors',
+        log: 'read:logs',
+        trace: 'read:traces',
+        replay: 'read:replays',
+      } as const;
+      for (const kind of signals)
+        if (!identity.permissions.has(permissions[kind])) throw new HttpError('forbidden');
+      const access = buildProductAccess(request, configuration, identity, environment, service);
+      access.readLogs = identity.permissions.has('read:logs');
+      access.readReplays = identity.permissions.has('read:replays');
+      const binding = hash({
+        route: 'activity',
+        owner: access.jobScope,
+        id,
+        from,
+        to,
+        service: service ?? null,
+        signals,
+        order: orderRaw,
+      });
+      if (decoded && decoded.binding !== binding) throw new HttpError('invalid_cursor');
+      const page = await runtime.operation(request, (op) =>
+        store.profiles!.activity!(
+          {
+            actorId: id,
+            service,
+            from,
+            to,
+            signals,
+            order: orderRaw,
+            limit,
+            after: decoded?.after,
+          },
+          access,
+          op,
+        ),
+      );
+      return jsonResponse({
+        items: page.items,
+        range: { from, to },
+        next_cursor: page.nextCursor
+          ? activityCursor.encode({ binding, after: page.nextCursor, from, to })
+          : null,
+      });
+    }
     const access = buildProductAccess(request, configuration, identity, environment, service);
     return jsonResponse(
       await runtime.operation(request, (op) =>
@@ -1373,6 +1557,46 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return jsonResponse(
       await runtime.operation(request, (op) =>
         store.diagnostics!.listRejections({ service, code, from, to, limit }, access, op),
+      ),
+    );
+  });
+
+  app.post('/v1/analytics/retention', async (c) => {
+    const request = c.req.raw;
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const body = parseBody(retentionDrillSchema, await runtime.readJson(request));
+    if (body.drilldown.period > body.periods) throw new HttpError('invalid_request');
+    const range = parseTimeRange(
+      body.from,
+      body.to,
+      runtime.now(),
+      14 * 86400000,
+      (body.granularity === 'month' || body.granularity === 'week' ? 366 : 60) * 86400000,
+    );
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      body.environment,
+      body.service,
+      ['event'],
+    );
+    const audience = selectAudience(identity, body, access, configuration, range, true);
+    const input = {
+      ...body,
+      ...range,
+      audience,
+      return_event: body.return_event ?? body.cohort_event,
+    };
+    const queued = await enqueueAnalysis(runtime, request, { kind: 'retention', input }, access);
+    if (queued) return queued;
+    return jsonResponse(
+      await runHeavyAnalytics(
+        request,
+        configuration,
+        (op) => store.analytics!.retention(input, access, op),
+        true,
       ),
     );
   });
@@ -1552,27 +1776,22 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    const audience = selectAudience(identity, body, access, configuration, { from, to });
+    if (body.drilldown && body.drilldown.step > body.max_steps)
+      throw new HttpError('invalid_request');
+    const audience = selectAudience(
+      identity,
+      body,
+      access,
+      configuration,
+      { from, to },
+      Boolean(body.drilldown),
+    );
+    const input = { ...body, audience, from, to };
+    const queued = await enqueueAnalysis(runtime, request, { kind: 'path', input }, access);
+    if (queued) return queued;
     return jsonResponse(
       await runHeavyAnalytics(request, configuration, (op) =>
-        store.analytics!.path(
-          {
-            audience,
-            from,
-            to,
-            direction: body.direction,
-            mode: body.mode,
-            anchor_event: body.anchor_event,
-            anchor_route: body.anchor_route,
-            max_steps: body.max_steps,
-            session_gap_seconds: body.session_gap_seconds,
-            service: body.service,
-            filters: body.filters,
-            limit: body.limit,
-          },
-          access,
-          op,
-        ),
+        store.analytics!.path(input, access, op),
       ),
     );
   });
@@ -1618,6 +1837,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       await runHeavyAnalytics(request, configuration, (op) =>
         store.analytics!.sessions(
           {
+            page_events: identity.project.page_events,
             audience,
             from,
             to,
@@ -1735,6 +1955,19 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     );
   });
 
+  function buildAlertAccess(
+    request: Request,
+    configuration: Configuration,
+    identity: CompiledAccount,
+    environment: string,
+    service?: string,
+  ) {
+    return {
+      ...buildProductAccess(request, configuration, identity, environment, service),
+      allowWildcardService: identity.project.services.every((s) => identity.services.has(s)),
+      readLogs: identity.permissions.has('read:logs'),
+    };
+  }
   app.get('/v1/alerts/rules', async (c) => {
     const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
@@ -1744,7 +1977,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       'admin:control',
     ]);
     const environment = queryParam(request.url, 'environment') ?? '';
-    const access = buildProductAccess(request, configuration, identity, environment);
+    const access = buildAlertAccess(request, configuration, identity, environment);
     const items = await runtime.operation(request, (op) => store.alerts!.listRules(access, op));
     return jsonResponse({ items: items.map(sanitizeAlertRuleForResponse) });
   });
@@ -1760,7 +1993,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     }
     if (body.kind === 'trace_latency' && body.source === 'browser')
       throw new HttpError('invalid_request');
-    validateAlertThreshold(body.kind, body.threshold_value);
+    validateAlertRevision(identity, body);
     const allowPrivate =
       runtime.allowPrivateWebhooks === true && configuration.profile === 'development';
     for (const ch of body.channels) {
@@ -1770,7 +2003,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         throw new HttpError('invalid_request');
       }
     }
-    const access = buildProductAccess(
+    const access = buildAlertAccess(
       request,
       configuration,
       identity,
@@ -1799,7 +2032,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
-    const access = buildProductAccess(request, configuration, identity, environment);
+    const access = buildAlertAccess(request, configuration, identity, environment);
     const rule = await runtime.operation(request, (op) => store.alerts!.getRule(id, access, op));
     if (!rule) throw new HttpError('not_found');
     return jsonResponse(sanitizeAlertRuleForResponse(rule));
@@ -1824,7 +2057,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         }
       }
     }
-    const access = buildProductAccess(
+    const access = buildAlertAccess(
       request,
       configuration,
       identity,
@@ -1841,9 +2074,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (isAnalysisKind(existing.kind)) validateAnalysisRule(identity, body);
     if (existing.kind === 'trace_latency' && body.source === 'browser')
       throw new HttpError('invalid_request');
-    const nextThreshold =
-      body.threshold_value === undefined ? existing.threshold_value : body.threshold_value;
-    validateAlertThreshold(existing.kind, nextThreshold);
+    validateAlertRevision(identity, { ...existing, ...body });
     let mergedChannels: AlertChannel[] | undefined;
     if (body.channels) {
       const existingSecrets = new Map<string, string[]>();
@@ -1902,7 +2133,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
-    const access = buildProductAccess(request, configuration, identity, environment);
+    const access = buildAlertAccess(request, configuration, identity, environment);
     await authorizeAnalysisMutation(request, identity, access, id);
     const deleted = await runtime.operation(
       request,
@@ -1920,7 +2151,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
-    const access = buildProductAccess(request, configuration, identity, environment);
+    const access = buildAlertAccess(request, configuration, identity, environment);
     await authorizeAnalysisMutation(request, identity, access, id);
     const item = await runtime.operation(
       request,
@@ -1943,7 +2174,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const rule_id = queryParam(request.url, 'rule_id');
     if (rule_id && !uuidSchema.safeParse(rule_id).success) throw new HttpError('invalid_request');
     const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 50, 1, 200);
-    const access = buildProductAccess(request, configuration, identity, environment);
+    const access = buildAlertAccess(request, configuration, identity, environment);
     const items = await runtime.operation(request, (op) =>
       store.alerts!.listDeliveries(access, { rule_id, limit }, op),
     );
@@ -2061,6 +2292,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         service_account_count: p.service_accounts.length,
         quota: p.quota,
         log_quota: p.log_quota,
+        resource_quotas: p.resource_quotas,
         trace_quota: p.trace_quota,
         query_quota: p.query_quota,
       })),
@@ -2086,11 +2318,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       events: body.events,
       ...(body.event_governance ? { event_governance: body.event_governance } : {}),
       ...(body.visual_rules ? { visual_rules: body.visual_rules } : {}),
+      ...(body.page_events ? { page_events: body.page_events } : {}),
       ...(body.event_metadata ? { event_metadata: body.event_metadata } : {}),
       ...(body.event_mappings ? { event_mappings: body.event_mappings } : {}),
       ...(body.profile_rules ? { profile_rules: body.profile_rules } : {}),
       ...(body.logs ? { logs: body.logs } : {}),
       ...(body.log_quota ? { log_quota: body.log_quota } : {}),
+      ...(body.resource_quotas ? { resource_quotas: body.resource_quotas } : {}),
       error_policy: body.error_policy,
       browser_keys: [],
       service_accounts: [],

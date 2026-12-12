@@ -176,8 +176,82 @@ it.each(['lag', 'invalid_ack'])(
   },
 );
 
+it.each(['invalid_page', ''])(
+  'mixed load rejects malformed 200 pages and mismatched playback summaries (fault=%s)',
+  async (fault) => {
+    const directory = await mkdtemp(join(tmpdir(), 'rl'));
+    const bin = await postgresBinaries();
+    try {
+      const out = join(directory, 'load.json');
+      const command = run(
+        process.execPath,
+        [
+          '--no-env-file',
+          ...(fault ? ['--preload', './scripts/__test__/load-client.ts'] : []),
+          'scripts/load.ts',
+          '--duration-ms',
+          '1000',
+          '--rate',
+          '40',
+          '--query-rate',
+          '2',
+          '--trace-rate',
+          '40',
+          '--trace-query-rate',
+          '2',
+          '--replay-rate',
+          '5',
+          '--out',
+          out,
+        ],
+        {
+          env: {
+            NODE_ENV: 'test',
+            LOAD_TEST_FAULT: fault,
+            LC_ALL: 'C',
+            PATH: process.env.PATH,
+            TELEMETRY_PG_BIN: bin,
+            TMPDIR: directory,
+          },
+          timeout: 15000,
+        },
+      );
+      if (fault) {
+        await expect(command).rejects.toMatchObject({ code: 1 });
+        expect(JSON.parse(await readFile(out, 'utf8'))).toMatchObject({
+          failures: { query_invalid_page: 2, trace_query_invalid_page: 2, replay_read_mismatch: 5 },
+          query_requests: 0,
+          trace_query_requests: 0,
+          replay: { verified_recordings: 0, acknowledged_chunks: 10, stored_chunks: 10 },
+        });
+        return;
+      }
+      await command;
+      expect(JSON.parse(await readFile(out, 'utf8'))).toMatchObject({
+        query_requests: 2,
+        trace_query_requests: 2,
+        failures: {},
+        stored_events: 40,
+        replay: {
+          expected_recordings: 5,
+          acknowledged_recordings: 5,
+          verified_recordings: 5,
+          complete_recordings: 5,
+          acknowledged_chunks: 10,
+          stored_chunks: 10,
+          unique_chunks: 10,
+          unsent_recordings: 0,
+        },
+      });
+    } finally {
+      await cleanup(directory, bin);
+    }
+  },
+);
+
 it.each([
   ['--pool-wait-ms', '0'],
+  ['--replay-rate', '501'],
   ['--lock-timeout-ms', '10001'],
   ['--statement-timeout-ms', '30001'],
   ['--statement-timeout-ms', '1.5'],

@@ -31,7 +31,9 @@ const safeReadFlags =
   fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
 
 const projectJsonFields = [
+  'resource_quotas',
   'events',
+  'page_events',
   'event_metadata',
   'event_mappings',
   'event_governance',
@@ -44,9 +46,10 @@ const projectJsonOptions = projectJsonFields.flatMap((field) => [field, field + 
 const replayOptions = ['environment', 'service', 'credentials'];
 const taskOptions = ['async', 'save_as', 'interval_seconds'];
 export const productCommandOptions: Record<string, string[]> = {
-  'replays list': [...replayOptions, 'session_id', 'user_id', 'after', 'limit'],
+  'replays list': [...replayOptions, 'account_id', 'session_id', 'user_id', 'after', 'limit'],
   'replays get': [...replayOptions, 'id', 'after_seq'],
-  'replays play': [...replayOptions, 'id', 'out'],
+  'replays locate': [...replayOptions, 'error_id'],
+  'replays play': [...replayOptions, 'error_id', 'id', 'out'],
   'replays delete': [...replayOptions, 'id'],
   'issues list': [
     'environment',
@@ -74,6 +77,10 @@ export const productCommandOptions: Record<string, string[]> = {
     'service',
     'event_name',
     'threshold',
+    'log_level',
+    'log_match',
+    'baseline',
+    'correlation',
     'window',
     'cooldown',
     'channel-type',
@@ -81,6 +88,7 @@ export const productCommandOptions: Record<string, string[]> = {
     'channel-secret',
     'credentials',
   ],
+  'alerts update': ['environment', 'id', 'patch', 'credentials'],
   'alerts delete': ['environment', 'id', 'credentials'],
   'alerts test': ['environment', 'id', 'credentials'],
   'alerts deliveries': ['environment', 'rule_id', 'limit', 'credentials'],
@@ -95,6 +103,16 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics model': [...taskOptions, 'spec', 'environment', 'credentials'],
+  'analytics heatmap': [
+    'environment',
+    'service',
+    'page_id',
+    'columns',
+    'rows',
+    'from',
+    'to',
+    'credentials',
+  ],
   'analytics timeseries': [
     'tag',
     'segment',
@@ -175,6 +193,8 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics retention': [
+    ...taskOptions,
+    'drilldown',
     'tag',
     'segment',
     'snapshot_id',
@@ -210,6 +230,8 @@ export const productCommandOptions: Record<string, string[]> = {
   ],
   'analytics sql': ['environment', 'sql', 'limit', 'format', 'out', 'credentials'],
   'analytics path': [
+    ...taskOptions,
+    'drilldown',
     'tag',
     'segment',
     'snapshot_id',
@@ -351,7 +373,18 @@ export const productCommandOptions: Record<string, string[]> = {
   'accounts manage': ['environment', 'projects', 'spec', 'spec_file', 'credentials'],
   'accounts query': ['environment', 'spec', 'spec_file', 'credentials'],
   'users profile': ['environment', 'id', 'credentials'],
-  'users timeline': ['environment', 'id', 'from', 'to', 'service', 'limit', 'order', 'credentials'],
+  'users timeline': [
+    'signals',
+    'cursor',
+    'environment',
+    'id',
+    'from',
+    'to',
+    'service',
+    'limit',
+    'order',
+    'credentials',
+  ],
   'diagnostics rejections': [
     'environment',
     'service',
@@ -491,6 +524,16 @@ export async function runProductCommand(
     if (options.source) body.source = options.source;
     if (options.event_name) body.event_name = options.event_name;
     if (options.threshold) body.threshold_value = Number(options.threshold);
+    if (options.log_level) body.log_level = options.log_level;
+    for (const key of ['log_match', 'baseline', 'correlation']) {
+      const raw = options[key];
+      if (raw !== undefined)
+        try {
+          body[key] = JSON.parse(raw);
+        } catch {
+          helpers.fail('Invalid JSON in --' + key + '.', 2);
+        }
+    }
     if (options.window) body.window_seconds = Number(options.window);
     if (options.cooldown) body.cooldown_seconds = Number(options.cooldown);
     await helpers.writeJson(
@@ -499,6 +542,26 @@ export async function runProductCommand(
     return 0;
   }
 
+  if (command === 'alerts update') {
+    helpers.ensure(options, ['environment', 'id', 'patch']);
+    if (!uuidSchema.safeParse(options.id).success) helpers.fail('Invalid alert rule ID.', 2);
+    let body: unknown;
+    try {
+      body = JSON.parse(options.patch!);
+    } catch {
+      helpers.fail('Invalid JSON in --patch.', 2);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length === 0)
+      helpers.fail('Expected a non-empty JSON object for --patch.', 2);
+    const params = buildParams(options, ['environment']);
+    await helpers.writeJson(
+      await helpers.request(`/v1/alerts/rules/${options.id}?${params}`, auth, {
+        method: 'PATCH',
+        body,
+      }),
+    );
+    return 0;
+  }
   if (command === 'alerts delete' || command === 'alerts test') {
     helpers.ensure(options, ['environment', 'id']);
     if (!uuidSchema.safeParse(options.id).success) helpers.fail('Invalid alert rule ID.', 2);
@@ -593,6 +656,20 @@ export async function runProductCommand(
     return 0;
   }
 
+  if (command === 'analytics heatmap') {
+    helpers.ensure(options, ['environment', 'service', 'page_id']);
+    const params = buildParams(options, [
+      'environment',
+      'service',
+      'page_id',
+      'columns',
+      'rows',
+      'from',
+      'to',
+    ]);
+    await helpers.writeJson(await helpers.request('/v1/analytics/heatmap?' + params, auth));
+    return 0;
+  }
   if (command === 'analytics timeseries') {
     helpers.ensure(options, ['environment']);
     const params = buildParams(options, [
@@ -763,7 +840,16 @@ export async function runProductCommand(
 
   if (command === 'users timeline') {
     helpers.ensure(options, ['environment', 'id']);
-    const params = buildParams(options, ['environment', 'from', 'to', 'service', 'limit', 'order']);
+    const params = buildParams(options, [
+      'signals',
+      'cursor',
+      'environment',
+      'from',
+      'to',
+      'service',
+      'limit',
+      'order',
+    ]);
     await helpers.writeJson(
       await helpers.request(
         `/v1/users/${encodeURIComponent(options.id!)}/timeline?${params}`,
@@ -799,6 +885,22 @@ export async function runProductCommand(
       'to',
       'service',
     ]);
+    if (options.drilldown) {
+      const body: Record<string, unknown> = Object.fromEntries(params);
+      if (options.periods) body.periods = Number(options.periods);
+      if (options.snapshot_version) body.snapshot_version = Number(options.snapshot_version);
+      try {
+        body.drilldown = JSON.parse(options.drilldown);
+      } catch {
+        helpers.fail('Invalid --drilldown JSON.', 2);
+      }
+      await helpers.writeJson(
+        await helpers.request(taskPath('/v1/analytics/retention'), auth, { method: 'POST', body }),
+      );
+      return 0;
+    }
+    if (taskOptions.some((key) => options[key]))
+      helpers.fail('Retention tasks require --drilldown.', 2);
     await helpers.writeJson(await helpers.request(`/v1/analytics/retention?${params}`, auth));
     return 0;
   }
@@ -883,6 +985,13 @@ export async function runProductCommand(
       environment: options.environment,
       anchor_event: options.anchor_event,
     };
+    if (options.drilldown) {
+      try {
+        body.drilldown = JSON.parse(options.drilldown);
+      } catch {
+        helpers.fail('Invalid --drilldown JSON.', 2);
+      }
+    }
     if (options.direction) body.direction = options.direction;
     if (options.mode) body.mode = options.mode;
     if (options.anchor_route) body.anchor_route = options.anchor_route;
@@ -904,7 +1013,7 @@ export async function runProductCommand(
       }
     }
     await helpers.writeJson(
-      await helpers.request('/v1/analytics/path', auth, { method: 'POST', body }),
+      await helpers.request(taskPath('/v1/analytics/path'), auth, { method: 'POST', body }),
     );
     return 0;
   }

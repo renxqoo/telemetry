@@ -114,11 +114,11 @@ HTTP 截止与数据库后端退出分别计量；清理连接失联时不承诺
 
 ### 采集端短时排队
 
-`limits.ingest_queue` 为可选配置。省略时并发饱和立即返回 503。启用后只对事件、日志、异常和链路的 POST 采集请求排队，查询和健康检查不占等待队列。等待时不借用数据库连接，不解析请求体。等待时长计入原请求截止时间。排队中的链路请求仍受链路并发子限额约束，后续可执行的普通上报可以先行。队列满、等待超时、配置更换、取消或关闭时终止等待。队列在进程内，不提供持久性，成功响应仍要求写入确认。
+`limits.ingest_queue` 为可选配置。省略时并发饱和立即返回 503。`ops:bootstrap` 新建配置使用 `capacity=64` 和 `wait_ms=750`，已部署配置须按自身预算设置。启用后只对事件、日志、异常、回放和链路的 POST 采集请求排队。采集并发受 HTTP 总并发和存储声明的写入并发上限共同限制。其他请求仍受 HTTP 总并发限制，不占用采集等待队列或写入名额。等待时不借用数据库连接，不解析请求体。等待时长计入原请求截止时间。排队中的链路请求仍受链路并发子限额约束，后续可执行的普通上报可以先行。队列满、等待超时、配置更换、取消或关闭时终止等待。队列在进程内，不提供持久性，成功响应仍要求写入确认。
 
 例如 `{"capacity": 16, "wait_ms": 100}` 最多允许 16 个请求等待 100 毫秒。容量必须为正且不超过全局并发上限，正整数等待时长必须小于请求超时。根据请求体上限预留网络缓冲区和内存。使用 `bun run test:load` 时可配对指定 `--queue-capacity` 和 `--queue-wait-ms`。在相同投放速率和并发上限下对照成功确认数、发压器未发送数、写入 P99、503 和内存。排队无法提高底层存储的持续处理上限。
 
-混合压测可在事件与异常的 `--rate` 之外指定独立的 `--log-rate` 和 `--trace-rate`。例如 `bun run test:load --duration-ms 120000 --rate 500 --log-rate 500 --trace-rate 500 --query-rate 10 --trace-query-rate 10 --out artifacts/mixed.json`。每个日志批次首条为 ERROR，其余为 INFO。报告将日志的计划数、确认数、落库数、去重数和写入延迟单独列出。查询流量覆盖事件和链路。压测默认使用临时数据库，指定 `TELEMETRY_LOAD_DATABASE_URL` 时仅使用独立压测库。
+混合压测可在事件与异常的 `--rate` 之外指定独立的 `--log-rate` 和 `--trace-rate`。例如 `bun run test:load --duration-ms 120000 --rate 500 --log-rate 500 --trace-rate 500 --query-rate 10 --trace-query-rate 10 --out artifacts/mixed.json`。每个日志批次首条为 ERROR，其余为 INFO。报告将日志的计划数、确认数、落库数、去重数和写入延迟单独列出。查询流量覆盖事件和链路。可按[混合负载与分区维护说明](RESOURCE-CONTROLS.md)加入回放，按[三项目对账步骤](RECONCILIATION.md)独立核实确认和实际写入。压测默认使用临时数据库，指定 `TELEMETRY_LOAD_DATABASE_URL` 时仅使用独立压测库。
 
 采集端 `/metrics` 提供 `telemetry_ingest_waiting` 和 `telemetry_ingest_queue_total`。后者按 admitted、expired、full、cancelled、closed、stale 记录等待结果。stale 表示配置版本变化、无效或无法复核。admitted 表示获得槽位且通过等待后的复核，写入结果以收据为准。`telemetry_logs_total` 按 stored、already_present 和 policy_rejected 记录日志条数。策略拒绝按整批计，干跑不计数，拒绝的日志样本不会写入事件诊断表。
 

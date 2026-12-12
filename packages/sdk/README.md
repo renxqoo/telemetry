@@ -78,6 +78,10 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
 
 服务端链路追踪从独立 `@oneaster/telemetry/tracing/server` 入口导入，使用手工 span、异步上下文和显式 W3C 传播；详见 [tracing 接入](TRACING.md)。
 
+## 可选交互采集
+
+独立入口 [`@oneaster/telemetry/browser/visual`](VISUAL.md) 提供远程规则、开发者本地圈选、重复与无响应点击检测及归一化热力数据。需按需安装。
+
 ## 用户行为回放
 
 回放默认关闭。仅在浏览器中取得明确授权后，从独立入口启动。每个客户端同时只能有一段回放，普通事件的 `flush` 不负责回放。

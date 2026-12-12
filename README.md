@@ -13,7 +13,10 @@
 - **实时多通道告警引擎**：事务型 Outbox + 多副本 HA Worker（`apps/worker`）。Worker 使用 `SKIP LOCKED` 领取待处理记录，并在数据库租约期内评估阈值规则。进程退出后的未完成记录可重新领取，Webhook 可能重复投递。支持新错误、回归、错误数阈值、Trace P95 延迟以及业务事件峰值和骤降告警，内置冷却去重和 Webhook（HMAC 签名）、飞书、钉钉及 Slack 通道。
 - **[用户行为回放](docs/REPLAY.md)** 经用户同意后采集浏览器页面轮廓、指针、点击、滚动和页面切换。按会话或用户查找，用 CLI 导出可离线播放的 HTML。默认关闭，读取和删除分别授权并审计。
 - **[事件目录与采集规则](docs/EVENT-CATALOG.md)** 支持为事件登记业务名称、负责人、触发条件和版本。可按来源及已上报属性将点击、曝光等动作归入业务事件，用 `dry_run` 预览匹配结果。
-- **[事件治理和可视化采集规则](docs/EVENT-GOVERNANCE.md)** 提供规则版本、灰度发布、属性变换、虚拟事件、历史回算与数据质量巡检。网页监听由接入方负责。
+- **[事件治理和可视化采集规则](docs/EVENT-GOVERNANCE.md)** 提供规则版本、灰度发布、属性变换、虚拟事件、历史回算与数据质量巡检。[浏览器交互插件](packages/sdk/VISUAL.md)可按需拉取并执行规则、辅助圈选、检测重复和无响应点击。
+- **[统一行为分析](docs/ACTIVITY.md)** 串联事件、错误、日志、Trace 与回放，从错误跳转到录制，按留存周期和路径节点查询账号名单。
+- **[日志和行为告警](docs/ADAPTIVE-ALERTS.md)** 支持结构化日志过滤、历史阈值、单账号频次异常和同组通知降噪。
+- **[资源控制与分层](docs/RESOURCE-CONTROLS.md)** 提供页面点击网格、项目配额、混合压测和 PostgreSQL 分区迁移。验收见[完整性清单](docs/COMPLETION-CHECKLIST.md)、[三项目对账](docs/RECONCILIATION.md)和[恢复演练](docs/LOCAL-RECOVERY.md)。
 - **[账号与画像](docs/ACCOUNTS.md)** 支持关联多套标识、合并和撤销、组织成员、画像批量更新、自动规则、历史版本与遗忘任务。
 - **[标签与分群](docs/AUDIENCES.md)** 按画像、静态名单、事件顺序、数值、错误及 Trace 组合人群。[行为模型](docs/BEHAVIOR-MODELS.md)支持留存、生命周期、归因、组合指标和漏斗下钻，时间口径见[分析时间与对比](docs/ANALYTICS-TIME.md)。
 - **[异步分析和定时分群](docs/ANALYTICS-JOBS.md)** 提供可复用的成员快照、人数趋势、入群退群变化和[任务通知](docs/ANALYSIS-ALERTS.md)。升级前阅读[迁移步骤](docs/ANALYTICS-DELIVERY.md)。

@@ -934,6 +934,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
   return {
     accounts: createAccountStore(productRuntime),
     replays: createReplayStore(productRuntime),
+    writeConcurrency: settings.maxConnections,
     capabilities: {
       driver: 'postgresql',
       contractVersion: 2,
@@ -981,6 +982,9 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  AND has_function_privilege(current_user,'telemetry.count_alert_window(uuid,timestamptz)','EXECUTE')
  AND has_function_privilege(current_user,'telemetry.trace_alert_window(uuid,timestamptz)','EXECUTE')
  AND has_function_privilege(current_user,'telemetry.event_drop_window(uuid,timestamptz)','EXECUTE')
+ AND has_function_privilege(current_user,'telemetry.adaptive_alert_window(uuid)','EXECUTE')
+ AND has_column_privilege(current_user,'telemetry.alert_deliveries','service','INSERT')
+ AND has_column_privilege(current_user,'telemetry.alert_deliveries','correlation_digest','INSERT')
  AND has_table_privilege(current_user,'telemetry.alert_outbox','UPDATE')
  AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_token','UPDATE')
  AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_until','UPDATE')
@@ -1029,7 +1033,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  c.oid IN ('telemetry.replay_recordings'::regclass,'telemetry.replay_chunks'::regclass)
  AND c.relrowsecurity AND c.relforcerowsecurity AND p.polname IN ('replay_reader','replay_writer','replay_owner'))
  AND EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.query_audit'::regclass
-  AND conname='query_audit_signal_check' AND pg_get_constraintdef(oid) LIKE '%replay%')
+  AND conname='query_audit_signal_check' AND pg_get_constraintdef(oid) LIKE '%activity%') AND EXISTS(SELECT 1 FROM pg_policy WHERE polrelid='telemetry.replay_recordings'::regclass AND polname='replay_activity')
  AND NOT has_table_privilege('telemetry_sql_reader','telemetry.replay_recordings','SELECT')
  AND NOT has_table_privilege('telemetry_sql_reader','telemetry.replay_chunks','SELECT')
  AND (SELECT count(*)=5 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass,'telemetry.identity_links'::regclass,'telemetry.identity_history'::regclass]))
@@ -1042,7 +1046,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  (SELECT count(*)=2 FROM pg_index WHERE indisvalid AND indisready AND indrelid='telemetry.telemetry_events'::regclass
    AND indexrelid IN (to_regclass('telemetry.telemetry_logs_page_idx'),to_regclass('telemetry.telemetry_logs_level_idx'))) AS logs_ready,
  CASE WHEN $1='collector' THEN
-   has_function_privilege(current_user,'telemetry.append_replay_tx(text,text,text,uuid,uuid,text,text,integer,jsonb,integer,boolean)','EXECUTE')
+   has_function_privilege(current_user,'telemetry.append_replay_tx(text,text,text,uuid,uuid,text,text,integer,jsonb,integer,boolean,timestamptz)','EXECUTE')
    AND has_table_privilege(current_user,'telemetry.replay_chunks','INSERT') AND has_table_privilege(current_user,'telemetry.replay_recordings','INSERT')
    AND has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.telemetry_events','INSERT')
    AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','INSERT')
@@ -1062,8 +1066,10 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_function_privilege(current_user,'telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean,jsonb)','EXECUTE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
    AND has_table_privilege(current_user,'telemetry.replay_chunks','SELECT') AND has_table_privilege(current_user,'telemetry.replay_chunks','DELETE')
-   AND has_table_privilege(current_user,'telemetry.replay_recordings','SELECT') AND has_column_privilege(current_user,'telemetry.replay_recordings','session_id','UPDATE')
+   AND has_table_privilege(current_user,'telemetry.replay_recordings','SELECT') AND has_column_privilege(current_user,'telemetry.replay_recordings','started_at','UPDATE') AND has_column_privilege(current_user,'telemetry.replay_recordings','session_id','UPDATE')
    AND has_column_privilege(current_user,'telemetry.alert_rules','source','UPDATE')
+   AND has_column_privilege(current_user,'telemetry.alert_rules','baseline','UPDATE')
+   AND has_column_privilege(current_user,'telemetry.alert_deliveries','service','SELECT')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','first_expiry','SELECT')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','has_anonymous_device','SELECT')
    AND has_column_privilege(current_user,'telemetry.trace_rollups_hourly','first_expiry','SELECT')

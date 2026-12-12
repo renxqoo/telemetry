@@ -11,6 +11,8 @@ import {
   type OperationOptions,
 } from '../../storage-contract/src/index.js';
 import type { ProductStoreRuntime } from './product.js';
+import { locateReplay, replayAccountSql } from './activity.js';
+import { resolvedUserSql } from './accounts-sql.js';
 import { clearReplayFields } from './replay-schema.js';
 
 const predicate = `project_id=$1 AND environment=$2 AND service=$3`;
@@ -20,6 +22,7 @@ type Run = (sql: string, extra: unknown[]) => Promise<Record<string, any>[]>;
 function summary(row: Record<string, any>): ReplaySummary {
   return {
     replay_id: row.replay_id,
+    ...(row.started_at ? { started_at: row.started_at.toISOString() } : {}),
     session_id: row.session_id,
     ...(row.user_id != null ? { user_id: row.user_id } : {}),
     ...(row.device_id != null ? { device_id: row.device_id } : {}),
@@ -101,6 +104,7 @@ export function createReplayStore(runtime: ProductStoreRuntime): ReplayStore {
     });
   }
   return {
+    locate: (input, access, op) => locateReplay(runtime, input, access, op),
     async append(scope, chunk, op) {
       if (runtime.role !== 'collector') throw new StoreError('forbidden');
       if (
@@ -118,7 +122,7 @@ export function createReplayStore(runtime: ProductStoreRuntime): ReplayStore {
         const row = (
           await runtime.query(
             connection,
-            `SELECT telemetry.append_replay_tx($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11) AS status`,
+            `SELECT telemetry.append_replay_tx($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12) AS status`,
             [
               scope.projectId,
               scope.environment,
@@ -131,6 +135,7 @@ export function createReplayStore(runtime: ProductStoreRuntime): ReplayStore {
               JSON.stringify(chunk.frames),
               Math.min(scope.retentionDays, replayLimits.retentionDays),
               runtime.requireHa,
+              chunk.started_at ?? null,
             ],
             budget,
           )
@@ -154,12 +159,14 @@ export function createReplayStore(runtime: ProductStoreRuntime): ReplayStore {
       if (input.after !== undefined && !uuid.safeParse(input.after).success)
         throw new StoreError('invalid_cursor');
       return audited('replay_list', input.service, access, op, async (run) => {
-        const match = `${active} AND ($4::uuid IS NULL OR session_id=$4) AND ($5::text IS NULL OR user_id=$5)`;
-        const base = `SELECT * FROM telemetry.replay_recordings WHERE ${match}`;
+        const linked =
+          input.account_id === undefined ? '' : ` AND ${replayAccountSql}=${resolvedUserSql('$7')}`;
+        const match = `${active} AND ($4::uuid IS NULL OR session_id=$4) AND ($5::text IS NULL OR user_id=$5)${linked}`;
+        const base = `SELECT * FROM telemetry.replay_recordings r WHERE ${match}`;
         const order = 'ORDER BY received_at DESC,replay_id DESC LIMIT $6';
         const rows = await run(
           input.after
-            ? `SELECT p.* FROM (SELECT received_at,replay_id FROM telemetry.replay_recordings WHERE ${match} AND replay_id=$7) anchor
+            ? `SELECT p.* FROM (SELECT received_at,replay_id FROM telemetry.replay_recordings r WHERE ${match} AND replay_id=$${linked ? 8 : 7}) anchor
  LEFT JOIN LATERAL (${base} AND (received_at,replay_id)<(anchor.received_at,anchor.replay_id) ${order}) p ON true
  ORDER BY p.received_at DESC,p.replay_id DESC`
             : `${base} ${order}`,
@@ -167,6 +174,7 @@ export function createReplayStore(runtime: ProductStoreRuntime): ReplayStore {
             input.session_id ?? null,
             input.user_id ?? null,
             input.limit + 1,
+            ...(linked ? [input.account_id] : []),
             ...(input.after ? [input.after] : []),
           ],
         );

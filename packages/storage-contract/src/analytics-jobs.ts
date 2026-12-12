@@ -1,5 +1,7 @@
 import type {
   AnalyticsFunnelQuery,
+  AnalyticsRetentionQuery,
+  AnalyticsPathQuery,
   AnalysisModelQuery,
   AnalyticsGenericQuery,
   AudienceQuery,
@@ -8,6 +10,8 @@ import type {
 } from './index.js';
 
 export type AnalyticsTask =
+  | { kind: 'retention'; input: AnalyticsRetentionQuery }
+  | { kind: 'path'; input: AnalyticsPathQuery }
   | { kind: 'query'; input: AnalyticsGenericQuery }
   | { kind: 'audience'; input: AudienceQuery }
   | { kind: 'model'; input: AnalysisModelQuery }

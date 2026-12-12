@@ -6,6 +6,7 @@ import {
   replayChunkSchema,
   replayEnvelopeSchema,
   replayLimits,
+  type ReplayLocation,
   type ReplayFrame,
   type ReplayList,
   type ReplayPage,
@@ -18,6 +19,7 @@ type Options = Record<string, string>;
 const identity = replayChunkSchema.shape;
 const scope = replayEnvelopeSchema.shape;
 const summaryKeys = [
+  'started_at',
   'replay_id',
   'session_id',
   'device_id',
@@ -57,6 +59,7 @@ function validSummary(item: ReplaySummary, options: Options): boolean {
     (!options.id || item.replay_id.toLowerCase() === options.id.toLowerCase()) &&
     (!options.session_id || item.session_id.toLowerCase() === options.session_id.toLowerCase()) &&
     (!options.user_id || item.user_id === options.user_id) &&
+    identity.started_at.safeParse(item.started_at).success &&
     typeof item.received_at === 'string' &&
     isValidInstant(item.received_at) &&
     typeof item.expires_at === 'string' &&
@@ -170,6 +173,10 @@ function validateOptions(command: string, options: Options, helpers: ProductCliH
     helpers.fail('Invalid replay scope.', 2);
   if (command === 'replays list') {
     if (
+      (options.account_id &&
+        (options.user_id ||
+          utf8Bytes(options.account_id) > 128 ||
+          options.account_id.includes('\0'))) ||
       (options.session_id && !identity.session_id.safeParse(options.session_id).success) ||
       !identity.user_id.safeParse(options.user_id).success ||
       (options.after && !identity.replay_id.safeParse(options.after).success) ||
@@ -179,8 +186,13 @@ function validateOptions(command: string, options: Options, helpers: ProductCliH
       helpers.fail('Invalid replay filters.', 2);
     return;
   }
-  helpers.ensure(options, ['id']);
-  if (!identity.replay_id.safeParse(options.id).success) helpers.fail('Invalid replay ID.', 2);
+  if (command === 'replays locate' || options.error_id) {
+    if (options.id || !identity.replay_id.safeParse(options.error_id).success)
+      helpers.fail('Provide one valid --error_id.', 2);
+  } else {
+    helpers.ensure(options, ['id']);
+    if (!identity.replay_id.safeParse(options.id).success) helpers.fail('Invalid replay ID.', 2);
+  }
   if (
     options.after_seq &&
     (!/^(0|[1-9]\d*)$/.test(options.after_seq) ||
@@ -206,12 +218,53 @@ export async function runReplayCommand(
     service: options.service,
   });
   if (command === 'replays list') {
-    for (const key of ['session_id', 'user_id', 'after', 'limit'])
+    for (const key of ['session_id', 'user_id', 'account_id', 'after', 'limit'])
       if (options[key]) params.set(key, options[key]);
     const list = await helpers.request(`/v1/replays?${params}`, auth);
     if (!validList(list, options)) helpers.fail('Invalid replay list.');
     await helpers.writeJson(list);
     return 0;
+  }
+  let location: Extract<ReplayLocation, { status: 'matched' }> | undefined;
+  if (options.error_id) {
+    const pos = (await helpers.request(
+      `/v1/replays/locate?${params}&error_id=${options.error_id.toLowerCase()}`,
+      auth,
+    )) as ReplayLocation;
+    if (
+      pos?.status === 'unavailable' &&
+      hasOnly(pos, ['status', 'reason']) &&
+      [
+        'missing_session',
+        'missing_start',
+        'outside_recording',
+        'ambiguous',
+        'no_recording',
+      ].includes(pos.reason)
+    ) {
+      if (command === 'replays locate') {
+        await helpers.writeJson(pos);
+        return 0;
+      }
+      helpers.fail('Cannot locate error in a recording (' + pos.reason + ').');
+    }
+    if (
+      pos?.status !== 'matched' ||
+      !hasOnly(pos, ['status', 'basis', 'offset_ms', 'replay_id', 'session_id', 'started_at']) ||
+      pos.basis !== 'client_clock' ||
+      !bounded(pos.offset_ms, 0, replayLimits.durationMs) ||
+      !identity.replay_id.safeParse(pos.replay_id).success ||
+      !identity.session_id.safeParse(pos.session_id).success ||
+      typeof pos.started_at !== 'string' ||
+      !isValidInstant(pos.started_at)
+    )
+      helpers.fail('Invalid error location.');
+    if (command === 'replays locate') {
+      await helpers.writeJson(pos);
+      return 0;
+    }
+    location = pos;
+    options = { ...options, id: pos.replay_id, session_id: pos.session_id };
   }
   const route = `/v1/replays/${options.id.toLowerCase()}`;
   if (command === 'replays delete') {
@@ -252,8 +305,14 @@ export async function runReplayCommand(
     after = page.next_after_seq;
   }
   if (frames.length !== summary.frame_count) helpers.fail('Inconsistent replay frame count.');
-  await saveReplay(options.out, renderReplay(frames, summary.ended), helpers);
+  if (
+    location &&
+    (location.started_at !== summary.started_at || location.offset_ms > summary.duration_ms)
+  )
+    helpers.fail('Replay no longer matches the error.');
+  await saveReplay(options.out, renderReplay(frames, summary.ended, location?.offset_ms), helpers);
   await helpers.writeJson({
+    ...(location ? { offset_ms: location.offset_ms, basis: location.basis } : {}),
     output: options.out,
     frame_count: frames.length,
     duration_ms: summary.duration_ms,

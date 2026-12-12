@@ -11,6 +11,12 @@ const scope = z.strictObject({
 });
 const id = z.uuid();
 const list = scope.extend({
+  account_id: z
+    .string()
+    .min(1)
+    .max(128)
+    .refine((v) => !v.includes('\0'))
+    .optional(),
   user_id: z.string().min(1).max(128).optional(),
   session_id: id.optional(),
   after: z.string().min(1).max(36).optional(),
@@ -46,16 +52,33 @@ export function registerReplayRoutes(
     environment: string,
     service: string,
     permission: 'read:replays' | 'delete:replays',
+    additional?: 'read:errors' | 'read:events',
   ) => ProductAccess,
 ) {
   const { app, store } = runtime;
   app.get('/v1/replays', async (c) => {
     const request = c.req.raw;
     const { environment, ...input } = parameters(request, list);
-    const access = authorize(request, environment, input.service, 'read:replays');
+    if (input.user_id && input.account_id) throw new HttpError('invalid_request');
+    const access = authorize(
+      request,
+      environment,
+      input.service,
+      'read:replays',
+      input.account_id ? 'read:events' : undefined,
+    );
     if (!store.replays) throw new HttpError('storage_unavailable');
     return jsonResponse(
       await runtime.operation(request, (op) => store.replays!.list(input, access, op)),
+    );
+  });
+  app.get('/v1/replays/locate', async (c) => {
+    const request = c.req.raw;
+    const { environment, ...input } = parameters(request, scope.extend({ error_id: id }));
+    const access = authorize(request, environment, input.service, 'read:replays', 'read:errors');
+    if (!store.replays?.locate) throw new HttpError('storage_unavailable');
+    return jsonResponse(
+      await runtime.operation(request, (op) => store.replays!.locate(input, access, op)),
     );
   });
   app.get('/v1/replays/:id', async (c) => {

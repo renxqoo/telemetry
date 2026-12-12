@@ -1,3 +1,4 @@
+import { accountActivity } from './activity.js';
 import { audiencePredicate, memberPage, memberPageSql, comparisonRange } from './analysis-scope.js';
 import { buildModelQuery } from './behavior-models.js';
 import { calendarRetention } from './calendar-retention.js';
@@ -10,6 +11,7 @@ import {
 } from './accounts-sql.js';
 import { buildAudienceQuery, buildAudienceSet, audienceAccountSql } from './audience.js';
 import { randomUUID } from 'node:crypto';
+import { validateAlertOptions } from '../../protocol/src/alert-settings.js';
 import { createAnalyticsJobs } from './analytics-jobs.js';
 import { rollupQuery, retentionQuery } from './rollup-window.js';
 import { traceHistogramBoundsMs } from './product-schema.js';
@@ -150,12 +152,19 @@ function resolveAllowedKinds(
   return resolved;
 }
 
+function alertKindPredicate(kind: string, access: ProductAccess): string {
+  const predicates = ['true'];
+  if (!access.readLogs) predicates.push(`${kind} IS DISTINCT FROM 'log_threshold'`);
+  if (!access.allowedKinds?.includes('event'))
+    predicates.push(`${kind} IS DISTINCT FROM 'behavior_anomaly'`);
+  return predicates.join(' AND ');
+}
 function alertServicePredicate(prefix: string, access: ProductAccess, params: unknown[]): string {
   params.push(access.allowedServices);
   const svcIdx = params.length;
   params.push(Boolean(access.allowWildcardService));
   const wcIdx = params.length;
-  return `(${prefix}service=ANY($${svcIdx}::text[]) OR ($${wcIdx}::boolean AND ${prefix}service IS NULL))`;
+  return `(${prefix}service=ANY($${svcIdx}::text[]) OR ($${wcIdx}::boolean AND ${prefix}service IS NULL)) AND ${alertKindPredicate(prefix + 'kind', access)}`;
 }
 
 function mapUserProfileRow(row: Record<string, any>, linkedDeviceIds: string[]): UserProfile {
@@ -275,6 +284,10 @@ function mapAlertRuleRow(row: Record<string, any>): AlertRule {
     name: String(row.name),
     enabled: Boolean(row.enabled),
     kind: row.kind as AlertRuleKind,
+    ...(row.log_level ? { log_level: row.log_level } : {}),
+    ...(row.log_match ? { log_match: row.log_match } : {}),
+    ...(row.baseline ? { baseline: row.baseline } : {}),
+    ...(row.correlation ? { correlation: row.correlation } : {}),
     source: row.source as AlertRule['source'],
     ...(row.service ? { service: String(row.service) } : {}),
     ...(row.event_name ? { event_name: String(row.event_name) } : {}),
@@ -640,6 +653,12 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
       operation: OperationOptions,
     ): Promise<AlertRule> {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
+      if (
+        (input.kind === 'log_threshold' && !access.readLogs) ||
+        (input.kind === 'behavior_anomaly' && !access.allowedKinds?.includes('event'))
+      )
+        throw new StoreError('forbidden');
+      if (!validateAlertOptions(input)) throw new StoreError('invalid_request');
       if (input.kind === 'trace_latency' && input.source === 'browser')
         throw new StoreError('invalid_request');
       if (input.service !== undefined) {
@@ -654,8 +673,8 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
         const res = await query(
           connection,
           `INSERT INTO telemetry.alert_rules
- (id,project_id,environment,name,enabled,kind,service,event_name,threshold_value,window_seconds,cooldown_seconds,channels,source,created_at,updated_at)
- VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,clock_timestamp(),clock_timestamp())
+ (id,project_id,environment,name,enabled,kind,service,event_name,threshold_value,window_seconds,cooldown_seconds,channels,source,created_at,updated_at,log_level,log_match,baseline,correlation)
+ VALUES ($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,clock_timestamp(),clock_timestamp(),$14,$15::jsonb,$16::jsonb,$17::jsonb)
  RETURNING *`,
           [
             id,
@@ -671,6 +690,10 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
             input.cooldown_seconds,
             JSON.stringify(input.channels),
             input.source ?? 'server',
+            input.log_level ?? null,
+            input.log_match ?? null,
+            input.baseline ?? null,
+            input.correlation ?? null,
           ],
           value,
         );
@@ -705,6 +728,8 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
         const current = mapAlertRuleRow(existing.rows[0]!);
         if (current.kind === 'trace_latency' && input.source === 'browser')
           throw new StoreError('invalid_request');
+        const merged = { ...current, ...input };
+        if (!validateAlertOptions(merged)) throw new StoreError('invalid_request');
         const updateParams: unknown[] = [
           input.name ?? current.name,
           input.enabled ?? current.enabled,
@@ -720,12 +745,16 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
           ruleId,
           access.projectId,
           access.environment,
+          merged.log_level ?? null,
+          merged.log_match ?? null,
+          merged.baseline ?? null,
+          merged.correlation ?? null,
         ];
         const updateSvc = alertServicePredicate('', access, updateParams);
         const res = await query(
           connection,
           `UPDATE telemetry.alert_rules
- SET name=$1, enabled=$2, service=$3, event_name=$4, threshold_value=$5, window_seconds=$6, cooldown_seconds=$7, channels=$8::jsonb, source=$9, updated_at=clock_timestamp()
+ SET name=$1, enabled=$2, service=$3, event_name=$4, threshold_value=$5, window_seconds=$6, cooldown_seconds=$7, channels=$8::jsonb, source=$9, updated_at=clock_timestamp(),log_level=$13,log_match=$14::jsonb,baseline=$15::jsonb,correlation=$16::jsonb
  WHERE id=$10::uuid AND project_id=$11 AND environment=$12 AND ${updateSvc}
  RETURNING *`,
           updateParams,
@@ -784,7 +813,8 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
  LEFT JOIN telemetry.alert_rules r
    ON r.id=d.rule_id AND r.project_id=d.project_id AND r.environment=d.environment
  WHERE d.project_id=$1 AND d.environment=$2 AND d.retain_until > statement_timestamp()
-   AND (r.service=ANY($3::text[]) OR ($4::boolean AND (r.service IS NULL OR r.id IS NULL)))${extra}
+   AND ${alertKindPredicate("COALESCE(r.kind,d.payload->>'kind',split_part(d.dedupe_key,':',1))", access)}
+   AND (d.service=ANY($3::text[]) OR ($4::boolean AND d.service IS NULL))${extra}
  ORDER BY d.created_at DESC LIMIT $${params.length}`,
           params,
           value,
@@ -974,7 +1004,7 @@ RETURNING o.*`,
       return transaction(operation, null, async (connection, value) => {
         const res = await query(
           connection,
-          "SELECT * FROM telemetry.alert_rules WHERE enabled=true AND kind IN ('error_threshold','trace_latency','event_threshold','event_drop')",
+          "SELECT * FROM telemetry.alert_rules WHERE enabled=true AND kind IN ('error_threshold','trace_latency','event_threshold','event_drop','log_threshold','behavior_anomaly') ORDER BY created_at,id",
           undefined,
           value,
         );
@@ -991,7 +1021,8 @@ RETURNING o.*`,
         const current = await query(
           connection,
           `SELECT r.*,
- CASE WHEN r.kind IN ('error_threshold','event_threshold') THEN telemetry.count_alert_window(r.id,statement_timestamp()) END AS window_count,
+ CASE WHEN r.kind IN ('log_threshold','behavior_anomaly') OR r.baseline IS NOT NULL THEN telemetry.adaptive_alert_window(r.id) END AS adaptive,
+ CASE WHEN r.kind IN ('error_threshold','event_threshold') AND r.baseline IS NULL THEN telemetry.count_alert_window(r.id,statement_timestamp()) END AS window_count,
  CASE WHEN r.kind='event_drop' THEN (SELECT to_jsonb(d) FROM telemetry.event_drop_window(r.id,statement_timestamp()) d) END AS drop_window,
  CASE WHEN r.kind='trace_latency' THEN (SELECT to_jsonb(w) FROM telemetry.trace_alert_window(r.id,statement_timestamp()) w) END AS trace_window
  FROM telemetry.alert_rules r WHERE r.enabled AND r.id=$1`,
@@ -1005,6 +1036,10 @@ RETURNING o.*`,
             result: { rule: candidate, observed_value: 0, breached: false },
           };
         const rule = mapAlertRuleRow(row);
+        if (rule.baseline || rule.kind === 'log_threshold' || rule.kind === 'behavior_anomaly') {
+          if (!row.adaptive) throw new StoreError('storage_integrity_error');
+          return { verified: false, result: { rule, ...row.adaptive } };
+        }
         const threshold = rule.threshold_value ?? 0;
         if (rule.kind === 'error_threshold' || rule.kind === 'event_threshold') {
           const observed = Number(row.window_count ?? 0);
@@ -1046,7 +1081,8 @@ RETURNING o.*`,
       dedupeKey: string,
       outboxId: string | undefined,
       operation: OperationOptions,
-    ): Promise<{ cooling: boolean; completedChannels: string[] }> {
+      correlation?: { digest: string; seconds: number; projectId: string; environment: string },
+    ): Promise<{ cooling: boolean; completedChannels: string[]; relatedDeliveryId?: string }> {
       if (runtime.role !== 'worker') throw new StoreError('forbidden');
       return transaction(operation, null, async (connection, value) => {
         const res = await query(
@@ -1054,17 +1090,34 @@ RETURNING o.*`,
           `SELECT
  EXISTS (SELECT 1 FROM telemetry.alert_deliveries
   WHERE rule_id=$1::uuid AND status='sent' AND cooldown_until > statement_timestamp()
+  AND ($4::text IS NULL OR correlation_digest=$4)
   AND CASE WHEN $3::uuid IS NULL THEN outbox_id IS NULL
            ELSE dedupe_key=$2 AND outbox_id IS DISTINCT FROM $3::uuid END) AS cooling,
  ARRAY(SELECT outbox_channel FROM telemetry.alert_deliveries
-  WHERE rule_id=$1::uuid AND outbox_id=$3::uuid) AS completed_channels`,
-          [ruleId, dedupeKey, outboxId ?? null],
+  WHERE rule_id=$1::uuid AND outbox_id=$3::uuid) AS completed_channels,
+ CASE WHEN $4::text IS NOT NULL THEN (SELECT id FROM telemetry.alert_deliveries
+  WHERE project_id=$6 AND environment=$7 AND correlation_digest=$4 AND rule_id<>$1 AND status='sent'
+   AND sent_at>statement_timestamp()-make_interval(secs=>$5::int) AND retain_until>statement_timestamp()
+  ORDER BY sent_at DESC,id LIMIT 1) END AS related_id`,
+          [
+            ruleId,
+            dedupeKey,
+            outboxId ?? null,
+            correlation?.digest ?? null,
+            correlation?.seconds ?? null,
+            correlation?.projectId ?? null,
+            correlation?.environment ?? null,
+          ],
           value,
         );
         const state = res.rows[0]!;
         return {
           verified: false,
-          result: { cooling: Boolean(state.cooling), completedChannels: state.completed_channels },
+          result: {
+            cooling: Boolean(state.cooling),
+            completedChannels: state.completed_channels,
+            ...(state.related_id ? { relatedDeliveryId: state.related_id } : {}),
+          },
         };
       });
     },
@@ -1080,13 +1133,13 @@ RETURNING o.*`,
           connection,
           `WITH now_ts AS (SELECT clock_timestamp() AS ts)
  INSERT INTO telemetry.alert_deliveries
- (id,rule_id,project_id,environment,dedupe_key,channel_type,status,attempts,last_http_status,last_error,payload,cooldown_until,created_at,sent_at,retain_until,outbox_id,outbox_channel)
+ (id,rule_id,project_id,environment,dedupe_key,channel_type,status,attempts,last_http_status,last_error,payload,cooldown_until,created_at,sent_at,retain_until,outbox_id,outbox_channel,correlation_digest,service)
  SELECT
   $1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,
   now_ts.ts + make_interval(secs => $12),
   now_ts.ts,
   CASE WHEN $7='sent' THEN now_ts.ts ELSE NULL END,
-  now_ts.ts + ($13::integer * interval '24 hours'), $14::uuid, $15
+  now_ts.ts + ($13::integer * interval '24 hours'), $14::uuid, $15,$17,$18
  FROM now_ts
  WHERE $14::uuid IS NULL OR EXISTS (
   SELECT 1 FROM telemetry.alert_outbox
@@ -1113,6 +1166,8 @@ RETURNING o.*`,
             input.outbox?.id ?? null,
             input.outbox?.channel ?? null,
             input.outbox?.token ?? null,
+            input.correlation_digest ?? null,
+            input.service,
           ],
           value,
         );
@@ -1194,6 +1249,7 @@ RETURNING o.*`,
     value: Budget,
     access: ProductAccess,
     rowCount: number,
+    kinds: readonly string[] = ['event'],
   ) {
     await query(
       connection,
@@ -1209,7 +1265,7 @@ RETURNING o.*`,
         runtime.hashAllowedServices(access.allowedServices),
         rowCount,
         access.auditRetentionDays,
-        ['event', ...(access.audienceKinds ?? [])],
+        [...new Set([...kinds, ...(access.audienceKinds ?? [])])],
       ],
       value,
     );
@@ -1313,6 +1369,50 @@ RETURNING o.*`,
             next_after_user_id: more ? items.at(-1)!.user_id : null,
           },
         };
+      });
+    },
+
+    async heatmap(input, access, operation) {
+      if (runtime.role !== 'query' || !access.allowedServices.includes(input.service))
+        throw new StoreError('forbidden');
+      const kinds = resolveAllowedKinds(access, ['event']);
+      if ([input.columns, input.rows].some((n) => !Number.isInteger(n) || n < 1 || n > 100))
+        throw new StoreError('invalid_request');
+      return transaction(operation, 'telemetry_events', async (connection, value) => {
+        const scope = setScopeSql(access, kinds);
+        await query(connection, scope.sql, scope.params, value);
+        const response = await query(
+          connection,
+          `WITH points AS (
+          SELECT properties->'x_ratio' AS x, properties->'y_ratio' AS y
+          FROM telemetry.telemetry_events
+          WHERE project_id=$1 AND environment=$2 AND service=$3 AND received_at>=$4 AND received_at<$5
+          AND source='browser' AND kind='event' AND name='interaction_click'
+          AND properties->'page_id'=to_jsonb($6::text) AND retain_until>statement_timestamp()
+        )
+        SELECT least($7::int-1,floor(x::numeric*$7::int)::int) AS x,
+          least($8::int-1,floor(y::numeric*$8::int)::int) AS y,count(*)::text AS clicks FROM points
+        WHERE x BETWEEN '0'::jsonb AND '1'::jsonb AND y BETWEEN '0'::jsonb AND '1'::jsonb
+        GROUP BY 1,2 ORDER BY 2,1`,
+          [
+            access.projectId,
+            access.environment,
+            input.service,
+            input.from,
+            input.to,
+            input.page_id,
+            input.columns,
+            input.rows,
+          ],
+          value,
+        );
+        const cells = response.rows.map((row) => ({
+          x: Number(row.x),
+          y: Number(row.y),
+          clicks: Number(row.clicks),
+        }));
+        await auditAudience(connection, value, access, cells.length);
+        return { verified: false, result: cells };
       });
     },
 
@@ -1664,6 +1764,7 @@ ${perActorCte}${finalSql}`,
       return transaction(operation, 'telemetry_events', async (connection, value) => {
         await setAnalyticsScope(connection, value, access, allowedKinds, input);
         const custom =
+          input.drilldown ||
           input.audience ||
           input.cohort_mode === 'first' ||
           input.time_field === 'occurred_at' ||
@@ -1673,7 +1774,11 @@ ${perActorCte}${finalSql}`,
           ? calendarRetention(input, access, periods)
           : retentionQuery(input, access, periods);
         const res = await query(connection, sql, params, value);
-        if (input.audience) await auditAudience(connection, value, access, res.rows.length);
+        const members = input.drilldown
+          ? memberPage(res.rows.pop()!.members, input.drilldown.limit)
+          : undefined;
+        if (input.audience || members)
+          await auditAudience(connection, value, access, members?.items.length ?? res.rows.length);
         const map = new Map<string, { size: number; retained: number[] }>();
         for (const r of res.rows) {
           const day = String(r.cohort_day);
@@ -1701,6 +1806,7 @@ ${perActorCte}${finalSql}`,
             return_event: input.return_event,
             periods,
             cohorts,
+            ...(members ? { members } : {}),
           },
         };
       });
@@ -2173,7 +2279,10 @@ ORDER BY period.is_previous, ${rowOrder}`;
       operation: OperationOptions,
     ): Promise<AnalyticsPathResponse> {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
-      const allowedKinds = resolveAllowedKinds(access, ['event', 'error']);
+      const allowedKinds = resolveAllowedKinds(
+        access,
+        input.audience ? ['event'] : ['event', 'error'],
+      );
       const maxSteps = Math.min(8, Math.max(2, input.max_steps));
       const sessionGapSeconds = Math.min(86400, Math.max(60, input.session_gap_seconds));
       const limit = Math.min(100, Math.max(1, input.limit));
@@ -2223,6 +2332,14 @@ ORDER BY period.is_previous, ${rowOrder}`;
         params.push(limit * 4);
         const edgeLimitIdx = params.length;
 
+        const drill = input.drilldown;
+        const page = drill
+          ? memberPageSql(
+              drill,
+              params,
+              `SELECT DISTINCT substr(actor,3) AS user_id FROM paths WHERE actor LIKE 'u:%' AND seq[$${params.push(drill.step)}::int]=$${params.push(drill.node)}`,
+            )
+          : '';
         const routeSelect = needsRoute ? ", NULLIF(e.context->>'route','') AS route" : '';
         const routeAgg = needsRoute
           ? 'array_agg(route ORDER BY ts_ms ASC, recv_ts ASC, eid ASC)'
@@ -2291,13 +2408,21 @@ SELECT
  ${analyticsInputExceeded},
  COALESCE((SELECT count(DISTINCT actor)::bigint FROM paths), 0)::bigint AS total_actors,
  COALESCE((SELECT jsonb_agg(jsonb_build_object('path', tp.seq, 'count', tp.cnt, 'unique_users', tp.unique_users) ORDER BY tp.cnt DESC, tp.unique_users DESC) FROM top_paths tp), '[]'::jsonb) AS top_paths_json,
- COALESCE((SELECT jsonb_agg(jsonb_build_object('step', er.step, 'from', er.from_node, 'to', er.to_node, 'count', er.cnt, 'unique_users', er.unique_users) ORDER BY er.step ASC, er.cnt DESC, er.from_node ASC) FROM edge_rows er), '[]'::jsonb) AS edges_json`,
+ COALESCE((SELECT jsonb_agg(jsonb_build_object('step', er.step, 'from', er.from_node, 'to', er.to_node, 'count', er.cnt, 'unique_users', er.unique_users) ORDER BY er.step ASC, er.cnt DESC, er.from_node ASC) FROM edge_rows er), '[]'::jsonb) AS edges_json${page ? ', ' + page + ' AS members' : ''}`,
           params,
           value,
         );
-        if (input.audience) await auditAudience(connection, value, access, res.rows.length);
         const row = res.rows[0];
         if (row?.input_exceeded) throw new StoreError('invalid_request');
+        const members = drill ? memberPage(row!.members, drill.limit) : undefined;
+        if (input.audience || members)
+          await auditAudience(
+            connection,
+            value,
+            access,
+            members?.items.length ?? res.rows.length,
+            allowedKinds,
+          );
         const rawEdges = Array.isArray(row?.edges_json) ? row.edges_json : [];
         const rawTopPaths = Array.isArray(row?.top_paths_json) ? row.top_paths_json : [];
         const edges: AnalyticsPathEdge[] = rawEdges.map((e: Record<string, any>) => ({
@@ -2322,6 +2447,7 @@ SELECT
             total_actors: Number(row?.total_actors ?? 0),
             edges,
             top_paths: topPaths,
+            ...(members ? { members } : {}),
           },
         };
       });
@@ -2365,6 +2491,8 @@ SELECT
           input.service ?? null,
           input.source ?? null,
           limit + 1,
+          input.page_events?.view ?? ['$pageview', 'page_view'],
+          input.page_events?.leave ?? ['page_leave'],
         ];
         const membership = audiencePredicate(input, access, params);
         const result = await query(
@@ -2374,12 +2502,12 @@ SELECT
   ${actorExprSql} AS actor,
   e.ctx_session_id,
   count(*)::bigint AS events,
-  count(*) FILTER (WHERE e.name IN ('$pageview','page_view')) AS page_views,
+  count(*) FILTER (WHERE e.kind='event' AND e.name=ANY($9::text[])) AS page_views,
   bool_or(e.kind = 'error') AS has_error,
-  count(*) FILTER (WHERE e.kind = 'event' AND e.name <> 'page_leave') <= 1 AS is_bounce,
+  count(*) FILTER (WHERE e.kind = 'event' AND e.name<>ALL($10::text[])) <= 1 AS is_bounce,
   GREATEST(
    GREATEST(0, EXTRACT(EPOCH FROM (max(e.occurred_at) - min(e.occurred_at))) * 1000),
-   COALESCE(sum(CASE WHEN e.name = 'page_leave' THEN GREATEST(0, COALESCE(${durationPropSql}, 0)) ELSE 0 END), 0)
+   COALESCE(sum(CASE WHEN e.kind='event' AND e.name=ANY($10::text[]) THEN GREATEST(0, COALESCE(${durationPropSql}, 0)) ELSE 0 END), 0)
   )::double precision AS duration_ms,
   ${dimensionSql} AS dim_val
  FROM telemetry.telemetry_events e
@@ -3186,6 +3314,7 @@ FROM summary s`,
   }
 
   const profiles: ProfileStore = {
+    activity: (input, access, op) => accountActivity(runtime, input, access, op),
     async mutate(input, operation) {
       return (await writeProfiles([input], operation))[0]!;
     },

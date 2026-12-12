@@ -47,12 +47,13 @@ bun packages/cli/src/main.ts replays play --environment production --service web
 
 ## HTTP 契约和数据管理
 
-| 方法与路径               | 规则                                                                                                                                                             |
-| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /v1/ingest/replay` | 浏览器 JSON，不带查询参数、Cookie 或 Authorization。严格校验来源、浏览器标识、环境、服务及[帧协议](../packages/protocol/src/replay.ts)。按请求、项目和 IP 限流。 |
-| `GET /v1/replays`        | 必填 `environment` 和 `service`。可按 `session_id`、`user_id` 精确筛选。按首次接收时间和 ID 倒序。`limit` 默认 25，最多 100，将 `next_after` 传给 `after` 续页。 |
-| `GET /v1/replays/:id`    | 必填相同范围。按序返回摘要和最多 16 片，将非空的 `next_after_seq` 传给 `after_seq` 续页。`replays get` 读取单页。                                                |
-| `DELETE /v1/replays/:id` | 必填相同范围。删除内容和身份字段，保留该范围内的录制 ID 及到期时间，阻止旧分片重新写入。                                                                         |
+| 方法与路径               | 规则                                                                                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /v1/ingest/replay` | 浏览器 JSON，不带查询参数、Cookie 或 Authorization。严格校验来源、浏览器标识、环境、服务及[帧协议](../packages/protocol/src/replay.ts)。按请求、项目和 IP 限流。                                 |
+| `GET /v1/replays`        | 必填 `environment` 和 `service`。可按 `session_id`、`user_id` 精确筛选，或用 `account_id` 解析账号归属。按首次接收时间和 ID 倒序。`limit` 默认 25，最多 100，将 `next_after` 传给 `after` 续页。 |
+| `GET /v1/replays/locate` | 按 `environment`、`service`、`error_id` 定位录制。需要同时具备错误和回放读取权限，详见[定位结果](ACTIVITY.md)。                                                                                  |
+| `GET /v1/replays/:id`    | 必填相同范围。按序返回摘要和最多 16 片，将非空的 `next_after_seq` 传给 `after_seq` 续页。`replays get` 读取单页。                                                                                |
+| `DELETE /v1/replays/:id` | 必填相同范围。删除内容和身份字段，保留该范围内的录制 ID 及到期时间，阻止旧分片重新写入。                                                                                                         |
 
 同一录制按零起始序号顺序提交，时间为从录制开始算起的整数毫秒。首帧为零时刻布局，结束帧只能出现在末尾。每片最多 32 KiB 和 64 帧，内存队列至多 8 片。达到 30 分钟、512 片或队列上限时自动结束。成功响应包含 `replay_id`、`seq` 和 `status`，首次存储为 `stored`，相同内容重试为 `already_present`。冲突、跳号或时间倒退返回 409，删除后在原保留期内重传返回 410。禁止复用录制 ID。
 
@@ -65,3 +66,7 @@ bun packages/cli/src/main.ts replays play --environment production --service web
 备份并在测试库演练。停止流量并排空所有实例，执行 `bun run db:migrate`，切换到匹配版本，确认服务就绪并安排维护。迁移会检查现有审计记录，需留出相应时间。无双写窗口。先在单站点核对确认数、失败数、分片大小、请求时延、存储增长、查看权限、删除和过期清理，再扩大范围。
 
 回退时先停录、撤销相关权限并排空请求。迁移失败会回滚事务。切换后若已有写入或删除，保留清理与遗忘逻辑并向前修复。仅在尚无新增写入或删除时使用切换前的数据库备份。
+
+## 从账号与错误定位
+
+使用 [统一行为分析](ACTIVITY.md) 中的 `--account_id` 解析当前账号归属，或使用 `--error_id` 从浏览器错误定位播放时间。首片可带 `started_at`，采用浏览器 UTC 毫秒时间。未提供时仍可按录制 ID 查看。

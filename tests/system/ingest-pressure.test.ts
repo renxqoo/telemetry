@@ -204,3 +204,77 @@ it('queued writes acknowledge only after durable storage and excess batches rema
   expect(await stored([excess.id])).toEqual({ receipts: 0, events: 0 });
   expect(await metrics()).toContain('telemetry_ingest_waiting 0\n');
 });
+
+it('a short burst waits in the configured queue when the database has fewer slots than HTTP', async () => {
+  const scoped = structuredClone(fixture.configuration);
+  scoped.limits.max_concurrent = 3;
+  scoped.limits.ingest_queue = { capacity: 2, wait_ms: 1500 };
+  const limited = createPostgresStore({
+    connectionString: db.url,
+    profile: 'development',
+    role: 'collector',
+    instanceId: 'pressure-pool',
+    nodeId: 'local',
+    maxConnections: 1,
+    poolWaitMs: 100,
+    statementTimeoutMs: 2000,
+    lockTimeoutMs: 1500,
+  });
+  const site = createCollector({ store: limited, config: createConfigManager(scoped) });
+  const items = [log('occupy'), log('wait')];
+  const push = async (index: number) =>
+    site.request('/v1/ingest/server', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + fixture.writeToken,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        schema_version: '1',
+        environment: 'test',
+        service: 'api',
+        release: 'v1',
+        build_id: 'b1',
+        events: [items[index]],
+      }),
+    });
+  const work: Promise<Response>[] = [];
+  try {
+    expect(
+      await limited.readiness({
+        signal: new AbortController().signal,
+        deadlineAtMs: Date.now() + 4000,
+      }),
+    ).toEqual({ ready: true });
+    await admin.query('BEGIN');
+    try {
+      await admin.query('LOCK TABLE telemetry.ingest_receipts IN SHARE MODE');
+      work.push(push(0));
+      await vi.waitFor(
+        async () =>
+          expect(
+            (
+              await admin.query(
+                'SELECT pid FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))',
+              )
+            ).rowCount,
+          ).toBe(1),
+        { timeout: 800, interval: 10 },
+      );
+      work.push(push(1));
+      await new Promise((resolve) => setTimeout(resolve, 220));
+      expect(await stored(items.map((x) => x.id))).toEqual({ receipts: 0, events: 0 });
+    } finally {
+      await admin.query('ROLLBACK');
+    }
+    expect((await Promise.all(work)).map((res) => res.status)).toEqual([200, 200]);
+    expect(await stored(items.map((x) => x.id))).toEqual({ receipts: 2, events: 2 });
+    expect(await (await site.request('/metrics')).text()).toContain(
+      'telemetry_ingest_queue_total{outcome="admitted"} 1',
+    );
+  } finally {
+    await Promise.allSettled(work);
+    await site.close();
+    await limited.close({ signal: new AbortController().signal, deadlineAtMs: Date.now() + 4000 });
+  }
+});

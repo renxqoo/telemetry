@@ -10,26 +10,29 @@ interface Waiting {
   finish(outcome: Outcome): void;
 }
 
-export function createAdmission() {
+export function createAdmission(writeConcurrency = Infinity) {
   const waiting = new Set<Waiting>();
   const counts = new Map<Outcome, number>();
   let active = 0;
+  let ingests = 0;
   let traces = 0;
   let closed = false;
 
   function record(outcome: Outcome) {
     counts.set(outcome, (counts.get(outcome) ?? 0) + 1);
   }
-  function reserve(limits: Limits, trace: boolean) {
+  function reserve(limits: Limits, trace: boolean, ingest: boolean) {
     if (active >= limits.max_concurrent || (trace && traces >= limits.traces.max_concurrent))
       return false;
+    if (ingest && limits.ingest_queue && ingests >= writeConcurrency) return false;
     active++;
+    if (ingest) ingests++;
     if (trace) traces++;
     return true;
   }
   function enter(limits: Limits, trace: boolean, signal: AbortSignal, canWait: boolean) {
     if (closed) return false;
-    if (reserve(limits, trace)) return true;
+    if (reserve(limits, trace, canWait)) return true;
     const policy = limits.ingest_queue;
     if (!canWait || !policy) return false;
     if (waiting.size >= policy.capacity) {
@@ -57,12 +60,13 @@ export function createAdmission() {
     });
   }
 
-  function release(trace: boolean) {
+  function release(trace: boolean, ingest: boolean) {
     active--;
+    if (ingest) ingests--;
     if (trace) traces--;
     for (const entry of waiting) {
       if (performance.now() >= entry.expires) entry.finish('expired');
-      else if (reserve(entry.limits, entry.trace)) {
+      else if (reserve(entry.limits, entry.trace, true)) {
         entry.finish('admitted');
         break;
       }
@@ -83,7 +87,7 @@ export function createAdmission() {
         outcome = 'stale';
       }
       record(outcome);
-      if (outcome !== 'admitted') release(trace);
+      if (outcome !== 'admitted') release(trace, true);
       return outcome === 'admitted';
     },
     close() {

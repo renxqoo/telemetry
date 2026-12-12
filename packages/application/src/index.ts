@@ -138,6 +138,7 @@ interface Context {
   committingCount: number;
   readingBody: boolean;
   trace: boolean;
+  ingest: boolean;
   corsOrigin?: string;
   bodyTimedOut: boolean;
   route: string;
@@ -264,7 +265,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   const contexts = new WeakMap<Request, Context>();
   const timeoutResolvers = new WeakMap<Request, (response: Response) => void>();
   const active = new Set<Context>();
-  const admission = createAdmission();
+  const admission = createAdmission(options.store.writeConcurrency);
   const counts = new Map<string, number>();
   const traceMetrics = new Map<TraceMetric, number>();
   const logMetrics = new Map<LogOutcome, number>();
@@ -276,7 +277,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     if (context.responded && context.pending === 0 && !context.released) {
       context.released = true;
       clearTimeout(context.timer);
-      if (active.delete(context)) admission.release(context.trace);
+      if (active.delete(context)) admission.release(context.trace, context.ingest);
       if (active.size === 0) serverControl.scheduleIdleSweep();
     }
   }
@@ -509,6 +510,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       committingCount: 0,
       readingBody: false,
       trace,
+      ingest,
       corsOrigin,
       bodyTimedOut: false,
       route,
@@ -864,13 +866,23 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         project.browser_ip_quota.events_per_second,
         project.browser_ip_quota.burst,
       );
+    const chunks = project.resource_quotas?.replay_chunks;
     consumeQuota(
       configuration,
       project.id + ':replay',
       1,
-      project.quota.events_per_second,
-      project.quota.burst,
+      chunks?.per_second ?? project.quota.events_per_second,
+      chunks?.burst ?? project.quota.burst,
     );
+    const bytes = project.resource_quotas?.replay_bytes;
+    if (bytes)
+      consumeQuota(
+        configuration,
+        project.id + ':replay_bytes',
+        Buffer.byteLength(JSON.stringify(parsed.data)),
+        bytes.per_second,
+        bytes.burst,
+      );
     const replays = options.store.replays;
     if (!replays) throw new HttpError('storage_unavailable');
     const scope = {

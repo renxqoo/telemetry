@@ -57,6 +57,7 @@ try {
       trusted_proxies: ['loopback'],
       limits: {
         max_concurrent: 64,
+        ingest_queue: { capacity: 64, wait_ms: 750 },
         request_timeout_ms: 5000,
         body_timeout_ms: 2000,
         shutdown_timeout_ms: 15000,

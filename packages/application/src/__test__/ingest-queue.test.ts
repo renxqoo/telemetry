@@ -10,11 +10,11 @@ function gate() {
   });
   return { promise, resolve };
 }
-function heldCollector(waitMs = 1000) {
+function heldCollector(waitMs = 1000, httpCapacity = 1) {
   const fixture = createTestConfiguration();
   const config = fixture.configuration;
   config.projects[0].service_accounts[0].permissions.push('write:traces');
-  config.limits.max_concurrent = 1;
+  config.limits.max_concurrent = httpCapacity;
   config.limits.ingest_queue = { capacity: 1, wait_ms: waitMs };
   const release = gate();
   const entered = gate();
@@ -22,6 +22,7 @@ function heldCollector(waitMs = 1000) {
     throw new Error('unexpected write');
   };
   const store: TelemetryStore = {
+    writeConcurrency: 1,
     capabilities: {
       driver: 'test',
       contractVersion: 2,
@@ -74,6 +75,34 @@ function heldCollector(waitMs = 1000) {
     app,
   };
 }
+
+it('a non-ingest request cannot take the only write slot when HTTP has spare capacity', async () => {
+  const service = heldCollector(100, 3);
+  try {
+    await service.entered;
+    expect((await service.trace()).status).toBe(200);
+    expect((await service.trace()).status).toBe(200);
+    expect(await service.metrics()).not.toContain('outcome="expired"');
+  } finally {
+    service.release();
+    await service.busy;
+    await service.app.close();
+  }
+});
+
+it('collector emits a single active request gauge while a request is running', async () => {
+  const service = heldCollector();
+  try {
+    await service.entered;
+    expect((await service.metrics()).match(/^telemetry_active_requests .*$/gm)).toEqual([
+      'telemetry_active_requests 1',
+    ]);
+  } finally {
+    service.release();
+    await service.busy;
+    await service.app.close();
+  }
+});
 
 it('a transiently busy collector admits one waiting batch without exceeding either concurrency budget', async () => {
   const service = heldCollector();

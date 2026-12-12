@@ -1,7 +1,12 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { isValidInstant, uuidSchema } from '../../protocol/src/index.js';
 import { traceId } from '../../protocol/src/traces/context.js';
-import type { IssuePageKey, PageKey, SpanPageKey } from '../../storage-contract/src/index.js';
+import type {
+  ActivityCursor,
+  IssuePageKey,
+  PageKey,
+  SpanPageKey,
+} from '../../storage-contract/src/index.js';
 import { HttpError } from './errors.js';
 
 const maxCursorLength = 8192;
@@ -18,10 +23,9 @@ interface Payload<T> {
   from: string;
   to: string;
 }
-export function cursorCodec<T extends PageKey | SpanPageKey | IssuePageKey = PageKey>(
-  keys: CursorKey[],
-  now: () => number,
-) {
+export function cursorCodec<
+  T extends PageKey | SpanPageKey | IssuePageKey | ActivityCursor = PageKey,
+>(keys: CursorKey[], now: () => number) {
   if (
     !keys.length ||
     keys.some(
@@ -74,6 +78,17 @@ export function cursorCodec<T extends PageKey | SpanPageKey | IssuePageKey = Pag
           !payload.after
         )
           throw new Error();
+        if (typeof payload.after === 'object' && 'activity_key' in payload.after) {
+          if (
+            !isValidInstant(payload.from) ||
+            !isValidInstant(payload.to) ||
+            typeof payload.after.activity_key !== 'string' ||
+            !payload.after.activity_key ||
+            !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(payload.after.received_at)
+          )
+            throw new Error();
+          return payload;
+        }
         if (isIssueCursor) {
           const issueAfter = payload.after as IssuePageKey;
           if (

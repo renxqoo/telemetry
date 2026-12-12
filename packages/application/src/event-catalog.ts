@@ -162,6 +162,13 @@ export const eventCatalogFields = {
     .max(32)
     .optional(),
 
+  page_events: z
+    .strictObject({
+      view: z.array(id).min(1).max(16),
+      leave: z.array(id).min(1).max(16),
+    })
+    .refine(({ view, leave }) => new Set([...view, ...leave]).size === view.length + leave.length)
+    .nullish(),
   event_metadata: z
     .record(
       id,
@@ -219,6 +226,13 @@ export function validCatalog(project: Catalog) {
     return false;
   const virtual = new Set(settings?.virtual_events?.map((definition) => definition.name));
   const physical = (name: string) => !virtual.has(name) && name !== 'visual_signal';
+  if (
+    project.page_events &&
+    [...project.page_events.view, ...project.page_events.leave].some(
+      (name) => !physical(name) || (project.policy_mode === 'strict' && !registered(name)),
+    )
+  )
+    return false;
   if (Object.keys(project.event_metadata ?? {}).some((name) => !registered(name))) return false;
   if (settings) {
     if (!Object.keys(settings.common_properties ?? {}).every(safe)) return false;

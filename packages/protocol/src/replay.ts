@@ -1,4 +1,5 @@
 import * as z from 'zod/mini';
+import { isValidInstant } from './schema.js';
 import { redactText } from './redact.js';
 
 export const replayLimits = {
@@ -53,6 +54,7 @@ const user = z.string().check(
 export const replayChunkSchema = z
   .strictObject({
     replay_id: uuid,
+    started_at: z.optional(z.string().check(z.refine(isValidInstant))),
     session_id: uuid,
     device_id: z.optional(uuid),
     user_id: z.optional(user),
@@ -62,6 +64,7 @@ export const replayChunkSchema = z
   .check(
     z.refine(
       (c) =>
+        (c.started_at === undefined || c.seq === 0) &&
         (c.seq !== 0 || (c.frames[0]?.type === 'layout' && c.frames[0].t === 0)) &&
         c.frames.every(
           (f, i) =>
@@ -80,7 +83,26 @@ export type ReplayBox = z.infer<typeof replayBoxSchema>;
 export type ReplayFrame = z.infer<typeof replayFrameSchema>;
 export type ReplayChunk = z.infer<typeof replayChunkSchema>;
 export type ReplayEnvelope = z.infer<typeof replayEnvelopeSchema>;
+export type ReplayLocation =
+  | {
+      status: 'matched';
+      basis: 'client_clock';
+      offset_ms: number;
+      replay_id: string;
+      session_id: string;
+      started_at: string;
+    }
+  | {
+      status: 'unavailable';
+      reason:
+        | 'missing_session'
+        | 'missing_start'
+        | 'outside_recording'
+        | 'ambiguous'
+        | 'no_recording';
+    };
 export interface ReplaySummary {
+  started_at?: string;
   replay_id: string;
   session_id: string;
   user_id?: string;

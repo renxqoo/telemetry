@@ -1,4 +1,10 @@
-import type { ReplayChunk, ReplayPage, ReplayList } from '../../protocol/src/replay.js';
+import type { AlertOptions, AlertPatches } from '../../protocol/src/alert-settings.js';
+import type {
+  ReplayLocation,
+  ReplayChunk,
+  ReplayPage,
+  ReplayList,
+} from '../../protocol/src/replay.js';
 import type {
   Acknowledgement,
   AlertChannel,
@@ -157,6 +163,7 @@ export interface StoreReadiness {
 export interface TelemetryStore {
   jobs?: import('./analytics-jobs.js').AnalyticsJobs;
   capabilities: StoreCapabilities;
+  readonly writeConcurrency?: number;
   traces: TraceStore;
   writer: { appendBatch(batch: CanonicalBatch, options: OperationOptions): Promise<WriteReceipt> };
   reader: {
@@ -267,6 +274,11 @@ export interface TraceStore {
 }
 
 export interface ReplayStore {
+  locate(
+    input: { service: string; error_id: string },
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<ReplayLocation>;
   append(
     scope: { projectId: string; environment: string; service: string; retentionDays: number },
     chunk: ReplayChunk,
@@ -277,6 +289,7 @@ export interface ReplayStore {
       service: string;
       session_id?: string;
       user_id?: string;
+      account_id?: string;
       after?: string;
       limit: number;
     },
@@ -295,6 +308,8 @@ export interface ReplayStore {
   ): Promise<void>;
 }
 export interface ProductAccess {
+  readReplays?: boolean;
+  readLogs?: boolean;
   jobScope?: string;
   audienceKinds?: ('error' | 'span')[];
   projectId: string;
@@ -355,7 +370,7 @@ export interface IssueStore {
   ): Promise<ErrorIssue | null>;
 }
 
-export interface AlertRuleCreateInput {
+export interface AlertRuleCreateInput extends AlertOptions {
   name: string;
   enabled: boolean;
   kind: AlertRuleKind;
@@ -368,7 +383,7 @@ export interface AlertRuleCreateInput {
   channels: AlertChannel[];
 }
 
-export interface AlertRuleUpdateInput {
+export interface AlertRuleUpdateInput extends AlertPatches {
   name?: string;
   enabled?: boolean;
   source?: AlertRuleSource;
@@ -398,6 +413,8 @@ export interface ClaimedAlertOutboxItem extends AlertOutboxItem {
 }
 
 export interface AlertDeliveryRecordInput {
+  service: string | null;
+  correlation_digest?: string;
   rule_id: string;
   project_id: string;
   environment: string;
@@ -414,6 +431,9 @@ export interface AlertDeliveryRecordInput {
 }
 
 export interface ThresholdRuleEvaluation {
+  baseline_mean?: number;
+  sample_count?: number;
+  effective_threshold?: number;
   rule: AlertRule;
   observed_value: number;
   breached: boolean;
@@ -476,7 +496,8 @@ export interface AlertStore {
     dedupeKey: string,
     outboxId: string | undefined,
     options: OperationOptions,
-  ): Promise<{ cooling: boolean; completedChannels: string[] }>;
+    correlation?: { digest: string; seconds: number; projectId: string; environment: string },
+  ): Promise<{ cooling: boolean; completedChannels: string[]; relatedDeliveryId?: string }>;
   recordDelivery(
     input: AlertDeliveryRecordInput,
     options: OperationOptions,
@@ -580,6 +601,11 @@ export interface AnalyticsGenericQuery extends AudienceSelection {
 }
 
 export interface AnalyticsRetentionQuery extends AudienceSelection {
+  drilldown?: MemberPage & {
+    cohort_day: string;
+    period: number;
+    status: 'retained' | 'dropped' | 'cohort';
+  };
   cohort_event: string;
   return_event: string;
   service?: string;
@@ -607,6 +633,7 @@ export interface AnalyticsSqlQuery {
 }
 
 export interface AnalyticsPathQuery extends AudienceSelection {
+  drilldown?: MemberPage & { step: number; node: string };
   direction: AnalyticsPathDirection;
   mode: AnalyticsPathMode;
   anchor_event: string;
@@ -619,6 +646,7 @@ export interface AnalyticsPathQuery extends AudienceSelection {
 }
 
 export interface AnalyticsSessionsQuery extends AudienceSelection {
+  page_events?: { view: string[]; leave: string[] } | null;
   service?: string;
   source?: Source;
   group_by?:
@@ -670,6 +698,18 @@ export interface AudienceQuery {
 }
 
 export interface AnalyticsStore {
+  heatmap(
+    input: {
+      from: string;
+      to: string;
+      page_id: string;
+      service: string;
+      columns: number;
+      rows: number;
+    },
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<{ x: number; y: number; clicks: number }[]>;
   model(
     input: AnalysisModelQuery,
     access: ProductAccess,
@@ -763,7 +803,38 @@ export interface UserTimelineQuery {
   order: 'asc' | 'desc';
 }
 
+export type ActivitySignal = 'event' | 'error' | 'log' | 'trace' | 'replay';
+export interface ActivityCursor {
+  received_at: string;
+  activity_key: string;
+}
+export interface ActivityQuery extends UserTimelineQuery {
+  signals: ActivitySignal[];
+  after?: ActivityCursor;
+}
+export interface ActivityItem {
+  signal: ActivitySignal;
+  received_at: string;
+  id: string;
+  service: string;
+  source?: Source;
+  occurred_at?: string;
+  trace_id?: string;
+  span_id?: string;
+  status_code?: number;
+  started_at?: string;
+  ended?: boolean;
+  session_id?: string;
+  level?: LogLevel;
+  name?: string;
+  duration_ms?: number;
+}
 export interface ProfileStore {
+  activity?(
+    query: ActivityQuery,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<{ items: ActivityItem[]; nextCursor: ActivityCursor | null }>;
   mutateBatch?(inputs: ProfileMutationInput[], operation: OperationOptions): Promise<UserProfile[]>;
   mutate(input: ProfileMutationInput, options: OperationOptions): Promise<UserProfile>;
   get(

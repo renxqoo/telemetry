@@ -1,3 +1,4 @@
+import { replayLimits } from '../../protocol/src/replay.js';
 import { eventCatalogFields, validCatalog, validVisualTransition } from './event-catalog.js';
 import { createHash } from 'node:crypto';
 import { audienceDefinitionSchema } from './audience.js';
@@ -106,6 +107,18 @@ export const eventQuotaSchema = z.strictObject({
   events_per_second: z.number().positive().finite(),
   burst: z.number().int().min(20),
 });
+const budget = z.strictObject({
+  per_second: z.number().positive().finite(),
+  burst: z.int().positive(),
+});
+export const resourceQuotas = z
+  .strictObject({
+    replay_chunks: budget.optional(),
+    replay_bytes: budget.extend({ burst: z.int().min(replayLimits.chunkBytes) }).optional(),
+    replay_reads: budget.optional(),
+    analytics: budget.optional(),
+  })
+  .optional();
 const retentionDays = z.number().int().min(1).max(3660);
 const retentionFields = z.strictObject({
   trace_days: retentionDays,
@@ -171,6 +184,7 @@ const project = z.strictObject({
     .default({ spans_per_second: 2000, burst: 4000 }),
   quota: eventQuotaSchema,
   log_quota: eventQuotaSchema.optional(),
+  resource_quotas: resourceQuotas,
   audiences: audienceDefinitionSchema.optional(),
   allow_browser_profiles: z.boolean().optional(),
   browser_ip_quota: z

@@ -1,3 +1,4 @@
+import { adaptiveAlertSchema } from './adaptive-alert-schema.js';
 import { actorExprSql, analyticsActorSql, identityJoinSql } from './product-analytics.js';
 
 const batchAnalyticsActorSql = analyticsActorSql(
@@ -173,6 +174,10 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_rules (
  updated_at timestamptz NOT NULL
 );
 ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS event_name text;
+ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS log_level text,
+ ADD COLUMN IF NOT EXISTS log_match jsonb,
+ ADD COLUMN IF NOT EXISTS baseline jsonb,
+ ADD COLUMN IF NOT EXISTS correlation jsonb;
 ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'server'
  CHECK (source IN ('server','browser','all') AND (kind <> 'trace_latency' OR source <> 'browser'));
 CREATE INDEX IF NOT EXISTS alert_rules_scope_idx ON telemetry.alert_rules
@@ -198,9 +203,9 @@ ALTER TABLE telemetry.alert_outbox ADD COLUMN IF NOT EXISTS source text
  CHECK (source IN ('server','browser'));
 DO $$ BEGIN
  IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.alert_rules'::regclass
- AND conname='alert_rules_kind_check' AND pg_get_constraintdef(oid) LIKE '%audience_change%') THEN
+ AND conname='alert_rules_kind_check' AND pg_get_constraintdef(oid) LIKE '%behavior_anomaly%') THEN
    ALTER TABLE telemetry.alert_rules DROP CONSTRAINT IF EXISTS alert_rules_kind_check,
-   ADD CONSTRAINT alert_rules_kind_check CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency','event_threshold','event_drop','audience_change','data_quality'));
+   ADD CONSTRAINT alert_rules_kind_check CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency','event_threshold','event_drop','audience_change','data_quality','log_threshold','behavior_anomaly'));
  END IF;
  IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.alert_outbox'::regclass
  AND conname='alert_outbox_kind_check' AND pg_get_constraintdef(oid) LIKE '%audience_change%') THEN
@@ -245,6 +250,10 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_deliveries (
  outbox_channel text,
  retain_until timestamptz NOT NULL CHECK (retain_until > created_at)
 );
+ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS service text,
+ ADD COLUMN IF NOT EXISTS correlation_digest text;
+CREATE INDEX IF NOT EXISTS alert_delivery_group_recent ON telemetry.alert_deliveries
+ (project_id,environment,correlation_digest,sent_at DESC) WHERE status='sent' AND correlation_digest IS NOT NULL;
 ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS outbox_id uuid;
 ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS outbox_channel text;
 CREATE UNIQUE INDEX IF NOT EXISTS alert_deliveries_outbox_idx ON telemetry.alert_deliveries
@@ -1231,6 +1240,7 @@ REVOKE ALL ON telemetry.error_issues,telemetry.issue_shards,telemetry.issue_affe
  telemetry.control_settings,telemetry.control_audit,telemetry.identity_links,telemetry.identity_history,telemetry.profile_records,telemetry.ingest_rejections FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA telemetry TO telemetry_worker;
+${adaptiveAlertSchema}
 CREATE OR REPLACE FUNCTION telemetry.count_alert_window(p_rule_id uuid, p_as_of timestamptz) RETURNS bigint
  LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
  ${alertWindowBounds}

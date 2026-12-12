@@ -24,3 +24,7 @@
 - `{"model":"sequence","steps":["visit","cart","paid"],"mode":"ordered","window_seconds":86400,"drilldown":{}}` 每人按发生时间排序，窗口内依次出现 2 至 8 个指定事件即命中。默认 ordered 允许穿插其他事件，strict 要求在筛选后的事件流中连续出现。重复步骤须由不同记录满足。名单包含匹配的已识别用户。
 - `{"model":"attribution","touch_event":"visit","conversion_event":"paid","channel":"ctx.utm_source","method":"linear","value_property":"amount"}` 每笔转化按发生时间检查此前的接触点。时间口径决定哪些转化在本期，按接收时间查询时纳入窗口结束前已收到的接触点。默认向前回溯 7 天，可设置 `lookback_seconds`，最多 30 天。first 和 last 分别选第一次和最后一次接触，linear 在所有接触点平分转化次数及金额。没有接触点或缺失渠道归为 unknown。金额缺失按零计算。接触点和转化的配对最多 20 万组，最多 200 个渠道，超限拒绝查询。只关联同一行为主体，时间相同时按接收时间、服务、来源和事件 ID 排序。
 - `{"model":"metric","operation":"divide","terms":[{"events":["paid","renewed"],"metric":"sum","property":"amount"},{"events":["visit"],"metric":"unique_users"}]}` 每一项对组合事件应用可选 `filters` 后计算 count、unique_users、sum、avg、min 或 max。最多 8 项，按顺序执行 add、subtract、multiply 或 divide，分母为零或输入均值缺失时结果为 null。返回各项值和最终值。
+
+## 留存和路径名单
+
+见[统一行为分析](ACTIVITY.md)中的单元与节点下钻、保存名单、时间线和项目页面事件配置。

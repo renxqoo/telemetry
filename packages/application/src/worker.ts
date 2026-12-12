@@ -30,6 +30,7 @@ export interface AlertWorkerOptions {
 export interface AlertWorkerRunSummary {
   outboxClaimed: number;
   thresholdEvaluated: number;
+  thresholdFailed: number;
   sent: number;
   suppressed: number;
   failed: number;
@@ -39,10 +40,18 @@ type WorkerOperation = (ms?: number) => OperationOptions;
 interface WorkerLease {
   op: WorkerOperation;
   renew(): Promise<void>;
+  assertActive(): void;
 }
 
 function createRunSummary(): AlertWorkerRunSummary {
-  return { outboxClaimed: 0, thresholdEvaluated: 0, sent: 0, suppressed: 0, failed: 0 };
+  return {
+    outboxClaimed: 0,
+    thresholdEvaluated: 0,
+    thresholdFailed: 0,
+    sent: 0,
+    suppressed: 0,
+    failed: 0,
+  };
 }
 
 export function validateAlertChannelUrl(raw: string, allowPrivate = false): string {
@@ -176,12 +185,23 @@ export function createAlertWorker(options: AlertWorkerOptions) {
   const manualRuns = new Set<Promise<AlertWorkerRunSummary>>();
   let outboxTimer: ReturnType<typeof setInterval> | undefined;
   let thresholdTimer: ReturnType<typeof setInterval> | undefined;
-  const metrics = { sent: 0, suppressed: 0, failed: 0, outboxProcessed: 0, thresholdEvaluated: 0 };
+  const metrics = {
+    sent: 0,
+    suppressed: 0,
+    failed: 0,
+    outboxProcessed: 0,
+    thresholdEvaluated: 0,
+    thresholdFailed: 0,
+  };
+
+  function assertActive(signal: AbortSignal, deadlineAtMs: number) {
+    signal.throwIfAborted();
+    if (now() >= deadlineAtMs) throw new Error('Worker lease expired');
+  }
 
   function operations(signal: AbortSignal, deadlineAtMs = Infinity): WorkerOperation {
     return (ms = 5000) => {
-      signal.throwIfAborted();
-      if (now() >= deadlineAtMs) throw new Error('Worker lease expired');
+      assertActive(signal, deadlineAtMs);
       return {
         signal: AbortSignal.any([signal, AbortSignal.timeout(ms)]),
         deadlineAtMs: Math.min(now() + ms, deadlineAtMs),
@@ -198,6 +218,7 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     const op: WorkerOperation = (ms) => operations(current.signal, current.deadlineAtMs)(ms);
     return {
       op,
+      assertActive: () => assertActive(current.signal, current.deadlineAtMs),
       async renew() {
         const active = op();
         const next = workerOp(leaseDurationMs);
@@ -224,12 +245,12 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     const retentionDays = options.config.current().value.retention.audit_days;
     const enforceCooldown = !skipCooldown && rule.cooldown_seconds > 0;
     const outboxId = claimedItem?.id;
+    const group = claimedItem || skipCooldown ? undefined : rule.correlation;
     const state =
-      outboxId || enforceCooldown
+      outboxId || (enforceCooldown && !group)
         ? await alerts.getDeliveryState(rule.id, dedupeKey, outboxId, op())
         : undefined;
     const completed = new Set(state?.completedChannels);
-    const cooling = enforceCooldown && state?.cooling;
 
     const recipientCounts = new Map<string, number>();
     for (const channel of rule.channels) {
@@ -246,11 +267,35 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       }
       if (outbox && completed.has(outbox.channel)) continue;
       await lease.renew();
-      let status: 'sent' | 'failed' | 'suppressed' = cooling ? 'suppressed' : 'failed';
+      const correlation = group
+        ? {
+            digest: createHash('sha256')
+              .update(
+                JSON.stringify([
+                  rule.service ?? null,
+                  rule.source,
+                  group.group,
+                  channel.type,
+                  channel.url,
+                  channel.secret ?? null,
+                ]),
+              )
+              .digest('hex'),
+            seconds: group.seconds,
+            projectId: rule.project_id,
+            environment: rule.environment,
+          }
+        : undefined;
+      const current = correlation
+        ? await alerts.getDeliveryState(rule.id, dedupeKey, undefined, op(), correlation)
+        : state;
+      const cooling = enforceCooldown && current?.cooling;
+      const related = cooling ? undefined : current?.relatedDeliveryId;
+      let status: 'sent' | 'failed' | 'suppressed' = cooling || related ? 'suppressed' : 'failed';
       let attempts = 0;
       let lastStatus: number | undefined;
       let lastError: string | undefined;
-      if (!cooling) {
+      if (status !== 'suppressed') {
         try {
           const validatedUrl = new URL(validateAlertChannelUrl(channel.url, allowPrivate));
           const hostname = validatedUrl.hostname.replace(/^\[|\]$|\.+$/g, '');
@@ -324,13 +369,19 @@ export function createAlertWorker(options: AlertWorkerOptions) {
           rule_id: rule.id,
           project_id: rule.project_id,
           environment: rule.environment,
+          service: rule.service ?? null,
           dedupe_key: dedupeKey,
           channel_type: channel.type,
           status,
           attempts,
           last_http_status: lastStatus,
           last_error: lastError,
-          payload: details,
+          payload: related
+            ? { ...details, reason: 'correlated', related_delivery_id: related }
+            : cooling
+              ? { ...details, reason: 'cooldown' }
+              : details,
+          ...(correlation ? { correlation_digest: correlation.digest } : {}),
           cooldown_seconds: rule.cooldown_seconds,
           retention_days: retentionDays,
           outbox,
@@ -485,28 +536,37 @@ export function createAlertWorker(options: AlertWorkerOptions) {
         for (const candidate of rules) {
           if (!admits(owner)) return;
           await lease.renew();
-          const result = await alerts.evaluateThresholdRule(candidate, lease.op());
+          if (!admits(owner)) return;
+          const operation = lease.op();
+          let result;
+          try {
+            result = await alerts.evaluateThresholdRule(candidate, operation);
+          } catch (error) {
+            if (!admits(owner)) throw error;
+            lease.assertActive();
+            stats.thresholdFailed += 1;
+            metrics.thresholdFailed += 1;
+            continue;
+          }
           stats.thresholdEvaluated += 1;
           metrics.thresholdEvaluated += 1;
           if (!result.breached) continue;
           const rule = result.rule;
-          const title =
-            rule.kind === 'error_threshold'
-              ? `[Error Spike] ${rule.name}`
-              : rule.kind === 'event_threshold'
-                ? `[Event Spike] ${rule.name}`
-                : rule.kind === 'event_drop'
-                  ? `[Event Drop] ${rule.name}`
-                  : `[High Latency] ${rule.name}`;
-          const unit =
-            rule.kind === 'error_threshold'
-              ? 'errors'
-              : rule.kind === 'event_threshold'
-                ? 'events'
-                : rule.kind === 'event_drop'
-                  ? '% drop'
-                  : 'ms p95';
-          const summary = `Observed ${result.observed_value} ${unit} >= threshold ${rule.threshold_value} ${unit} over ${rule.window_seconds}s`;
+          const personal = rule.kind === 'behavior_anomaly';
+          const below = !personal && rule.baseline?.direction === 'below';
+          const [label, unit] = (
+            {
+              error_threshold: ['Error Spike', 'errors'],
+              event_threshold: ['Event Spike', 'events'],
+              event_drop: ['Event Drop', '% drop'],
+              trace_latency: ['High Latency', 'ms p95'],
+              log_threshold: ['Log Threshold', 'logs'],
+              behavior_anomaly: ['Behavior Anomaly', 'users'],
+            } as Partial<Record<AlertRule['kind'], [string, string]>>
+          )[rule.kind] ?? ['Alert', ''];
+          const threshold = result.effective_threshold ?? rule.threshold_value;
+          const title = `[${rule.baseline && !personal ? 'Dynamic Threshold' : label}] ${rule.name}`;
+          const summary = `Observed ${result.observed_value} ${unit} ${below ? '<=' : '>='} threshold ${threshold} ${unit} over ${rule.window_seconds}s`;
           await dispatchToRule(
             rule,
             `${rule.kind}:${rule.id}`,
@@ -515,7 +575,16 @@ export function createAlertWorker(options: AlertWorkerOptions) {
             {
               rule_id: rule.id,
               observed_value: result.observed_value,
-              threshold_value: rule.threshold_value,
+              threshold_value: threshold,
+              ...(rule.baseline
+                ? {
+                    baseline: rule.baseline,
+                    sample_count: result.sample_count,
+                    baseline_mean: result.baseline_mean,
+                  }
+                : {}),
+              ...(rule.log_level ? { log_level: rule.log_level } : {}),
+              ...(personal || rule.kind === 'log_threshold' ? { kind: rule.kind } : {}),
               window_seconds: rule.window_seconds,
               service: rule.service ?? 'all',
               ...(rule.event_name ? { event_name: rule.event_name } : {}),
@@ -571,6 +640,7 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       const lines = [
         `telemetry_worker_outbox_processed_total ${metrics.outboxProcessed}`,
         `telemetry_worker_threshold_evaluated_total ${metrics.thresholdEvaluated}`,
+        `telemetry_worker_threshold_failed_total ${metrics.thresholdFailed}`,
         `telemetry_worker_alerts_sent_total ${metrics.sent}`,
         `telemetry_worker_alerts_suppressed_total ${metrics.suppressed}`,
         `telemetry_worker_alerts_failed_total ${metrics.failed}`,

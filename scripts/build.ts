@@ -29,6 +29,7 @@ await build({
 const browser = await build({
   entryPoints: {
     browser: 'packages/sdk/src/browser.ts',
+    'browser/visual': 'packages/sdk/src/browser/visual.ts',
     'browser/replay': 'packages/sdk/src/browser/replay.ts',
   },
   outdir: 'dist/telemetry-sdk',
@@ -114,6 +115,7 @@ for (const name of ['sdk', 'protocol'])
     recursive: true,
   });
 await cp('packages/sdk/README.md', 'dist/telemetry-sdk/README.md');
+await cp('packages/sdk/VISUAL.md', 'dist/telemetry-sdk/VISUAL.md');
 await cp('packages/sdk/TRACING.md', 'dist/telemetry-sdk/TRACING.md');
 await cp('packages/protocol/proto', 'dist/telemetry-sdk/protocol-sources', { recursive: true });
 const root = JSON.parse(await readFile('package.json', 'utf8')) as {
@@ -129,6 +131,7 @@ const exports = Object.fromEntries(
   [
     'browser',
     'browser/plugins',
+    'browser/visual',
     'browser/replay',
     'server',
     'react',
@@ -163,6 +166,7 @@ await writeFile(
     {
       bun: process.versions.bun ?? process.version,
       browserBytes: browser.metafile.outputs['dist/telemetry-sdk/browser.js']!.bytes,
+      visualBytes: browser.metafile.outputs['dist/telemetry-sdk/browser/visual.js']!.bytes,
       replayBytes: browser.metafile.outputs['dist/telemetry-sdk/browser/replay.js']!.bytes,
     },
     null,

@@ -23,7 +23,15 @@ export interface MigrationOptions {
   requireTls?: boolean;
 }
 
+export interface PartitionTiers {
+  hotDays: number;
+  hotTablespace: string;
+  coldTablespace: string;
+  maxPartitions: number;
+  mode: 'preview' | 'balance' | 'restore';
+}
 export interface MaintenanceOptions {
+  partitionTiers?: PartitionTiers;
   prebuildDays?: number;
   batchSize?: number;
   deadlineAtMs?: number;
@@ -35,6 +43,7 @@ export interface MaintenanceResult {
   acquired: boolean;
   partitionsCreated: number;
   partitionsDropped: number;
+  tiers?: { candidates: number; moved: string[] };
   eventsDeleted: number;
   spansDeleted: number;
   replaysDeleted?: number;

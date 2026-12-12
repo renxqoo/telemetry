@@ -78,7 +78,7 @@
 }
 ```
 
-现有接入方需自行请求并执行监听。服务端不提供页面圈选工具，不读取网页。以允许的 Origin 向 Collector 的 `POST /v1/browser/rules` 发送 JSON `{"project_key":"pub_example","device_id":"opaque","version":1}`。版本可省略。按项目和设备稳定分桶，返回 `version`、`changed`，变更时包含公开规则，排除内部目标及其他项目配置。只支持简单标签、ID 和类选择器。规则 ID、选择器属于公开数据，请使用不含敏感内容的稳定标识。灰度比例是 0 到 100 的整数，1 到 99 时，上报事件必须带与下发时一致的 `context.device_id`，Collector 会核对分桶。
+接入方可以在获得授权后使用[浏览器交互插件](../packages/sdk/VISUAL.md)拉取规则并安装监听，也可以自行执行。手动圈选只在本地生成选择器，仍需审核并发布规则。服务端不读取网页。以允许的 Origin 向 Collector 的 `POST /v1/browser/rules` 发送 JSON `{"project_key":"pub_example","device_id":"opaque","version":1}`。版本可省略。按项目和设备稳定分桶，返回 `version`、`changed`，变更时包含公开规则，排除内部目标及其他项目配置。只支持简单标签、ID 和类选择器。规则 ID、选择器属于公开数据，请使用不含敏感内容的稳定标识。灰度比例是 0 到 100 的整数，1 到 99 时，上报事件必须带与下发时一致的 `context.device_id`，Collector 会核对分桶。
 
 由接入方把结果作为 `/v1/ingest/browser` 的 `visual_signal` 事件提交。属性只含 `rule_id`、`rule_version`，表单结果另传布尔 `success`，滚动另传百分数 `depth`，可见时长另传 `duration_ms`。曝光规则 `kind:"exposure"` 配置 `threshold`（0 到 1 之间，不含 0）与正整数 `min_duration_ms`，上报 `visible_ratio` 及 `duration_ms`。只有达到对应阈值才接受。选择器失效时改传 `status:"selector_missing"`。禁止上传表单内容、文本、DOM 或额外属性。目标在 `events` 注册，目标校验适用。缺失信号供质量巡检识别。
 

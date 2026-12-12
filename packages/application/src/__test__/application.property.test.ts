@@ -1104,6 +1104,7 @@ describe('application property invariants and bug regressions', () => {
     };
     const emptyRange = { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' };
     store.analytics = {
+      heatmap: vi.fn(),
       model: vi.fn(),
       audience: vi.fn(),
       timeseries: vi.fn(async (_q, acc) => {

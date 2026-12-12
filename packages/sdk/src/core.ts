@@ -804,6 +804,7 @@ export function createClient(
   }
 
   function captureNamed(
+    interaction: boolean,
     level: LogLevel | undefined,
     name: string,
     properties: TrackProperties = {},
@@ -829,7 +830,9 @@ export function createClient(
         return null;
       }
       const effectiveProperties: TrackProperties =
-        superProps.size > 0 ? { ...evaluateSuperProperties(), ...properties } : properties;
+        !interaction && superProps.size > 0
+          ? { ...evaluateSuperProperties(), ...properties }
+          : properties;
       const sanitized = safeProperties(
         effectiveProperties,
         Object.hasOwn(registry, name) ? registry[name]! : {},
@@ -845,7 +848,7 @@ export function createClient(
         count('invalid_event');
         return null;
       }
-      const defaults = contextProvider?.();
+      const defaults = interaction ? undefined : contextProvider?.();
       const normalized = normalizeContext(context, userId, sessionId, deviceId, defaults);
       const wasTruncated = normalized.truncated || sanitized.truncated;
       return enqueue(
@@ -868,15 +871,16 @@ export function createClient(
     }
   }
 
-  const track = captureNamed.bind(undefined, undefined);
+  const track = captureNamed.bind(undefined, false, undefined);
   return {
     track,
-    trace: captureNamed.bind(undefined, 'TRACE'),
-    debug: captureNamed.bind(undefined, 'DEBUG'),
-    info: captureNamed.bind(undefined, 'INFO'),
-    warn: captureNamed.bind(undefined, 'WARN'),
-    error: captureNamed.bind(undefined, 'ERROR'),
-    fatal: captureNamed.bind(undefined, 'FATAL'),
+    captureInteraction: captureNamed.bind(undefined, true, undefined),
+    trace: captureNamed.bind(undefined, false, 'TRACE'),
+    debug: captureNamed.bind(undefined, false, 'DEBUG'),
+    info: captureNamed.bind(undefined, false, 'INFO'),
+    warn: captureNamed.bind(undefined, false, 'WARN'),
+    error: captureNamed.bind(undefined, false, 'ERROR'),
+    fatal: captureNamed.bind(undefined, false, 'FATAL'),
     registerProperties(properties: SuperProperties) {
       if (state === 'closing' || state === 'closed') return;
       for (const [key, value] of Object.entries(properties)) {

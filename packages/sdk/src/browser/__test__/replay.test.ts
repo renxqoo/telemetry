@@ -161,6 +161,18 @@ afterEach(async () => {
 });
 
 describe('optional session replay', () => {
+  it('timestamps the start of recording once rather than the later upload or a retry', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-01T06:30:01.500Z'));
+    const { client, requests } = setup();
+    const recording = startSessionReplay(client, { consent: true });
+    await vi.advanceTimersByTimeAsync(820);
+    await recording.flush();
+    await recording.stop();
+    expect(requests[0]!.payload.chunk.started_at).toBe('2026-11-01T06:30:01.500Z');
+    expect(requests[1]!.payload.chunk.started_at).toBeUndefined();
+    expect(requests[1]!.payload.chunk.frames.at(-1)).toEqual({ type: 'end', t: 820 });
+  });
   it('requires consent and a live browser client, rejects unsafe accounts, and leaves the default SDK inactive', async () => {
     const { client, requests, history, original } = setup();
     expect(() => startSessionReplay(client, { consent: false as true })).toThrow(/consent/i);

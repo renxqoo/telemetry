@@ -4,7 +4,7 @@ import {
   type ProductAccess,
 } from '../../storage-contract/src/index.js';
 import { actorExprSql, identityJoinSql } from './product-analytics.js';
-import { audiencePredicate } from './analysis-scope.js';
+import { audiencePredicate, memberPageSql } from './analysis-scope.js';
 
 export function calendarRetention(
   input: AnalyticsRetentionQuery,
@@ -33,6 +33,20 @@ export function calendarRetention(
     unit === 'month'
       ? `(EXTRACT(YEAR FROM r.day)::int-EXTRACT(YEAR FROM c.day)::int)*12+EXTRACT(MONTH FROM r.day)::int-EXTRACT(MONTH FROM c.day)::int`
       : `(r.day-c.day)/${unit === 'week' ? 7 : 1}`;
+  const drill = input.drilldown;
+  let page = '';
+  if (drill) {
+    const date = '$' + params.push(drill.cohort_day) + '::date';
+    const status =
+      drill.status === 'cohort'
+        ? ''
+        : `AND ${drill.status === 'dropped' ? 'NOT ' : ''}EXISTS(SELECT 1 FROM activity r WHERE r.actor=c.actor AND r.name=$8 AND r.day=c.day+$${params.push(drill.period)}::int*interval '1 ${unit}')`;
+    page = memberPageSql(
+      drill,
+      params,
+      `SELECT substr(c.actor,3) AS user_id FROM cohort c WHERE c.actor LIKE 'u:%' AND c.day=${date} ${status}`,
+    );
+  }
   const sql = `WITH bounds AS (
  SELECT ${bucket('$4::timestamptz')} AS start_day, ${bucket("($5::timestamptz-interval '1 microsecond')")} AS last_day
 ), activity AS MATERIALIZED (
@@ -54,7 +68,9 @@ export function calendarRetention(
 ), retained AS (
  SELECT c.day, ${diff} AS offset_day,count(*) AS users FROM cohort c JOIN activity r ON r.actor=c.actor AND r.name=$8
  AND r.day BETWEEN c.day AND c.day+$10::int*interval '1 ${unit}' GROUP BY 1,2
-) SELECT t.day::text AS cohort_day,t.total,r.offset_day,r.users
- FROM totals t LEFT JOIN retained r ON t.day=r.day ORDER BY t.day,r.offset_day`;
+) SELECT t.day::text AS cohort_day,t.total,r.offset_day,r.users${page ? ',NULL::jsonb AS members' : ''}
+ FROM totals t LEFT JOIN retained r ON t.day=r.day
+ ${page ? 'UNION ALL SELECT NULL,NULL,NULL,NULL,' + page : ''}
+ ORDER BY cohort_day, offset_day`;
   return { sql, params };
 }
