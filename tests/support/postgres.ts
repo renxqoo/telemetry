@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, writeFile, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { createServer } from 'node:net';
@@ -28,7 +29,7 @@ export async function postgresBinaries(): Promise<string> {
   }
   throw new Error('Set TELEMETRY_PG_BIN or add PostgreSQL server binaries to PATH.');
 }
-export async function startPostgres(): Promise<{
+export async function startPostgres(options: { passwordAuthentication?: boolean } = {}): Promise<{
   url: string;
   directory: string;
   bin: string;
@@ -44,16 +45,20 @@ export async function startPostgres(): Promise<{
   };
   let started = false;
   try {
+    const password = options.passwordAuthentication ? randomBytes(32).toString('hex') : undefined;
+    const passwordFile = join(directory, 'pg-password');
+    if (password) await writeFile(passwordFile, password, { mode: 0o600, flag: 'wx' });
     run('initdb', [
       '-D',
       data,
       '-U',
       'telemetry_test_admin',
-      '--auth=trust',
+      ...(password ? ['--auth=scram-sha-256', '--pwfile=' + passwordFile] : ['--auth=trust']),
       '--no-locale',
       '-E',
       'UTF8',
     ]);
+    if (password) await unlink(passwordFile);
     run('pg_ctl', [
       '-D',
       data,
@@ -72,7 +77,7 @@ export async function startPostgres(): Promise<{
       if (fast.status !== 0) run('pg_ctl', ['-D', data, '-m', 'immediate', '-w', 'stop']);
     };
     return {
-      url: `postgresql://telemetry_test_admin@127.0.0.1:${port}/postgres`,
+      url: `postgresql://telemetry_test_admin${password ? ':' + password : ''}@127.0.0.1:${port}/postgres`,
       directory,
       bin,
       stop: async () => {
