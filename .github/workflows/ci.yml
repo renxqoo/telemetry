@@ -2,6 +2,8 @@ name: verify
 on:
   push:
   pull_request:
+permissions:
+  contents: read
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -46,6 +48,31 @@ jobs:
       - run: bun run test
         env:
           NEXT_TELEMETRY_DISABLED: '1'
+      - name: Build and smoke-test the native Linux amd64 package
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run build:native
+          cd artifacts/native
+          sha256sum --check telemetry-linux-amd64.tar.gz.sha256
+          mkdir unpacked
+          tar -xzf telemetry-linux-amd64.tar.gz -C unpacked
+          cd unpacked
+          sha256sum --check SHA256SUMS
+          test -s telemetry.yaml
+          test "$(./bin/bun --version)" = 1.4.5
+          ./telemetry --help | grep -F 'telemetry install'
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: native-linux-amd64
+          path: |
+            artifacts/native/telemetry-linux-amd64.tar.gz
+            artifacts/native/telemetry-linux-amd64.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -53,3 +80,62 @@ jobs:
           path: |
             coverage/integrated/coverage-summary.json
             test-results
+  release:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: telemetry-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: native-linux-amd64
+      - name: Publish the verified package to GitHub Releases
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset=telemetry-linux-amd64.tar.gz
+          tag="build-${GITHUB_SHA:0:12}"
+          sha256sum --check "$asset.sha256"
+          head_sha=$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "Skipped release for superseded commit $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          tag_sha=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
+          if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag already points to a different commit" >&2
+            exit 1
+          fi
+          if existing=$(gh release view "$tag" --json isDraft,targetCommitish); then
+            if [[ "$(jq -r .isDraft <<< "$existing")" == true ]]; then
+              if [[ "$(jq -r .targetCommitish <<< "$existing")" != "$GITHUB_SHA" ]]; then
+                echo "Draft $tag belongs to a different commit" >&2
+                exit 1
+              fi
+              gh release upload "$tag" "$asset" "$asset.sha256" --clobber
+              gh release edit "$tag" --draft=false --latest
+            fi
+          else
+            gh release create "$tag" "$asset" "$asset.sha256" \
+              --target "$GITHUB_SHA" --latest --title "Telemetry $tag" \
+              --notes "Linux amd64 · [安装与升级](https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/DEPLOY-SINGLE-HOST.md) · [源码](https://github.com/$GH_REPO/commit/$GITHUB_SHA)"
+          fi
+          published=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+          if [[ "$published" != "$GITHUB_SHA" ]]; then
+            echo "Published tag does not match the verified commit" >&2
+            exit 1
+          fi
+          gh release download "$tag" --pattern "$asset" --pattern "$asset.sha256" --dir published
+          (cd published && sha256sum --check "$asset.sha256")
+          tar -xOzf "$asset" SHA256SUMS telemetry.yaml > expected
+          tar -xOzf "published/$asset" SHA256SUMS telemetry.yaml > actual
+          cmp expected actual
+          gh release view "$tag" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"

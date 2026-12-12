@@ -2,6 +2,12 @@
 
 一台 Linux amd64 服务器运行 Collector、Query API、Worker 和一个专用的宿主机 PostgreSQL 实例。原生包用 systemd 管理三个应用进程，Docker 包用 Compose 管理三个应用容器。两种包都用 systemd 管理 PostgreSQL、维护和备份定时任务。每台主机只管理一套实例。主机和数据库都是单点，跨可用区方案见[生产运维手册](OPERATIONS.md)。
 
+## 下载已发布的独立包
+
+从 [GitHub Releases](https://github.com/renxqoo/telemetry/releases/latest) 下载最新的 [Linux amd64 原生包](https://github.com/renxqoo/telemetry/releases/latest/download/telemetry-linux-amd64.tar.gz) 和 [SHA-256 校验文件](https://github.com/renxqoo/telemetry/releases/latest/download/telemetry-linux-amd64.tar.gz.sha256)。可直接跳到[校验与解压](#校验与解压)。
+
+`main` 分支最新提交通过 CI 和原生包冒烟检查后，GitHub Actions 发布该次构建的两个文件。标签格式为 `build-` 加提交 SHA 的前 12 位。需要固定版本或回退时，从[版本列表](https://github.com/renxqoo/telemetry/releases)选择同一标签下的两个文件。拉取请求和其他分支不会发布。
+
 ## 生成原生独立包
 
 在仓库根目录用 Bun 和 tar 构建。构建机可以是 macOS 或 Linux，构建和运行都不需要 Docker。
@@ -30,6 +36,8 @@ telemetry-linux-amd64.tar.gz
 │   └── ops/
 └── SHA256SUMS
 ```
+
+## 校验与解压
 
 `dist` 只包含三个应用、迁移、维护、初始化、探针和管理程序。将压缩包和相邻的 `.sha256` 文件通过可信渠道交付给目标机。先核实发布来源，校验压缩包后解压到新的、仅管理员可写的目录。以下命令从两个文件所在的目录执行。
 

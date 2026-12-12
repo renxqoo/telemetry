@@ -81,7 +81,7 @@ bun run test:reporting
 
 独立运行服务：`bun run ops:bootstrap`、`bun run collector`、`bun run query`、`bun run worker`、`bun run db:migrate`、`bun run db:maintain`。CLI 入口：`bun dist/packages/cli/src/main.js`（详见 [CLI 文档](packages/cli/README.md)）。生产 K8s 与原生 `systemd` 工件渲染：`bun run ops/render.ts INVENTORY_JSON OUT_DIR [--target k8s|systemd]`。
 
-单机部署在仓库根目录运行 `bun run build:native`，生成自带 Linux amd64 Bun 的 `artifacts/native/telemetry-linux-amd64.tar.gz`。目标机安装 PostgreSQL 工具，解压后配置 `telemetry.yaml` 并执行 `sudo ./telemetry install`，由 systemd 管理三个应用。使用 Docker 时可运行 `bun run build:standalone` 生成离线镜像包。环境要求、备份和回退见[单机部署手册](docs/DEPLOY-SINGLE-HOST.md)。
+单机部署可直接下载 [GitHub Releases 最新原生包及校验文件](https://github.com/renxqoo/telemetry/releases/latest)，也可以在仓库根目录运行 `bun run build:native`，生成自带 Linux amd64 Bun 的 `artifacts/native/telemetry-linux-amd64.tar.gz`。目标机安装 PostgreSQL 工具，解压后配置 `telemetry.yaml` 并执行 `sudo ./telemetry install`，由 systemd 管理三个应用。使用 Docker 时可运行 `bun run build:standalone` 生成离线镜像包。环境要求、备份和回退见[单机部署手册](docs/DEPLOY-SINGLE-HOST.md)。
 
 ## 文档索引
 
