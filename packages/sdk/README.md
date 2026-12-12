@@ -70,6 +70,8 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
 
 除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、忽略 `undefined` 可选属性、脱敏前端堆栈采集（`captureStackFrames: true`）、三层身份标识（`localStorage` 持久化 `device_id`、`sessionStorage` 30 分钟滚动 `session_id`、`identify(userId)` 设置事件的业务用户标识，可通过 `persistence: 'memory'` 关闭本地存储）、结构化低熵端环境与 UTM 白名单自动采集（`platform`、`device_type`、`os`、`browser`、`route`、`referrer_host`、`locale`、`viewport`、`utm_*`，可通过 `autoContext: false` 关闭；同时支持 `country`/`region`/`city` 粗粒度地域上下文透传，浏览器上报时由 Collector 边缘自动补齐且不保存 IP）、静态/动态公共属性（`registerProperties`）、单调事件计时器（`trackTimerStart`/`Pause`/`Resume`/`End` -> `event_duration_ms`）、服务端用户画像原子操作（`profileSet`/`profileSetOnce`/`profileIncrement`/`profileUnset`）、浏览器离线队列持久化（`offlineQueue: true`）、页面停留时长（`autoPageLeave` -> `page_leave`）、调试与干跑模式（`debug: true | 'dry_run'`）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）。
 
+停用采集会清空未发送的事件、计时器和错误去重记录，并取消正在准备或发送的画像请求。画像输入读取失败或校验期间停用采集时返回 false。重新开启后，页面停留时间从重新开启时计算。采集过程中执行的回调如果停用或关闭客户端，该次采集返回 null。离页补发和常规请求共用每个事件的尝试次数上限。启用链路的统一入口要求 flush 和 close 的 timeoutMs 为 1–30000 的整数，超出范围时两路均不启动该操作。
+
 离线队列绑定项目、环境、服务、release 和 build ID。干跑队列仅留在内存，离页补送沿用干跑地址。画像写入只有收到 Collector 可重试且明确未提交的错误时才自动换端点。响应丢失或提交结果未知时，调用方可先查画像确认结果。
 
 - **浏览器**：`createBrowserTelemetry({ dsn })` 或全局单例 `telemetry.init({ dsn })`（`@oneaster/telemetry/browser`）

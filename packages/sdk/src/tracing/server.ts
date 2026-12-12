@@ -336,7 +336,11 @@ export function createTracer(input: TracerOptions): Tracer {
       span = undefined;
     }
     function commit(next: SpanData): boolean {
-      if (closed || !enabled || spanGeneration !== generation) return false;
+      if (ended || closed || !enabled || spanGeneration !== generation) return false;
+      if (!span && active >= limits.maxActiveSpans) {
+        count('active_limit');
+        return false;
+      }
       if (spanNodes(next) > limits.maxValueNodes) {
         count('recording_nodes');
         return false;
@@ -473,8 +477,10 @@ export function createTracer(input: TracerOptions): Tracer {
         return;
       }
       try {
-        const next = { ...span };
+        const original = span;
+        const next = { ...original };
         work(next);
+        if (span !== original) return;
         if (!commit(next) && drop && span) {
           const fallback = { ...span, [drop]: Math.min(4294967295, span[drop] + 1) };
           const size = Buffer.byteLength(JSON.stringify(fallback));

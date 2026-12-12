@@ -373,8 +373,7 @@ export function readDynamicBrowserContext(
 
 export function watchPageLeave(
   onLeave: (route: string, durationMs: number, nextRoute?: string) => void,
-): () => void {
-  if (typeof window === 'undefined') return () => undefined;
+) {
   let activeRoute = currentBrowserRoute();
   let accumulatedMs = 0;
   let visibleSince: number | null =
@@ -408,10 +407,6 @@ export function watchPageLeave(
     }
   };
 
-  const onPageHide = () => {
-    flushDuration(undefined);
-  };
-
   const unwatchRoutes = watchBrowserRoutes((toRoute) => {
     flushDuration(toRoute);
     activeRoute = toRoute;
@@ -422,13 +417,13 @@ export function watchPageLeave(
   });
 
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
-  window.addEventListener('pagehide', onPageHide);
-
-  return () => {
-    unwatchRoutes();
-    if (typeof document !== 'undefined')
-      document.removeEventListener('visibilitychange', onVisibility);
-    window.removeEventListener('pagehide', onPageHide);
+  return {
+    flush: () => flushDuration(),
+    stop() {
+      unwatchRoutes();
+      if (typeof document !== 'undefined')
+        document.removeEventListener('visibilitychange', onVisibility);
+    },
   };
 }
 

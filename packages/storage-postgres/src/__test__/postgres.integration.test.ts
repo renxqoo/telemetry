@@ -1285,71 +1285,92 @@ describe('PostgreSQL storage public contract', () => {
     });
   });
 
-  it('regression: maintenance loops expired deletion batches within deadline and does not starve Phase 3 when a partition drop contends', async () => {
-    const expiredProject = randomUUID();
-    const auditIds = Array.from({ length: 5 }, () => randomUUID());
-    for (const auditId of auditIds) {
-      await admin.query(
-        `INSERT INTO telemetry.query_audit
+  it.each([
+    [1, 3],
+    [2, 5],
+    [4, 8],
+    [7, 6],
+  ] as const)(
+    'property: maintenance with batch size %i deletes all %i expired audits despite a blocked partition drop',
+    async (batchSize, auditCount) => {
+      const expiredProject = randomUUID();
+      const auditIds = Array.from({ length: auditCount }, () => randomUUID());
+      for (const auditId of auditIds) {
+        await admin.query(
+          `INSERT INTO telemetry.query_audit
  (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
  VALUES ($1,$2,'production','actor','req','events','digest','services',ARRAY['event'],now()-interval '2 hours',0,now()-interval '2 hours',now()-interval '1 hour')`,
-        [auditId, expiredProject],
+          [auditId, expiredProject],
+        );
+      }
+      const old = new Date(Date.now() - 4 * 86400000);
+      old.setUTCHours(0, 0, 0, 0);
+      const end = new Date(old.getTime() + 86400000);
+      const partition = `events_${old.toISOString().slice(0, 10).replaceAll('-', '')}`;
+      await admin.query(
+        `CREATE TABLE IF NOT EXISTS telemetry.${partition} PARTITION OF telemetry.telemetry_events FOR VALUES FROM ('${old.toISOString()}') TO ('${end.toISOString()}')`,
       );
-    }
-    const old = new Date(Date.now() - 4 * 86400000);
-    old.setUTCHours(0, 0, 0, 0);
-    const end = new Date(old.getTime() + 86400000);
-    const partition = `events_${old.toISOString().slice(0, 10).replaceAll('-', '')}`;
-    await admin.query(
-      `CREATE TABLE IF NOT EXISTS telemetry.${partition} PARTITION OF telemetry.telemetry_events FOR VALUES FROM ('${old.toISOString()}') TO ('${end.toISOString()}')`,
-    );
-    await admin.query(`ALTER TABLE telemetry.${partition} OWNER TO telemetry_owner`);
-    const locker = new Client({ connectionString });
-    await locker.connect();
-    try {
-      await locker.query('BEGIN');
-      await locker.query(`LOCK TABLE telemetry.${partition} IN ACCESS SHARE MODE`);
-      await expect(
-        maintain(connectionString!, { batchSize: 2, lockTimeoutMs: 25 }),
-      ).rejects.toMatchObject({ code: '55P03' });
-      const remainingAudits = await admin.query(
-        'SELECT count(*)::integer AS count FROM telemetry.query_audit WHERE project_id=$1',
-        [expiredProject],
-      );
-      expect(remainingAudits.rows[0].count).toBe(0);
-    } finally {
-      await locker.query('ROLLBACK').catch(() => undefined);
-      await locker.end();
-      await admin.query(`DROP TABLE IF EXISTS telemetry.${partition}`);
-    }
-  });
+      await admin.query(`ALTER TABLE telemetry.${partition} OWNER TO telemetry_owner`);
+      const locker = new Client({ connectionString });
+      await locker.connect();
+      try {
+        await locker.query('BEGIN');
+        await locker.query(`LOCK TABLE telemetry.${partition} IN ACCESS SHARE MODE`);
+        await expect(
+          maintain(connectionString!, { batchSize, lockTimeoutMs: 25 }),
+        ).rejects.toMatchObject({ code: '55P03' });
+        const remainingAudits = await admin.query(
+          'SELECT count(*)::integer AS count FROM telemetry.query_audit WHERE project_id=$1',
+          [expiredProject],
+        );
+        expect(remainingAudits.rows[0].count).toBe(0);
+      } finally {
+        await locker.query('ROLLBACK').catch(() => undefined);
+        await locker.end();
+        await admin.query(`DROP TABLE IF EXISTS telemetry.${partition}`);
+      }
+    },
+  );
 
-  it('regression: maintenance session application_name stays within PostgreSQL 63-byte limit', async () => {
-    let observedLength = 0;
-    const lockKey = 'telemetry:maintain:v1';
+  it('property: live maintenance sessions keep distinct names within PostgreSQL’s 63-byte limit and release them on exit', async () => {
     const blocker = new Client({ connectionString });
     await blocker.connect();
-    await blocker.query('BEGIN');
-    await blocker.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [lockKey]);
+    const names = new Set<string>();
     try {
-      const pending = maintain(connectionString!, { deadlineAtMs: Date.now() + 2000 });
-      const found = await admin.query(
-        "SELECT application_name FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
-      );
-      for (const row of found.rows) {
-        observedLength = Math.max(observedLength, Buffer.byteLength(String(row.application_name)));
+      const pid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+      for (const budget of [3000, 5000, 10000]) {
+        await blocker.query('BEGIN');
+        await blocker.query('LOCK TABLE telemetry.query_audit IN ACCESS EXCLUSIVE MODE');
+        const deadlineAtMs = Date.now() + budget;
+        const pending = maintain(connectionString!, { deadlineAtMs, lockTimeoutMs: 2000 });
+        try {
+          await vi.waitFor(async () => {
+            const { rows } = await admin.query(
+              'SELECT application_name FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))',
+              [pid],
+            );
+            expect(rows).toHaveLength(1);
+            const name: string = rows[0].application_name;
+            expect(name.startsWith(`telemetry:maintenance-admin:${deadlineAtMs}:`)).toBe(true);
+            expect(Buffer.byteLength(name)).toBeLessThanOrEqual(63);
+            names.add(name);
+          });
+        } finally {
+          await blocker.query('ROLLBACK');
+          await expect(pending).resolves.toMatchObject({ acquired: true });
+        }
       }
-      await pending;
+      expect(names.size).toBe(3);
+      await vi.waitFor(async () => {
+        const active = await admin.query(
+          'SELECT 1 FROM pg_stat_activity WHERE application_name=ANY($1::text[])',
+          [[...names]],
+        );
+        expect(active.rowCount).toBe(0);
+      });
     } finally {
-      await blocker.query('ROLLBACK').catch(() => undefined);
       await blocker.end();
     }
-    const checkLength = await admin.query(
-      `SELECT octet_length('telemetry:maintenance-admin:' || $1 || ':12345678:12345678901') AS len`,
-      [String(Date.now())],
-    );
-    expect(checkLength.rows[0].len).toBeLessThanOrEqual(63);
-    expect(observedLength).toBeLessThanOrEqual(63);
   });
 
   it('regression: query timeout discards stalled connection instead of returning an open transaction to the pool', async () => {

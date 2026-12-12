@@ -294,6 +294,106 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     },
   );
 
+  it.each([60, 120, 300])(
+    'property: crossing a %i second evaluation window cannot cancel an active threshold cooldown',
+    async (windowSeconds) => {
+      const settings = makeConfig();
+      const projectId = randomUUID();
+      settings.projects[0]!.id = projectId;
+      const config = createConfigManager(settings);
+      const store = makeStore('query');
+      const access = {
+        projectId,
+        environment: 'production',
+        allowedServices: ['web'],
+        actorKeyId: 'operator',
+        requestId: randomUUID(),
+        queryDigest: '0'.repeat(64),
+        auditRetentionDays: 30,
+      };
+      const rule = await store.alerts!.createRule(
+        {
+          name: 'Checkout',
+          enabled: true,
+          kind: 'event_threshold',
+          event_name: 'checkout',
+          service: 'web',
+          threshold_value: 1,
+          window_seconds: windowSeconds,
+          cooldown_seconds: 600,
+          channels: [{ type: 'webhook', url: 'https://hooks.example.com/checkout' }],
+        },
+        access,
+        operation(),
+      );
+      const boundary = (Math.floor(Date.now() / (windowSeconds * 1000)) + 2) * windowSeconds * 1000;
+      let now = boundary - 1;
+      let calls = 0;
+      const worker = createAlertWorker({
+        store: makeStore('worker'),
+        config,
+        now: () => now,
+        resolveHost: async () => ['93.184.216.34'],
+        fetch: async () => {
+          calls++;
+          return new Response(null, { status: 204 });
+        },
+      });
+      const admin = new Client({ connectionString: database.url });
+      await admin.connect();
+      try {
+        await makeStore('collector').writer.appendBatch(
+          {
+            scope: {
+              projectId,
+              environment: 'production',
+              service: 'web',
+              source: 'server',
+              release: '1',
+              buildId: '1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
+            },
+            events: [
+              {
+                digest: 'a'.repeat(64),
+                payload: {
+                  id: randomUUID(),
+                  kind: 'event',
+                  name: 'checkout',
+                  occurred_at: new Date().toISOString(),
+                  properties: {},
+                },
+              },
+            ],
+          },
+          operation(),
+        );
+        expect((await worker.runOnce()).sent).toBe(1);
+        if (windowSeconds === 60) {
+          await admin.query(
+            "UPDATE telemetry.alert_deliveries SET dedupe_key=$2 WHERE rule_id=$1 AND status='sent'",
+            [rule.id, `${rule.kind}:${rule.id}:${Math.floor(now / 60000)}`],
+          );
+        }
+        now = boundary;
+        expect((await worker.runOnce()).suppressed).toBe(1);
+        expect(calls).toBe(1);
+        await admin.query(
+          "UPDATE telemetry.alert_deliveries SET cooldown_until=statement_timestamp() WHERE rule_id=$1 AND status='sent'",
+          [rule.id],
+        );
+        expect((await worker.runOnce()).sent).toBe(1);
+        expect(calls).toBe(2);
+      } finally {
+        await worker.stop();
+        await admin.end();
+        await store.alerts!.deleteRule(rule.id, access, operation());
+      }
+    },
+  );
+
   it('validates webhook SSRF protection and formats webhook/feishu/dingtalk/slack payloads', () => {
     expect(() => validateAlertChannelUrl('http://127.0.0.1:8080/hook', false)).toThrow();
     expect(() => validateAlertChannelUrl('https://169.254.169.254/latest', false)).toThrow();

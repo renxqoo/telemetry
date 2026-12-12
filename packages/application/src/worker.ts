@@ -456,7 +456,6 @@ export function createAlertWorker(options: AlertWorkerOptions) {
           metrics.thresholdEvaluated += 1;
           if (!result.breached) continue;
           const rule = result.rule;
-          const windowBucket = Math.floor(now() / (Math.max(60, rule.window_seconds) * 1000));
           const title =
             rule.kind === 'error_threshold'
               ? `[Error Spike] ${rule.name}`
@@ -476,7 +475,7 @@ export function createAlertWorker(options: AlertWorkerOptions) {
           const summary = `Observed ${result.observed_value} ${unit} >= threshold ${rule.threshold_value} ${unit} over ${rule.window_seconds}s`;
           await dispatchToRule(
             rule,
-            `${rule.kind}:${rule.id}:${windowBucket}`,
+            `${rule.kind}:${rule.id}`,
             title,
             summary,
             {

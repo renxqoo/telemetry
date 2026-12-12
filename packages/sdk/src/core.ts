@@ -128,6 +128,8 @@ export function createClient(
   let contextProvider: (() => Partial<CaptureContext>) | undefined;
   let authorizationFailed = false;
   let enabled = true;
+  let generation = 0;
+  let supplementing = false;
   let deduplication = new WeakMap<object, { id: string; time: number }>();
   let deduplicatedCount = 0;
   let filtering = false;
@@ -224,9 +226,10 @@ export function createClient(
       notify();
     }
     if (now < cooldownUntil) return [];
-    const due = queue.filter(
-      (entry) => entry.readyAt <= now && (!forBeacon || !entry.inFlight || !entry.supplemented),
-    );
+    function eligibleForAttempt(entry: Entry): boolean {
+      return entry.attempts < config.limits.maxAttempts && (!forBeacon || !entry.supplemented);
+    }
+    const due = queue.filter((entry) => entry.readyAt <= now && eligibleForAttempt(entry));
     if (due.length === 0) return [];
     const coalesceOrdinary = due.some(
       (entry) => entry.attempts === 0 && entry.event.kind === 'event',
@@ -234,7 +237,7 @@ export function createClient(
     const eligible = queue
       .filter(
         (entry) =>
-          (!forBeacon || !entry.inFlight || !entry.supplemented) &&
+          eligibleForAttempt(entry) &&
           (entry.readyAt <= now ||
             (coalesceOrdinary &&
               !entry.inFlight &&
@@ -457,8 +460,9 @@ export function createClient(
       while (!closed()) {
         const selected = select();
         if (selected.length === 0) break;
+        const attemptGeneration = generation;
         const result = await attempt(selected);
-        handle(selected, result);
+        if (generation === attemptGeneration) handle(selected, result);
       }
     } finally {
       running = false;
@@ -468,7 +472,8 @@ export function createClient(
     }
   }
 
-  function enqueue(event: TelemetryEvent): string | null {
+  function enqueue(event: TelemetryEvent, captureGeneration: number): string | null {
+    if (!allowed(captureGeneration)) return null;
     const serialized = canonicalize(event);
     const snapshot = freezeEvent(validateEvent(JSON.parse(serialized)));
     const eventFilter = config.eventFilter;
@@ -489,7 +494,7 @@ export function createClient(
         count(decision === false ? 'filtered' : 'filter_failure');
         return null;
       }
-      if (!allowed()) return null;
+      if (!allowed(captureGeneration)) return null;
     }
     const bytes = utf8Bytes(serialized);
     const ordinaryLimit = config.limits.queueCapacity - config.limits.errorReserve;
@@ -637,12 +642,12 @@ export function createClient(
     return out;
   }
 
-  function allowed(): boolean {
+  function allowed(captureGeneration = generation): boolean {
     if (filtering) {
       count('filter_failure');
       return false;
     }
-    if (!enabled) {
+    if (!enabled || generation !== captureGeneration) {
       count('disabled');
       return false;
     }
@@ -661,6 +666,7 @@ export function createClient(
   ): string | null {
     try {
       if (!allowed()) return null;
+      const captureGeneration = generation;
       const object =
         (typeof error === 'object' && error !== null) || typeof error === 'function'
           ? (error as object)
@@ -720,7 +726,7 @@ export function createClient(
         ...(rate < 1 ? { sample_rate: rate } : {}),
         ...(wasTruncated ? { truncated: true } : {}),
       };
-      const id = enqueue(event);
+      const id = enqueue(event, captureGeneration);
       if (id && object) {
         if (deduplicatedCount >= config.limits.maxDeduplicatedErrors) {
           deduplication = new WeakMap();
@@ -781,6 +787,7 @@ export function createClient(
   ): string | null {
     try {
       if (!allowed()) return null;
+      const captureGeneration = generation;
       const validName =
         typeof name === 'string' && /^[a-z][a-z0-9_.-]*$/.test(name) && utf8Bytes(name) <= 64;
       if (!validName || (config.mode === 'strict' && !Object.hasOwn(config.events, name))) {
@@ -812,16 +819,19 @@ export function createClient(
       const defaults = contextProvider?.();
       const normalized = normalizeContext(context, userId, sessionId, deviceId, defaults);
       const wasTruncated = normalized.truncated || sanitized.truncated;
-      return enqueue({
-        id: eventMeta.id,
-        occurred_at: eventMeta.occurredAt,
-        kind: 'event',
-        name,
-        properties: sanitized.properties,
-        context: normalized.context,
-        ...(wasTruncated ? { truncated: true } : {}),
-        ...(rate < 1 ? { sample_rate: rate } : {}),
-      });
+      return enqueue(
+        {
+          id: eventMeta.id,
+          occurred_at: eventMeta.occurredAt,
+          kind: 'event',
+          name,
+          properties: sanitized.properties,
+          context: normalized.context,
+          ...(wasTruncated ? { truncated: true } : {}),
+          ...(rate < 1 ? { sample_rate: rate } : {}),
+        },
+        captureGeneration,
+      );
     } catch {
       count('capture_failure');
       return null;
@@ -870,13 +880,24 @@ export function createClient(
         current.accumulatedMs +
         (current.startedAt !== null ? Math.max(0, performance.now() - current.startedAt) : 0);
       const durationMs = Math.max(0, Math.round(elapsed));
-      const merged: TrackProperties = { ...properties, event_duration_ms: durationMs };
-      return track(eventName, merged, context);
+      const captureGeneration = generation;
+      try {
+        const merged: TrackProperties = { ...properties, event_duration_ms: durationMs };
+        if (!allowed(captureGeneration)) return null;
+        return track(eventName, merged, context);
+      } catch {
+        count('capture_failure');
+        return null;
+      }
     },
     setEnabled(nextEnabled: boolean) {
       if (state === 'closing' || state === 'closed') return;
       enabled = Boolean(nextEnabled);
       if (!enabled) {
+        generation++;
+        deduplication = new WeakMap();
+        deduplicatedCount = 0;
+        timers.clear();
         if (timer !== undefined) {
           clearTimeout(timer);
           timer = undefined;
@@ -951,7 +972,14 @@ export function createClient(
       cleanups.add(cleanup);
     },
     supplementWithBeacon(send) {
-      if ((state !== 'active' && state !== 'flushing') || config.source !== 'browser') return;
+      if (
+        !enabled ||
+        supplementing ||
+        (state !== 'active' && state !== 'flushing') ||
+        config.source !== 'browser'
+      )
+        return;
+      supplementing = true;
       try {
         const now = performance.now();
         for (const entry of queue) if (entry.attempts === 0) entry.readyAt = now;
@@ -965,16 +993,14 @@ export function createClient(
         )
           return;
         for (const entry of entries) {
-          if (entry.inFlight) {
-            entry.supplemented = true;
-            continue;
-          }
           entry.firstSent ??= now;
           entry.attempts += 1;
-          retry(entry);
+          if (entry.inFlight) entry.supplemented = true;
+          else retry(entry);
         }
-        schedule();
       } catch {
+      } finally {
+        supplementing = false;
         schedule();
       }
     },

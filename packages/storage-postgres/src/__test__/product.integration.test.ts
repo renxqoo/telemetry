@@ -6,6 +6,7 @@ import { createPostgresStore, maintain, migrate } from '../index.js';
 import { arb, forAllAsync } from '../../../../tests/support/property.js';
 import type {
   CanonicalBatch,
+  CanonicalSpans,
   ProductAccess,
   TelemetryStore,
 } from '../../../storage-contract/src/index.js';
@@ -35,6 +36,51 @@ function makeStore(role: 'collector' | 'query' | 'worker') {
   return s;
 }
 
+function sampleTrace(projectId: string): CanonicalSpans {
+  return {
+    projectId,
+    environment: 'production',
+    allowedServices: ['api'],
+    policyVersion: '1',
+    retentionDays: 30,
+    receiptDays: 7,
+    spans: [
+      {
+        service: 'api',
+        digest: '4'.repeat(64),
+        payload: {
+          trace_id: '11111111111111111111111111111111',
+          span_id: 'aaaaaaaaaaaaaaaa',
+          parent_span_id: null,
+          trace_state: '',
+          name: 'POST /orders',
+          kind: 2,
+          flags: 1,
+          status: { code: 1, message: '' },
+          start_time_unix_nano: '1000000000',
+          end_time_unix_nano: '1150000000',
+          duration_ns: '150000000',
+          attributes: [],
+          events: [],
+          links: [],
+          dropped_attributes_count: 0,
+          dropped_events_count: 0,
+          dropped_links_count: 0,
+          resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
+          scope: {
+            name: 'sdk',
+            version: '1',
+            attributes: [],
+            dropped_attributes_count: 0,
+            schema_url: '',
+          },
+          collector_dropped: {},
+        },
+      },
+    ],
+  };
+}
+
 function access(projectId = project, services = ['api', 'web']): ProductAccess {
   return {
     projectId,
@@ -56,6 +102,370 @@ afterAll(async () => {
 });
 
 describe('PostgreSQL product storage capabilities', () => {
+  it.each(['event', 'error', 'span'] as const)(
+    'property: %s outside [from,to) cannot contribute to top, counts or UV even within one UTC hour',
+    async (kind) => {
+      const collector = makeStore('collector');
+      const analytics = makeStore('query').analytics!;
+      const projectId = randomUUID();
+      const account = access(projectId);
+      let received: number;
+      if (kind === 'span') {
+        const trace = sampleTrace(projectId);
+        trace.spans[0]!.payload.status.code = 2;
+        await collector.traces.appendSpans(trace, operation());
+        const admin = new Client({ connectionString });
+        await admin.connect();
+        try {
+          const result = await admin.query(
+            'SELECT received_at FROM telemetry.trace_spans WHERE project_id=$1',
+            [projectId],
+          );
+          received = result.rows[0].received_at.getTime();
+        } finally {
+          await admin.end();
+        }
+      } else {
+        const receipt = await collector.writer.appendBatch(
+          {
+            scope: {
+              projectId,
+              environment: 'production',
+              service: 'api',
+              source: 'server',
+              release: '1',
+              buildId: '1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
+            },
+            events: [
+              {
+                digest: 'a'.repeat(64),
+                payload: {
+                  id: randomUUID(),
+                  kind,
+                  name: 'visit',
+                  properties: {},
+                  context: { user_id: 'actor' },
+                  occurred_at: new Date().toISOString(),
+                  ...(kind === 'error'
+                    ? {
+                        error: {
+                          type: 'Error',
+                          handled: true,
+                          mechanism: 'manual' as const,
+                          frames: [],
+                        },
+                      }
+                    : {}),
+                },
+              },
+            ],
+          },
+          operation(),
+        );
+        received = Date.parse(receipt.acknowledged[0]!.received_at);
+      }
+      const hour = 3600000;
+      const start = Math.floor(received / hour) * hour;
+      const otherHour = new Date(start).getUTCHours() === 0 ? start + hour : start - hour;
+      for (const [lo, hi, expected] of [
+        [received, received + 1, 1],
+        [start, start + hour, 1],
+        [start - 1, start + hour + 1, 1],
+        [received - 1, received, 0],
+        [received + 1, received + hour, 0],
+        [otherHour, otherHour + hour, 0],
+      ] as const) {
+        const range = { from: new Date(lo).toISOString(), to: new Date(hi).toISOString() };
+        const top = await analytics.top(
+          {
+            ...range,
+            kind: kind === 'span' ? 'spans' : kind === 'error' ? 'errors' : 'events',
+            limit: 10,
+          },
+          account,
+          operation(),
+        );
+        expect
+          .soft(
+            top.map((row) => row.count),
+            JSON.stringify(range),
+          )
+          .toEqual(expected ? [1] : []);
+        for (const granularity of ['hour', 'day'] as const) {
+          const { points } = await analytics.timeseries(
+            { ...range, granularity },
+            account,
+            operation(),
+          );
+          expect.soft(points, JSON.stringify({ range, granularity })).toEqual(
+            expected
+              ? [
+                  expect.objectContaining({
+                    event_count: Number(kind === 'event'),
+                    unique_users: Number(kind === 'event'),
+                    error_count: Number(kind === 'error'),
+                    span_count: Number(kind === 'span'),
+                    span_error_count: Number(kind === 'span'),
+                  }),
+                ]
+              : [],
+          );
+        }
+      }
+    },
+  );
+
+  it('property: mixed hourly rollups and raw boundaries agree with the event set, including repeated users', async () => {
+    const analytics = makeStore('query').analytics!;
+    const projectId = randomUUID();
+    const start = new Date().setUTCHours(0, 0, 0, 0);
+    const iso = (minute: number) => new Date(start + minute * 60_000).toISOString();
+    const events = Array.from({ length: 24 }, (_, i) => ({
+      minute: i * 10,
+      service: i % 3 ? 'api' : 'web',
+      name: i % 2 ? 'view' : 'visit',
+      actor: String(i % 5),
+    }));
+    const admin = new Client({ connectionString });
+    await admin.connect();
+    try {
+      await admin.query(
+        `WITH inserted AS (
+          INSERT INTO telemetry.telemetry_events
+          (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,policy_version,retain_until)
+          SELECT $1,'production',service,'server',ts,gen_random_uuid()::text,'event',ts,'r1','b1',
+            name,'{}',jsonb_build_object('user_id',actor),'1',ts + interval '30 days'
+          FROM jsonb_to_recordset($2::jsonb) AS r(ts timestamptz, service text, name text, actor text)
+          RETURNING *
+        )
+        SELECT telemetry.record_event_aggregates(project_id,environment,service,source,release,received_at,retain_until,
+          ARRAY[event_id],ARRAY[kind],ARRAY[name],ARRAY[context],ARRAY[error],ARRAY[fingerprint])
+        FROM inserted`,
+        [projectId, JSON.stringify(events.map((e) => ({ ...e, ts: iso(e.minute) })))],
+      );
+    } finally {
+      await admin.end();
+    }
+    await forAllAsync(
+      arb.record({
+        lo: arb.int(0, 59),
+        hi: arb.int(180, 240),
+        restrict: arb.boolean(),
+        filter: arb.boolean(),
+      }),
+      async ({ lo, hi, restrict, filter }) => {
+        const account = access(projectId, restrict ? ['api'] : ['web', 'api']);
+        const range = { from: iso(lo), to: iso(hi) };
+        const visible = events.filter(
+          (e) => lo <= e.minute && e.minute < hi && (!restrict || e.service === 'api'),
+        );
+        const selected = visible.filter((e) => !filter || e.name === 'visit');
+        const { points } = await analytics.timeseries(
+          { ...range, granularity: 'day', ...(filter ? { event_name: 'visit' } : {}) },
+          account,
+          operation(),
+        );
+        expect(points).toMatchObject([
+          {
+            bucket: iso(0),
+            event_count: selected.length,
+            unique_users: new Set(selected.map((e) => e.actor)).size,
+          },
+        ]);
+        const top = await analytics.top(
+          { ...range, kind: 'events', limit: 10 },
+          account,
+          operation(),
+        );
+        const groups = new Map<string, number>();
+        for (const e of visible) {
+          const key = e.service + '/' + e.name;
+          groups.set(key, (groups.get(key) ?? 0) + 1);
+        }
+        expect(top).toHaveLength(groups.size);
+        expect(new Map(top.map((row) => [row.service + '/' + row.key, row.count]))).toEqual(groups);
+      },
+      { seed: 760, runs: 24 },
+    );
+  });
+
+  it('property: a singleton trace cannot breach a threshold above its duration or inflate any displayed percentile', async () => {
+    const collector = makeStore('collector');
+    const query = makeStore('query');
+    const worker = makeStore('worker');
+    for (const duration of [0, 1, 101, 150, 250, 10001]) {
+      const projectId = randomUUID();
+      const account = access(projectId);
+      const trace = sampleTrace(projectId);
+      const payload = trace.spans[0]!.payload;
+      payload.duration_ns = String(duration * 1e6);
+      payload.end_time_unix_nano = String(1e9 + duration * 1e6);
+      const from = new Date(Date.now() - 60000).toISOString();
+      await collector.traces.appendSpans(trace, operation());
+      const range = { from, to: new Date(Date.now() + 60000).toISOString() };
+      const rule = await query.alerts!.createRule(
+        {
+          name: 'Latency',
+          kind: 'trace_latency',
+          service: 'api',
+          enabled: true,
+          threshold_value: duration + 1,
+          window_seconds: 60,
+          cooldown_seconds: 300,
+          channels: [{ type: 'webhook', url: 'https://hooks.example.com/latency' }],
+        },
+        account,
+        operation(),
+      );
+      const top = await query.analytics!.top(
+        { ...range, kind: 'spans', limit: 10 },
+        account,
+        operation(),
+      );
+      const { points } = await query.analytics!.timeseries(
+        { ...range, granularity: 'hour' },
+        account,
+        operation(),
+      );
+      expect
+        .soft(await worker.alerts!.evaluateThresholdRule(rule, operation()))
+        .toMatchObject({ observed_value: duration, breached: false });
+      expect.soft(top.map((row) => row.p95_ms)).toEqual([duration]);
+      expect
+        .soft(points.map((row) => [row.p50_ms, row.p95_ms, row.p99_ms]))
+        .toEqual([[duration, duration, duration]]);
+    }
+  });
+
+  it('property: merged trace percentiles stay ordered and bounded by the largest observation in both query paths', async () => {
+    const collector = makeStore('collector');
+    const analytics = makeStore('query').analytics!;
+    await forAllAsync(
+      arb.array(arb.constantFrom(0, 1, 5, 6, 25, 26, 100, 101, 150, 501, 10001), 2, 24),
+      async (durations) => {
+        const projectId = randomUUID();
+        const trace = sampleTrace(projectId);
+        const account = access(projectId);
+        trace.spans = durations.map((ms, index) => {
+          const span = structuredClone(trace.spans[0]!);
+          span.payload.span_id = (index + 1).toString(16).padStart(16, '0');
+          span.payload.duration_ns = String(ms * 1e6);
+          span.payload.end_time_unix_nano = String(1e9 + ms * 1e6);
+          span.digest = createHash('sha256').update(JSON.stringify(span.payload)).digest('hex');
+          return span;
+        });
+        const before = Date.now() - 1000;
+        await collector.traces.appendSpans(trace, operation());
+        const after = Date.now() + 1000;
+        for (const [lo, hi] of [
+          [before, after],
+          [Math.floor(before / 3600000) * 3600000, Math.ceil(after / 3600000) * 3600000],
+        ] as const) {
+          const range = { from: new Date(lo).toISOString(), to: new Date(hi).toISOString() };
+          const { points } = await analytics.timeseries(
+            { ...range, granularity: 'hour' },
+            account,
+            operation(),
+          );
+          const top = await analytics.top(
+            { ...range, kind: 'spans', limit: 10 },
+            account,
+            operation(),
+          );
+          expect(points).toHaveLength(1);
+          const point = points[0]!;
+          expect(point.span_count).toBe(durations.length);
+          expect(point.p50_ms).toBeGreaterThanOrEqual(0);
+          expect(point.p95_ms).toBeGreaterThanOrEqual(point.p50_ms!);
+          expect(point.p99_ms).toBeGreaterThanOrEqual(point.p95_ms!);
+          expect(point.p99_ms).toBeLessThanOrEqual(Math.max(...durations));
+          expect(top).toMatchObject([{ count: durations.length, p95_ms: point.p95_ms }]);
+        }
+      },
+      { seed: 761, runs: 20 },
+    );
+  });
+
+  it('property: a finish preceding all starts cannot change joined funnel attribution', async () => {
+    const collector = makeStore('collector');
+    const analytics = makeStore('query').analytics!;
+    await forAllAsync(
+      arb.record({ delta: arb.int(1, 1000), reverse: arb.boolean() }),
+      async ({ delta, reverse }) => {
+        const projectId = randomUUID();
+        const base = Date.now() - 10000;
+        const scope: CanonicalBatch['scope'] = {
+          projectId,
+          environment: 'production',
+          service: 'web',
+          source: 'server',
+          release: '1',
+          buildId: '1',
+          policyVersion: '1',
+          retentionDays: 30,
+          receiptDays: 7,
+        };
+        function event(
+          name: string,
+          step: number,
+          order: string,
+          platform: string,
+        ): CanonicalBatch['events'][number] {
+          return {
+            digest: 'e'.repeat(64),
+            payload: {
+              id: randomUUID(),
+              kind: 'event',
+              name,
+              occurred_at: new Date(base + step * delta).toISOString(),
+              properties: { order },
+              context: { platform, user_id: 'actor' },
+            },
+          };
+        }
+        const [a, b] = reverse ? ['z', 'a'] : ['a', 'z'];
+        await collector.writer.appendBatch(
+          {
+            scope,
+            events: [
+              event('start', 1, a, 'web'),
+              event('start', 2, b, 'mobile_web'),
+              event('finish', 3, a, 'web'),
+            ],
+          },
+          operation(),
+        );
+        for (const prefix of [false, true]) {
+          if (prefix)
+            await collector.writer.appendBatch(
+              { scope, events: [event('finish', 0, b, 'mobile_web')] },
+              operation(),
+            );
+          const funnel = await analytics.funnel(
+            {
+              from: new Date(base).toISOString(),
+              to: new Date(Date.now() + 60000).toISOString(),
+              window_seconds: 60,
+              steps: [{ name: 'start' }, { name: 'finish' }],
+              join_property: 'order',
+              group_by: 'ctx.platform',
+            },
+            access(projectId),
+            operation(),
+          );
+          expect(funnel.steps.map((step) => step.users)).toEqual([1, 1]);
+          expect(
+            funnel.groups?.map((group) => [group.value, group.steps.map((step) => step.users)]),
+          ).toEqual([['web', [1, 1]]]);
+        }
+      },
+      { seed: 759, runs: 6 },
+    );
+  });
+
   it('property: bounded funnel, path and interval do not return partial results as complete', async () => {
     const query = makeStore('query');
     const projectId = randomUUID();
@@ -398,51 +808,59 @@ describe('PostgreSQL product storage capabilities', () => {
     }
   });
 
-  it('regression: browser event identity stays on the event and cannot create a stored device link', async () => {
-    const collector = makeStore('collector');
-    const query = makeStore('query');
-    const projectId = randomUUID();
-    const userId = 'profile-user';
-    await collector.profiles!.mutate(
-      { projectId, environment: 'production', userId, set: { plan: 'pro' } },
-      operation(),
-    );
-    for (const source of ['browser', 'server'] as const) {
-      await collector.writer.appendBatch(
-        {
-          scope: {
-            projectId,
-            environment: 'production',
-            service: 'web',
-            source,
-            release: '1',
-            buildId: 'b1',
-            policyVersion: '1',
-            retentionDays: 30,
-            receiptDays: 7,
-          },
-          events: [
-            {
-              payload: {
-                id: randomUUID(),
-                occurred_at: new Date().toISOString(),
-                kind: 'event',
-                name: 'session_started',
-                properties: {},
-                context: { user_id: userId, device_id: `${source}-device` },
-              },
-              digest: 'a'.repeat(64),
-            },
-          ],
-        },
+  it.each([
+    ['browser', 'server'],
+    ['server', 'browser'],
+  ] as const)(
+    'property: %s then %s keeps only server device links, including repeated arrivals',
+    async (first, second) => {
+      const collector = makeStore('collector');
+      const query = makeStore('query');
+      const projectId = randomUUID();
+      const userId = 'profile-user';
+      await collector.profiles!.mutate(
+        { projectId, environment: 'production', userId, set: { plan: 'pro' } },
         operation(),
       );
-    }
-    const profile = await query.profiles!.get(userId, access(projectId), operation());
-    expect(profile?.linked_device_ids).toEqual(['server-device']);
-  });
+      let linked = false;
+      for (const source of [first, second, first, second]) {
+        await collector.writer.appendBatch(
+          {
+            scope: {
+              projectId,
+              environment: 'production',
+              service: 'web',
+              source,
+              release: '1',
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
+            },
+            events: [
+              {
+                payload: {
+                  id: randomUUID(),
+                  occurred_at: new Date().toISOString(),
+                  kind: 'event',
+                  name: 'session_started',
+                  properties: {},
+                  context: { user_id: userId, device_id: `${source}-device` },
+                },
+                digest: 'a'.repeat(64),
+              },
+            ],
+          },
+          operation(),
+        );
+        const profile = await query.profiles!.get(userId, access(projectId), operation());
+        if (source === 'server') linked = true;
+        expect(profile?.linked_device_ids).toEqual(linked ? ['server-device'] : []);
+      }
+    },
+  );
 
-  it('regression: SQL analytics preserves the query role for the next audited read on the pooled connection', async () => {
+  it('property: repeated SQL analytics preserves the query role for each subsequent audited read on the pooled connection', async () => {
     const admin = new Client({ connectionString });
     await admin.connect();
     try {
@@ -461,28 +879,36 @@ describe('PostgreSQL product storage capabilities', () => {
       });
       try {
         expect(await reader.readiness(operation())).toEqual({ ready: true });
-        const scope = access(randomUUID());
-        const result = await reader.analytics!.sql(
-          {
-            sql: 'SELECT count(*)::integer AS event_count FROM telemetry_events',
-            limit: 1,
-            allowTraces: false,
-          },
-          scope,
-          operation(),
-        );
-        expect(result.rows).toEqual([{ event_count: 0 }]);
-        const event = await reader.reader.getEvent(
-          { environment: 'production', service: 'api', source: 'server', id: randomUUID() },
-          { ...scope, queryKind: 'event', allowedKinds: ['event'] },
-          operation(),
-        );
-        expect(event).toEqual({ status: 'absent' });
-        const audit = await admin.query(
-          'SELECT row_count FROM telemetry.query_audit WHERE request_id=$1',
-          [scope.requestId],
-        );
-        expect(audit.rows).toEqual([{ row_count: 0 }]);
+        for (const table of [
+          'telemetry_events',
+          'event_rollups_hourly',
+          'hourly_active_users',
+          'daily_active_users',
+          'telemetry_events',
+        ]) {
+          const scope = access(randomUUID());
+          const result = await reader.analytics!.sql(
+            {
+              sql: `SELECT count(*)::integer AS event_count FROM ${table}`,
+              limit: 1,
+              allowTraces: false,
+            },
+            scope,
+            operation(),
+          );
+          expect(result.rows).toEqual([{ event_count: 0 }]);
+          const event = await reader.reader.getEvent(
+            { environment: 'production', service: 'api', source: 'server', id: randomUUID() },
+            { ...scope, queryKind: 'event', allowedKinds: ['event'] },
+            operation(),
+          );
+          expect(event).toEqual({ status: 'absent' });
+          const audit = await admin.query(
+            'SELECT row_count FROM telemetry.query_audit WHERE request_id=$1',
+            [scope.requestId],
+          );
+          expect(audit.rows).toEqual([{ row_count: 0 }]);
+        }
       } finally {
         await reader.close(operation());
         await admin.query('DROP ROLE product_query_login');
@@ -849,52 +1275,7 @@ describe('PostgreSQL product storage capabilities', () => {
       operation(),
     );
 
-    const traceId = '11111111111111111111111111111111';
-    await collector.traces.appendSpans(
-      {
-        projectId: project,
-        environment: 'production',
-        allowedServices: ['api'],
-        policyVersion: '1',
-        retentionDays: 30,
-        receiptDays: 7,
-        spans: [
-          {
-            service: 'api',
-            digest: '4'.repeat(64),
-            payload: {
-              trace_id: traceId,
-              span_id: 'aaaaaaaaaaaaaaaa',
-              parent_span_id: null,
-              trace_state: '',
-              name: 'POST /orders',
-              kind: 2,
-              flags: 1,
-              status: { code: 1, message: '' },
-              start_time_unix_nano: '1000000000',
-              end_time_unix_nano: '1150000000',
-              duration_ns: '150000000',
-              attributes: [],
-              events: [],
-              links: [],
-              dropped_attributes_count: 0,
-              dropped_events_count: 0,
-              dropped_links_count: 0,
-              resource: { attributes: [], dropped_attributes_count: 0, schema_url: '' },
-              scope: {
-                name: 'sdk',
-                version: '1',
-                attributes: [],
-                dropped_attributes_count: 0,
-                schema_url: '',
-              },
-              collector_dropped: {},
-            },
-          },
-        ],
-      },
-      operation(),
-    );
+    await collector.traces.appendSpans(sampleTrace(project), operation());
 
     const ts = await query.analytics!.timeseries(
       { from, to, granularity: 'hour' },

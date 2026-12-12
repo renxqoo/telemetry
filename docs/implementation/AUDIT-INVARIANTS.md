@@ -1,6 +1,6 @@
 # Telemetry 不变量、反例与回归索引
 
-审查起点为 `df19f0e`。事件流从浏览器、TypeScript 或 Go SDK 进入 Collector，经鉴权、协议校验、项目策略和配额后提交 PostgreSQL。链路采用独立的 OTLP 入口、配额、收据和查询。CLI 读取 Query API。数据写入和查询审计的确认边界位于驱动。业务调用、余额、充值及扣费由 Core 持有。依据见 [架构](../ARCHITECTURE.md)、[服务端与存储](../BACKEND.md) 和 [链路协议](../design/TRACES-SPEC.md)。
+事件流从浏览器、TypeScript 或 Go SDK 进入 Collector，经鉴权、协议校验、配额和项目策略后提交 PostgreSQL。链路采用独立的 OTLP 入口、配额、收据和查询。CLI 读取 Query API。数据写入和查询审计的确认边界位于驱动。业务调用、余额、充值及扣费由 Core 持有。依据见 [架构](../ARCHITECTURE.md)、[服务端与存储](../BACKEND.md) 和 [链路协议](../design/TRACES-SPEC.md)。
 
 ## 配额与采集计量
 
@@ -10,7 +10,7 @@
 
 旧实现有三类计量反例。时钟从 306 毫秒回退到 0 再回到 306 时同一时间段可补发两次。交错消耗配置 936、937、936 后，第 937 版可重复获取整桶。在容量 \(2^{53}-1\) 时扣除一枚，再补充 0.753 枚，浮点运算会提前恢复满桶。新的整数运算同时精确计算向上取整的退避毫秒数，超出协议安全整数范围时对报告值截顶。
 
-**配额、收件与落库。** 事件按通过校验的输入条数消耗配额。span 按解码后的输入条数消耗配额，包括无效和重复项。对成功结束的 span 请求，设输入 \(T\)、永久拒绝 \(R\)、已接受重复 \(D\)、新插入 \(N\)。解码和策略投影只淘汰各自接手的候选。存储把同一身份的剩余项分组，每组要么全部拒绝，要么对应一条首次插入和剩余重复，或者全部对应已有记录。因此 \(T=R+D+N\)，接受计数为 \(D+N\)。真实 HTTP 和 PostgreSQL 的生成测试同时比较发送次数、拒绝数、监控计数与实际查询结果。监控从「解码」与「完成」两个时点采样，超配额、提交状态未知和进程重启会使跨请求的计数无法按该等式核销。\(1/\text{sample\_rate}\) 也无法还原每笔业务调用。[采集实现](../../packages/application/src/traces.ts) · [真实链路属性测试](../../tests/system/traces.test.ts)
+**配额、收件与落库。** 浏览器请求先按来源和 IP 计一次请求。通过事件信封和作用域检查后，浏览器 IP 桶、项目来源桶依次按信封内事件数扣减，后续策略拒绝或干跑不退款。服务端只扣项目来源桶。[HTTP 配额性质](../../packages/application/src/__test__/http.test.ts)覆盖不同批大小、来源隔离与策略拒绝。span 按解码后的输入条数消耗配额，包括无效和重复项。对成功结束的 span 请求，设输入 \(T\)、永久拒绝 \(R\)、已接受重复 \(D\)、新插入 \(N\)。解码和策略投影只淘汰各自接手的候选。存储把同一身份的剩余项分组，每组要么全部拒绝，要么对应一条首次插入和剩余重复，或者全部对应已有记录。因此 \(T=R+D+N\)，接受计数为 \(D+N\)。真实 HTTP 和 PostgreSQL 的生成测试同时比较发送次数、拒绝数、监控计数与实际查询结果。监控从「解码」与「完成」两个时点采样，超配额、提交状态未知和进程重启会使跨请求的计数无法按该等式核销。\(1/\text{sample\_rate}\) 也无法还原每笔业务调用。[采集实现](../../packages/application/src/traces.ts) · [真实链路属性测试](../../tests/system/traces.test.ts)
 
 ## 持久化、查询与生命周期
 
@@ -28,7 +28,7 @@
 
 ## 真实 PostgreSQL TLS 的命题
 
-每个用例启动独立的 PostgreSQL 18 三节点 TLS 夹具。种子 `0x544c5331` 固定每组的启动延迟、COMMIT 截止和取消对象。有限域完全枚举两个提升目标和连接容量 2、3、4 的笛卡尔积。六组逐组执行同一套 11 项性质，启动、等待切入点、断连和恢复均由测试观测。TCP gate 读取当前阻塞 socket 集合。PostgreSQL 的锁、WAL、复制状态、审计及最终行集是独立观测。定位任一组合可按 `promote=N writers=N` 筛选测试名。[属性入口](../../packages/storage-postgres/src/__test__/ha-admission.integration.test.ts) · [三节点夹具](../../packages/storage-postgres/probes/tls-cluster.ts)
+每个用例启动独立的 PostgreSQL 三节点 TLS 夹具。种子 `0x544c5331` 固定每组的启动延迟、COMMIT 截止和取消对象。有限域完全枚举两个提升目标和连接容量 2、3、4 的笛卡尔积。六组逐组执行同一套 12 项性质，启动、等待切入点、断连和恢复均由测试观测。TCP gate 读取当前阻塞 socket 集合。PostgreSQL 的锁、WAL、复制状态、审计及最终行集是独立观测。定位任一组合可按 `promote=N writers=N` 筛选测试名。[属性入口](../../packages/storage-postgres/src/__test__/ha-admission.integration.test.ts) · [三节点夹具](../../packages/storage-postgres/probes/tls-cluster.ts)
 
 | 命题                                     | 证明、反例或验证边界                                                                                                                                                                                                                                                                                                                                                                           |
 | ---------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -71,7 +71,7 @@
 
 ### Git 历史与现行验证入口
 
-以 `bd6f61a` 至 `4f6c8a8` 的 32 个可见提交为历史范围。下表补足较晚修复的入口。归档中已存在性质的早期修复沿用上表。固定协议样本、性能计划和部署验收保留其实际证据类型。
+以 `bd6f61a` 至 `8196479` 的 34 个可见提交为历史范围。下表补足较晚修复的入口。归档中已存在性质的早期修复沿用上表。固定协议样本、性能计划和部署验收保留其实际证据类型。
 
 | 提交                                       | 现行可执行证据                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -83,7 +83,12 @@
 | `254d31a`                                  | [真实 PostgreSQL 启动与准入](../../packages/storage-postgres/src/__test__/postgres.integration.test.ts)、[查询角色与迁移](../../packages/storage-postgres/src/__test__/product.integration.test.ts)、[生成配置](../../ops/__test__/render.test.ts)                                               |
 | `8dc2eac`、`7835d40`、`fcc6402`            | [两份 Compose 的维护进程和持久卷约束](../../ops/__test__/compose.test.ts)、[库存和 PostgreSQL 配置性质](../../ops/__test__/ops.property.test.ts)                                                                                                                                                 |
 | `61138e8`、`4de15cc`                       | [画像、告警来源与到达次序](../../packages/application/src/__test__/product.integration.test.ts)、[SDK 隐私模式](../../packages/sdk/src/__test__/sdk.property.test.ts)、[Smoke 查询不存在](../../e2e/telemetry.spec.ts)                                                                           |
-| `4f6c8a8`                                  | [升级、回退和首装](../DEPLOY-SINGLE-HOST.md)使用隔离 Linux 容器和 PostgreSQL 实际演练，包括 Worker 停止、积压恢复和备份还原。                                                                                                                                                                    |
+| `df19f0e`                                  | [Go 事件、链路与并发性质](../../sdk/go/regression_property_test.go)                                                                                                                                                                                                                              |
+| `691345a`、`37d3da5`、`ebe4301`、`03b0669` | [浏览器身份与生命周期](../../packages/sdk/src/__test__/sdk.property.test.ts)、[画像和告警](../../packages/application/src/__test__/product.integration.test.ts)、[SQL、会话与分析](../../packages/storage-postgres/src/__test__/product.integration.test.ts)                                     |
+| `365cc0e`、`388a381`、`cecb422`            | [地域输入样例](../../packages/application/src/__test__/geo.test.ts)、[协议性质](../../packages/protocol/src/__test__/protocol.property.test.ts)、[来源与配额](../../packages/application/src/__test__/http.test.ts)                                                                              |
+| `ba0f3aa`                                  | 下节的批次、确认、画像重试、事件 UV、告警窗口与分析上限。另见 [浏览器关联和 SQL 事务隔离](../../packages/storage-postgres/src/__test__/product.integration.test.ts)                                                                                                                              |
+| `8196479`                                  | [队列公平性和取消](../../packages/storage-postgres/src/__test__/coalescer.test.ts)、[等待到期、重试与截止来源](../../packages/storage-postgres/src/__test__/retry-admission.integration.test.ts)                                                                                                 |
+| `54a4948`、`6b69773`、`6faa1fe`、`4f6c8a8` | [升级、回退和首装](../DEPLOY-SINGLE-HOST.md)使用隔离 Linux 容器和 PostgreSQL 实际演练，包括 Worker 停止、积压恢复和备份还原。                                                                                                                                                                    |
 
 ### 当前审查的反例与证明范围
 
@@ -94,6 +99,20 @@
 - **事件活跃用户隔离。** 写入集合仅由 `kind=event` 的行生成，唯一键使同一桶与身份至多出现一次，保留截止用最大值合并。迁移在同一事务内用尚未到期的原始事件重建。基线把一个仅上报过错误的身份计成事件活跃用户，真实 PostgreSQL 性质检查正常采集、模拟旧聚合、迁移重跑、UV、留存和 SQL 读回。重建时匿名设备按当时的业务关联换算。同一留存查询使用同一语句的队列集合 Q，任一偏移日的返回身份集合是 Q 的子集，分子不超过分母。分两次读时，先数到两人返回再遇到其中一人的记录到期，会得到 2/1 的反例。 [真实库回归](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
 - **告警时间窗。** 设接收时间窗为 [a,b)，H 为完全落在窗口内且起点严格晚于 a 的 UTC 小时并集，P 为窗口减去 H 的余集。H 读取小时汇总，P 读取原始事件或 span，两者不相交且覆盖时间窗。起始小时从明细读取，即使 a 恰好对齐小时，也会剔除在 b 到期的记录。原始行与汇总在同一事务内提交。规则和观察值在同一数据库语句读取，Worker 用返回的规则选择阈值、冷却时间和投递渠道。事件降幅比较已完结的相邻 UTC 小时。 [真实库回归](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
 - **分析结果完整性。** 对符合条件的 (N) 行，扫描集合大小为 `min(N,L+1)`。当 (N\leq L) 时，候选即完整集合。当 (N>L) 时，检测到额外一行并拒绝请求。无序扫描的选择只影响超限时扫描到的候选，无法产生部分成功响应。基线漏斗对 200,001 条明细返回了成功。科学计数法的数值比较使用 PostgreSQL 数值表达式，不依赖 JSONB 输出的十进制文本。 [真实库回归](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
+
+### 采集、查询和调度的反例与证明范围
+
+将[事件与画像](../../packages/sdk/src/__test__/sdk.property.test.ts)、[链路计量](../../packages/sdk/src/tracing/__test__/tracing.property.test.ts)、[分析](../../packages/storage-postgres/src/__test__/product.integration.test.ts)、[Worker](../../packages/application/src/__test__/product.integration.test.ts)的新增缺陷用例复制到 `8196479` 的独立源码快照，保留快照内原有实现，使用相同依赖和临时 PostgreSQL 重放。事件与画像 27 项、链路计量 5 项、分析 7 项、Worker 3 项，共 42 项在快照上失败，修复后全部通过。数量按 Vitest 的参数化用例计，多个输入可以对应同一个缺陷。另行补强的历史性质沿用已经修复的实现，未逐一回退历史提交。
+
+- **历史样例的可观测性。** 原维护会话测试可能读到零行，长度初始值 0 也能通过。现在先锁住审计表，按实际阻塞关系找到会话，三种预算分别核对名称中的截止、长度和释放。另用四组删除批大小与记录数验证分区争锁不饿死审计清理。[维护性质](../../packages/storage-postgres/src/__test__/postgres.integration.test.ts) · [采集批大小和截止](../../packages/sdk/src/__test__/sdk.test.ts) · [空链路配额、计量和并发恢复](../../packages/application/src/__test__/http.test.ts)
+
+- **采集期间停用。** 反例是动态属性回调停用后仍返回事件 ID 并发送一次。设采集开始的代数为 g。停用使代数严格递增，重新开启不回退。入队时必须仍处于允许状态且代数等于 g。任一回调中停用均使条件不成立。计时器和错误去重表随停用清空，页面停留起点随重新开启重建。画像校验前保存本次的取消信号，停用后旧信号永久取消。四种画像操作都覆盖校验中停用再开启、读取异常和后续正常调用。已发出的请求仍可能在服务端生效。 [事件和画像性质](../../packages/sdk/src/__test__/sdk.property.test.ts)
+- **离页尝试上界。** 同一内存队列项初值为零。常规发送前和离页补发成功时分别加一，每次选择均要求当前次数小于上限，补发期间不能重入补发。到达上限后只有已在途的结果可以结束处理。归纳得尝试次数不超过上限。基线中在途请求附带离页补发时，上限 1 至 5 可对应 2 至 10 次发送。跨进程恢复或调用方再次提交相同 ID 不在该上界内。 [离页性质](../../packages/sdk/src/__test__/sdk.property.test.ts)
+- **链路计量与上下文。** 反例为活动上限 1 时录制了 2 个 span，以及在属性读取中结束 span 后仍计入录制字节。首次提交前重查名额、代数和结束标志。更新只对读取前的同一个活动记录提交，以新旧差额更新字节，释放只扣当前记录一次。故用户代码在转换过程中结束或替换记录后，外层旧更新不能再计费。直接采集和适配器都在统一的上下文读取中使用活动链路，仅在两个显式 ID 都缺省时补齐这一对值。 [录制性质](../../packages/sdk/src/tracing/__test__/tracing.property.test.ts) · [适配器和关闭性质](../../packages/sdk/src/__test__/sdk.property.test.ts)
+- **趋势与 Top。** 同一小时中接收时刻恰为查询终点的记录曾被计入。对非空区间 [a,b)，设 x 为不早于 a 的最早整点，y 为不晚于 b 的最晚整点。若 x < y，则 [a,x)、[x,y)、[y,b) 两两不交且并集为原区间。中段汇总，外段按明细过滤。若 x ≥ y，只读一次原区间。计数按加法、最大值按 max、身份按集合并合并。种子 760 对 24 个跨小时输入按单条事件独立核算，含服务和名称过滤。完整小时沿用汇总保留期和汇总时的身份，边界使用明细保留期与查询时的身份。身份重绑或同桶混合到期时，不能由区间分解推出与全量明细重算完全等价。 [窗口性质](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
+- **分位数与告警。** 单条 150 ms 曾估成 P95 242.5 ms。非空直方图按递增分界累加，目标秩随分位递增，选中桶不后退，桶内线性插值和取整也单调。以样本最大值 M 截顶，溢出桶和单样本直接取 M，故 0 ≤ P50 ≤ P95 ≤ P99 ≤ M。混合样本仍为估计值。种子 761 对比完整小时与边界明细两种查询，逐组验证分位数顺序、上界和 Top 一致性。冷却按规则查找未到期的成功阈值投递，判定与当前窗口编号无关。按 60、120、300 秒跨窗检查，包含历史带窗口号的投递键，截止时允许再次投递。该结论依赖成功记录已提交且仍可见，不保证外部接收端恰好执行一次。 [分位数性质](../../packages/storage-postgres/src/__test__/product.integration.test.ts) · [Worker 性质](../../packages/application/src/__test__/product.integration.test.ts)
+- **关联漏斗。** 首步之前的完成事件曾改变用户归组。按发生时间、接收时间、事件 ID 和关联值排序，对每条流只取首步掩码命中的最小位置。各流最小值的最小值即该用户的最早首步。插入不匹配首步的前缀保持所有首步的相对顺序，因而归组不变。 [种子 759](../../packages/storage-postgres/src/__test__/product.integration.test.ts)
+- **写入调度。** 就绪集合按插入顺序遍历，取得名额的队列先移除，仍可运行时才重新排到尾部。给定一个持续就绪的队列，新加入或再次取得资格的队列都排在其后。只要持有者最终归还名额，前方队列数量有限且每次选中前方队列都会减少一项，最终轮到该队列。这只证明队列间公平性。三个等待队列的八种取消组合分别叠加关闭或不关闭事件写入，核对实际获准写入的顺序和失败分类。 [调度性质](../../packages/storage-postgres/src/__test__/coalescer.test.ts)
 
 这些证明针对列出的状态和前置条件。Git 初始提交前的修复只能追溯到归档。真实三区的 fencing、长时间容量和外部投递副作用仍依赖现场证据，不能由测试样本推出全系统所有状态均正确。
 

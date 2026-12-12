@@ -7,6 +7,11 @@ import { safeProperties, sanitizeProfileIncrement, sanitizeProfileUnset } from '
 import { sendProfileMutation } from './transport.js';
 import type { ServerClient, ServerOptions, TrackProperties } from './types.js';
 
+type ProfilePatch = Omit<
+  ProfileMutationRequest,
+  'schema_version' | 'environment' | 'service' | 'user_id'
+>;
+
 export function createServerClient(options: ServerOptions): ServerClient {
   const config = configuration(options, 'server');
   const internal = createClient(config);
@@ -15,7 +20,7 @@ export function createServerClient(options: ServerOptions): ServerClient {
 
   async function mutateProfile(
     userId: string,
-    patch: Omit<ProfileMutationRequest, 'schema_version' | 'environment' | 'service' | 'user_id'>,
+    prepare: () => ProfilePatch | null,
   ): Promise<boolean> {
     if (
       !internal.isEnabled() ||
@@ -26,6 +31,14 @@ export function createServerClient(options: ServerOptions): ServerClient {
       utf8Bytes(userId) > 128
     )
       return false;
+    const { signal } = profileLifetime;
+    let patch: ProfilePatch | null;
+    try {
+      patch = prepare();
+    } catch {
+      return false;
+    }
+    if (!patch || signal.aborted) return false;
     const mutation: ProfileMutationRequest = {
       schema_version: '1',
       environment: config.envelope.environment,
@@ -39,10 +52,18 @@ export function createServerClient(options: ServerOptions): ServerClient {
       mutation,
       config.token,
       config.limits.requestTimeoutMs,
-      profileLifetime.signal,
+      signal,
       config.debug === 'dry_run',
       config.compression,
     );
+  }
+
+  function profileProperties(userId: string, properties: TrackProperties, once: boolean) {
+    return mutateProfile(userId, () => {
+      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
+      if (!sanitized || !Object.keys(sanitized.properties).length) return null;
+      return once ? { set_once: sanitized.properties } : { set: sanitized.properties };
+    });
   }
 
   const client: ServerClient = {
@@ -64,28 +85,23 @@ export function createServerClient(options: ServerOptions): ServerClient {
       else if (profileLifetime.signal.aborted) profileLifetime = new AbortController();
     },
     isEnabled: internal.isEnabled,
-    async profileSet(userId: string, properties: TrackProperties): Promise<boolean> {
-      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
-      if (!sanitized || !Object.keys(sanitized.properties).length) return false;
-      return mutateProfile(userId, { set: sanitized.properties });
+    profileSet(userId, properties) {
+      return profileProperties(userId, properties, false);
     },
-    async profileSetOnce(userId: string, properties: TrackProperties): Promise<boolean> {
-      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
-      if (!sanitized || !Object.keys(sanitized.properties).length) return false;
-      return mutateProfile(userId, { set_once: sanitized.properties });
+    profileSetOnce(userId, properties) {
+      return profileProperties(userId, properties, true);
     },
-    async profileIncrement(
-      userId: string,
-      deltas: Readonly<Record<string, number>>,
-    ): Promise<boolean> {
-      const valid = sanitizeProfileIncrement(deltas);
-      if (!valid) return false;
-      return mutateProfile(userId, { increment: valid });
+    profileIncrement(userId, deltas) {
+      return mutateProfile(userId, () => {
+        const increment = sanitizeProfileIncrement(deltas);
+        return increment ? { increment } : null;
+      });
     },
-    async profileUnset(userId: string, keys: readonly string[]): Promise<boolean> {
-      const valid = sanitizeProfileUnset(keys);
-      if (!valid) return false;
-      return mutateProfile(userId, { unset: valid });
+    profileUnset(userId, keys) {
+      return mutateProfile(userId, () => {
+        const unset = sanitizeProfileUnset(keys);
+        return unset ? { unset } : null;
+      });
     },
   };
   registerClient(client, internal);

@@ -36,7 +36,9 @@ export function registerClientResolver(
 
 export type AdaptableTelemetryClient = Pick<TelemetryClient, 'track' | 'captureError'>;
 
-function resolveInternalClient(client: AdaptableTelemetryClient): InternalClient | undefined {
+export function resolveInternalClient(
+  client: AdaptableTelemetryClient,
+): InternalClient | undefined {
   let current: unknown = client;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
     const internal = clients.get(current as TelemetryClient);

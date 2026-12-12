@@ -27,6 +27,71 @@ function traceWithLow64(prefix: string, low64: bigint): string {
 }
 
 describe('tracing SDK property invariants and bug regressions', () => {
+  it.each([1, 2, 4])(
+    'property: reentrant creation cannot exceed %i active spans',
+    async (maxActiveSpans) => {
+      const tracer = createTracer({
+        endpoints: ['https://collector.example'],
+        service: 'web',
+        environment: 'production',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        sampleRate: 1,
+        limits: { maxActiveSpans },
+        transport: async () => Response.json({}),
+      });
+      try {
+        const handles = Array.from({ length: maxActiveSpans - 1 }, () =>
+          tracer.startSpan({ name: 'active' }),
+        );
+        handles.push(
+          tracer.startSpan({
+            get name() {
+              handles.push(tracer.startSpan({ name: 'inner' }));
+              return 'outer';
+            },
+          }),
+        );
+        expect(tracer.getDiagnostics().activeSpans).toBe(maxActiveSpans);
+        for (const handle of handles) handle.end();
+        expect((await tracer.flush()).confirmedSpans).toBe(maxActiveSpans);
+        expect(tracer.getDiagnostics()).toMatchObject({ activeSpans: 0, recordingBytes: 0 });
+      } finally {
+        await tracer.close();
+      }
+    },
+  );
+
+  it.each(['attribute', 'event'])(
+    'property: ending a span during %s normalization cannot re-charge released bytes',
+    async (method) => {
+      const tracer = createTracer({
+        endpoints: ['https://collector.example'],
+        service: 'web',
+        environment: 'production',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        sampleRate: 1,
+        transport: async () => Response.json({}),
+      });
+      try {
+        const span = tracer.startSpan({ name: 'outer' });
+        const value = {
+          type: 'string' as const,
+          get value() {
+            span.end();
+            return 'ok';
+          },
+        };
+        if (method === 'attribute') span.setAttribute('field', value);
+        else span.addEvent('nested', [{ key: 'field', value }]);
+        span.end();
+        expect((await tracer.flush()).confirmedSpans).toBe(1);
+        expect(tracer.getDiagnostics()).toMatchObject({ activeSpans: 0, recordingBytes: 0 });
+      } finally {
+        await tracer.close();
+      }
+    },
+  );
+
   it('property: sampled(trace, rate) is exact over all IEEE-754 binary64 normals, subnormals, and off-by-one boundaries', () => {
     const maxLow = (1n << 64n) - 1n;
     forAll(

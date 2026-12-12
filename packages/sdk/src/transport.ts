@@ -125,6 +125,7 @@ export async function sendAttempt(
   const targetUrl = ingestRequestEndpoint(endpoint, dryRun);
   const serialized = canonicalize(envelope);
   const compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
+  controller.signal.throwIfAborted();
   const response = await transport(targetUrl, {
     method: 'POST',
     headers: {

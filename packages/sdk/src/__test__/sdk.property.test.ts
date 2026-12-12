@@ -6,7 +6,7 @@ import { createBrowserClient, createBrowserTelemetry, telemetry } from '../brows
 import { installExposurePlugin } from '../browser/plugins.js';
 import { maximumTimerDelayMs } from '../config.js';
 import { createServerClient, createTelemetry } from '../server.js';
-import { parseRetryAfterMs } from '../transport.js';
+import { parseRetryAfterMs, sendAttempt } from '../transport.js';
 import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
 import { decodeWireBody } from '../../../../tests/support/wire.js';
 
@@ -138,6 +138,339 @@ describe('event SDK property invariants and bug regressions', () => {
       }
     }
   });
+
+  it.each(['disable', 'cycle', 'close'])(
+    'property: %s during capture cannot enqueue or send the interrupted event',
+    async (action) => {
+      for (const trigger of ['property', 'context', 'filter']) {
+        const submitted: string[] = [];
+        function interrupt() {
+          if (action === 'close') void client.close();
+          else {
+            client.setEnabled(false);
+            if (action === 'cycle') client.setEnabled(true);
+          }
+          return 'pro';
+        }
+        const client = createBrowserTelemetry({
+          endpoint: 'https://collector.example',
+          projectKey: 'pub_test',
+          service: 'web',
+          environment: 'production',
+          persistence: 'memory',
+          eventFilter: trigger === 'filter' ? () => Boolean(interrupt()) : undefined,
+          transport: async (_url, init) => {
+            const raw = decodeWireBody(init);
+            submitted.push(raw);
+            return ackResponse(raw);
+          },
+        });
+        try {
+          if (trigger === 'property') client.registerProperties({ tier: interrupt });
+          const id =
+            trigger === 'context'
+              ? client.captureError(new Error('sample'), {
+                  get operation() {
+                    return interrupt();
+                  },
+                })
+              : client.track('view');
+          await client.flush();
+          expect({ id, submitted }, trigger).toEqual({ id: null, submitted: [] });
+          expect(client.getDiagnostics()).toMatchObject({ queuedEvents: 0, queuedBytes: 0 });
+        } finally {
+          await client.close();
+        }
+      }
+    },
+  );
+
+  it.each(['running', 'paused'])(
+    'property: a %s timer cannot include time while collection was disabled',
+    async (mode) => {
+      const client = createBrowserTelemetry({
+        endpoint: 'https://collector.example',
+        projectKey: 'pub_test',
+        environment: 'production',
+        service: 'web',
+        persistence: 'memory',
+        transport: async (_url, init) => ackResponse(decodeWireBody(init)),
+      });
+      try {
+        client.trackTimerStart('visit');
+        if (mode === 'paused') client.trackTimerPause('visit');
+        client.setEnabled(false);
+        client.setEnabled(true);
+        client.trackTimerResume('visit');
+        expect(client.trackTimerEnd('visit')).toBeNull();
+        client.trackTimerStart('visit');
+        const id = client.trackTimerEnd('visit');
+        expect(id).toBeTruthy();
+        expect((await client.flush()).acknowledgedIds).toEqual([id]);
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
+  it('property: re-enabling cannot return a stale error ID for a discarded capture', async () => {
+    const client = createServerClient({
+      mode: 'standard',
+      endpoint: 'https://collector.example',
+      writeToken: `writer.${'s'.repeat(32)}`,
+      service: 'api',
+      environment: 'production',
+      transport: async (_url, init) => ackResponse(decodeWireBody(init)),
+    });
+    try {
+      const error = new Error('reused');
+      const ids = new Set<string>();
+      for (let i = 0; i < 4; i++) {
+        const id = client.captureError(error);
+        expect(id).toBeTruthy();
+        expect(client.captureError(error)).toBe(id);
+        expect(ids.has(id!)).toBe(false);
+        ids.add(id!);
+        if (i === 3) expect((await client.flush()).acknowledgedIds).toEqual([id]);
+        client.setEnabled(false);
+        client.setEnabled(true);
+      }
+    } finally {
+      await client.close();
+    }
+  });
+
+  it.each([1, 2, 3, 4, 5])(
+    'property: repeated pagehide during retries cannot exceed %i HTTP attempts per event',
+    async (maxAttempts) => {
+      const target = new EventTarget();
+      vi.stubGlobal('window', target);
+      const sent: boolean[] = [];
+      const client = createBrowserTelemetry({
+        endpoint: 'https://collector.example',
+        projectKey: 'pub_test',
+        environment: 'production',
+        service: 'web',
+        persistence: 'memory',
+        limits: { maxAttempts, retryBaseMs: 1, retryMaxMs: 2 },
+        transport: async (_url, init) => {
+          sent.push(Boolean(init?.keepalive));
+          if (init?.keepalive) return ackResponse(decodeWireBody(init));
+          for (let i = 0; i < 3; i++) target.dispatchEvent(new Event('pagehide'));
+          return new Response(null, { status: 503 });
+        },
+      });
+      try {
+        expect(client.track('visit')).toBeTruthy();
+        const result = await client.flush();
+        expect(sent).toHaveLength(maxAttempts);
+        expect(sent.filter(Boolean)).toHaveLength(Math.floor(maxAttempts / 2));
+        expect(result).toMatchObject({
+          acknowledgedIds: [],
+          pendingIds: [],
+          droppedCount: 1,
+          timedOut: false,
+        });
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
+  it.each(['track', 'captureError', 'adapted', 'timer'])(
+    'property: %s in an active span preserves inherited metadata, ignores throwing getters and links the event',
+    async (method) => {
+      const submitted: unknown[] = [];
+      const client = createTelemetry({
+        endpoint: 'https://collector.example',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        service: 'api',
+        environment: 'production',
+        transport: async (url, init) => {
+          if (requestUrl(url).endsWith('/v1/traces')) return Response.json({});
+          const raw = decodeWireBody(init);
+          submitted.push(...JSON.parse(raw).events);
+          return ackResponse(raw);
+        },
+      });
+      try {
+        await forAllAsync(
+          arb.uuidV4(),
+          async (eventId) => {
+            const context = Object.create({ eventId, occurredAt: '2026-10-01T00:00:00Z' }) as {
+              eventId: string;
+            };
+            Object.defineProperty(context, 'userId', {
+              enumerable: true,
+              get() {
+                throw new Error('unavailable');
+              },
+            });
+            const { traceId, spanId } = client.withSpan({ name: 'operation' }, (span) => {
+              const error = new Error('sample');
+              client.trackTimerStart('visit');
+              const id =
+                method === 'adapted'
+                  ? captureAdapted(client, error, context, 'manual', true)
+                  : method === 'captureError'
+                    ? client.captureError(error, context)
+                    : method === 'timer'
+                      ? client.trackTimerEnd('visit', {}, context)
+                      : client.track('visit', {}, context);
+              expect(id).toBe(eventId);
+              client.track('explicit', {}, { traceId: 'business-trace' });
+              return span.context;
+            });
+            await client.flush();
+            expect(submitted.splice(0)).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({
+                  id: eventId,
+                  occurred_at: '2026-10-01T00:00:00.000Z',
+                  context: { trace_id: traceId, span_id: spanId },
+                }),
+                expect.objectContaining({ context: { trace_id: 'business-trace' } }),
+              ]),
+            );
+          },
+          { seed: 493, runs: 4 },
+        );
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
+  it.each([0, 1.5, 30001])(
+    'property: rejecting a unified close timeout of %s cannot close only the events client',
+    async (timeoutMs) => {
+      const client = createTelemetry({
+        endpoint: 'https://collector.example',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        service: 'api',
+        environment: 'production',
+        transport: async (_url, init) => ackResponse(decodeWireBody(init)),
+      });
+      try {
+        await expect(client.close({ timeoutMs })).rejects.toThrow('Invalid flush timeout');
+        expect(client.isEnabled()).toBe(true);
+        const id = client.track('visit');
+        expect(id).toBeTruthy();
+        expect((await client.close()).events.acknowledgedIds).toEqual([id]);
+        expect(client.getDiagnostics().traces?.closed).toBe(true);
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
+  it('property: automatic page dwell excludes time before consent was restored', async () => {
+    const target = Object.assign(new EventTarget(), { location: { pathname: '/orders' } });
+    vi.stubGlobal('window', target);
+    let time = 0;
+    vi.stubGlobal('performance', { now: () => time });
+    const submitted: number[] = [];
+    const client = createBrowserTelemetry({
+      endpoint: 'https://collector.example',
+      projectKey: 'pub_test',
+      environment: 'production',
+      service: 'web',
+      persistence: 'memory',
+      autoPageLeave: true,
+      autoContext: false,
+      transport: async (_url, init) => {
+        const raw = decodeWireBody(init);
+        submitted.push(JSON.parse(raw).events[0].properties.duration_ms);
+        return ackResponse(raw);
+      },
+    });
+    try {
+      for (const duration of [10, 20, 40]) {
+        time += 50;
+        client.setEnabled(false);
+        time += 500;
+        client.setEnabled(true);
+        time += duration;
+        target.dispatchEvent(new Event('pagehide'));
+        expect(submitted.at(-1)).toBe(duration);
+      }
+    } finally {
+      await client.close({ timeoutMs: 0 });
+    }
+  });
+
+  it.each(['throw', 'cycle'])(
+    'property: timer property getter failure (%s) cannot escape or send a discarded capture',
+    async (action) => {
+      let sent = 0;
+      const client = createBrowserTelemetry({
+        endpoint: 'https://collector.example',
+        projectKey: 'pub_test',
+        environment: 'production',
+        service: 'web',
+        persistence: 'memory',
+        transport: async (_url, init) => {
+          sent++;
+          return ackResponse(decodeWireBody(init));
+        },
+      });
+      try {
+        client.trackTimerStart('visit');
+        const id = client.trackTimerEnd('visit', {
+          get plan() {
+            if (action === 'throw') throw new Error('unavailable');
+            client.setEnabled(false);
+            client.setEnabled(true);
+            return 'pro';
+          },
+        });
+        await client.flush();
+        expect({ id, sent }).toEqual({ id: null, sent: 0 });
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
+  it.each(['browser', 'server'] as const)(
+    'property: a %s attempt cancelled while preparing the body cannot reach transport',
+    async (source) => {
+      const controller = new AbortController();
+      const calls: string[] = [];
+      const pending = sendAttempt(
+        async (url, init) => {
+          calls.push(requestUrl(url));
+          return ackResponse(decodeWireBody(init));
+        },
+        `https://collector.example/v1/ingest/${source}`,
+        {
+          schema_version: '1',
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          build_id: 'b1',
+          ...(source === 'browser' ? { project_key: 'pub_test' } : {}),
+          events: [
+            {
+              id: crypto.randomUUID(),
+              occurred_at: new Date().toISOString(),
+              kind: 'event',
+              name: 'visit',
+              properties: {},
+            },
+          ],
+        },
+        source,
+        undefined,
+        undefined,
+        controller,
+        () => undefined,
+      );
+      controller.abort();
+      await expect(pending).rejects.toBe(controller.signal.reason);
+      expect(calls).toEqual([]);
+    },
+  );
 
   it('property: queued replays of one event ID never invalidate the whole batch', async () => {
     await forAllAsync(
@@ -822,6 +1155,72 @@ describe('event SDK property invariants and bug regressions', () => {
       }
     }
   });
+
+  it.each(['set', 'setOnce', 'increment', 'unset'] as const)(
+    'property: profile %s cannot outlive consent or propagate an input exception during validation',
+    async (action) => {
+      let sent = 0;
+      const client = createServerClient({
+        endpoints: ['https://one.example/v1/ingest/server'],
+        writeToken: `writer.${'s'.repeat(32)}`,
+        environment: 'production',
+        service: 'web',
+        release: '1',
+        buildId: 'b1',
+        transport: async () => {
+          sent++;
+          return new Response(null, { status: 200 });
+        },
+      });
+      function submit(read: () => void) {
+        if (action === 'unset') {
+          return client.profileUnset(
+            'person',
+            new Proxy(['visits'], {
+              get(target, property) {
+                if (property === '0') read();
+                return Reflect.get(target, property);
+              },
+            }),
+          );
+        }
+        const data = new Proxy(
+          { visits: 1 },
+          {
+            ownKeys(target) {
+              read();
+              return Reflect.ownKeys(target);
+            },
+          },
+        );
+        if (action === 'set') return client.profileSet('person', data);
+        if (action === 'setOnce') return client.profileSetOnce('person', data);
+        return client.profileIncrement('person', data);
+      }
+      try {
+        await expect
+          .soft(
+            submit(() => {
+              client.setEnabled(false);
+              client.setEnabled(true);
+            }),
+          )
+          .resolves.toBe(false);
+        await expect
+          .soft(
+            submit(() => {
+              throw new Error('invalid input');
+            }),
+          )
+          .resolves.toBe(false);
+        expect.soft(sent).toBe(0);
+        await expect(submit(() => {})).resolves.toBe(true);
+        expect(sent).toBe(1);
+      } finally {
+        await client.close();
+      }
+    },
+  );
 
   it('property: profile mutations never replay an ambiguous result at another endpoint', async () => {
     for (const outcome of ['disconnect', 'proxy', 'unknown', 'not_committed'] as const) {

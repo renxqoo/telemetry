@@ -1337,27 +1337,33 @@ describe('framework and browser lifecycle', () => {
 });
 
 describe('sdk production regressions', () => {
-  it('regression: steady ordinary events batch up to batchSize immediately and coalesce on flush interval', async () => {
-    const transport = accept();
-    const client = browser({
-      transport,
-      limits: { batchSize: 4, flushIntervalMs: 1000 },
-    });
-    for (let i = 0; i < 4; i += 1) {
-      client.track('model_viewed', { model_id: `m${i}` });
+  it.each([3, 4, 8, 16])(
+    'property: steady events fill batches of %i immediately and coalesce the remainder by its oldest deadline',
+    async (batchSize) => {
+      const transport = accept();
+      const client = browser({
+        transport,
+        limits: { batchSize, flushIntervalMs: 1000 },
+      });
+      const ids: (string | null)[] = [];
+      for (let i = 0; i < batchSize; i += 1) {
+        ids.push(client.track('model_viewed', { model_id: `m${i}` }));
+        await settle(10);
+      }
       await settle(10);
-    }
-    await settle(10);
-    expect(transport).toHaveBeenCalledTimes(1);
-    expect(payload(transport.mock.calls[0][1]).events).toHaveLength(4);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(payload(transport.mock.calls[0][1]).events.map((event) => event.id)).toEqual(ids);
 
-    client.track('model_viewed', { model_id: 's1' });
-    await settle(200);
-    client.track('model_viewed', { model_id: 's2' });
-    await settle(810);
-    expect(transport).toHaveBeenCalledTimes(2);
-    expect(payload(transport.mock.calls[1][1]).events).toHaveLength(2);
-  });
+      client.track('model_viewed', { model_id: 's1' });
+      await settle(200);
+      client.track('model_viewed', { model_id: 's2' });
+      await settle(790);
+      expect(transport).toHaveBeenCalledTimes(1);
+      await settle(20);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(payload(transport.mock.calls[1][1]).events).toHaveLength(2);
+    },
+  );
 
   it('regression: cross-origin pagehide uses keepalive fetch with credentials omit and supplements in-flight requests', async () => {
     const target = new EventTarget();

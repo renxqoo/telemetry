@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { rollupQuery } from './rollup-window.js';
 import { traceHistogramBoundsMs } from './product-schema.js';
 import type {
   AlertChannel,
@@ -78,6 +79,8 @@ import {
 } from '../../storage-contract/src/index.js';
 import type { Budget, Connection } from './connections.js';
 import {
+  actorExprSql,
+  identityJoinSql,
   buildFilterClauses,
   resolveFieldExpr,
   safeNumericSqlExpr,
@@ -118,36 +121,8 @@ function boundedAnalyticsInput(name: 'matched' | 'recent', selection: string): s
  input_budget AS MATERIALIZED (SELECT count(*) > ${analyticsInputLimit} AS exceeded FROM candidates),
  ${name} AS (SELECT * FROM candidates WHERE NOT (SELECT exceeded FROM input_budget))`;
 }
-const histBucketSelectSql = `COALESCE(sum(hist_buckets[1]),0)::bigint AS b1, COALESCE(sum(hist_buckets[2]),0)::bigint AS b2,
-  COALESCE(sum(hist_buckets[3]),0)::bigint AS b3, COALESCE(sum(hist_buckets[4]),0)::bigint AS b4,
-  COALESCE(sum(hist_buckets[5]),0)::bigint AS b5, COALESCE(sum(hist_buckets[6]),0)::bigint AS b6,
-  COALESCE(sum(hist_buckets[7]),0)::bigint AS b7, COALESCE(sum(hist_buckets[8]),0)::bigint AS b8,
-  COALESCE(sum(hist_buckets[9]),0)::bigint AS b9, COALESCE(sum(hist_buckets[10]),0)::bigint AS b10,
-  COALESCE(sum(hist_buckets[11]),0)::bigint AS b11, COALESCE(sum(hist_buckets[12]),0)::bigint AS b12,
-  COALESCE(max(duration_max_ns),0)::numeric AS max_ns`;
-const actorExprSql =
-  "COALESCE(NULLIF(e.ctx_user_id,''), il.user_id, NULLIF(e.ctx_device_id,''), NULLIF(e.ctx_session_id,''))";
-const identityJoinSql =
-  "LEFT JOIN telemetry.identity_links il ON il.project_id=e.project_id AND il.environment=e.environment AND NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL AND il.device_id=NULLIF(e.ctx_device_id,'')";
 const profileJoinSql =
   "LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.ctx_user_id,''), il.user_id)";
-
-function extractHistogramBuckets(row: Record<string, any> | undefined): number[] {
-  return [
-    Number(row?.b1 ?? 0),
-    Number(row?.b2 ?? 0),
-    Number(row?.b3 ?? 0),
-    Number(row?.b4 ?? 0),
-    Number(row?.b5 ?? 0),
-    Number(row?.b6 ?? 0),
-    Number(row?.b7 ?? 0),
-    Number(row?.b8 ?? 0),
-    Number(row?.b9 ?? 0),
-    Number(row?.b10 ?? 0),
-    Number(row?.b11 ?? 0),
-    Number(row?.b12 ?? 0),
-  ];
-}
 
 function resolveAllowedKinds(
   access: ProductAccess,
@@ -210,7 +185,7 @@ function buildFunnelStepResults(
   });
 }
 
-export function estimateQuantileMs(
+function estimateQuantileMs(
   buckets: number[],
   quantile: number,
   maxDurationMs: number,
@@ -218,6 +193,7 @@ export function estimateQuantileMs(
   let total = 0;
   for (let i = 0; i < buckets.length; i++) total += buckets[i]!;
   if (total <= 0) return null;
+  if (total === 1) return maxDurationMs;
   const target = total * quantile;
   let cumulative = 0;
   for (let i = 0; i < traceHistogramBoundsMs.length; i++) {
@@ -228,10 +204,10 @@ export function estimateQuantileMs(
       const lower = i === 0 ? 0 : traceHistogramBoundsMs[i - 1]!;
       const upper = traceHistogramBoundsMs[i]!;
       const fraction = Math.min(1, Math.max(0, (target - prev) / count));
-      return Math.round((lower + (upper - lower) * fraction) * 100) / 100;
+      return Math.min(maxDurationMs, Math.round((lower + (upper - lower) * fraction) * 100) / 100);
     }
   }
-  return Math.round(Math.max(10000, maxDurationMs) * 100) / 100;
+  return maxDurationMs;
 }
 
 function setScopeSql(access: ProductAccess, kinds: string[]) {
@@ -1089,8 +1065,9 @@ SELECT
           connection,
           `SELECT
  EXISTS (SELECT 1 FROM telemetry.alert_deliveries
-  WHERE rule_id=$1::uuid AND dedupe_key=$2 AND status='sent' AND cooldown_until > statement_timestamp()
-  AND ($3::uuid IS NULL OR outbox_id IS DISTINCT FROM $3::uuid)) AS cooling,
+  WHERE rule_id=$1::uuid AND status='sent' AND cooldown_until > statement_timestamp()
+  AND CASE WHEN $3::uuid IS NULL THEN outbox_id IS NULL
+           ELSE dedupe_key=$2 AND outbox_id IS DISTINCT FROM $3::uuid END) AS cooling,
  ARRAY(SELECT outbox_channel FROM telemetry.alert_deliveries
   WHERE rule_id=$1::uuid AND outbox_id=$3::uuid) AS completed_channels`,
           [ruleId, dedupeKey, outboxId ?? null],
@@ -1235,108 +1212,24 @@ SELECT
       const eventErrorKinds = allowedKinds.filter((k) => k === 'event' || k === 'error');
       const canReadSpans = allowedKinds.includes('span');
       const canReadEvents = allowedKinds.includes('event');
-      return transaction(operation, null, async (connection, value) => {
+      const readTarget = eventErrorKinds.length ? 'telemetry_events' : 'trace_spans';
+      return transaction(operation, readTarget, async (connection, value) => {
+        if (canReadSpans && eventErrorKinds.length)
+          await query(
+            connection,
+            'LOCK TABLE ONLY telemetry.trace_spans IN ACCESS SHARE MODE',
+            undefined,
+            value,
+          );
         const scope = setScopeSql(access, allowedKinds);
         await query(connection, scope.sql, scope.params, value);
-        const trunc = input.granularity === 'day' ? 'day' : 'hour';
-        const eventRes = eventErrorKinds.length
-          ? await query(
-              connection,
-              `SELECT date_trunc($1, bucket_hour AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket,
-  COALESCE(sum(event_count) FILTER (WHERE kind='event'),0)::bigint AS events,
-  COALESCE(sum(event_count) FILTER (WHERE kind='error'),0)::bigint AS errors
- FROM telemetry.event_rollups_hourly
- WHERE project_id=$2 AND environment=$3 AND service=ANY($4::text[]) AND kind=ANY($9::text[])
-   AND retain_until > statement_timestamp()
-   AND bucket_hour >= date_trunc('hour', $5::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND bucket_hour < $6::timestamptz
-   AND ($7::text IS NULL OR service=$7)
-   AND ($8::text IS NULL OR name=$8)
- GROUP BY 1 ORDER BY 1 ASC`,
-              [
-                trunc,
-                access.projectId,
-                access.environment,
-                access.allowedServices,
-                input.from,
-                input.to,
-                input.service ?? null,
-                input.event_name ?? null,
-                eventErrorKinds,
-              ],
-              value,
-            )
-          : { rows: [] as Record<string, any>[] };
-        const traceRes = canReadSpans
-          ? await query(
-              connection,
-              `SELECT date_trunc($1, bucket_hour AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket,
-  COALESCE(sum(span_count),0)::bigint AS spans,
-  COALESCE(sum(error_count),0)::bigint AS span_errors,
-  ${histBucketSelectSql}
- FROM telemetry.trace_rollups_hourly
- WHERE project_id=$2 AND environment=$3 AND service=ANY($4::text[])
-   AND retain_until > statement_timestamp()
-   AND bucket_hour >= date_trunc('hour', $5::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND bucket_hour < $6::timestamptz
-   AND ($7::text IS NULL OR service=$7)
- GROUP BY 1 ORDER BY 1 ASC`,
-              [
-                trunc,
-                access.projectId,
-                access.environment,
-                access.allowedServices,
-                input.from,
-                input.to,
-                input.service ?? null,
-              ],
-              value,
-            )
-          : { rows: [] as Record<string, any>[] };
-        const uvRes = !canReadEvents
-          ? { rows: [] as Record<string, any>[] }
-          : input.granularity === 'hour'
-            ? await query(
-                connection,
-                `SELECT bucket_hour AS bucket, count(DISTINCT user_hash)::bigint AS uv
- FROM telemetry.hourly_active_users
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
-   AND retain_until > statement_timestamp()
-   AND bucket_hour >= date_trunc('hour', $4::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND bucket_hour < $5::timestamptz
-   AND ($6::text IS NULL OR service=$6)
-   AND ($7::text IS NULL OR event_name=$7)
- GROUP BY 1 ORDER BY 1 ASC`,
-                [
-                  access.projectId,
-                  access.environment,
-                  access.allowedServices,
-                  input.from,
-                  input.to,
-                  input.service ?? null,
-                  input.event_name ?? null,
-                ],
-                value,
-              )
-            : await query(
-                connection,
-                `SELECT (day::timestamp AT TIME ZONE 'UTC') AS bucket, count(DISTINCT user_hash)::bigint AS uv
- FROM telemetry.daily_active_users
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
-   AND retain_until > statement_timestamp()
-   AND day >= ($4::timestamptz AT TIME ZONE 'UTC')::date AND day <= (($5::timestamptz - interval '1 microsecond') AT TIME ZONE 'UTC')::date
-   AND ($6::text IS NULL OR service=$6)
-   AND ($7::text IS NULL OR event_name=$7)
- GROUP BY 1 ORDER BY 1 ASC`,
-                [
-                  access.projectId,
-                  access.environment,
-                  access.allowedServices,
-                  input.from,
-                  input.to,
-                  input.service ?? null,
-                  input.event_name ?? null,
-                ],
-                value,
-              );
-
+        const read = async (signal: 'events' | 'users' | 'spans') => {
+          const { sql, params } = rollupQuery(input, access, signal, eventErrorKinds);
+          return (await query(connection, sql, params, value)).rows;
+        };
+        const eventRows = eventErrorKinds.length ? await read('events') : [];
+        const traceRows = canReadSpans ? await read('spans') : [];
+        const userRows = canReadEvents ? await read('users') : [];
         const merged = new Map<string, AnalyticsTimeseriesPoint>();
         const ensureBucket = (iso: string): AnalyticsTimeseriesPoint => {
           let item = merged.get(iso);
@@ -1357,24 +1250,24 @@ SELECT
           }
           return item;
         };
-        for (const r of eventRes.rows) {
+        for (const r of eventRows) {
           const item = ensureBucket(new Date(r.bucket).toISOString());
           item.event_count = Number(r.events ?? 0);
           item.error_count = Number(r.errors ?? 0);
           const denom = item.event_count + item.error_count;
           item.error_rate = denom > 0 ? Math.round((item.error_count / denom) * 10000) / 10000 : 0;
         }
-        for (const r of traceRes.rows) {
+        for (const r of traceRows) {
           const item = ensureBucket(new Date(r.bucket).toISOString());
           item.span_count = Number(r.spans ?? 0);
           item.span_error_count = Number(r.span_errors ?? 0);
-          const buckets = extractHistogramBuckets(r);
+          const buckets = r.hist_buckets.map(Number);
           const maxMs = Number(r.max_ns ?? 0) / 1e6;
           item.p50_ms = estimateQuantileMs(buckets, 0.5, maxMs);
           item.p95_ms = estimateQuantileMs(buckets, 0.95, maxMs);
           item.p99_ms = estimateQuantileMs(buckets, 0.99, maxMs);
         }
-        for (const r of uvRes.rows) {
+        for (const r of userRows) {
           ensureBucket(new Date(r.bucket).toISOString()).unique_users = Number(r.uv ?? 0);
         }
         const points = [...merged.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
@@ -1398,78 +1291,40 @@ SELECT
       const requiredKind =
         input.kind === 'spans' ? 'span' : input.kind === 'errors' ? 'error' : 'event';
       const allowedKinds = resolveAllowedKinds(access, [requiredKind]);
-      const limit = Math.min(100, Math.max(1, input.limit));
-      return transaction(operation, null, async (connection, value) => {
-        const scope = setScopeSql(access, allowedKinds);
-        await query(connection, scope.sql, scope.params, value);
-        if (input.kind === 'spans') {
-          const res = await query(
-            connection,
-            `SELECT name AS key, service, sum(span_count)::bigint AS cnt, sum(error_count)::bigint AS err_cnt,
-  ${histBucketSelectSql}
- FROM telemetry.trace_rollups_hourly
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
-   AND retain_until > statement_timestamp()
-   AND bucket_hour >= date_trunc('hour', $4::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND bucket_hour < $5::timestamptz
-   AND ($6::text IS NULL OR service=$6)
- GROUP BY name, service ORDER BY cnt DESC LIMIT $7`,
-            [
-              access.projectId,
-              access.environment,
-              access.allowedServices,
-              input.from,
-              input.to,
-              input.service ?? null,
-              limit,
-            ],
-            value,
+      const spans = input.kind === 'spans';
+      return transaction(
+        operation,
+        spans ? 'trace_spans' : 'telemetry_events',
+        async (connection, value) => {
+          const scope = setScopeSql(access, allowedKinds);
+          await query(connection, scope.sql, scope.params, value);
+          const { sql, params } = rollupQuery(
+            input,
+            access,
+            spans ? 'spans' : 'events',
+            allowedKinds,
           );
+          const res = await query(connection, sql, params, value);
           return {
             verified: false,
             result: res.rows.map((r) => ({
               key: String(r.key),
               service: String(r.service),
-              count: Number(r.cnt ?? 0),
-              error_count: Number(r.err_cnt ?? 0),
-              p95_ms: estimateQuantileMs(
-                extractHistogramBuckets(r),
-                0.95,
-                Number(r.max_ns ?? 0) / 1e6,
-              ),
+              count: Number(spans ? r.spans : r.events),
+              ...(spans
+                ? {
+                    error_count: Number(r.span_errors),
+                    p95_ms: estimateQuantileMs(
+                      r.hist_buckets.map(Number),
+                      0.95,
+                      Number(r.max_ns) / 1e6,
+                    ),
+                  }
+                : {}),
             })),
           };
-        }
-        const targetKind = input.kind === 'errors' ? 'error' : 'event';
-        const res = await query(
-          connection,
-          `SELECT name AS key, service, sum(event_count)::bigint AS cnt
- FROM telemetry.event_rollups_hourly
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[]) AND kind=$4
-   AND retain_until > statement_timestamp()
-   AND bucket_hour >= date_trunc('hour', $5::timestamptz AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND bucket_hour < $6::timestamptz
-   AND ($7::text IS NULL OR service=$7)
- GROUP BY name, service ORDER BY cnt DESC LIMIT $8`,
-          [
-            access.projectId,
-            access.environment,
-            access.allowedServices,
-            targetKind,
-            input.from,
-            input.to,
-            input.service ?? null,
-            limit,
-          ],
-          value,
-        );
-        return {
-          verified: false,
-          result: res.rows.map((r) => ({
-            key: String(r.key),
-            service: String(r.service),
-            count: Number(r.cnt ?? 0),
-          })),
-        };
-      });
+        },
+      );
     },
 
     async funnel(
@@ -1549,13 +1404,13 @@ SELECT
 
         const perActorCte = joinExpr
           ? `per_stream AS (
-  SELECT s.actor, s.join_val, s.first_ts, ev.max_step, ev.first_group
+  SELECT s.actor, s.join_val, s.first_step, ev.max_step, ev.first_group
   FROM (
-   SELECT actor, join_val, min(ts_ms) AS first_ts,
+   SELECT actor, join_val, ${groupExpr ? 'min(position) FILTER (WHERE (step_mask & 1) <> 0)' : 'NULL::bigint'} AS first_step,
           array_agg(step_mask ORDER BY ts_ms ASC, recv_ts ASC, eid ASC) AS masks,
           array_agg(ts_ms ORDER BY ts_ms ASC, recv_ts ASC, eid ASC) AS ts_arr,
           ${grpAgg} AS grp_arr
-   FROM matched
+   FROM ${groupExpr ? '(SELECT *, row_number() OVER (PARTITION BY actor ORDER BY ts_ms, recv_ts, eid, join_val) AS position FROM matched) AS ordered' : 'matched'}
    GROUP BY actor, join_val
   ) s
   CROSS JOIN LATERAL telemetry.eval_funnel_stream($${stepsIdx}::integer, $${windowIdx}::double precision, s.masks, s.ts_arr, s.grp_arr) AS ev
@@ -1566,7 +1421,7 @@ SELECT
          max(max_step)::integer AS max_step,
          ${
            groupExpr
-             ? "COALESCE((array_agg(first_group ORDER BY first_ts ASC, join_val ASC) FILTER (WHERE first_group IS NOT NULL))[1], 'unknown')"
+             ? "COALESCE((array_agg(first_group ORDER BY first_step ASC) FILTER (WHERE first_group IS NOT NULL))[1], 'unknown')"
              : 'NULL::text'
          } AS actor_group
   FROM per_stream

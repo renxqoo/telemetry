@@ -53,7 +53,7 @@ export type {
 interface Subscription {
   captureGlobalErrors: boolean;
   capture: (error: unknown, mechanism: 'window_error' | 'unhandled_rejection') => void;
-  visibility: () => void;
+  visibility: (pageHide: boolean) => void;
 }
 interface ListenerRegistry {
   groups: Map<string, Subscription[]>;
@@ -67,6 +67,7 @@ function listen(
   transport: typeof fetch,
   key: string,
   captureGlobalErrors: boolean,
+  flushPageLeave: () => void,
 ): () => void {
   if (typeof window === 'undefined') return () => undefined;
   const target = globalThis as typeof globalThis & { [registryKey]?: ListenerRegistry };
@@ -89,10 +90,11 @@ function listen(
     const onRejection = (event: PromiseRejectionEvent) =>
       dispatch(event.reason, 'unhandled_rejection');
     const onPageHide = () => {
-      for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility();
+      for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility(true);
     };
     const onVisibility = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') onPageHide();
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+        for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility(false);
     };
     window.addEventListener('error', onError);
     window.addEventListener('unhandledrejection', onRejection);
@@ -117,7 +119,8 @@ function listen(
     capture: (error, mechanism) => {
       captureAdapted(client, error, undefined, mechanism, false);
     },
-    visibility: () => {
+    visibility: (pageHide) => {
+      if (pageHide) flushPageLeave();
       internal.supplementWithBeacon((endpoint, body) => {
         void Promise.resolve(
           transport(endpoint, {
@@ -193,11 +196,11 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
 
   const client: BrowserClient = {
     track(name, properties, context) {
-      syncIdentity(true);
+      if (internal.isEnabled()) syncIdentity(true);
       return internal.track(name, properties, context);
     },
     captureError(error, context) {
-      syncIdentity(true);
+      if (internal.isEnabled()) syncIdentity(true);
       return internal.captureError(error, context);
     },
     registerProperties: internal.registerProperties,
@@ -207,13 +210,17 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     trackTimerPause: internal.trackTimerPause,
     trackTimerResume: internal.trackTimerResume,
     trackTimerEnd(eventName, properties, context) {
-      syncIdentity(true);
+      if (internal.isEnabled()) syncIdentity(true);
       return internal.trackTimerEnd(eventName, properties, context);
     },
     flush: internal.flush,
     close: internal.close,
     getDiagnostics: internal.getDiagnostics,
-    setEnabled: internal.setEnabled,
+    setEnabled(enabled) {
+      const before = internal.isEnabled();
+      internal.setEnabled(enabled);
+      if (before !== internal.isEnabled()) refreshPageTracking();
+    },
     isEnabled: internal.isEnabled,
     identify(id) {
       if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
@@ -237,17 +244,34 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     },
   };
   registerClient(client, internal);
-  if (options.autoPageLeave && typeof window !== 'undefined') {
-    internal.onClose(
-      watchPageLeave((route, durationMs, nextRoute) => {
+  let leave: ReturnType<typeof watchPageLeave> | undefined;
+  let stopView: (() => void) | undefined;
+  function stopPageTracking() {
+    leave?.stop();
+    stopView?.();
+    leave = undefined;
+    stopView = undefined;
+  }
+  function refreshPageTracking() {
+    stopPageTracking();
+    if (!internal.isEnabled() || typeof window === 'undefined') return;
+    if (options.autoPageLeave) {
+      leave = watchPageLeave((route, durationMs, nextRoute) => {
         client.track(
           'page_leave',
           { duration_ms: durationMs, ...(nextRoute ? { next_route: nextRoute } : {}) },
           { route },
         );
-      }),
-    );
+      });
+    }
+    if (options.autoPageView) {
+      stopView = watchBrowserRoutes((toRoute, fromRoute) => {
+        client.track('page_view', fromRoute ? { from_route: fromRoute } : {}, { route: toRoute });
+      });
+    }
   }
+  refreshPageTracking();
+  internal.onClose(stopPageTracking);
   internal.onClose(
     listen(
       client,
@@ -259,16 +283,12 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
         config.envelope.service,
       ]),
       options.captureGlobalErrors !== false,
+      () => leave?.flush(),
     ),
   );
   if (options.autoPageView && typeof window !== 'undefined') {
     const initialRoute = currentBrowserRoute();
     if (initialRoute) client.track('page_view', {}, { route: initialRoute });
-    internal.onClose(
-      watchBrowserRoutes((toRoute, fromRoute) => {
-        client.track('page_view', fromRoute ? { from_route: fromRoute } : {}, { route: toRoute });
-      }),
-    );
   }
   return client;
 }

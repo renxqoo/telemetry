@@ -1692,23 +1692,65 @@ describe('production hardening regressions', () => {
     expect(store.traces.findSpans).not.toHaveBeenCalled();
   });
 
-  it('regression: storage_integrity_error is surfaced as non-retryable with its own metric', async () => {
-    const { app, store } = setup(true);
-    vi.mocked(store.reader.getEvent).mockRejectedValueOnce(
-      new StoreError('storage_integrity_error'),
-    );
-    const response = await inject(app, {
-      url: `/v1/events/server/${id}?environment=production&service=web`,
-      headers,
-    });
-    expect(response.statusCode).toBe(503);
-    expect(response.json().error).toMatchObject({
-      code: 'storage_integrity_error',
-      retryable: false,
-    });
-    const metrics = (await inject(app, { url: '/metrics' })).body;
-    expect(metrics).toContain('telemetry_rejections_total{code="storage_integrity_error"} 1');
-  });
+  it.each([1, 2, 7])(
+    'property: %i storage integrity failures are non-retryable and each increments the metric once',
+    async (count) => {
+      const { app, store } = setup(true);
+      vi.mocked(store.reader.getEvent).mockRejectedValue(new StoreError('storage_integrity_error'));
+      for (let i = 1; i <= count; i++) {
+        const response = await inject(app, {
+          url: `/v1/events/server/${id}?environment=production&service=web`,
+          headers,
+        });
+        expect(response.statusCode).toBe(503);
+        expect(response.json().error).toMatchObject({
+          code: 'storage_integrity_error',
+          retryable: false,
+        });
+        const metrics = (await inject(app, { url: '/metrics' })).body;
+        expect(metrics.split('\n')).toContain(
+          `telemetry_rejections_total{code="storage_integrity_error"} ${i}`,
+        );
+      }
+    },
+  );
+
+  it.each(['browser', 'server'] as const)(
+    'property: rejected %s events and dry runs spend their full quota independently of the other source',
+    async (source) => {
+      for (const invalidCount of [1, 2, 10, 19, 20]) {
+        for (const dryRun of [true, false]) {
+          const config = configuration();
+          config.projects[0]!.quota = { events_per_second: 0.001, burst: 20 };
+          const { app, store } = setup(false, config);
+          function send(browser: boolean, n: number, invalid = false) {
+            const body = envelope(browser);
+            const events = Array.from({ length: n }, (_, index) => ({
+              ...body.events[0]!,
+              id: crypto.randomUUID(),
+              name: invalid && index === n - 1 ? 'unregistered_event_name' : 'model_viewed',
+            }));
+            return inject(app, {
+              method: 'POST',
+              url: `/v1/ingest/${browser ? 'browser' : 'server'}${invalid && dryRun ? '?dry_run=true' : ''}`,
+              headers: browser ? { origin: 'https://example.com' } : writeHeaders,
+              payload: { ...body, events },
+            });
+          }
+          const browser = source === 'browser';
+          const rejected = await send(browser, invalidCount, true);
+          expect(rejected.statusCode).toBe(dryRun ? 200 : 422);
+          if (dryRun) expect(rejected.json()).toMatchObject({ valid: false, accepted_count: 0 });
+          expect(store.writer.appendBatch).not.toHaveBeenCalled();
+          if (invalidCount < 20)
+            expect((await send(browser, 20 - invalidCount)).statusCode).toBe(200);
+          expect((await send(browser, 1)).statusCode).toBe(429);
+          expect((await send(!browser, 20)).statusCode).toBe(200);
+          expect((await send(!browser, 1)).statusCode).toBe(429);
+        }
+      }
+    },
+  );
 
   it('regression: public browser quota exhaustion does not block authenticated server ingest', async () => {
     const { app } = setup();
@@ -1788,33 +1830,32 @@ describe('production hardening regressions', () => {
     expect(limited.json().error.code).toBe('quota_exceeded');
   });
 
-  it('regression: empty /v1/traces requests consume trace quota and return gRPC code 8 on 429', async () => {
-    const value = configuration();
-    value.projects[0]!.service_accounts[0]!.permissions.push('write:traces');
-    value.limits.traces.max_spans = 1;
-    value.projects[0]!.trace_quota = { spans_per_second: 1, burst: 1 };
-    const { app } = setup(false, value);
-    const traceHeaders = {
-      ...writeHeaders,
-      'x-oneaster-environment': 'production',
-      'content-type': 'application/json',
-    };
-    const first = await inject(app, {
-      method: 'POST',
-      url: '/v1/traces',
-      headers: traceHeaders,
-      payload: '{}',
-    });
-    expect(first.statusCode).toBe(200);
-    const second = await inject(app, {
-      method: 'POST',
-      url: '/v1/traces',
-      headers: traceHeaders,
-      payload: '{}',
-    });
-    expect(second.statusCode).toBe(429);
-    expect(second.json().code).toBe(8);
-  });
+  it.each([1, 2, 5, 17])(
+    'property: empty trace requests consume exactly one unit of a %i-unit burst and return gRPC code 8 on exhaustion',
+    async (burst) => {
+      const value = configuration();
+      value.projects[0]!.service_accounts[0]!.permissions.push('write:traces');
+      value.limits.traces.max_spans = 1;
+      value.projects[0]!.trace_quota = { spans_per_second: 1, burst };
+      const { app } = setup(false, value);
+      const traceHeaders = {
+        ...writeHeaders,
+        'x-oneaster-environment': 'production',
+        'content-type': 'application/json',
+      };
+      const request = () =>
+        inject(app, {
+          method: 'POST',
+          url: '/v1/traces',
+          headers: traceHeaders,
+          payload: '{}',
+        });
+      for (let i = 0; i < burst; i++) expect((await request()).statusCode).toBe(200);
+      const exhausted = await request();
+      expect(exhausted.statusCode).toBe(429);
+      expect(exhausted.json().code).toBe(8);
+    },
+  );
 
   it('regression: configuration rejects invalid trusted_proxies, credentialed endpoints, and overflowing timeouts', () => {
     const badProxy = configuration();
@@ -1975,95 +2016,103 @@ describe('production hardening regressions', () => {
     expect(otherIpOk.statusCode).toBe(200);
   });
 
-  it('regression: heavy analytics burst concurrency sheds overflow with 503 overloaded without blocking operational queries', async () => {
-    const value = configuration();
-    value.limits.max_concurrent = 20;
-    const { app, store } = setup(true, value);
-    const waiters: (() => void)[] = [];
-    store.analytics = {
-      timeseries: vi.fn(),
-      top: vi.fn(),
-      retention: vi.fn(),
-      breakdown: vi.fn(),
-      query: vi.fn(),
-      sql: vi.fn(),
-      path: vi.fn(),
-      sessions: vi.fn(),
-      distribution: vi.fn(),
-      interval: vi.fn(),
-      funnel: vi.fn(
-        async () =>
-          new Promise((resolve) => {
-            waiters.push(() =>
-              resolve({
-                range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-01T12:00:00.000Z' },
-                window_seconds: 3600,
-                steps: [
-                  {
-                    step: 1,
-                    name: 'a',
-                    users: 10,
-                    conversion_from_previous: 1,
-                    conversion_from_start: 1,
-                  },
-                  {
-                    step: 2,
-                    name: 'b',
-                    users: 5,
-                    conversion_from_previous: 0.5,
-                    conversion_from_start: 0.5,
-                  },
-                ],
-              }),
-            );
-          }),
-      ),
-    } as NonNullable<TelemetryStore['analytics']>;
+  it.each([
+    [20, 4],
+    [79, 4],
+    [80, 5],
+    [128, 8],
+  ] as const)(
+    'property: with %i concurrent requests, %i heavy queries fill only the analytics budget and release it on completion',
+    async (limit, capacity) => {
+      const value = configuration();
+      value.limits.max_concurrent = limit;
+      const { app, store } = setup(true, value);
+      const waiters: (() => void)[] = [];
+      store.analytics = {
+        timeseries: vi.fn(),
+        top: vi.fn(),
+        retention: vi.fn(),
+        breakdown: vi.fn(),
+        query: vi.fn(),
+        sql: vi.fn(),
+        path: vi.fn(),
+        sessions: vi.fn(),
+        distribution: vi.fn(),
+        interval: vi.fn(),
+        funnel: vi.fn(
+          async () =>
+            new Promise((resolve) => {
+              waiters.push(() =>
+                resolve({
+                  range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-01T12:00:00.000Z' },
+                  window_seconds: 3600,
+                  steps: [
+                    {
+                      step: 1,
+                      name: 'a',
+                      users: 10,
+                      conversion_from_previous: 1,
+                      conversion_from_start: 1,
+                    },
+                    {
+                      step: 2,
+                      name: 'b',
+                      users: 5,
+                      conversion_from_previous: 0.5,
+                      conversion_from_start: 0.5,
+                    },
+                  ],
+                }),
+              );
+            }),
+        ),
+      } as NonNullable<TelemetryStore['analytics']>;
 
-    const payload = {
-      environment: 'production',
-      steps: [{ name: 'a' }, { name: 'b' }],
-    };
-    const inFlight = Array.from({ length: 4 }, () =>
-      inject(app, {
+      const payload = {
+        environment: 'production',
+        steps: [{ name: 'a' }, { name: 'b' }],
+      };
+      const inFlight = Array.from({ length: capacity }, () =>
+        inject(app, {
+          method: 'POST',
+          url: '/v1/analytics/funnel',
+          headers: { ...headers, 'content-type': 'application/json' },
+          payload,
+        }),
+      );
+      await vi.waitFor(() => expect(waiters).toHaveLength(capacity));
+
+      const overflow = await inject(app, {
         method: 'POST',
         url: '/v1/analytics/funnel',
         headers: { ...headers, 'content-type': 'application/json' },
         payload,
-      }),
-    );
-    while (waiters.length < 4) await new Promise((r) => setTimeout(r, 5));
+      });
+      expect(overflow.statusCode).toBe(503);
+      expect(overflow.json().error.code).toBe('overloaded');
 
-    const overflow = await inject(app, {
-      method: 'POST',
-      url: '/v1/analytics/funnel',
-      headers: { ...headers, 'content-type': 'application/json' },
-      payload,
-    });
-    expect(overflow.statusCode).toBe(503);
-    expect(overflow.json().error.code).toBe('overloaded');
+      const opEvents = await inject(app, {
+        method: 'GET',
+        url: '/v1/events?environment=production&limit=10',
+        headers,
+      });
+      expect(opEvents.statusCode).toBe(200);
 
-    const opEvents = await inject(app, {
-      method: 'GET',
-      url: '/v1/events?environment=production&limit=10',
-      headers,
-    });
-    expect(opEvents.statusCode).toBe(200);
+      for (const release of waiters) release();
+      const settled = await Promise.all(inFlight);
+      expect(settled.every((res) => res.statusCode === 200)).toBe(true);
 
-    for (const release of waiters) release();
-    const settled = await Promise.all(inFlight);
-    expect(settled.every((res) => res.statusCode === 200)).toBe(true);
-
-    const afterDrain = inject(app, {
-      method: 'POST',
-      url: '/v1/analytics/funnel',
-      headers: { ...headers, 'content-type': 'application/json' },
-      payload,
-    });
-    while (waiters.length < 5) await new Promise((r) => setTimeout(r, 5));
-    waiters[4]!();
-    expect((await afterDrain).statusCode).toBe(200);
-  });
+      const afterDrain = inject(app, {
+        method: 'POST',
+        url: '/v1/analytics/funnel',
+        headers: { ...headers, 'content-type': 'application/json' },
+        payload,
+      });
+      await vi.waitFor(() => expect(waiters).toHaveLength(capacity + 1));
+      waiters[capacity]!();
+      expect((await afterDrain).statusCode).toBe(200);
+    },
+  );
 
   it('regression: request timeout preserves full JSON and OTLP response bodies when abort-aware store rejects synchronously', async () => {
     const value = configuration();

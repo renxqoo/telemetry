@@ -163,6 +163,76 @@ describe('coalescer property invariants', () => {
     );
   });
 
+  it('property: cancelling or closing queued lanes preserves FIFO admission among all surviving lanes', async () => {
+    for (let mask = 0; mask < 8; mask++) {
+      for (const closeEvents of [false, true]) {
+        const budget = createGlobalFlusherBudget(1);
+        const blocker = gate();
+        const started: string[] = [];
+        const dispatcher = () =>
+          createCoalescingDispatcher<string, string>({
+            budget,
+            maxLaneFlushers: 1,
+            maxQueuePerLane: 4,
+            maxGroupSize: 4,
+            maxGroupItems: 4,
+            poolWaitMs: 5000,
+            itemCount: () => 1,
+            itemKeys: (id) => [id],
+            runSolo: async (id) => {
+              started.push(id);
+              if (id === 'active') await blocker.promise;
+              return id;
+            },
+            runGroup: async (ids) => {
+              started.push(...ids);
+              return ids;
+            },
+          });
+        const events = dispatcher();
+        const spans = dispatcher();
+        const operation = (controller = new AbortController()) => ({
+          signal: controller.signal,
+          deadlineAtMs: Date.now() + 5000,
+        });
+        const active = events.enqueue('active', 'active', operation());
+        const lanes = [events, spans, events];
+        const controllers = lanes.map(() => new AbortController());
+        const queued = Promise.allSettled(
+          lanes.map((lane, i) => lane.enqueue(String(i), String(i), operation(controllers[i]))),
+        );
+        controllers.forEach((controller, i) => {
+          if (mask & (1 << i)) controller.abort();
+        });
+        if (closeEvents) events.rejectQueued();
+        const last = spans.enqueue('last', 'last', operation());
+        blocker.resolve();
+        const expected = ['active'];
+        const outcomes = await queued;
+        for (const [i, outcome] of outcomes.entries()) {
+          if (mask & (1 << i)) {
+            expect(outcome).toMatchObject({
+              status: 'rejected',
+              reason: { code: 'storage_unavailable' },
+            });
+          } else if (closeEvents && lanes[i] === events) {
+            expect(outcome).toMatchObject({ status: 'rejected', reason: { code: 'overloaded' } });
+          } else {
+            expected.push(String(i));
+            expect(outcome).toEqual({ status: 'fulfilled', value: String(i) });
+          }
+        }
+        await expect(active).resolves.toBe('active');
+        await expect(last).resolves.toBe('last');
+        if (closeEvents)
+          await expect(events.enqueue('new', 'new', operation())).rejects.toMatchObject({
+            code: 'overloaded',
+          });
+        expect(started).toEqual([...expected, 'last']);
+      }
+    }
+  });
+
   it('property: earlier pending spans cannot starve behind a continuous event lane', async () => {
     await forAllAsync(
       arb.int(1, 6),

@@ -182,19 +182,26 @@ export function normalizeContext(
     ['region', 'region', 64],
     ['city', 'city', 64],
   ] as const;
+  const traceId = read(input, 'traceId');
+  const spanId = read(input, 'spanId');
+  const useActiveTrace = traceId === undefined && spanId === undefined;
   let rawSpan: string | undefined;
   let rawTrace: string | undefined;
   for (const [key, wireKey, maximum] of mappings) {
-    const explicit = read(input, key);
-    const fallback =
-      key === 'userId'
-        ? userId
-        : key === 'sessionId'
-          ? sessionId
-          : key === 'deviceId'
-            ? deviceId
-            : defaults?.[key];
-    const value = explicit ?? fallback;
+    let value: unknown;
+    if (key === 'traceId') value = useActiveTrace ? defaults?.traceId : traceId;
+    else if (key === 'spanId') value = useActiveTrace ? defaults?.spanId : spanId;
+    else {
+      const fallback =
+        key === 'userId'
+          ? userId
+          : key === 'sessionId'
+            ? sessionId
+            : key === 'deviceId'
+              ? deviceId
+              : defaults?.[key];
+      value = read(input, key) ?? fallback;
+    }
     if (value === undefined) continue;
     if (typeof value !== 'string' || value.includes('\0'))
       throw new Error('Invalid capture context');

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { parseDsn } from '../../protocol/src/index.js';
-import { registerClientResolver } from './adapters.js';
+import { registerClientResolver, resolveInternalClient } from './adapters.js';
 import { createServerClient } from './server-client.js';
 import {
   createTracer,
@@ -188,17 +188,10 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
       traceClient.setEnabled(false);
       return closeEventClient(closeOptions);
     };
-  }
-
-  function mergeTraceContext(context?: CaptureContext): CaptureContext | undefined {
-    const activeSpan = tracer?.currentContext();
-    if (!activeSpan) return context;
-    if (context?.traceId !== undefined || context?.spanId !== undefined) return context;
-    return {
-      ...context,
-      traceId: activeSpan.traceId,
-      spanId: activeSpan.spanId,
-    };
+    resolveInternalClient(eventClient)!.setContextProvider(() => {
+      const active = traceClient.currentContext();
+      return active ? { traceId: active.traceId, spanId: active.spanId } : {};
+    });
   }
 
   const unified: UnifiedTelemetry = {
@@ -206,21 +199,15 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
     tracer,
     extractTraceContext,
     injectTraceContext,
-    track(name, properties, context) {
-      return eventClient.track(name, properties, mergeTraceContext(context));
-    },
-    captureError(error, context) {
-      return eventClient.captureError(error, mergeTraceContext(context));
-    },
+    track: eventClient.track,
+    captureError: eventClient.captureError,
     registerProperties: eventClient.registerProperties,
     unregisterProperty: eventClient.unregisterProperty,
     getRegisteredProperties: eventClient.getRegisteredProperties,
     trackTimerStart: eventClient.trackTimerStart,
     trackTimerPause: eventClient.trackTimerPause,
     trackTimerResume: eventClient.trackTimerResume,
-    trackTimerEnd(eventName, properties, context) {
-      return eventClient.trackTimerEnd(eventName, properties, mergeTraceContext(context));
-    },
+    trackTimerEnd: eventClient.trackTimerEnd,
     profileSet: eventClient.profileSet,
     profileSetOnce: eventClient.profileSetOnce,
     profileIncrement: eventClient.profileIncrement,
@@ -246,16 +233,18 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
       return eventClient.isEnabled();
     },
     async flush(flushOptions) {
-      const [events, traces] = await Promise.all([
-        eventClient.flush(flushOptions),
-        tracer ? tracer.flush(flushOptions) : Promise.resolve(undefined),
+      const timeoutMs = flushOptions?.timeoutMs;
+      const [traces, events] = await Promise.all([
+        tracer?.flush({ timeoutMs }),
+        eventClient.flush({ timeoutMs }),
       ]);
       return traces ? { events, traces } : { events };
     },
     async close(closeOptions) {
-      const [events, traces] = await Promise.all([
-        closeEventClient(closeOptions),
-        tracer ? tracer.close(closeOptions) : Promise.resolve(undefined),
+      const timeoutMs = closeOptions?.timeoutMs;
+      const [traces, events] = await Promise.all([
+        tracer?.close({ timeoutMs }),
+        closeEventClient({ timeoutMs }),
       ]);
       return traces ? { events, traces } : { events };
     },
