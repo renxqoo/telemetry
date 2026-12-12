@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { backupDatabase, restoreDatabase } from './backup.js';
 import { assertPostgres } from './postgres.js';
 import { capacity, choosePreset, parseSettings, type Settings } from './settings.js';
-import { compose, current, deploy, installed, maintain, pending, start } from './release.js';
+import { backend } from './backend.js';
+import { current, deploy, installed, maintain, pending, start } from './release.js';
 import { home, jobs, manageTimers, unitFiles } from './timers.js';
 
 const usage =
@@ -26,10 +27,8 @@ function checkHost(config: Settings) {
   ]) {
     execFileSync(join(pg.bin, program), ['--version'], { timeout: 5000 });
   }
-  execFileSync('docker', ['info', '--format', '{{.OSType}}/{{.Architecture}}'], { timeout: 15000 });
-  execFileSync('docker', ['compose', 'version'], { timeout: 15000 });
   execFileSync('systemctl', ['show', '--property=Version'], { timeout: 15000 });
-  execFileSync('systemctl', ['is-enabled', '--quiet', 'docker.service'], { timeout: 15000 });
+  backend.checkHost();
   const stat = statfsSync('/var');
   console.log({ ...capacity(), freeVarMiB: Math.floor((stat.bavail * stat.bsize) / 1048576) });
 }
@@ -74,16 +73,17 @@ async function main() {
     throw new Error('Deployment interrupted. Retry with the same package.');
   switch (action) {
     case 'logs':
-      compose(active, ['logs', '--tail', '100'], true);
+      backend.logs(active);
       break;
     case 'status':
       console.log(active.dir, active.preset, existsSync(pending) ? 'deployment pending' : '');
-      compose(active, ['ps', '--all'], true);
+      backend.status(active);
       execFileSync('systemctl', ['list-timers', '--all', 'oneaster-telemetry-*.timer'], {
         stdio: 'inherit',
       });
       break;
     case 'doctor':
+      backend.verify(active);
       assertPostgres(config.database);
       for (const port of [
         config.server.collector_port,
@@ -113,7 +113,7 @@ async function main() {
       break;
     case 'stop':
       manageTimers(config, false);
-      compose(active, ['stop'], true);
+      backend.stop(active);
       break;
     case 'start':
     case 'restart':

@@ -1,30 +1,75 @@
 # Telemetry 单机部署
 
-一台 Linux amd64 服务器运行三个常驻应用容器和一个独立的宿主机 PostgreSQL 实例。Collector、Query API、Worker 使用同一镜像和不同的数据库登录角色。维护任务按时启动临时容器，退出后回收。主机和数据库都是单点，跨可用区方案见[生产运维手册](OPERATIONS.md)。
+一台 Linux amd64 服务器运行 Collector、Query API、Worker 和一个专用的宿主机 PostgreSQL 实例。原生包用 systemd 管理三个应用进程，Docker 包用 Compose 管理三个应用容器。两种包都用 systemd 管理 PostgreSQL、维护和备份定时任务。每台主机只管理一套实例。主机和数据库都是单点，跨可用区方案见[生产运维手册](OPERATIONS.md)。
 
-## 首次安装
+## 生成原生独立包
 
-目标机需要 systemd、已启用开机启动的本机 Docker Engine、支持 `up --wait` 的 Docker Compose、原生 PostgreSQL 服务端和客户端工具、util-linux 的 `flock` 与 `runuser`、`useradd`、`getent` 和 `sha256sum`。示例使用 PostgreSQL 17。服务器不需要安装 Bun、仓库依赖或前端。每台主机只管理一套实例。
+在仓库根目录用 Bun 和 tar 构建。构建机可以是 macOS 或 Linux，构建和运行都不需要 Docker。
 
-构建机安装 Bun 和支持 Linux amd64 的 Docker，在仓库根目录运行以下命令。输出目录必须是新目录，建议保留每个验收过的发布包。
+```sh
+bun install --frozen-lockfile
+bun run build:native
+```
+
+默认输出 `artifacts/native/telemetry-linux-amd64.tar.gz` 和同目录的 `telemetry-linux-amd64.tar.gz.sha256`。每次构建会替换这两个同名文件。用 `bun run build:native artifacts/release-001` 指定独立输出目录。
+
+构建程序从 npm 下载固定版本的 `@oven/bun-linux-x64`，校验下载包和 Linux x64 Bun 1.4.5 二进制的 SHA-256。依赖安装完成后，离线构建可提供同一版本的 Linux 可执行文件，仍会校验摘要。
+
+```sh
+TELEMETRY_BUN_LINUX_AMD64=/path/to/linux-x64/bun bun run build:native
+```
+
+```text
+telemetry-linux-amd64.tar.gz
+├── telemetry
+├── telemetry.yaml
+├── bin/bun
+├── dist/
+│   ├── apps/
+│   ├── scripts/
+│   └── ops/
+└── SHA256SUMS
+```
+
+`dist` 只包含三个应用、迁移、维护、初始化、探针和管理程序。将压缩包和相邻的 `.sha256` 文件通过可信渠道交付给目标机。先核实发布来源，校验压缩包后解压到新的、仅管理员可写的目录。以下命令从两个文件所在的目录执行。
+
+```sh
+sha256sum -c telemetry-linux-amd64.tar.gz.sha256
+mkdir -m 700 telemetry-release
+tar -xzf telemetry-linux-amd64.tar.gz -C telemetry-release
+cd telemetry-release
+sha256sum -c SHA256SUMS
+```
+
+## 生成 Docker 包
+
+需要使用容器时，在安装了 Bun 和支持 Linux amd64 的 Docker 的构建机上执行以下命令。输出目录必须是新目录。
 
 ```sh
 bun install --frozen-lockfile
 bun run build:standalone artifacts/standalone-release
 ```
 
-将整个目录通过可信渠道交付给目标机，保留可执行权限，放到仅管理员可写的独立发布目录。包中包含应用镜像、Bun、运维入口、迁移和探针、Compose、摘要与[配置文件](../ops/production/telemetry.yaml)。在该目录校验文件并按现场修改 `telemetry.yaml`。该用户配置文件不在不可变工件的摘要中。校验和用于确认传输完整性，发布来源需另行核实。
+将整个目录交付给目标机，保留可执行权限，放到仅管理员可写的独立发布目录。在该目录执行 `sha256sum -c SHA256SUMS`。此包另含应用镜像、Compose 配置和镜像清单。
+
+## 首次安装
+
+两种包都需要 Linux amd64、systemd、原生 PostgreSQL 服务端和客户端工具、util-linux 的 `flock` 与 `runuser`、`useradd`、`getent` 和 `sha256sum`。服务器无需全局安装 Bun、仓库依赖或前端。原生包使用 glibc 版 Bun，需要 `systemd-run`、`journalctl` 和支持 `DynamicUser` 的 systemd。Docker 包还需要已启用开机启动的 Docker Engine 和支持 `up --wait` 的 Docker Compose。
+
+在解压后的发布目录编辑 [telemetry.yaml](../ops/production/telemetry.yaml)，确认 `database.bin` 对应本机 PostgreSQL 工具目录，默认是 `/usr/lib/postgresql/17/bin`。按实际环境设置端口、浏览器来源、对外采集和查询地址。可编辑的 YAML 不计入包内 `SHA256SUMS`，原生包外层摘要覆盖完整归档。
 
 ```sh
-sha256sum -c SHA256SUMS
 sudo ./telemetry doctor
 sudo ./telemetry install
 sudo ./telemetry status
+sudo ./telemetry doctor
 ```
 
-`doctor` 在安装前核对运行工具、Docker、systemd 和可用资源。另行核对本机端口、数据目录、磁盘余量、备份去向和反向代理。应用默认只监听 `127.0.0.1:4320–4322`，数据库只监听 `127.0.0.1:55432` 和专用 Unix 套接字。不要对公网开放这些端口。
+`doctor` 在安装前核对运行工具、服务管理器和可用资源。另行核对本机端口、数据目录、磁盘余量、备份去向和反向代理。应用默认只监听 `127.0.0.1:4320–4322`，数据库只监听 `127.0.0.1:55432` 和专用 Unix 套接字。不要对公网开放这些端口。
 
-`install` 校验工件、加载镜像并检查 ID 和平台，创建 `telemetrypg` 系统用户、`oneaster-telemetry-pg.service` 及 `/var/lib/oneaster-telemetry-pg/data`。通过本机 peer 身份执行初始化和迁移，运行时使用独立 SCRAM 账号。初始化包含默认项目和 `production`、`staging` 两个环境。服务就绪后会向 production 的 api 服务写入一条真实的 `deploy.probe` 事件，按同一 ID 查回，输出 `telemetry_probe_success 1` 并启用定时器。严格事件目录要保留此事件和探针的读写权限。
+`install` 校验工件，创建 `telemetrypg` 系统用户、`oneaster-telemetry-pg.service` 及 `/var/lib/oneaster-telemetry-pg/data`。通过本机 peer 身份执行初始化和迁移，运行时使用独立 SCRAM 账号。原生包使用 `oneaster-telemetry-collector.service`、`oneaster-telemetry-query-api.service` 和 `oneaster-telemetry-worker.service`，由 systemd 使用动态用户和各自的私有环境文件运行。Docker 包加载镜像并核对 ID 和平台。
+
+初始化包含默认项目和 `production`、`staging` 两个环境。服务就绪后会向 production 的 api 服务写入一条真实的 `deploy.probe` 事件，按同一 ID 查回，输出 `telemetry_probe_success 1` 并启用定时器。严格事件目录要保留此事件和探针的读写权限。
 
 首次执行前遇到已有同名服务、项目、数据库目录或手工配置时，先核实归属。安装程序拒绝自动接管未标记的实例。不要将其他项目或已有业务 PostgreSQL 集群指向这些路径。不同安装之间不共享运行账号或数据库。
 
@@ -41,13 +86,13 @@ sudo ./telemetry status
 | `maintenance.interval`                                       | 1–59min 或 1–24h，例如 `30min`、`1h`。定时器启用 5 分钟后首次维护，随后从任务结束开始计时。                                                                                      |
 | `backup.enabled`、`schedule`、`retention_days`、`directory`  | 默认每天按服务器时间 02:00 备份，保留 7 天。备份目录应为 root 持有的专用绝对路径。关闭自动备份仍保留手动备份和升级前备份。                                                       |
 
-| 档位     | 自动选择条件                   | 三服务内存上限，按采集、查询、Worker 排序 | 每容器 CPU 上限 | 主连接池   |
+| 档位     | 自动选择条件                   | 三服务内存上限，按采集、查询、Worker 排序 | 每服务 CPU 上限 | 主连接池   |
 | -------- | ------------------------------ | ----------------------------------------- | --------------- | ---------- |
 | small    | 未达到更高档                   | 384 / 384 / 256 MiB                       | 1 核            | 4 / 2 / 2  |
 | standard | 至少 4 核且可用内存达到 6 GiB  | 768 / 768 / 512 MiB                       | 1 核            | 8 / 4 / 2  |
 | large    | 至少 8 核且可用内存达到 12 GiB | 1536 / 1536 / 1024 MiB                    | 2 核            | 16 / 8 / 4 |
 
-优先选符合条件的最高档。启用新配置时，可用内存至少要覆盖三个应用上限再加 1 GiB。单机首次获取连接时为初始化和建立连接合计预留最多 2 秒，仍受调用总截止时间约束。普通借用继续使用原有的连接池等待上限。各服务另有 2 个清理连接，维护容器的内存上限为 256 MiB。预算不保证实际吞吐量，需为 PostgreSQL、备份、容器引擎和系统留出余量。小规格可先在 2 核 4 GiB 的隔离主机上做混合负载和故障演练，观察峰值内存、CPU、P99、503、告警积压、磁盘增长和恢复时间。
+优先选符合条件的最高档。启用新配置时，可用内存至少要覆盖三个应用上限再加 1 GiB。单机首次获取连接时为初始化和建立连接合计预留最多 2 秒，仍受调用总截止时间约束。普通借用继续使用原有的连接池等待上限。各服务另有 2 个清理连接，维护任务的内存上限为 256 MiB。预算不保证实际吞吐量，需为 PostgreSQL、备份和系统留出余量。小规格可先在 2 核 4 GiB 的隔离主机上做混合负载和故障演练，观察峰值内存、CPU、P99、503、告警积压、磁盘增长和恢复时间。
 
 `/opt/oneaster-telemetry/credentials.json` 仅供管理员保管。项目 ID 和浏览器公钥对应 `seed.projectId`、`seed.browserKey`。服务端写入令牌由 `writer.` 拼接 `seed.writeSecret`，操作令牌由 `operator.` 拼接 `seed.operatorSecret`。管理员凭据、游标签名材料、数据库密码与服务端凭据不得交给浏览器。单独加密备份配置和凭据。重复执行同包 `install` 会检查服务并再次写入探针，保留已有数据和身份。凭据丢失或无效时先从可信备份恢复，避免删库重装。
 
@@ -57,23 +102,23 @@ sudo ./telemetry status
 
 | 命令                                          | 作用                                                             |
 | --------------------------------------------- | ---------------------------------------------------------------- |
-| `sudo ./telemetry status`                     | 查看活动版本、资源档位、容器状态和定时器。                       |
+| `sudo ./telemetry status`                     | 查看活动版本、资源档位、应用状态和定时器。                       |
 | `sudo ./telemetry doctor`                     | 核对数据库身份、三个服务的就绪状态、已启用定时器和最近执行结果。 |
 | `sudo ./telemetry logs`                       | 查看应用最近 100 行日志。                                        |
 | `sudo ./telemetry stop`                       | 停止单机定时任务和应用，保留 PostgreSQL 与全部数据。             |
 | `sudo ./telemetry start`                      | 启动应用、等待就绪并恢复定时器。                                 |
-| `sudo ./telemetry restart`                    | 按当前生效配置重建三个应用容器。                                 |
+| `sudo ./telemetry restart`                    | 按当前生效配置重启三个应用。                                     |
 | `sudo ./telemetry maintain`                   | 手动执行一次维护，核对 `acquired` 和清理结果。                   |
 | `sudo ./telemetry backup`                     | 写入独立归档目录并打印路径。                                     |
 | `sudo ./telemetry restore /绝对路径/归档目录` | 恢复到隔离副本、验证后停止副本并打印数据目录。                   |
 
-Docker 按 `unless-stopped` 策略重启异常退出的应用。PostgreSQL 与定时器由 systemd 管理。维护和备份任务失败后隔 30 秒重试，5 分钟内最多启动 3 次。用 `journalctl -u oneaster-telemetry-maintain.service` 和 `journalctl -u oneaster-telemetry-backup.service` 查看记录。首次切流前在目标机演练重启并重新执行 `doctor`。
+原生包的应用退出后由 systemd 重启，维护任务使用临时 systemd 单元。Docker 包按 `unless-stopped` 策略重启异常退出的应用。PostgreSQL 与定时器由 systemd 管理。维护和备份任务失败后隔 30 秒重试，5 分钟内最多启动 3 次。用 `journalctl -u oneaster-telemetry-maintain.service` 和 `journalctl -u oneaster-telemetry-backup.service` 查看记录。首次切流前在目标机演练重启并重新执行 `doctor`。
 
 ## 升级已有实例
 
 以下命令用于本工具管理的单机实例。在独立环境先验证候选包、迁移用时、回退和备份恢复。不要同时运行手动维护循环和本工具的定时器。需要迁入手工部署的数据时，保留原实例，单独规划导入、身份核对与切流，不直接执行覆盖式安装。
 
-在新包目录执行 `sudo ./telemetry upgrade`。工具加载并校验候选版本、备份数据库、停应用、迁移、按档位授权，等待三个服务健康并执行真实读写探针，再激活版本和定时器。升级有停写窗口，迁移中的单条 SQL 有 30 秒期限。完成后执行 `doctor`，核对已知历史事件、浏览器与服务端错误的告警来源、投递失败率和队列积压。确认无误后保留上一个可恢复的发布包、镜像与配置。
+下载或自行构建相同部署类型的新包，校验后在新包目录执行 `sudo ./telemetry upgrade`。该命令读取本地包，不会联网拉取新版本。原生和 Docker 包不可相互覆盖升级。工具加载并校验候选版本、备份数据库、停应用、迁移、按档位授权，等待三个服务健康并执行真实读写探针，再激活版本和定时器。升级有停写窗口，迁移中的单条 SQL 有 30 秒期限。完成后执行 `doctor`，核对已知历史事件、浏览器与服务端错误的告警来源、投递失败率和队列积压。确认无误后保留上一个可恢复的发布包与配置，Docker 部署还要保留镜像。
 
 命令中断时先查 `status` 和 `logs`。有未完成标记时用原包和原配置重试，避免编辑内部标记。已经开始迁移后，只有迁移程序摘要一致的版本才允许自动回退。失败时应核对恢复结果，原升级命令依然返回失败。若无法证明兼容，应用暂停，先核查数据库和备份。
 

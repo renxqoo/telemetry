@@ -1,31 +1,10 @@
-import './trace-proto.js';
+import { buildServer } from './server-bundle.js';
 import { build } from 'esbuild';
 import { mkdir, writeFile, cp, readFile, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 await rm('dist', { recursive: true, force: true });
 await mkdir('dist/telemetry-sdk', { recursive: true });
-await build({
-  entryPoints: [
-    'apps/collector/src/main.ts',
-    'apps/query-api/src/main.ts',
-    'apps/worker/src/main.ts',
-    'packages/cli/src/main.ts',
-    'scripts/migrate.ts',
-    'scripts/maintain.ts',
-    'ops/probe.ts',
-    'ops/bootstrap.ts',
-    'scripts/load.ts',
-    'scripts/ha.ts',
-  ],
-  outdir: 'dist',
-  outbase: '.',
-  bundle: true,
-  platform: 'node',
-  target: 'es2024',
-  format: 'esm',
-  external: ['pg-native'],
-  sourcemap: false,
-});
+await buildServer('dist', 'runtime');
 const browser = await build({
   entryPoints: {
     browser: 'packages/sdk/src/browser.ts',

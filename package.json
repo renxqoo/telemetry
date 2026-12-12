@@ -10,6 +10,7 @@
     "lint": "bun run scripts/check-architecture.ts && oxlint --type-aware --deny-warnings && bun fmt --check .",
     "format": "bun fmt .",
     "typecheck": "bun --bun tsc --noEmit",
+    "build:native": "bun run ops/package-native.ts",
     "build:standalone": "bun run ops/package-standalone.ts",
     "build:runtime": "bun run scripts/build.ts",
     "build": "bun run build:runtime && bun --bun next build apps/smoke",

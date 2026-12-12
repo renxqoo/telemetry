@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { nativeBuild } from './bundle.js';
 import { save } from './runtime.js';
 import type { Settings } from './settings.js';
 
@@ -21,7 +22,7 @@ Description=OneAster Telemetry ${job}
     enabled: job === 'maintain' || config.backup.enabled,
     service:
       common +
-      `After=docker.service oneaster-telemetry-pg.service
+      `After=${nativeBuild ? '' : 'docker.service '}oneaster-telemetry-pg.service
 StartLimitIntervalSec=300
 StartLimitBurst=3
 [Service]

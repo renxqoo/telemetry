@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+cd "$(dirname "$0")"
+if [ "$#" = 0 ] || [ "$1" = "--help" ]; then
+  exec ./bin/bun --no-env-file --no-install ./dist/ops/standalone/main.js --help
+fi
+if [ "$(id -u)" != 0 ]; then
+  echo "Run telemetry as root" >&2
+  exit 1
+fi
+exec env -i PATH="$PATH" HOME=/root LC_ALL=C flock -w 300 /run/oneaster-telemetry.lock ./bin/bun --no-env-file --no-install ./dist/ops/standalone/main.js "$@"

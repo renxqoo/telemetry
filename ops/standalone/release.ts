@@ -12,8 +12,9 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
-import { z } from 'zod';
+import { dirname, join } from 'node:path';
+import { backend } from './backend.js';
+import { nativeBuild, releaseIdentity } from './bundle.js';
 import {
   credentials,
   initialPoolWaitMs,
@@ -33,62 +34,34 @@ import { home, manageTimers } from './timers.js';
 import { assertPostgres, grantLogins, preparePostgres } from './postgres.js';
 import { backupDatabase } from './backup.js';
 
-const manifest = z.strictObject({
-  image: z.string().regex(/^oneaster-telemetry:standalone-[a-f0-9-]+$/),
-  id: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  schema: z.string().regex(/^[a-f0-9]{64}$/),
-});
 export const current = join(home, 'current');
 export const pending = join(home, 'pending');
 const privateFile = join(home, 'credentials.json');
 const yaml = join(home, 'telemetry.yaml');
 const text = (path: string) => readFileSync(path, 'utf8');
-const storedManifest = (path: string) =>
-  manifest.parse(JSON.parse(text(join(path, 'manifest.json'))));
+function storedManifest(path: string) {
+  if (nativeBuild === existsSync(join(path, 'manifest.json')))
+    throw new Error('Deployment type mismatch. Use a package of the same type.');
+  return backend.readRelease(path);
+}
 export type Deployment = {
   dir: string;
   config: Settings;
   preset: Preset;
-  release: z.infer<typeof manifest>;
+  release: { id: string; schema: string; image?: string };
   previous?: string;
 };
 export function installed(path = current): Deployment {
-  const { dir, preset, previous } = JSON.parse(text(join(path, 'deployment.json')));
+  const { dir, preset, previous, native } = JSON.parse(text(join(path, 'deployment.json')));
+  if (nativeBuild !== (native !== undefined))
+    throw new Error('Deployment type mismatch. Use a package of the same type.');
   return {
     dir,
     preset,
     previous,
-    release: storedManifest(dir),
+    release: nativeBuild ? releaseIdentity.parse(native) : storedManifest(dir),
     config: parseSettings(text(join(dir, 'applied.yaml'))),
   };
-}
-export function compose(app: Deployment, args: string[], print = false) {
-  return execFileSync(
-    'docker',
-    [
-      'compose',
-      '--env-file',
-      join(app.dir, 'env/release.env'),
-      '-f',
-      join(app.dir, 'compose.yml'),
-      ...args,
-    ],
-    {
-      cwd: app.dir,
-      encoding: 'utf8',
-      stdio: ['ignore', print ? 'inherit' : 'pipe', 'inherit'],
-      timeout: 180000,
-    },
-  );
-}
-function verifyImage(app: Deployment) {
-  const id = execFileSync(
-    'docker',
-    ['image', 'inspect', '--format', '{{.Id}} {{.Os}}/{{.Architecture}}', app.release.image],
-    { encoding: 'utf8' },
-  ).trim();
-  if (id !== app.release.id + ' linux/amd64')
-    throw new Error('Image identity or architecture mismatch');
 }
 export function probe(app: Deployment) {
   const { seed } = credentials(privateFile, false);
@@ -108,8 +81,8 @@ export function probe(app: Deployment) {
     }),
   );
   const result = execFileSync(
-    join(app.dir, 'bun'),
-    ['--no-install', '--no-env-file', join(app.dir, 'probe.js'), file],
+    join(app.dir, backend.bun),
+    ['--no-install', '--no-env-file', join(app.dir, backend.probe), file],
     {
       env: {
         NODE_ENV: 'production',
@@ -125,25 +98,12 @@ export function probe(app: Deployment) {
 }
 export function start(app: Deployment, force = false) {
   assertPostgres(app.config.database);
-  verifyImage(app);
-  compose(
-    app,
-    [
-      'up',
-      '-d',
-      '--no-build',
-      '--pull',
-      'never',
-      '--wait',
-      '--wait-timeout',
-      '90',
-      ...(force ? ['--force-recreate'] : []),
-    ],
-    true,
-  );
+  backend.verify(app);
+  backend.start(app, force);
 }
 export function maintain(app: Deployment) {
-  const result = compose(app, ['run', '--rm', '--no-deps', '-T', 'maintainer']);
+  backend.verify(app);
+  const result = backend.maintain(app);
   if (JSON.parse(result).acquired !== true) throw new Error('Maintenance did not acquire its lock');
   console.log(result.trim());
 }
@@ -162,14 +122,14 @@ export function checkChange(previous: Settings, config: Settings) {
 function migrate(app: Deployment, keys: Secrets, initial: boolean) {
   const { database: pg, server: s } = app.config;
   const url = `postgresql://telemetrypg@localhost:${pg.port}/${pg.name}?host=%2Frun%2Foneaster-telemetry-pg`;
-  const file = join(app.dir, initial ? 'bootstrap.js' : 'migrate.js');
+  const file = join(app.dir, initial ? backend.bootstrap : backend.migrate);
   const result = execFileSync(
     'runuser',
     [
       '-u',
       'telemetrypg',
       '--',
-      join(app.dir, 'bun'),
+      join(app.dir, backend.bun),
       '--no-install',
       '--no-env-file',
       file,
@@ -217,28 +177,28 @@ function stage(
   const dir = mkdtempSync(join(releases, 'standalone-'));
   try {
     chmodSync(dir, 0o755);
-    for (const file of [
-      'telemetry',
-      'bun',
-      'bootstrap.js',
-      'migrate.js',
-      'probe.js',
-      'standalone.js',
-      'compose.yml',
-      'manifest.json',
-    ]) {
-      copyFileSync(join(bundle, file), join(dir, file));
-      chmodSync(join(dir, file), ['bun', 'telemetry'].includes(file) ? 0o755 : 0o644);
+    for (const file of backend.files) {
+      const target = join(dir, file);
+      mkdirSync(dirname(target), { recursive: true });
+      for (let parent = dirname(target); parent !== dir; parent = dirname(parent))
+        chmodSync(parent, 0o755);
+      copyFileSync(join(bundle, file), target);
+      chmodSync(target, [backend.bun, 'telemetry'].includes(file) ? 0o755 : 0o644);
     }
     const app: Deployment = { dir, config, preset, release, previous: old?.dir };
-    save(join(dir, 'deployment.json'), JSON.stringify({ dir, preset, previous: old?.dir }));
+    save(
+      join(dir, 'deployment.json'),
+      JSON.stringify({
+        dir,
+        preset,
+        previous: old?.dir,
+        native: nativeBuild ? release : undefined,
+      }),
+    );
     save(join(dir, 'applied.yaml'), source);
-    if (old?.dir !== bundle)
-      execFileSync('docker', ['load', '-i', join(bundle, 'image.tar.gz')], { stdio: 'inherit' });
-    verifyImage(app);
     const keys = credentials(privateFile, !old);
     writeEnvironments(join(dir, 'env'), config, preset, keys, release.image);
-    compose(app, ['--profile', 'jobs', 'config', '--quiet']);
+    backend.stage(app, bundle, old?.dir === bundle);
     preparePostgres(config.database);
     if (old)
       console.log('Pre-upgrade backup', backupDatabase(old.config.database, old.config.backup));
@@ -264,11 +224,11 @@ export function deploy(bundle: string, action: 'install' | 'upgrade' | 'rollback
     const previous = installed(old.previous);
     if (previous.release.schema !== old.release.schema)
       throw new Error('Database migration fingerprint changed. Rollback blocked');
-    verifyImage(previous);
+    backend.verify(previous);
     switchTo(previous, old, true);
     return;
   }
-  if (old?.dir !== bundle)
+  if (!nativeBuild && old?.dir !== bundle)
     execFileSync('sha256sum', ['-c', 'SHA256SUMS'], { cwd: bundle, stdio: 'inherit' });
   const release = storedManifest(bundle);
   applicationDir(home);
@@ -282,14 +242,7 @@ export function deploy(bundle: string, action: 'install' | 'upgrade' | 'rollback
       existsSync(pending)
     )
       throw new Error('Existing installation detected. Cannot replace missing credentials.');
-    if (
-      execFileSync(
-        'docker',
-        ['ps', '-aq', '--filter', 'label=com.docker.compose.project=oneaster-telemetry'],
-        { encoding: 'utf8' },
-      ).trim()
-    )
-      throw new Error('Compose project already exists');
+    if ('checkNewProject' in backend) backend.checkNewProject();
   }
   if (existsSync(pending)) {
     const state = installed(text(pending));
@@ -297,6 +250,7 @@ export function deploy(bundle: string, action: 'install' | 'upgrade' | 'rollback
       throw new Error(
         'Retry the incomplete deployment with the original package and configuration',
       );
+    backend.verify(state);
     preparePostgres(config.database);
     if (old?.dir === state.dir) {
       start(old);
@@ -333,7 +287,7 @@ function switchTo(candidate: Deployment, old: Deployment | undefined, rollback: 
   assertPostgres(candidate.config.database);
   let migrationStarted = false;
   try {
-    if (old) compose(old, ['stop'], true);
+    if (old) backend.stop(old);
     if (!rollback) {
       migrationStarted = true;
       migrate(candidate, keys, !old);
@@ -341,7 +295,7 @@ function switchTo(candidate: Deployment, old: Deployment | undefined, rollback: 
     activate(candidate, keys);
   } catch (error) {
     try {
-      compose(candidate, ['stop'], true);
+      backend.stop(candidate);
     } catch {
       console.error('Candidate shutdown failed');
     }

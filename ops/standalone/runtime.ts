@@ -51,7 +51,7 @@ export function writeEnvironments(
   config: Settings,
   preset: Preset,
   keys: Secrets,
-  image: string,
+  image?: string,
 ) {
   const { server: s, database: pg } = config;
   const { memory, pools, cpu } = resources(preset);
@@ -90,6 +90,7 @@ export function writeEnvironments(
     TELEMETRY_MAINTENANCE_DATABASE_URL: url('maintainer'),
     TELEMETRY_INITIAL_POOL_WAIT_MS: initialPoolWaitMs,
   });
+  if (!image) return;
   env('release', {
     TELEMETRY_CONFIG_DIR: dir,
     TELEMETRY_IMAGE: image,
