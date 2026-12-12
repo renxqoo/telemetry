@@ -823,7 +823,11 @@ export async function migrate(
   } finally {
     await client.end();
   }
-  await maintain(connectionString, { prebuildDays: 7, requireTls: options.requireTls });
+  await maintain(connectionString, {
+    prebuildDays: 7,
+    requireTls: options.requireTls,
+    initialPoolWaitMs: options.initialPoolWaitMs,
+  });
 }
 
 export async function maintain(
@@ -847,6 +851,7 @@ export async function maintain(
       profile: 'development',
       role: 'collector',
       instanceId: 'maintain',
+      initialPoolWaitMs: options.initialPoolWaitMs,
       nodeId: 'maintenance',
       lockTimeoutMs: lockTimeout,
       requireTls: options.requireTls,

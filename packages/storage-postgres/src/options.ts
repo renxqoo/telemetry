@@ -9,6 +9,7 @@ export interface PostgresStoreOptions {
   maxConnections?: number;
   maxCleanupConnections?: number;
   poolWaitMs?: number;
+  initialPoolWaitMs?: number;
   statementTimeoutMs?: number;
   lockTimeoutMs?: number;
   commitTimeoutMs?: number;
@@ -20,6 +21,7 @@ export interface PostgresStoreOptions {
 }
 
 export interface MigrationOptions {
+  initialPoolWaitMs?: number;
   requireTls?: boolean;
 }
 
@@ -30,13 +32,12 @@ export interface PartitionTiers {
   maxPartitions: number;
   mode: 'preview' | 'balance' | 'restore';
 }
-export interface MaintenanceOptions {
+export interface MaintenanceOptions extends MigrationOptions {
   partitionTiers?: PartitionTiers;
   prebuildDays?: number;
   batchSize?: number;
   deadlineAtMs?: number;
   lockTimeoutMs?: number;
-  requireTls?: boolean;
 }
 
 export interface MaintenanceResult {

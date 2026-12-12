@@ -1,0 +1,20 @@
+deployment: standalone
+server:
+  collector_port: 4320
+  query_port: 4321
+  worker_port: 4322
+  browser_origin: http://127.0.0.1:3000
+database:
+  host: 127.0.0.1
+  port: 55432
+  name: telemetry
+  bin: /usr/lib/postgresql/17/bin
+resources:
+  preset: auto
+maintenance:
+  interval: 1h
+backup:
+  enabled: true
+  schedule: '02:00'
+  retention_days: 7
+  directory: /var/backups/oneaster-telemetry

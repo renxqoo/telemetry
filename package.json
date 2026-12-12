@@ -10,6 +10,7 @@
     "lint": "bun run scripts/check-architecture.ts && oxlint --type-aware --deny-warnings && bun fmt --check .",
     "format": "bun fmt .",
     "typecheck": "bun --bun tsc --noEmit",
+    "build:standalone": "bun run ops/package-standalone.ts",
     "build:runtime": "bun run scripts/build.ts",
     "build": "bun run build:runtime && bun --bun next build apps/smoke",
     "dev": "bun --bun next dev apps/smoke --hostname 127.0.0.1 --port 4317",

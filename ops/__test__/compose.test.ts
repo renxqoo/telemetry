@@ -59,3 +59,16 @@ test.each(['docker-compose.yml', 'ops/production/compose.yml'])(
     expect(services.maintainer.healthcheck?.disable).toBe(true);
   },
 );
+
+test('standalone keeps only three permanent services and exits after each scheduled maintenance run', async () => {
+  const { services } = bun.YAML.parse(await readFile('ops/production/compose.yml', 'utf8')) as {
+    services: Record<string, { profiles?: string[]; restart?: string; command: string[] }>;
+  };
+  expect(Object.keys(services).filter((name) => !services[name]!.profiles)).toEqual([
+    'collector',
+    'query-api',
+    'worker',
+  ]);
+  expect(services.maintainer!.restart).toBe('no');
+  expect(services.maintainer!.command.join(' ')).not.toMatch(/while|sleep/);
+});

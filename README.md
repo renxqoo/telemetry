@@ -81,7 +81,7 @@ bun run test:reporting
 
 独立运行服务：`bun run ops:bootstrap`、`bun run collector`、`bun run query`、`bun run worker`、`bun run db:migrate`、`bun run db:maintain`。CLI 入口：`bun dist/packages/cli/src/main.js`（详见 [CLI 文档](packages/cli/README.md)）。生产 K8s 与原生 `systemd` 工件渲染：`bun run ops/render.ts INVENTORY_JSON OUT_DIR [--target k8s|systemd]`。
 
-部署到已有 Docker 的单台 Linux 服务器时，见 [单机部署手册](docs/DEPLOY-SINGLE-HOST.md)。
+单机部署使用原生 PostgreSQL、三个常驻应用容器和 systemd 定时任务。构建机运行 `bun run build:standalone`，在 Linux amd64 目标机配置 `telemetry.yaml` 后执行 `sudo ./telemetry install`。环境要求、备份和回退见[单机部署手册](docs/DEPLOY-SINGLE-HOST.md)。
 
 ## 文档索引
 

@@ -139,6 +139,11 @@ export function createConnections(
     cleanupTimeoutMs: positiveInteger(input.cleanupTimeoutMs ?? 1000, 'cleanupTimeoutMs', 10000),
     maxPendingCleanup: positiveInteger(input.maxPendingCleanup ?? 2, 'maxPendingCleanup', 100),
   };
+  const initialPoolWaitMs = positiveInteger(
+    input.initialPoolWaitMs ?? settings.poolWaitMs,
+    'initialPoolWaitMs',
+    10000,
+  );
   if (!/^[a-zA-Z0-9_-]{1,16}$/.test(input.instanceId) || !input.nodeId)
     throw new Error('Invalid instanceId or nodeId');
   if (
@@ -676,7 +681,10 @@ export function createConnections(
 
   async function acquire(value: Budget): Promise<Connection> {
     remaining(value);
-    const expires = Math.min(value.expires, performance.now() + settings.poolWaitMs);
+    const expires = Math.min(
+      value.expires,
+      performance.now() + (reconciled ? settings.poolWaitMs : initialPoolWaitMs),
+    );
     const admission = { ...value, expires };
     await guardedWait(reconcile(), admission);
     while (true) {

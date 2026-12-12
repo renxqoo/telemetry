@@ -36,6 +36,7 @@ const secretSchema = z.strictObject({
     maxConnections: positive.optional(),
     maxCleanupConnections: positive.optional(),
     poolWaitMs: positive.optional(),
+    initialPoolWaitMs: positive.optional(),
     statementTimeoutMs: positive.optional(),
     lockTimeoutMs: positive.optional(),
     commitTimeoutMs: positive.optional(),

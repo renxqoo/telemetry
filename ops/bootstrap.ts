@@ -1,7 +1,10 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { createSeed, seedSchema } from './credentials.js';
 import { validateConfiguration } from '../packages/application/src/config.js';
 import { createPostgresStore, migrate } from '../packages/storage-postgres/src/index.js';
 import { emptyTracePolicy } from '../packages/protocol/src/traces/types.js';
+import { startupOptions } from './postgres-settings.js';
 
 const connectionString = process.env.TELEMETRY_MIGRATION_DATABASE_URL ?? process.env.DATABASE_URL;
 if (!connectionString)
@@ -17,13 +20,14 @@ const environment = process.env.TELEMETRY_DEFAULT_ENV ?? 'production';
 const browserOrigin = process.env.TELEMETRY_BROWSER_ORIGIN ?? 'http://127.0.0.1:3000';
 const policyMode = process.env.TELEMETRY_POLICY_MODE === 'strict' ? 'strict' : 'standard';
 
-await migrate(connectionString, { requireTls });
+await migrate(connectionString, { requireTls, ...startupOptions() });
 
 const store = createPostgresStore({
   connectionString,
   profile: 'development',
   role: 'query',
   instanceId: 'bootstrap',
+  ...startupOptions(),
   nodeId: 'bootstrap',
   requireTls,
 });
@@ -40,11 +44,10 @@ try {
       `${JSON.stringify({ status: 'already_initialized', revision: existing.revision }, null, 2)}\n`,
     );
   } else {
-    const projectId = randomUUID();
-    const browserKey = `pub_${randomBytes(16).toString('hex')}`;
-    const writeSecret = randomBytes(32).toString('base64url');
-    const operatorSecret = randomBytes(32).toString('base64url');
-    const adminSecret = randomBytes(32).toString('base64url');
+    const { projectId, browserKey, writeSecret, operatorSecret, adminSecret } =
+      process.argv[2] === '--seed-stdin'
+        ? seedSchema.parse(JSON.parse(readFileSync(0, 'utf8')))
+        : createSeed();
     const sha = (s: string) => createHash('sha256').update(s).digest('hex');
     const now = new Date().toISOString();
     const config = {

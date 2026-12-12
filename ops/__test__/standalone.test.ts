@@ -1,0 +1,117 @@
+import { mkdtempSync, statSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, expect } from 'vitest';
+import { arb, forAll } from '../../tests/support/property.js';
+import { choosePreset, parseSettings } from '../standalone/settings.js';
+import { credentials, writeEnvironments } from '../standalone/runtime.js';
+import { checkChange } from '../standalone/release.js';
+import { unitFiles } from '../standalone/timers.js';
+
+const source = readFileSync('ops/production/telemetry.yaml', 'utf8');
+const config = parseSettings(source);
+
+test('property: an application cannot share a listener with PostgreSQL', () => {
+  forAll(
+    arb.int(1024, 65535),
+    (port) => {
+      expect(() =>
+        parseSettings(
+          JSON.stringify({
+            ...config,
+            database: { ...config.database, port },
+            server: { ...config.server, collector_port: port },
+          }),
+        ),
+      ).toThrow(/distinct/);
+    },
+    { seed: 4123, runs: 40 },
+  );
+});
+test.each([
+  ['02:00', '25:30'],
+  ['1h', '0h'],
+  ['127.0.0.1:3000', 'example.org'],
+  ['retention_days: 7', 'retention_days: 0'],
+  ['/var/backups', '../backups'],
+  ['name: telemetry', 'name: postgres'],
+])('rejects invalid standalone options %s → %s', (original, replacement) => {
+  expect(() => parseSettings(source.replace(original, replacement))).toThrow();
+});
+test('the default collector port cannot leave newly issued DSNs pointing at the old listener', () => {
+  const changed = { ...config, server: { ...config.server, collector_port: 5444 } };
+  expect(() => checkChange(config, changed)).toThrow(/control plane/);
+  const external = {
+    ...config,
+    server: { ...config.server, public_endpoint: 'https://events.example' },
+  };
+  expect(() =>
+    checkChange(external, { ...external, server: { ...external.server, collector_port: 5444 } }),
+  ).not.toThrow();
+  expect(() =>
+    checkChange(config, { ...config, database: { ...config.database, name: 'unrelated' } }),
+  ).toThrow(/migration/);
+});
+test('auto budgets by both available RAM and CPU and rejects a preset that would starve PostgreSQL', () => {
+  expect(choosePreset('auto', { cores: 2, availableMiB: 16384 })).toBe('small');
+  expect(choosePreset('auto', { cores: 12, availableMiB: 3500 })).toBe('small');
+  expect(choosePreset('auto', { cores: 4, availableMiB: 7168 })).toBe('standard');
+  expect(choosePreset('auto', { cores: 8, availableMiB: 14000 })).toBe('large');
+  expect(choosePreset('small', { cores: 8, availableMiB: 14000 })).toBe('small');
+  expect(() => choosePreset('large', { cores: 4, availableMiB: 4096 })).toThrow(/memory/);
+});
+test('scheduled tasks respect custom intervals, backup opt-out and defer the first maintenance run until activation', () => {
+  const settings = parseSettings(
+    source
+      .replace('1h', '35min')
+      .replace('02:00', '04:25')
+      .replace('enabled: true', 'enabled: false'),
+  );
+  const timer = unitFiles(settings, 'maintain');
+  expect(timer.enabled).toBe(true);
+  expect(timer.timer).toMatch(/^OnActiveSec=.+/m);
+  expect(timer.timer).toContain('OnUnitInactiveSec=35min');
+  const backup = unitFiles(settings, 'backup');
+  expect(backup.enabled).toBe(false);
+  expect(backup.timer).toContain('04:25:00');
+});
+test('rerendering keeps private credentials and separates roles without forwarding operator or admin tokens', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tlm-env-'));
+  const keyPath = join(dir, 'credentials.json');
+  try {
+    expect(() => credentials(keyPath, false)).toThrow();
+    const keys = credentials(keyPath, true);
+    expect(statSync(keyPath).mode & 0o077).toBe(0);
+    const target = join(dir, 'env');
+    for (const preset of ['small', 'standard', 'large'] as const) {
+      writeEnvironments(
+        target,
+        config,
+        preset,
+        credentials(keyPath, true),
+        'oneaster-telemetry:local',
+      );
+      expect(credentials(keyPath, false)).toEqual(keys);
+      for (const role of ['collector', 'query', 'worker', 'maintainer'] as const) {
+        const path = join(target, (role === 'query' ? 'query-api' : role) + '.env');
+        const content = readFileSync(path, 'utf8');
+        expect(statSync(path).mode & 0o077).toBe(0);
+        expect(content).toContain(keys.passwords[role]);
+        expect(content.includes(keys.cursor)).toBe(role === 'query');
+        for (const secret of [
+          keys.seed.operatorSecret,
+          keys.seed.adminSecret,
+          keys.seed.writeSecret,
+        ])
+          expect(content.includes(secret)).toBe(false);
+        for (const [name, password] of Object.entries(keys.passwords))
+          if (name !== role && name !== 'cleanup') expect(content.includes(password)).toBe(false);
+      }
+    }
+    writeFileSync(keyPath, '{}');
+    expect(() => credentials(keyPath, true)).toThrow(/Invalid/);
+    expect(readFileSync(keyPath, 'utf8')).toBe('{}');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

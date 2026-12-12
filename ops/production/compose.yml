@@ -12,7 +12,6 @@ x-runtime: &runtime
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
   pids_limit: 128
-  mem_limit: ${TELEMETRY_CONTAINER_MEMORY:-512m}
   cpus: ${TELEMETRY_CONTAINER_CPUS:-1}
   logging:
     driver: local
@@ -39,6 +38,7 @@ x-http-health: &http-health
 services:
   collector:
     <<: *runtime
+    mem_limit: ${TELEMETRY_COLLECTOR_MEMORY:?set memory}
     env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/collector.env']
     environment:
       <<: *http-environment
@@ -48,6 +48,7 @@ services:
 
   query-api:
     <<: *runtime
+    mem_limit: ${TELEMETRY_QUERY_MEMORY:?set memory}
     env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/query-api.env']
     environment:
       <<: *http-environment
@@ -58,6 +59,7 @@ services:
 
   worker:
     <<: *runtime
+    mem_limit: ${TELEMETRY_WORKER_MEMORY:?set memory}
     env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/worker.env']
     environment:
       <<: *http-environment
@@ -69,9 +71,9 @@ services:
   maintainer:
     <<: *runtime
     env_file: ['${TELEMETRY_CONFIG_DIR:?set TELEMETRY_CONFIG_DIR}/maintainer.env']
-    command:
-      - sh
-      - -ec
-      - while true; do bun --no-install --no-env-file dist/scripts/maintain.js; sleep 3600; done
+    profiles: [jobs]
+    restart: 'no'
+    mem_limit: 256m
+    command: [bun, --no-install, --no-env-file, dist/scripts/maintain.js]
     healthcheck:
       disable: true

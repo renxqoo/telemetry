@@ -17,6 +17,7 @@ After successful startup reconciliation, an unidentified failed connection is re
 | `maxConnections`          | collector 10, query 5       | Data plus unconfirmed backend budget per physical node                     |
 | `maxCleanupConnections`   | 2                           | Reserved cleanup connection ceiling per physical node                      |
 | `poolWaitMs`              | 250                         | Bounded admission/connection wait                                          |
+| `initialPoolWaitMs` | `poolWaitMs` | Admission while initial reconciliation is pending, bounded by caller deadline |
 | `statementTimeoutMs`      | collector 500, query 1500   | Total data stage budget across rollback-safe retry                         |
 | `lockTimeoutMs`           | 200                         | Individual lock wait ceiling                                               |
 | `commitTimeoutMs`         | 1000                        | Independent monotonic COMMIT deadline                                      |
@@ -25,6 +26,8 @@ After successful startup reconciliation, an unidentified failed connection is re
 | `maxPendingCleanup`       | 2                           | Pending-backend admission ceiling per node                                 |
 | `cleanupConnectionString` | development data connection | Development cleanup endpoint                                               |
 | `onIncident`              | absent                      | Callback receiving `{code,nodeId,pending}` without payloads or credentials |
+
+The standalone installer sets `initialPoolWaitMs` to 2000 for the service pools. It passes the same budget via `TELEMETRY_INITIAL_POOL_WAIT_MS` to bootstrap, migration and scheduled maintenance. The optional setting accepts 1–10000 ms and applies to acquisition attempts that begin before reconciliation completes. Subsequent acquisitions and queued batches retain their normal limits.
 
 `poolWaitMs` bounds admission and connection establishment, including identity and role checks; a cold connection is allowed to fail within this budget. Data connections use `statementTimeoutMs` as their SQL default after admission. The remaining admission time is never retained as the session SQL timeout. Per-operation deadlines and transaction SQL budgets may impose shorter limits. Cleanup connections keep their own cleanup/discovery timeouts.
 
