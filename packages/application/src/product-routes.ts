@@ -19,6 +19,10 @@ import type {
   TelemetryStore,
 } from '../../storage-contract/src/index.js';
 import {
+  accountPermissions,
+  eventQuotaSchema,
+  logRules,
+  retentionPatchSchema,
   validateConfiguration,
   type CompiledAccount,
   type ConfigManager,
@@ -324,6 +328,8 @@ const projectCreateSchema = z.strictObject({
       burst: z.number().int().min(1),
     })
     .default({ events_per_second: 60, burst: 120 }),
+  logs: logRules,
+  log_quota: eventQuotaSchema.optional(),
   events: z.record(z.string(), z.record(z.string(), z.any())).default({}),
   error_policy: z
     .strictObject({
@@ -364,6 +370,8 @@ const projectPatchSchema = z.strictObject({
       burst: z.number().int().min(1),
     })
     .optional(),
+  logs: logRules,
+  log_quota: eventQuotaSchema.optional(),
   events: z.record(z.string(), z.record(z.string(), z.any())).optional(),
   error_policy: z
     .strictObject({
@@ -397,6 +405,7 @@ const browserKeyCreateSchema = z.strictObject({
   environment: z.string().min(1).max(32),
   service: z.string().min(1).max(64),
   origins: z.array(z.string().min(1)).min(1),
+  allow_logs: z.boolean().optional(),
 });
 
 const serviceAccountCreateSchema = z.strictObject({
@@ -406,34 +415,13 @@ const serviceAccountCreateSchema = z.strictObject({
     .optional(),
   environments: z.array(z.string().min(1).max(32)).min(1),
   services: z.array(z.string().min(1).max(64)).min(1),
-  permissions: z
-    .array(
-      z.enum([
-        'write:server',
-        'write:traces',
-        'read:events',
-        'read:errors',
-        'read:traces',
-        'manage:issues',
-        'manage:alerts',
-        'manage:sourcemaps',
-        'admin:control',
-      ]),
-    )
-    .min(1),
+  permissions: accountPermissions,
 });
 
 const settingsPatchSchema = z.strictObject({
   endpoints: z.array(z.string().min(1)).min(1).optional(),
   trusted_proxies: z.array(z.string()).optional(),
-  retention: z
-    .strictObject({
-      event_days: z.number().int().min(1).max(3660),
-      receipt_days: z.number().int().min(1).max(3660),
-      audit_days: z.number().int().min(1).max(3660),
-      trace_days: z.number().int().min(1).max(3660).default(30),
-    })
-    .optional(),
+  retention: retentionPatchSchema.optional(),
 });
 
 function parseBody<T>(schema: z.ZodType<T>, raw: unknown): T {
@@ -1585,7 +1573,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const mutable = cloneConfigMutable(configuration);
     if (body.endpoints) mutable.endpoints = body.endpoints;
     if (body.trusted_proxies) mutable.trusted_proxies = body.trusted_proxies;
-    if (body.retention) mutable.retention = body.retention;
+    if (body.retention) mutable.retention = { ...mutable.retention, ...body.retention };
     const updated = await commitControlChange(
       request,
       mutable,
@@ -1621,6 +1609,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         browser_key_count: p.browser_keys.length,
         service_account_count: p.service_accounts.length,
         quota: p.quota,
+        log_quota: p.log_quota,
         trace_quota: p.trace_quota,
         query_quota: p.query_quota,
       })),
@@ -1644,6 +1633,8 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       environments: body.environments,
       services: body.services,
       events: body.events,
+      ...(body.logs ? { logs: body.logs } : {}),
+      ...(body.log_quota ? { log_quota: body.log_quota } : {}),
       error_policy: body.error_policy,
       browser_keys: [],
       service_accounts: [],
@@ -1721,6 +1712,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       environment: body.environment,
       service: body.service,
       origins: body.origins,
+      ...(body.allow_logs !== undefined ? { allow_logs: body.allow_logs } : {}),
     });
     const updated = await commitControlChange(
       request,
@@ -1739,6 +1731,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         environment: body.environment,
         service: body.service,
         origins: body.origins,
+        ...(body.allow_logs !== undefined ? { allow_logs: body.allow_logs } : {}),
         dsn,
       },
       201,

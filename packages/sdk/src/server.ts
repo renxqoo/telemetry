@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { parseDsn } from '../../protocol/src/index.js';
-import { registerClientResolver, resolveInternalClient } from './adapters.js';
+import { forwardLogs, registerClientResolver, resolveInternalClient } from './adapters.js';
 import { createServerClient } from './server-client.js';
 import {
   createTracer,
@@ -20,6 +20,7 @@ import type {
   Diagnostics,
   FlushOptions,
   FlushResult,
+  LogMethods,
   ServerClient,
   ServerOptions,
   SuperProperties,
@@ -47,6 +48,7 @@ export type {
   DebugMode,
   FlushOptions,
   FlushResult,
+  LogLevel,
   Diagnostics,
   PropertyDefinitions,
   PropertyRule,
@@ -75,7 +77,7 @@ export interface UnifiedTelemetryOptions extends ServerOptions {
   traceLimits?: Partial<TracerLimits>;
 }
 
-export interface UnifiedTelemetry {
+export interface UnifiedTelemetry extends LogMethods {
   track(
     this: void,
     name: string,
@@ -105,6 +107,7 @@ export interface UnifiedTelemetry {
   profileUnset(this: void, userId: string, keys: readonly string[]): Promise<boolean>;
   startSpan(this: void, options: StartSpanOptions): SpanHandle;
   withSpan<T>(this: void, options: StartSpanOptions, callback: (span: SpanHandle) => T): T;
+  withStreamSpan: Tracer['withStreamSpan'];
   currentContext(this: void): SpanContext | undefined;
   extractTraceContext: typeof extractTraceContext;
   injectTraceContext: typeof injectTraceContext;
@@ -195,6 +198,7 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
   }
 
   const unified: UnifiedTelemetry = {
+    ...forwardLogs(() => eventClient),
     client: eventClient,
     tracer,
     extractTraceContext,
@@ -223,6 +227,10 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
       if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
       if (!eventClient.isEnabled()) return callback(disabledSpanHandle);
       return tracer.withSpan(spanOptions, callback);
+    },
+    async withStreamSpan(spanOptions, callback) {
+      if (!tracer || !eventClient.isEnabled()) return callback(disabledSpanHandle);
+      return tracer.withStreamSpan(spanOptions, callback);
     },
     currentContext() {
       if (!eventClient.isEnabled()) return undefined;

@@ -1762,6 +1762,34 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(ipAThrottled.json().error.code).toBe('quota_exceeded');
     expect((await browserBatchForIp('203.0.113.20', 1)).statusCode).toBe(200);
   });
+  it('changing log retention alone preserves a non-default trace lifetime', async () => {
+    const store = makeStore('query');
+    const initial = await store.control!.seedIfEmpty(makeConfig(), 'bootstrap', operation());
+    const config = createConfigManager(initial.config);
+    const api = createQueryApi({
+      store,
+      config,
+      cursorKeys,
+      adminTokenSha256: sha256Hex(adminSecret),
+    });
+    apps.push(api);
+    const patch = (retention: Record<string, number>) =>
+      inject(api, {
+        method: 'PATCH',
+        url: '/v1/admin/settings',
+        headers: { authorization: `Bearer ${adminSecret}` },
+        payload: { retention },
+      });
+    const previous = config.current().value.retention;
+    expect((await patch({ ...previous, trace_days: 19 })).statusCode).toBe(200);
+    expect((await patch({ log_days: 5 })).statusCode).toBe(200);
+    expect((await patch({})).statusCode).toBe(400);
+    const saved = await store.control!.loadSnapshot(operation());
+    expect(saved!.config).toMatchObject({
+      retention: { ...previous, trace_days: 19, log_days: 5 },
+    });
+  });
+
   it('property: a stale admin snapshot cannot overwrite a newer committed configuration', async () => {
     const queryStore = makeStore('query');
     const initial = await queryStore.control!.seedIfEmpty(makeConfig(), 'bootstrap', operation());

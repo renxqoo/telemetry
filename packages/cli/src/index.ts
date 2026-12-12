@@ -67,6 +67,7 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
   if (
     [
       'events',
+      'logs',
       'errors',
       'traces',
       'issues',
@@ -90,6 +91,8 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
       'traces list',
       'traces get',
       'events list',
+      'logs list',
+      'logs get',
       'errors list',
       'events get',
       'errors get',
@@ -100,7 +103,7 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
     ].includes(command)
   )
     throw new CliError(
-      'Expected events/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys/users/diagnostics, export, import, symbolicate or doctor.',
+      'Expected events/logs/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys/users/diagnostics, export, import, symbolicate or doctor.',
       2,
     );
   const allowed = knownProduct
@@ -129,7 +132,7 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
         : command === 'symbolicate'
           ? ['input', 'build-dir']
           : command === 'export'
-            ? [...filters, 'kind', 'format', 'out', 'credentials']
+            ? [...filters, 'level', 'kind', 'format', 'out', 'credentials']
             : command === 'import'
               ? [
                   'file',
@@ -143,7 +146,12 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
                 ]
               : command.endsWith('get')
                 ? ['environment', 'service', 'source', 'id', 'symbolicate', 'credentials']
-                : [...filters, 'cursor', 'credentials'];
+                : [
+                    ...filters,
+                    ...(command === 'logs list' ? ['level'] : []),
+                    'cursor',
+                    'credentials',
+                  ];
   for (let index = offset; index < argv.length; index += 2) {
     const key = argv[index]?.replace(/^--/, '');
     const value = argv[index + 1];
@@ -224,7 +232,8 @@ function ensure(options: Record<string, string>, keys: string[]): void {
 }
 function query(options: Record<string, string>): URLSearchParams {
   const params = new URLSearchParams();
-  for (const key of [...filters, 'cursor']) if (options[key]) params.set(key, options[key]!);
+  for (const key of [...filters, 'level', 'cursor'])
+    if (options[key]) params.set(key, options[key]!);
   return params;
 }
 async function requestRawText(
@@ -313,6 +322,7 @@ function isStoredEvent(value: unknown): value is StoredEvent {
     'id',
     'occurred_at',
     'kind',
+    'level',
     'name',
     'properties',
     'context',
@@ -421,6 +431,8 @@ function storedEventToCsvLine(event: StoredEvent): string {
     event.fingerprint ?? '',
     JSON.stringify(event.properties),
   ];
+  if (event.kind === 'log')
+    values.push(event.level, ctx?.request_id ?? '', ctx?.trace_id ?? '', ctx?.span_id ?? '');
   return `${values.map(formatCsvCell).join(',')}\n`;
 }
 async function exportEvents(
@@ -431,7 +443,8 @@ async function exportEvents(
   ensure(options, ['environment', 'from', 'to', 'out']);
   const kind = options.kind ?? 'events';
   const format = options.format ?? 'ndjson';
-  if (!['events', 'errors'].includes(kind)) throw new CliError('Invalid export kind.', 2);
+  if (!['events', 'errors', 'logs'].includes(kind) || (options.level && kind !== 'logs'))
+    throw new CliError('Invalid export kind.', 2);
   if (!['ndjson', 'csv'].includes(format)) throw new CliError('Invalid export format.', 2);
   const path = resolve(options.out!);
   const manifestPath = `${path}.manifest.json`;
@@ -459,10 +472,16 @@ async function exportEvents(
   const seen = new Set<string>();
   try {
     if (format === 'csv') {
-      await output.writeFile(`${exportCsvColumns.join(',')}\n`);
+      const columns =
+        kind === 'logs'
+          ? [...exportCsvColumns, 'level', 'request_id', 'trace_id', 'span_id']
+          : exportCsvColumns;
+      await output.writeFile(`${columns.join(',')}\n`);
     }
     for (;;) {
       const page = eventPage(await request(`/v1/${kind}?${params}`, auth, io));
+      if (page.items.some((item) => (item.kind === 'log') !== (kind === 'logs')))
+        throw new CliError('Unexpected signal in export.');
       range = page.range;
       for (const event of page.items) {
         await output.writeFile(
@@ -548,7 +567,8 @@ async function importEvents(
         typeof obj.occurred_at === 'string' && obj.occurred_at
           ? obj.occurred_at
           : new Date().toISOString(),
-      kind: obj.kind === 'error' ? 'error' : 'event',
+      kind: obj.kind ?? 'event',
+      ...(obj.level !== undefined ? { level: obj.level } : {}),
       name: obj.name,
       properties: obj.properties ?? {},
       ...(obj.context !== undefined ? { context: obj.context } : {}),
@@ -587,6 +607,7 @@ async function importEvents(
     if (
       current.length >= batchSize ||
       seenInBatch.has(ev.id) ||
+      (current.length > 0 && (current[0]!.kind === 'log') !== (ev.kind === 'log')) ||
       (current.length > 0 && currentBytes + separatorBytes + evBytes > maxBatchBytes)
     ) {
       batches.push(current);

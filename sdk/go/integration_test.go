@@ -34,6 +34,11 @@ func TestLiveCollectorClosedLoop(t *testing.T) {
 				"action": {Type: PropertyString, MaxBytes: 64},
 			},
 		},
+		Logs: map[string]PropertyDefinitions{
+			"checkout.stage": {
+				"step": {Type: PropertyString, MaxBytes: 32},
+			},
+		},
 		ErrorProperties: PropertyDefinitions{
 			"step": {Type: PropertyString, MaxBytes: 32},
 		},
@@ -89,6 +94,9 @@ func TestLiveCollectorClosedLoop(t *testing.T) {
 		}, func(ctx context.Context, span *Span) error {
 			if id := client.Track(ctx, "smoke_event", map[string]any{"action": "go_checkout"}, nil); id == "" {
 				t.Errorf("expected non-empty event id")
+			}
+			if id := client.Log(ctx, LogLevelWarn, "checkout.stage", map[string]any{"step": "retry"}, nil); id == "" {
+				t.Errorf("expected non-empty log id")
 			}
 			if id := client.CaptureErrorWithProperties(ctx, &SafeError{
 				Type: "CheckoutError",

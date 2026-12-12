@@ -68,7 +68,7 @@ INSERT INTO telemetry.schema_version VALUES (2) ON CONFLICT DO NOTHING;
 CREATE TABLE IF NOT EXISTS telemetry.ingest_receipts (
  project_id text NOT NULL, environment text NOT NULL, service text NOT NULL,
  source text NOT NULL CHECK (source IN ('browser','server')), event_id text NOT NULL,
- kind text NOT NULL CHECK (kind IN ('event','error')), payload_digest text NOT NULL,
+ kind text NOT NULL, payload_digest text NOT NULL,
  first_received_at timestamptz NOT NULL, retain_until timestamptz NOT NULL, tombstone_until timestamptz NOT NULL,
  first_operation_id uuid NOT NULL, confirmation_nonce uuid NOT NULL, policy_version text NOT NULL,
  PRIMARY KEY (project_id,environment,service,source,event_id),
@@ -78,7 +78,7 @@ CREATE TABLE IF NOT EXISTS telemetry.ingest_receipts (
 CREATE TABLE IF NOT EXISTS telemetry.telemetry_events (
  project_id text NOT NULL, environment text NOT NULL, service text NOT NULL,
  source text NOT NULL CHECK (source IN ('browser','server')), received_at timestamptz NOT NULL, event_id text NOT NULL,
- kind text NOT NULL CHECK (kind IN ('event','error')), occurred_at timestamptz NOT NULL,
+ kind text NOT NULL, occurred_at timestamptz NOT NULL,
  release text NOT NULL, build_id text NOT NULL, name text NOT NULL, properties jsonb NOT NULL,
  context jsonb, error jsonb, fingerprint text, truncated boolean, sample_rate double precision,
  policy_version text NOT NULL, retain_until timestamptz NOT NULL,
@@ -97,7 +97,8 @@ ALTER TABLE telemetry.telemetry_events
  ADD COLUMN IF NOT EXISTS ctx_user_id text GENERATED ALWAYS AS (context->>'user_id') STORED,
  ADD COLUMN IF NOT EXISTS ctx_device_id text GENERATED ALWAYS AS (context->>'device_id') STORED,
  ADD COLUMN IF NOT EXISTS ctx_session_id text GENERATED ALWAYS AS (context->>'session_id') STORED,
- ADD COLUMN IF NOT EXISTS ctx_country text GENERATED ALWAYS AS (context->>'country') STORED;
+ ADD COLUMN IF NOT EXISTS ctx_country text GENERATED ALWAYS AS (context->>'country') STORED,
+ ADD COLUMN IF NOT EXISTS level text;
 DO $$ DECLARE idx_name text; idx_def text; fk_name text; BEGIN
  FOR fk_name IN
   SELECT conname FROM pg_constraint
@@ -137,15 +138,41 @@ CREATE INDEX IF NOT EXISTS telemetry_fingerprint_idx ON telemetry.telemetry_even
  (project_id,environment,fingerprint,received_at DESC) WHERE kind='error';
 CREATE INDEX IF NOT EXISTS telemetry_errors_page_idx ON telemetry.telemetry_events
  (project_id,environment,received_at DESC,service DESC,source DESC,event_id DESC) WHERE kind='error';
+CREATE INDEX IF NOT EXISTS telemetry_logs_page_idx ON telemetry.telemetry_events
+ (project_id,environment,received_at DESC,service DESC,source DESC,event_id DESC) WHERE kind='log';
+CREATE INDEX IF NOT EXISTS telemetry_logs_level_idx ON telemetry.telemetry_events
+ (project_id,environment,level,received_at DESC,service DESC,source DESC,event_id DESC) WHERE kind='log';
 CREATE INDEX IF NOT EXISTS telemetry_retain_idx ON telemetry.telemetry_events USING brin (retain_until);
 CREATE INDEX IF NOT EXISTS receipts_expiry_idx ON telemetry.ingest_receipts USING brin (tombstone_until);
 CREATE TABLE IF NOT EXISTS telemetry.query_audit (
  audit_id uuid PRIMARY KEY, project_id text NOT NULL, environment text NOT NULL,
- actor_key_id text NOT NULL, request_id text NOT NULL, query_kind text NOT NULL CHECK (query_kind IN ('events','errors','event','error')),
+ actor_key_id text NOT NULL, request_id text NOT NULL, query_kind text NOT NULL,
  query_digest text NOT NULL, services_digest text NOT NULL, allowed_kinds text[] NOT NULL,
  as_of timestamptz NOT NULL, row_count integer NOT NULL CHECK (row_count >= 0),
  created_at timestamptz NOT NULL, retain_until timestamptz NOT NULL CHECK (retain_until > created_at)
 );
+DO $$ BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.ingest_receipts'::regclass AND conname='ingest_receipts_signal_check') THEN
+  ALTER TABLE telemetry.ingest_receipts
+   DROP CONSTRAINT IF EXISTS ingest_receipts_kind_check,
+   ADD CONSTRAINT ingest_receipts_signal_check CHECK (kind IN ('event','error','log'));
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.telemetry_events'::regclass AND conname='telemetry_events_signal_check') THEN
+  ALTER TABLE telemetry.telemetry_events
+   DROP CONSTRAINT IF EXISTS telemetry_events_kind_check,
+   ADD CONSTRAINT telemetry_events_signal_check CHECK (
+    (kind IN ('event','error') AND level IS NULL) OR
+    (kind='log' AND level IS NOT NULL AND level IN ('TRACE','DEBUG','INFO','WARN','ERROR','FATAL')
+     AND error IS NULL AND fingerprint IS NULL));
+ END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.query_audit'::regclass AND conname='query_audit_signal_check') THEN
+  ALTER TABLE telemetry.query_audit
+   DROP CONSTRAINT IF EXISTS query_audit_query_kind_check,
+   ADD CONSTRAINT query_audit_signal_check CHECK (
+    (query_kind IN ('events','errors','event','error') AND NOT allowed_kinds && ARRAY['log']) OR
+    (query_kind IN ('logs','log') AND allowed_kinds=ARRAY['log']));
+ END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS audit_expiry_idx ON telemetry.query_audit USING brin (retain_until);
 DO $$ DECLARE relation text; BEGIN
  FOREACH relation IN ARRAY ARRAY['ingest_receipts','telemetry_events','query_audit'] LOOP
@@ -210,13 +237,13 @@ DO $$ DECLARE relation text; BEGIN
    USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
    AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
    AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
-   AND retain_until > statement_timestamp());
+   AND kind <> 'log' AND retain_until > statement_timestamp());
  ELSE
   ALTER POLICY event_sql_reader ON telemetry.telemetry_events
    USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
    AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
    AND kind=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
-   AND retain_until > statement_timestamp());
+   AND kind <> 'log' AND retain_until > statement_timestamp());
  END IF;
  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.query_audit'::regclass AND polname='audit_query') THEN
   CREATE POLICY audit_query ON telemetry.query_audit FOR INSERT TO telemetry_query
@@ -243,6 +270,7 @@ DO $$ DECLARE relation text; BEGIN
   ALTER POLICY audit_maintenance ON telemetry.query_audit USING (true) WITH CHECK (true);
  END IF;
 END $$;
+DROP FUNCTION IF EXISTS telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean);
 CREATE OR REPLACE FUNCTION telemetry.append_events_tx(
  p_project_id text,
  p_environment text,
@@ -266,7 +294,8 @@ CREATE OR REPLACE FUNCTION telemetry.append_events_tx(
  p_fingerprints text[],
  p_truncateds boolean[],
  p_sample_rates double precision[],
- p_require_ha boolean
+ p_require_ha boolean,
+ p_levels text[]
 ) RETURNS TABLE(fast boolean, received_at timestamptz, retain_until timestamptz)
  LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
@@ -287,7 +316,10 @@ BEGIN
  PERFORM set_config('telemetry.project_id',p_project_id,true),
          set_config('telemetry.environment',p_environment,true),
          set_config('telemetry.services',ARRAY[p_service]::text,true),
-         set_config('telemetry.kinds','{"event","error"}',true);
+         set_config('telemetry.kinds','{"event","error","log"}',true);
+ IF 'log'=ANY(p_kinds) AND NOT 'log'=ALL(p_kinds) THEN
+  RAISE EXCEPTION 'storage_integrity_error';
+ END IF;
  v_total := COALESCE(array_length(p_ids,1),0);
  v_now := date_trunc('milliseconds',clock_timestamp());
  v_retain := v_now + (p_retention_days * interval '24 hours');
@@ -302,26 +334,29 @@ BEGIN
  ) SELECT count(*) INTO v_ins FROM ins;
  IF v_ins = v_total THEN
   INSERT INTO telemetry.telemetry_events
-   (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until)
+   (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level)
   SELECT p_project_id,p_environment,p_service,p_source,v_now,u.id,u.kind,u.occurred_at,
          p_release,p_build_id,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,
-         p_policy_version,v_retain
-  FROM unnest(p_ids,p_kinds,p_occurred_ats,p_names,p_properties,p_contexts,p_errors,p_fingerprints,p_truncateds,p_sample_rates)
-    AS u(id,kind,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate);
+         p_policy_version,v_retain,u.level
+  FROM unnest(p_ids,p_kinds,p_occurred_ats,p_names,p_properties,p_contexts,p_errors,p_fingerprints,p_truncateds,p_sample_rates,p_levels)
+    AS u(id,kind,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate,level);
   GET DIAGNOSTICS v_ev = ROW_COUNT;
   IF v_ev <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
-  PERFORM telemetry.record_event_aggregates(
-   p_project_id,p_environment,p_service,p_source,p_release,v_now,v_retain,
-   p_ids,p_kinds,p_names,p_contexts,p_errors,p_fingerprints
-  );
+  IF p_kinds[1] <> 'log' THEN
+   PERFORM telemetry.record_event_aggregates(
+    p_project_id,p_environment,p_service,p_source,p_release,v_now,v_retain,
+    p_ids,p_kinds,p_names,p_contexts,p_errors,p_fingerprints
+   );
+  END IF;
   PERFORM telemetry.assert_safe_session(p_require_ha);
   RETURN QUERY SELECT true,v_now,v_retain;
   RETURN;
  END IF;
  RETURN QUERY SELECT false,v_now,v_retain;
 END $$;
-REVOKE ALL ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[]) TO telemetry_collector;
+DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text);
 CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
  p_project_id text,
  p_environment text,
@@ -351,15 +386,16 @@ CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
  p_services_digest text,
  p_audit_days integer,
  p_require_ha boolean,
- p_device_id text DEFAULT NULL,
- p_platform text DEFAULT NULL,
- p_device_type text DEFAULT NULL,
- p_os text DEFAULT NULL,
- p_browser text DEFAULT NULL,
- p_session_id text DEFAULT NULL,
- p_country text DEFAULT NULL,
- p_region text DEFAULT NULL,
- p_city text DEFAULT NULL
+ p_device_id text,
+ p_platform text,
+ p_device_type text,
+ p_os text,
+ p_browser text,
+ p_session_id text,
+ p_country text,
+ p_region text,
+ p_city text,
+ p_level text
 ) RETURNS TABLE(
  items_json text,
  row_count integer,
@@ -394,7 +430,7 @@ BEGIN
          set_config('telemetry.services',p_allowed_services::text,true),
          set_config('telemetry.kinds',p_allowed_kinds::text,true);
  v_as_of := clock_timestamp();
- IF p_service IS NULL AND p_source IS NULL AND p_name IS NULL AND p_release IS NULL
+ IF p_query_kind <> 'logs' AND p_service IS NULL AND p_source IS NULL AND p_name IS NULL AND p_release IS NULL
   AND p_request_id_filter IS NULL AND p_trace_id IS NULL AND p_span_id IS NULL
   AND p_user_id IS NULL AND p_code IS NULL AND p_fingerprint IS NULL
   AND p_device_id IS NULL AND p_platform IS NULL AND p_device_type IS NULL
@@ -530,6 +566,8 @@ BEGIN
  ELSE
   v_where := 'project_id=$1 AND environment=$2 AND service=ANY($3::text[]) AND kind=ANY($4::text[]) AND received_at>=$5::timestamptz AND received_at<$6::timestamptz AND retain_until>$7::timestamptz';
   IF p_query_kind = 'errors' THEN v_where := v_where || ' AND kind=''error'''; END IF;
+  IF p_query_kind = 'logs' THEN v_where := v_where || ' AND kind=''log'''; END IF;
+  IF p_level IS NOT NULL THEN v_where := v_where || ' AND level=$33'; END IF;
   IF p_service IS NOT NULL THEN v_where := v_where || ' AND service=$8'; END IF;
   IF p_source IS NOT NULL THEN v_where := v_where || ' AND source=$9'; END IF;
   IF p_name IS NOT NULL THEN v_where := v_where || ' AND name=$10'; END IF;
@@ -553,7 +591,7 @@ BEGIN
    v_where := v_where || ' AND (received_at,service,source,event_id)<($18::timestamptz,$19,$20,$21)';
   END IF;
   v_sql := 'WITH raw AS ('
-   || ' SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version'
+   || ' SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version,level'
    || ' FROM telemetry.telemetry_events WHERE ' || v_where
    || ' ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT $23'
    || '), numbered AS (SELECT *,row_number() OVER () AS rn FROM raw)'
@@ -567,6 +605,7 @@ BEGIN
    || '   ''policy_version'',policy_version,'
    || '   ''clock_skew_ms'',round(EXTRACT(EPOCH FROM (received_at - occurred_at)) * 1000)::bigint'
    || '  )::text,-1)'
+   || '  || CASE WHEN level IS NOT NULL THEN '',"level":'' || to_json(level)::text ELSE '''' END'
    || '  || CASE WHEN context IS NOT NULL THEN '',"context":'' || context::text ELSE '''' END'
    || '  || CASE WHEN error IS NOT NULL THEN '',"error":'' || error::text ELSE '''' END'
    || '  || CASE WHEN fingerprint IS NOT NULL THEN '',"fingerprint":'' || to_json(fingerprint)::text ELSE '''' END'
@@ -585,7 +624,7 @@ BEGIN
    USING p_project_id,p_environment,p_allowed_services,p_allowed_kinds,p_from,p_to,v_as_of,
          p_service,p_source,p_name,p_release,p_request_id_filter,p_trace_id,p_span_id,p_user_id,p_code,p_fingerprint,
          p_after_received_at,p_after_service,p_after_source,p_after_id,p_limit,p_limit + 1,
-         p_device_id,p_platform,p_device_type,p_os,p_browser,p_session_id,p_country,p_region,p_city;
+         p_device_id,p_platform,p_device_type,p_os,p_browser,p_session_id,p_country,p_region,p_city,p_level;
  END IF;
  BEGIN
   v_now := clock_timestamp();
@@ -599,8 +638,8 @@ BEGIN
  PERFORM telemetry.assert_safe_session(p_require_ha);
  RETURN QUERY SELECT v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid;
 END $$;
-REVOKE ALL ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text) TO telemetry_query;
+REVOKE ALL ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text) TO telemetry_query;
 CREATE OR REPLACE FUNCTION telemetry.get_event_tx(
  p_project_id text,
  p_environment text,
@@ -649,7 +688,7 @@ BEGIN
    IF v_rcpt.retain_until <= v_as_of THEN
     v_status := 'expired';
    ELSE
-    SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version
+    SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version,level
     INTO v_ev
     FROM telemetry.telemetry_events
     WHERE project_id=p_project_id AND environment=p_environment AND service=p_key_service
@@ -669,6 +708,7 @@ BEGIN
      'policy_version',v_ev.policy_version,
      'clock_skew_ms',round(EXTRACT(EPOCH FROM (v_ev.received_at - v_ev.occurred_at)) * 1000)::bigint
     )::text,-1);
+    IF v_ev.level IS NOT NULL THEN v_event := v_event || ',"level":' || to_json(v_ev.level)::text; END IF;
     IF v_ev.context IS NOT NULL THEN v_event := v_event || ',"context":' || v_ev.context::text; END IF;
     IF v_ev.error IS NOT NULL THEN v_event := v_event || ',"error":' || v_ev.error::text; END IF;
     IF v_ev.fingerprint IS NOT NULL THEN v_event := v_event || ',"fingerprint":' || to_json(v_ev.fingerprint)::text; END IF;

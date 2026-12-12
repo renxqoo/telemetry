@@ -161,11 +161,12 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
   const result: TelemetryEvent[] = [];
   for (let index = 0; index < rawEvents.length; index += 1) {
     const event = rawEvents[index]!;
+    const definitions = event.kind === 'log' ? project.logs : project.events;
     const rules =
       event.kind === 'error'
         ? project.error_policy.properties
-        : Object.hasOwn(project.events, event.name)
-          ? project.events[event.name]
+        : definitions && Object.hasOwn(definitions, event.name)
+          ? definitions[event.name]
           : undefined;
     let valid = standardMode ? true : Boolean(rules);
     let failureReason = 'unregistered_event_or_property';
@@ -206,7 +207,7 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
     }
     let projectedProperties = { ...event.properties };
     let truncated = event.truncated;
-    if (standardMode) {
+    if (standardMode || event.kind === 'log') {
       const cleaned = redactProperties(projectedProperties, policy.redactKeys);
       projectedProperties = cleaned.properties;
       if (cleaned.truncated) truncated = true;

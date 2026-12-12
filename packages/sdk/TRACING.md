@@ -42,4 +42,29 @@ flush/close 的 timeoutMs 默认 5000，必须为 1–30000 的整数。flush �
 
 flush 超时停止该调用的等待，后台继续有界重试，旧结果不再变化。close 立即停止新记录，排空到首次截止后取消网络/定时器并清空队列，重复 close 共享首次结果；不替业务强制结束未结束 span，也不等待业务 withSpan 回调。已进入的回调保留上下文，最后一个回调完成后释放 AsyncLocalStorage。关闭后 withSpan 仍执行回调并提供局部上下文，handle 不记录，回调结束后同样清理。getDiagnostics 返回累计处置计数及当前 recording/队列资源，累计数不代替单次快照结果。
 
+## 跟踪流式响应
+
+`createTracer` 和 `@oneaster/telemetry/server` 的 `createTelemetry` 均提供 `withStreamSpan(options, callback): Promise<Response>`。选项与 `withSpan` 相同，回调可同步返回 Web `Response` 或返回其 Promise。流式网关可直接把结果交给 HTTP 运行时。
+
+```ts
+import { createTelemetry } from '@oneaster/telemetry/server';
+
+const telemetry = createTelemetry({ dsn: process.env.TELEMETRY_SERVER_DSN! });
+
+export function handle(request: Request) {
+  return telemetry.withStreamSpan({ name: 'gateway.stream', kind: 2 }, (span) =>
+    fetch('https://upstream.example.com/stream', {
+      headers: telemetry.injectTraceContext(span.context),
+      signal: request.signal,
+    }),
+  );
+}
+```
+
+`withSpan` 在回调返回或其 Promise 完成时结束。`withStreamSpan` 从调用开始计时，回调和主动读取、取消上游流时使用本次 span 上下文。返回的响应保留状态、状态文本、响应头和字节内容。SDK 按下游需求读取，不复制整条流。调用方应消费完响应，或在不再需要时取消响应体。不要手动结束回调中的 span。
+
+- `stream.first_chunk_ms` 是从调用开始到 SDK 读取首个非空数据块的单调时钟耗时，单位为毫秒，类型为 double。它包含下游开始消费前的等待时间，无数据时省略。SDK 不解析协议或正文。
+- `stream.end_reason` 是字符串。正常结束或无响应体为 `completed`，下游取消为 `cancelled`，回调或读取失败为 `error`。失败时设置 ERROR 并原样传递异常。响应体已使用或已锁定时原样返回并标记 `unavailable`。
+- SDK 不将正文、响应头、异常文本或取消原因写入 span。严格模式需为操作名及上述属性配置白名单。采样、记录预算和关闭行为与常规 span 一致。关闭或停用 SDK 不会取消业务流。
+
 仓库中的 `docs/design/TRACES-SPEC.md` 定义 HTTP、查询、CLI 和字段规则；`docs/implementation/TRACES.md` 保存实施验收证据。

@@ -7,7 +7,13 @@ import {
   resolveProfileEndpoint,
   utf8Bytes,
 } from '../../protocol/src/index.js';
-import type { Envelope, PolicyMode, Source } from '../../protocol/src/types.js';
+import {
+  logLevels,
+  type Envelope,
+  type LogLevel,
+  type PolicyMode,
+  type Source,
+} from '../../protocol/src/types.js';
 import type {
   BrowserOptions,
   CommonOptions,
@@ -48,10 +54,12 @@ export interface Configuration {
   token?: string;
   projectId?: string;
   events: Readonly<Record<string, PropertyDefinitions>>;
+  logs: Readonly<Record<string, PropertyDefinitions>>;
+  logLevel: LogLevel;
   errorProperties: PropertyDefinitions;
   errorCodes: readonly string[];
   safeMessages: Readonly<Record<string, string>>;
-  sampleRate: { event: number; error: number };
+  sampleRate: { event: number; error: number; log: number };
   eventFilter?: CommonOptions['eventFilter'];
   compression: Compression;
   limits: Limits;
@@ -91,6 +99,16 @@ function definitions(input: PropertyDefinitions): void {
         throw new Error('Invalid property enum');
     }
   }
+}
+
+function parseDefinitions(input: CommonOptions['events']) {
+  const result = JSON.parse(canonicalize(input ?? {})) as Record<string, PropertyDefinitions>;
+  for (const [name, schema] of Object.entries(result)) {
+    if (!/^[a-z][a-z0-9_.-]*$/.test(name) || utf8Bytes(name) > 64)
+      throw new Error('Invalid registered event name');
+    definitions(schema);
+  }
+  return result;
 }
 
 export function configuration(
@@ -188,15 +206,10 @@ export function configuration(
     limits.retryMaxMs > 16000
   )
     throw new Error('Telemetry limit exceeds protocol bounds');
-  const events = JSON.parse(canonicalize(options.events ?? {})) as Record<
-    string,
-    PropertyDefinitions
-  >;
-  for (const [name, schema] of Object.entries(events)) {
-    if (!/^[a-z][a-z0-9_.-]*$/.test(name) || utf8Bytes(name) > 64)
-      throw new Error('Invalid registered event name');
-    definitions(schema);
-  }
+  const events = parseDefinitions(options.events);
+  const logs = parseDefinitions(options.logs);
+  const logLevel = options.logLevel ?? 'INFO';
+  if (!logLevels.includes(logLevel)) throw new Error('Invalid log level');
   const errorProperties = JSON.parse(
     canonicalize(options.errorProperties ?? {}),
   ) as PropertyDefinitions;
@@ -221,6 +234,7 @@ export function configuration(
   const sampleRate = {
     event: options.sampleRate?.event ?? 1,
     error: options.sampleRate?.error ?? 1,
+    log: options.logSampleRate ?? 1,
   };
   if (Object.values(sampleRate).some((rate) => !Number.isFinite(rate) || rate < 0 || rate > 1))
     throw new Error('Invalid sample rate');
@@ -244,6 +258,8 @@ export function configuration(
     token: writeToken,
     projectId: options.projectId,
     events,
+    logs,
+    logLevel,
     errorProperties,
     errorCodes,
     safeMessages,

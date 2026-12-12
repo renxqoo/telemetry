@@ -1,0 +1,186 @@
+import { expect, it, vi } from 'vitest';
+import { type ApplicationMetricsSink, createCollector, createConfigManager } from '../index.js';
+import type { TelemetryStore } from '../../../storage-contract/src/index.js';
+import { createTestConfiguration } from '../../../../tests/support/config.js';
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+function heldCollector(waitMs = 1000) {
+  const fixture = createTestConfiguration();
+  const config = fixture.configuration;
+  config.projects[0].service_accounts[0].permissions.push('write:traces');
+  config.limits.max_concurrent = 1;
+  config.limits.ingest_queue = { capacity: 1, wait_ms: waitMs };
+  const release = gate();
+  const entered = gate();
+  const unexpected = async () => {
+    throw new Error('unexpected write');
+  };
+  const store: TelemetryStore = {
+    capabilities: {
+      driver: 'test',
+      contractVersion: 2,
+      durability: 'single_node',
+      idempotency: 'strict_receipt',
+      readConsistency: 'primary_committed',
+      auditedReadBarrier: true,
+    },
+    writer: { appendBatch: unexpected },
+    reader: { findEvents: unexpected, findErrors: unexpected, getEvent: unexpected },
+    traces: { appendSpans: unexpected, findSpans: unexpected },
+    async readiness() {
+      entered.resolve();
+      await release.promise;
+      return { ready: true };
+    },
+    close: async () => undefined,
+  };
+  const manager = createConfigManager(config);
+  let sink!: ApplicationMetricsSink;
+  const app = createCollector({
+    store,
+    config: manager,
+    onMetricsSink(value) {
+      sink = value;
+    },
+  });
+  const busy = app.request('/ready');
+  const metrics = async () => (await app.request('/metrics')).text();
+  const trace = (signal?: AbortSignal) =>
+    app.request('/v1/traces', {
+      method: 'POST',
+      signal,
+      headers: {
+        authorization: `Bearer ${fixture.writeToken}`,
+        'x-oneaster-environment': 'test',
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    });
+  return {
+    entered: entered.promise,
+    busy,
+    sink,
+    release: release.resolve,
+    metrics,
+    trace,
+    config,
+    manager,
+    app,
+  };
+}
+
+it('a transiently busy collector admits one waiting batch without exceeding either concurrency budget', async () => {
+  const service = heldCollector();
+  try {
+    await service.entered;
+    const waiting = service.trace();
+    await vi.waitFor(async () =>
+      expect(await service.metrics()).toContain('telemetry_ingest_waiting 1\n'),
+    );
+    expect((await service.trace()).status).toBe(503);
+    expect((await service.app.request('/ready')).status).toBe(503);
+    expect(await service.metrics()).toContain('telemetry_active_trace_requests 0\n');
+    service.release();
+    expect((await service.busy).status).toBe(200);
+    expect((await waiting).status).toBe(200);
+    const stats = await service.metrics();
+    expect(stats).toContain('telemetry_ingest_waiting 0\n');
+    expect(stats).toContain('telemetry_ingest_queue_total{outcome="admitted"} 1\n');
+    expect(stats).toContain('telemetry_active_requests 0\n');
+  } finally {
+    service.release();
+    await service.app.close();
+  }
+});
+
+it('cancellation frees the waiting slot and a replaced policy cannot admit a stale request', async () => {
+  const service = heldCollector();
+  try {
+    await service.entered;
+    const abort = new AbortController();
+    const waiting = service.trace(abort.signal);
+    expect(await service.metrics()).toContain('telemetry_ingest_waiting 1\n');
+    abort.abort();
+    expect((await waiting).status).toBe(503);
+    const next = service.trace();
+    expect(await service.metrics()).toContain('telemetry_ingest_waiting 1\n');
+    service.manager.update({ ...service.config, revision: 2 });
+    service.release();
+    expect((await next).status).toBe(503);
+    const stats = await service.metrics();
+    expect(stats).toContain('telemetry_ingest_queue_total{outcome="stale"} 1\n');
+    expect(stats).toContain('telemetry_ingest_queue_total{outcome="cancelled"} 1\n');
+    expect(stats).not.toContain('outcome="admitted"');
+    expect((await service.trace()).status).toBe(200);
+    expect(await service.metrics()).toContain('telemetry_ingest_waiting 0\n');
+  } finally {
+    service.release();
+    await service.app.close();
+  }
+});
+
+it('draining cancels queued requests and rejects new batches even when a slot is free', async () => {
+  const service = heldCollector();
+  try {
+    await service.entered;
+    const pending = service.trace();
+    expect(await service.metrics()).toContain('telemetry_ingest_waiting 1\n');
+    service.sink.startDraining();
+    service.release();
+    await service.busy;
+    expect((await pending).status).toBe(503);
+    expect((await service.trace()).status).toBe(503);
+    expect(await service.metrics()).toContain('telemetry_ingest_queue_total{outcome="closed"} 1\n');
+  } finally {
+    service.release();
+    await service.app.close();
+  }
+});
+
+it('a failed policy recheck cannot strand a reserved concurrency slot', async () => {
+  const service = heldCollector(500);
+  try {
+    await service.entered;
+    const pending = service.trace();
+    expect(await service.metrics()).toContain('telemetry_ingest_waiting 1\n');
+    const status = vi.spyOn(service.manager, 'status').mockImplementation(() => {
+      throw new Error('policy unavailable');
+    });
+    service.release();
+    await service.busy;
+    const response = await pending;
+    status.mockRestore();
+    expect((await service.trace()).status).toBe(200);
+    expect(response.status).toBe(503);
+  } finally {
+    vi.restoreAllMocks();
+    service.release();
+    await service.app.close();
+  }
+});
+
+it('queue timeout and forced shutdown settle waiting requests and never start them later', async () => {
+  const service = heldCollector(40);
+  try {
+    await service.entered;
+    expect((await service.trace()).status).toBe(503);
+    expect(await service.metrics()).toContain(
+      'telemetry_ingest_queue_total{outcome="expired"} 1\n',
+    );
+    const waiting = service.trace();
+    service.app.forceClose();
+    expect((await waiting).status).toBe(503);
+    service.release();
+    expect((await service.busy).status).toBe(503);
+    expect(await service.metrics()).toContain('telemetry_ingest_waiting 0\n');
+  } finally {
+    service.release();
+    await service.app.close();
+  }
+});

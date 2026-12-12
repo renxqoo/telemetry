@@ -1,5 +1,7 @@
 export type Source = 'browser' | 'server';
-export type EventKind = 'event' | 'error';
+export type EventKind = 'event' | 'error' | 'log';
+export const logLevels = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'] as const;
+export type LogLevel = (typeof logLevels)[number];
 export type PolicyMode = 'standard' | 'strict';
 export type IssueStatus = 'open' | 'resolved' | 'ignored';
 export type AlertRuleKind =
@@ -75,6 +77,7 @@ export interface TelemetryEvent {
   id: string;
   occurred_at: string;
   kind: EventKind;
+  level?: LogLevel;
   name: string;
   properties: Properties;
   context?: EventContext;

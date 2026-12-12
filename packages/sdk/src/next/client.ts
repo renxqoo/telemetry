@@ -19,6 +19,7 @@ export type {
   BrowserPersistence,
   CaptureContext,
   CaptureEvent,
+  LogLevel,
   DebugMode,
   DefaultTelemetry,
   ResetOptions,

@@ -1,6 +1,6 @@
 import { configuration } from './config.js';
 import { createClient } from './core.js';
-import { captureAdapted, registerClient, registerClientResolver } from './adapters.js';
+import { captureAdapted, forwardLogs, registerClient, registerClientResolver } from './adapters.js';
 import {
   createBrowserIdentityManager,
   createLocalQueueStorage,
@@ -42,6 +42,7 @@ export type {
   Diagnostics,
   FlushOptions,
   FlushResult,
+  LogLevel,
   PropertyDefinitions,
   PropertyRule,
   ResetOptions,
@@ -179,6 +180,10 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
   }
 
   const client: BrowserClient = {
+    ...forwardLogs(() => {
+      if (internal.isEnabled()) syncIdentity(true);
+      return internal;
+    }),
     track(name, properties, context) {
       if (internal.isEnabled()) syncIdentity(true);
       return internal.track(name, properties, context);
@@ -299,6 +304,7 @@ const emptyDiagnostics: Diagnostics = {
 };
 
 export const telemetry: DefaultTelemetry = {
+  ...forwardLogs(getDefaultBrowserClient),
   init(options: BrowserOptions): BrowserClient {
     const existing = getDefaultBrowserClient();
     if (existing) return existing;

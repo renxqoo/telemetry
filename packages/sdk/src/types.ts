@@ -3,12 +3,14 @@ import type {
   ErrorData,
   ErrorFrame,
   EventContext,
+  LogLevel,
   Mechanism,
   PolicyMode,
   PropertyValue,
   TelemetryEvent,
 } from '../../protocol/src/types.js';
 
+export type { LogLevel };
 export type TrackProperties = Readonly<Record<string, PropertyValue | undefined>>;
 export type SuperPropertyValue = PropertyValue | undefined | (() => PropertyValue | undefined);
 export type SuperProperties = Readonly<Record<string, SuperPropertyValue>>;
@@ -100,6 +102,9 @@ export interface CommonOptions {
   captureSafeMessage?: boolean;
   redactKeys?: readonly string[];
   events?: Readonly<Record<string, PropertyDefinitions>>;
+  logs?: Readonly<Record<string, PropertyDefinitions>>;
+  logLevel?: LogLevel;
+  logSampleRate?: number;
   errorProperties?: PropertyDefinitions;
   errorCodes?: readonly string[];
   safeMessages?: Readonly<Record<string, string>>;
@@ -138,7 +143,16 @@ export interface Diagnostics {
   queuedBytes: number;
   state: 'active' | 'flushing' | 'closing' | 'closed';
 }
-export interface TelemetryClient {
+export type LogMethods = Record<
+  Lowercase<LogLevel>,
+  (
+    this: void,
+    name: string,
+    properties?: TrackProperties,
+    context?: CaptureContext,
+  ) => string | null
+>;
+export interface TelemetryClient extends LogMethods {
   track(
     this: void,
     name: string,

@@ -2,7 +2,7 @@ import { utf8Bytes } from '../../protocol/src/index.js';
 import type { ProfileMutationRequest } from '../../protocol/src/types.js';
 import { configuration } from './config.js';
 import { createClient } from './core.js';
-import { registerClient } from './adapters.js';
+import { forwardLogs, registerClient } from './adapters.js';
 import { safeProperties, sanitizeProfileIncrement, sanitizeProfileUnset } from './normalize.js';
 import { sendProfileMutation } from './transport.js';
 import type { ServerClient, ServerOptions, TrackProperties } from './types.js';
@@ -67,6 +67,7 @@ export function createServerClient(options: ServerOptions): ServerClient {
   }
 
   const client: ServerClient = {
+    ...forwardLogs(() => internal),
     track: internal.track,
     captureError: internal.captureError,
     registerProperties: internal.registerProperties,

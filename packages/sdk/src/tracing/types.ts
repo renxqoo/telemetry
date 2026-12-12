@@ -102,6 +102,11 @@ export interface TraceFlushResult {
 export interface Tracer {
   startSpan(this: void, options: StartSpanOptions): SpanHandle;
   withSpan<T>(this: void, options: StartSpanOptions, callback: (span: SpanHandle) => T): T;
+  withStreamSpan(
+    this: void,
+    options: StartSpanOptions,
+    callback: (span: SpanHandle) => Response | Promise<Response>,
+  ): Promise<Response>;
   currentContext(this: void): SpanContext | undefined;
   setEnabled(this: void, enabled: boolean): void;
   flush(this: void, options?: { timeoutMs?: number }): Promise<TraceFlushResult>;

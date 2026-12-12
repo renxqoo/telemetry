@@ -1,5 +1,19 @@
-import type { CaptureContext, InternalClient, TelemetryClient } from './types.js';
+import type { CaptureContext, InternalClient, LogMethods, TelemetryClient } from './types.js';
 import type { Mechanism } from '../../protocol/src/types.js';
+
+export function forwardLogs(resolve: () => LogMethods | null): LogMethods {
+  function method(key: keyof LogMethods): TelemetryClient['track'] {
+    return (...args) => resolve()?.[key](...args) ?? null;
+  }
+  return {
+    trace: method('trace'),
+    debug: method('debug'),
+    info: method('info'),
+    warn: method('warn'),
+    error: method('error'),
+    fatal: method('fatal'),
+  };
+}
 
 export function read(value: unknown, key: PropertyKey): unknown {
   try {

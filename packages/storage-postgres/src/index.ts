@@ -18,7 +18,7 @@ import type {
   WriteReceipt,
 } from '../../storage-contract/src/index.js';
 import { StoreError } from '../../storage-contract/src/index.js';
-import type { Acknowledgement } from '../../protocol/src/types.js';
+import { logLevels, type Acknowledgement } from '../../protocol/src/types.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import {
@@ -47,14 +47,15 @@ function hashAllowedServices(services: readonly string[]): string {
 }
 
 const appendEventsSql =
-  'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)';
+  'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)';
 const findEventsSql =
-  'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37)';
+  'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)';
 const getEventSql =
   'SELECT status,event_json FROM telemetry.get_event_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)';
 
 function validateAccess(access: QueryAccess | TraceQueryAccess) {
   const allowedKinds = 'allowedKinds' in access ? access.allowedKinds : ['span'];
+  const logQuery = access.queryKind === 'logs' || access.queryKind === 'log';
   if (
     !access.projectId ||
     !access.environment ||
@@ -63,12 +64,14 @@ function validateAccess(access: QueryAccess | TraceQueryAccess) {
     !access.queryDigest ||
     !access.allowedServices.length ||
     !allowedKinds.length ||
-    allowedKinds.some(
-      (kind) =>
-        kind !== 'event' &&
-        kind !== 'error' &&
-        !(kind === 'span' && ['spans', 'trace'].includes(access.queryKind)),
-    )
+    (logQuery
+      ? allowedKinds.length !== 1 || allowedKinds[0] !== 'log'
+      : allowedKinds.some(
+          (kind) =>
+            kind !== 'event' &&
+            kind !== 'error' &&
+            !(kind === 'span' && ['spans', 'trace'].includes(access.queryKind)),
+        ))
   )
     throw new StoreError('forbidden');
   if (
@@ -219,6 +222,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     const fpArr: (string | null)[] = [];
     const truncArr: (boolean | null)[] = [];
     const srArr: (number | null)[] = [];
+    const levelArr =
+      sorted[0]?.payload.kind === 'log' ? sorted.map((item) => item.payload.level!) : null;
     for (let i = 0; i < sorted.length; i++) {
       const item = sorted[i]!;
       const p = item.payload;
@@ -246,6 +251,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       fpArr,
       truncArr,
       srArr,
+      levelArr,
     };
   }
 
@@ -269,6 +275,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       fpArr,
       truncArr,
       srArr,
+      levelArr,
     } = buildEventArrays(sorted);
 
     try {
@@ -302,6 +309,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             truncArr,
             srArr,
             requireHa,
+            levelArr,
           ],
           value,
           'telemetry_append_events_tx',
@@ -372,10 +380,10 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           const ins = await connections.query(
             connection,
             `INSERT INTO telemetry.telemetry_events
- (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until)
- SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,u.occurred_at,$6,$7,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,r.policy_version,r.retain_until
- FROM unnest($1::text[],$9::timestamptz[],$10::text[],$11::jsonb[],$12::jsonb[],$13::jsonb[],$14::text[],$15::boolean[],$16::double precision[])
-  AS u(id,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate)
+ (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level)
+ SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,u.occurred_at,$6,$7,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,r.policy_version,r.retain_until,u.level
+ FROM unnest($1::text[],$9::timestamptz[],$10::text[],$11::jsonb[],$12::jsonb[],$13::jsonb[],$14::text[],$15::boolean[],$16::double precision[],$17::text[])
+  AS u(id,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate,level)
  JOIN telemetry.ingest_receipts r ON r.project_id=$2 AND r.environment=$3 AND r.service=$4 AND r.source=$5 AND r.event_id=u.id
  WHERE r.first_operation_id=$8::uuid AND r.event_id=ANY($1::text[])`,
             [
@@ -399,35 +407,38 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               freshSorted.map((e) => e.fingerprint ?? null),
               freshSorted.map((e) => e.payload.truncated ?? null),
               freshSorted.map((e) => e.payload.sample_rate ?? null),
+              freshSorted.map((e) => e.payload.level ?? null),
             ],
             value,
           );
           if (ins.rowCount !== freshSorted.length) throw new StoreError('storage_integrity_error');
-          const freshFirst = receiptById.get(freshSorted[0]!.payload.id)!;
-          await connections.query(
-            connection,
-            `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::jsonb[],$13::text[])`,
-            [
-              current.projectId,
-              current.environment,
-              current.service,
-              current.source,
-              current.release,
-              new Date(freshFirst.first_received_at).toISOString(),
-              new Date(freshFirst.retain_until).toISOString(),
-              freshSorted.map((e) => e.payload.id),
-              freshSorted.map((e) => e.payload.kind),
-              freshSorted.map((e) => e.payload.name),
-              freshSorted.map((e) =>
-                e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
-              ),
-              freshSorted.map((e) =>
-                e.payload.error !== undefined ? JSON.stringify(e.payload.error) : null,
-              ),
-              freshSorted.map((e) => e.fingerprint ?? null),
-            ],
-            value,
-          );
+          if (freshSorted[0]!.payload.kind !== 'log') {
+            const freshFirst = receiptById.get(freshSorted[0]!.payload.id)!;
+            await connections.query(
+              connection,
+              `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::jsonb[],$13::text[])`,
+              [
+                current.projectId,
+                current.environment,
+                current.service,
+                current.source,
+                current.release,
+                new Date(freshFirst.first_received_at).toISOString(),
+                new Date(freshFirst.retain_until).toISOString(),
+                freshSorted.map((e) => e.payload.id),
+                freshSorted.map((e) => e.payload.kind),
+                freshSorted.map((e) => e.payload.name),
+                freshSorted.map((e) =>
+                  e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
+                ),
+                freshSorted.map((e) =>
+                  e.payload.error !== undefined ? JSON.stringify(e.payload.error) : null,
+                ),
+                freshSorted.map((e) => e.fingerprint ?? null),
+              ],
+              value,
+            );
+          }
         }
         const duplicateEvents = events.filter(
           (event) => receiptById.get(event.payload.id)!.first_operation_id !== operationId,
@@ -529,7 +540,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           await transaction(operation, null, async (connection, value) => {
             await connections.query(
               connection,
-              `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',ARRAY[$3::text]::text,true),set_config('telemetry.kinds','{"event","error"}',true)`,
+              `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',ARRAY[$3::text]::text,true),set_config('telemetry.kinds','{"event","error","log"}',true)`,
               [current.projectId, current.environment, current.service],
               value,
             );
@@ -622,6 +633,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               arrays.truncArr,
               arrays.srArr,
               requireHa,
+              arrays.levelArr,
             ],
             value,
             'telemetry_append_events_tx',
@@ -666,9 +678,21 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       throw new StoreError('invalid_request');
     positiveInteger(current.retentionDays, 'retentionDays', 3660);
     positiveInteger(current.receiptDays, 'receiptDays', 3660);
+    const logs = events[0]!.payload.kind === 'log';
     const ids = new Set<string>();
     for (let index = 0; index < events.length; index++) {
       const event = events[index]!;
+      const { kind, level, error } = event.payload;
+      if (
+        (kind === 'log') !== logs ||
+        (logs
+          ? level === undefined ||
+            !logLevels.includes(level) ||
+            error !== undefined ||
+            event.fingerprint !== undefined
+          : (kind !== 'event' && kind !== 'error') || level !== undefined)
+      )
+        throw new StoreError('invalid_request');
       if (ids.has(event.payload.id) || !/^[a-f0-9]{64}$/.test(event.digest))
         throw new StoreError('invalid_request', 'not_committed', [
           { index, id: event.payload.id, reason: 'invalid_identity' },
@@ -695,6 +719,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       current.policyVersion,
       current.retentionDays,
       current.receiptDays,
+      logs,
     ]);
     return eventDispatcher.enqueue(laneKey, batch, operation);
   }
@@ -714,8 +739,13 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
         access.allowedKinds[0] !== 'error')
     )
       throw new StoreError('forbidden');
-    if (!errors && access.queryKind !== 'events') throw new StoreError('forbidden');
+    if (!errors && access.queryKind !== 'events' && access.queryKind !== 'logs')
+      throw new StoreError('forbidden');
     if (
+      (access.queryKind === 'logs' &&
+        (query.code !== undefined || query.fingerprint !== undefined)) ||
+      (query.level !== undefined &&
+        (access.queryKind !== 'logs' || !logLevels.includes(query.level))) ||
       !Number.isInteger(query.limit) ||
       query.limit < 1 ||
       query.limit > 500 ||
@@ -771,6 +801,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             query.country ?? null,
             query.region ?? null,
             query.city ?? null,
+            query.level ?? null,
           ],
           value,
           'telemetry_find_events_tx',
@@ -806,7 +837,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
   ): Promise<SerializedEventLookup> {
     if (options.role !== 'query') throw new StoreError('forbidden');
     validateAccess(access);
-    if (access.queryKind !== 'event' && access.queryKind !== 'error')
+    if (access.queryKind !== 'event' && access.queryKind !== 'error' && access.queryKind !== 'log')
       throw new StoreError('forbidden');
     const servicesDigest = hashAllowedServices(access.allowedServices);
     return transaction<SerializedEventLookup>(
@@ -958,11 +989,13 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    ((inhparent='telemetry.telemetry_events'::regclass AND inhrelid=to_regclass('telemetry.events_'||today.suffix))
    OR (inhparent='telemetry.trace_spans'::regclass AND inhrelid=to_regclass('telemetry.spans_'||today.suffix)))) AS partition_ready,
  (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass])) AS policies_ready,
+ (SELECT count(*)=2 FROM pg_index WHERE indisvalid AND indisready AND indrelid='telemetry.telemetry_events'::regclass
+   AND indexrelid IN (to_regclass('telemetry.telemetry_logs_page_idx'),to_regclass('telemetry.telemetry_logs_level_idx'))) AS logs_ready,
  CASE WHEN $1='collector' THEN
    has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.telemetry_events','INSERT')
    AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','INSERT')
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
-   AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[])','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[])','EXECUTE')
    AND has_column_privilege(current_user,'telemetry.alert_outbox','source','INSERT')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','first_expiry','UPDATE')
@@ -980,7 +1013,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.trace_rollups_hourly','first_expiry','SELECT')
    AND has_column_privilege(current_user,'telemetry.daily_active_users','kind','SELECT')
    AND has_column_privilege(current_user,'telemetry.hourly_active_users','kind','SELECT')
-   AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE')
    AND pg_has_role(current_user,'telemetry_sql_reader','SET') END AS privileges_ready
  FROM telemetry.schema_version CROSS JOIN today WHERE version=2`,
@@ -992,6 +1025,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             !schema.rows[0].partition_ready ||
             !schema.rows[0].policies_ready ||
             !schema.rows[0].privileges_ready ||
+            !schema.rows[0].logs_ready ||
             !schema.rows[0].trace_ready
           )
             throw new StoreError('storage_unavailable');

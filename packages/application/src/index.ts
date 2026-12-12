@@ -1,7 +1,9 @@
 import { Hono } from 'hono';
+import { createAdmission } from './admission.js';
 import { routePath } from 'hono/route';
 import {
   isValidInstant,
+  logLevels,
   parseEnvelopeWithCanonicals,
   parseProfileMutation,
   ProtocolError,
@@ -140,7 +142,9 @@ interface Context {
   startedAt: number;
 }
 
+type LogOutcome = 'stored' | 'already_present' | 'policy_rejected';
 interface Runtime {
+  logMetric(outcome: LogOutcome, count: number): void;
   traceMetric(name: TraceMetric, amount: number): void;
   app: Hono;
   httpApp: HttpApplication;
@@ -181,7 +185,8 @@ const sharedFilters = [
 ];
 const countryFilterPattern = /^[A-Za-z]{2}$/;
 const eventsFilterSet = new Set([...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id']);
-const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint']);
+const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint', 'trace_id', 'span_id']);
+const logsFilterSet = new Set([...eventsFilterSet, 'level']);
 const detailFilterSet = new Set(['environment', 'service', 'symbolicate']);
 const metaFilterKeys = new Set(['environment', 'cursor', 'from', 'to', 'limit']);
 
@@ -255,9 +260,10 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
   const contexts = new WeakMap<Request, Context>();
   const timeoutResolvers = new WeakMap<Request, (response: Response) => void>();
   const active = new Set<Context>();
-  let activeTraces = 0;
+  const admission = createAdmission();
   const counts = new Map<string, number>();
   const traceMetrics = new Map<TraceMetric, number>();
+  const logMetrics = new Map<LogOutcome, number>();
   const storageIncidents = new Map<string, number>();
   const pendingCleanup = new Map<string, number>();
   let reloadFailures = 0;
@@ -266,7 +272,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     if (context.responded && context.pending === 0 && !context.released) {
       context.released = true;
       clearTimeout(context.timer);
-      if (active.delete(context) && context.trace) activeTraces -= 1;
+      if (active.delete(context)) admission.release(context.trace);
       if (active.size === 0) serverControl.scheduleIdleSweep();
     }
   }
@@ -447,15 +453,34 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       corsOrigin = origin;
     }
 
-    if (active.size >= configuration.limits.max_concurrent) {
-      const response = buildErrorResponse(request, new HttpError('overloaded'), corsOrigin, trace);
-      recordRequestMetrics(route, request.method, response.status, startedAt, configuration);
-      c.res = response;
-      return;
+    const deadlineAtMs = now() + configuration.limits.request_timeout_ms;
+    const ingest =
+      role === 'collector' &&
+      request.method === 'POST' &&
+      (trace || route === '/v1/ingest/server' || route === '/v1/ingest/browser');
+    const ticket =
+      draining && ingest
+        ? false
+        : admission.enter(configuration.limits, trace, request.signal, ingest);
+    const queued = typeof ticket !== 'boolean';
+    let accepted = queued ? await ticket : ticket;
+    let remainingMs = configuration.limits.request_timeout_ms;
+    if (queued && accepted) {
+      accepted = admission.confirm(trace, () => {
+        if (draining) return 'closed';
+        if (request.signal.aborted) return 'cancelled';
+        remainingMs = Math.min(
+          remainingMs - Math.floor(performance.now() - startedAt),
+          deadlineAtMs - now(),
+        );
+        if (remainingMs <= 0) return 'expired';
+        const policy = options.config.status();
+        if (!policy.valid || policy.active_revision !== configuration.revision) return 'stale';
+        return 'admitted';
+      });
     }
-
-    if (trace && activeTraces >= configuration.limits.traces.max_concurrent) {
-      const response = buildErrorResponse(request, new HttpError('overloaded'), corsOrigin, true);
+    if (!accepted) {
+      const response = buildErrorResponse(request, new HttpError('overloaded'), corsOrigin, trace);
       recordRequestMetrics(route, request.method, response.status, startedAt, configuration);
       c.res = response;
       return;
@@ -466,7 +491,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       configuration,
       operation: {
         signal: controller.signal,
-        deadlineAtMs: now() + configuration.limits.request_timeout_ms,
+        deadlineAtMs,
       },
       controller,
       timer: undefined as unknown as ReturnType<typeof setTimeout>,
@@ -505,11 +530,10 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       controller.abort();
       release(context);
     }
-    context.timer = setTimeout(interrupt, configuration.limits.request_timeout_ms);
+    context.timer = setTimeout(interrupt, remainingMs);
 
     contexts.set(request, context);
     active.add(context);
-    if (trace) activeTraces += 1;
 
     request.signal.addEventListener('abort', interrupt, { once: true });
 
@@ -604,8 +628,10 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
       lines.push(`telemetry_storage_incidents_total{${labels}} ${count}`);
     for (const [nodeId, pending] of pendingCleanup)
       lines.push(`telemetry_storage_pending_cleanup{node=${JSON.stringify(nodeId)}} ${pending}`);
+    for (const [outcome, count] of logMetrics)
+      lines.push(`telemetry_logs_total{outcome="${outcome}"} ${count}`);
     for (const [key, value] of traceMetrics) lines.push(`telemetry_traces_${key}_total ${value}`);
-    if (role === 'collector') lines.push(`telemetry_active_trace_requests ${activeTraces}`);
+    if (role === 'collector') lines.push(...admission.metrics());
     return new Response(`${lines.join('\n')}\n`, {
       status: 200,
       headers: { 'content-type': 'text/plain; version=0.0.4' },
@@ -707,6 +733,8 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     keepAliveMs,
     isIdle: () => active.size === 0,
     onClose() {
+      draining = true;
+      admission.close();
       for (const context of active) {
         clearTimeout(context.timer);
         context.interrupt();
@@ -725,6 +753,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     },
     startDraining() {
       draining = true;
+      admission.cancelPending();
       serverControl.closeIdleSockets();
     },
   });
@@ -738,6 +767,9 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     readBody,
     readJson,
     operation,
+    logMetric(outcome, count) {
+      logMetrics.set(outcome, (logMetrics.get(outcome) ?? 0) + count);
+    },
     traceMetric(name, amount) {
       if (Number.isFinite(amount) && amount > 0)
         traceMetrics.set(name, (traceMetrics.get(name) ?? 0) + amount);
@@ -782,7 +814,12 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         source === 'server'
           ? authenticateAccount(configuration, request.headers.get('authorization') ?? undefined)
           : undefined;
-      if (identity && !identity.permissions.has('write:server')) throw new HttpError('forbidden');
+      if (
+        identity &&
+        !identity.permissions.has('write:server') &&
+        !identity.permissions.has('write:logs')
+      )
+        throw new HttpError('forbidden');
       const compiled = compileConfig(configuration);
       const peerRequest: PeerRequest = {
         headers: request.headers,
@@ -803,6 +840,9 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
       }
       const parsedBody = await decodeIngestJsonBody(instance, request, ingestBodyLimitBytes);
       const { envelope, eventCanonicals } = parseEnvelopeWithCanonicals(parsedBody, source);
+      const isLog = envelope.events[0]!.kind === 'log';
+      if (identity && !identity.permissions.has(isLog ? 'write:logs' : 'write:server'))
+        throw new HttpError('forbidden');
       let project = identity?.project;
       if (source === 'browser') {
         const entry = envelope.project_key
@@ -813,6 +853,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         if (
           !origin ||
           !entry.origins.has(origin) ||
+          (isLog && !entry.key.allow_logs) ||
           entry.key.environment !== envelope.environment ||
           entry.key.service !== envelope.service
         ) {
@@ -842,12 +883,13 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
           project.browser_ip_quota.burst,
         );
       }
+      const quota = isLog ? (project.log_quota ?? project.quota) : project.quota;
       consumeQuota(
         configuration,
-        `${project.id}:${source}`,
+        isLog ? `${project.id}:logs:${source}` : `${project.id}:${source}`,
         envelope.events.length,
-        project.quota.events_per_second,
-        project.quota.burst,
+        quota.events_per_second,
+        quota.burst,
       );
       const dryRun = queryParam(request.url, 'dry_run') === 'true';
       let projected: TelemetryEvent[];
@@ -870,7 +912,8 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
               errors: error.items ?? [{ index: 0, reason: error.code }],
             });
           }
-          if (options.store.diagnostics && error.items?.length) {
+          if (isLog) instance.logMetric('policy_rejected', envelope.events.length);
+          else if (options.store.diagnostics && error.items?.length) {
             const policy = compiledProjectPolicy(project);
             const strictMode = project.policy_mode === 'strict';
             const toRecord = error.items.slice(0, 3);
@@ -970,7 +1013,9 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
                 release: envelope.release,
                 buildId: envelope.build_id,
                 policyVersion: String(configuration.revision),
-                retentionDays: configuration.retention.event_days,
+                retentionDays: isLog
+                  ? (configuration.retention.log_days ?? configuration.retention.event_days)
+                  : configuration.retention.event_days,
                 receiptDays: configuration.retention.receipt_days,
               },
               events,
@@ -982,6 +1027,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
       let ackJson = '[';
       for (let i = 0; i < receipt.acknowledged.length; i += 1) {
         const item = receipt.acknowledged[i]!;
+        if (isLog) instance.logMetric(item.status, 1);
         if (i > 0) ackJson += ',';
         ackJson += `{"id":${JSON.stringify(item.id)},"status":"${item.status}","received_at":"${item.received_at}","retain_until":"${item.retain_until}"}`;
       }
@@ -1104,14 +1150,18 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
     });
   });
 
-  function authorizeQueryIdentity(request: Request, kind: 'events' | 'errors' | 'event' | 'error') {
+  function authorizeQueryIdentity(request: Request, kind: QueryAccess['queryKind']) {
     const { configuration } = instance.context(request);
     const identity = authenticateAccount(
       configuration,
       request.headers.get('authorization') ?? undefined,
     );
-    if (!identity.permissions.has(kind.startsWith('error') ? 'read:errors' : 'read:events'))
-      throw new HttpError('forbidden');
+    const permission = kind.startsWith('log')
+      ? 'read:logs'
+      : kind.startsWith('error')
+        ? 'read:errors'
+        : 'read:events';
+    if (!identity.permissions.has(permission)) throw new HttpError('forbidden');
     consumeQueryQuota(
       configuration,
       identity.project.id,
@@ -1127,26 +1177,23 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
     configuration: Configuration,
     identity: CompiledAccount,
     parameters: Record<string, string>,
-    kind: 'events' | 'errors' | 'event' | 'error',
+    kind: QueryAccess['queryKind'],
   ): QueryAccess {
     if (!parameters.environment || !identity.environments.has(parameters.environment))
       throw new HttpError('forbidden');
-    if (
-      kind !== 'event' &&
-      kind !== 'error' &&
-      parameters.service &&
-      !identity.services.has(parameters.service)
-    )
+    if (kind.endsWith('s') && parameters.service && !identity.services.has(parameters.service))
       throw new HttpError('forbidden');
     return {
       projectId: identity.project.id,
       environment: parameters.environment,
       allowedServices: identity.sortedServices,
-      allowedKinds: kind.startsWith('error')
-        ? ['error']
-        : identity.permissions.has('read:errors')
-          ? ['error', 'event']
-          : ['event'],
+      allowedKinds: kind.startsWith('log')
+        ? ['log']
+        : kind.startsWith('error')
+          ? ['error']
+          : identity.permissions.has('read:errors')
+            ? ['error', 'event']
+            : ['event'],
       actorKeyId: identity.account.key_id,
       requestId: getRequestId(request),
       queryKind: kind,
@@ -1155,8 +1202,11 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
     };
   }
 
-  for (const kind of ['events', 'errors'] as const) {
-    const allowedSet = kind === 'events' ? eventsFilterSet : errorsFilterSet;
+  for (const [kind, detailKind, allowedSet] of [
+    ['events', 'event', eventsFilterSet],
+    ['errors', 'error', errorsFilterSet],
+    ['logs', 'log', logsFilterSet],
+  ] as const) {
     app.get(`/v1/${kind}`, async (c) => {
       const request = c.req.raw;
       const { configuration, identity } = authorizeQueryIdentity(request, kind);
@@ -1191,6 +1241,8 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
         (parameters.source !== undefined &&
           parameters.source !== 'browser' &&
           parameters.source !== 'server') ||
+        (parameters.level !== undefined &&
+          !logLevels.some((level) => level === parameters.level)) ||
         (parameters.device_type !== undefined && !validDeviceTypes.has(parameters.device_type)) ||
         (parameters.country !== undefined && !countryFilterPattern.test(parameters.country))
       )
@@ -1216,7 +1268,7 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
       }
       access.queryDigest = binding;
       const page = await instance.operation(request, (operationOptions) =>
-        kind === 'events'
+        kind !== 'errors'
           ? options.store.reader.findEvents(query, access, operationOptions)
           : options.store.reader.findErrors(query, access, operationOptions),
       );
@@ -1229,7 +1281,6 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
 
     app.get(`/v1/${kind}/:source/:id`, async (c) => {
       const request = c.req.raw;
-      const detailKind = kind === 'events' ? 'event' : 'error';
       const { configuration, identity } = authorizeQueryIdentity(request, detailKind);
       const parameters = parseQueryStrings(request.url, detailFilterSet);
       const source = c.req.param('source');

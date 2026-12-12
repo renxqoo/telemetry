@@ -130,7 +130,8 @@ function resolveAllowedKinds(
 ): ('event' | 'error' | 'span')[] {
   const allowed = access.allowedKinds;
   const resolved = allowed ? requested.filter((kind) => allowed.includes(kind)) : [...requested];
-  if (resolved.length === 0) throw new StoreError('forbidden');
+  if (!resolved.length || resolved.some((kind) => !['event', 'error', 'span'].includes(kind)))
+    throw new StoreError('forbidden');
   return resolved;
 }
 

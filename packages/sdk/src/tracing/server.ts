@@ -9,6 +9,7 @@ import {
   type SpanData,
 } from '../../../protocol/src/traces/types.js';
 import { validateContext, sampled } from './propagation.js';
+import { traceResponse } from './stream.js';
 import { createExporter } from './exporter.js';
 import {
   tracerDefaults,
@@ -615,6 +616,23 @@ export function createTracer(input: TracerOptions): Tracer {
           if (!asynchronous) finish();
         }
       });
+    },
+    async withStreamSpan(start, callback) {
+      const span = startSpan(start);
+      const scope = { context: span.context, generation };
+      const available = () => enabled && !closed && generation === scope.generation;
+      contexts++;
+      try {
+        return await traceResponse(
+          span,
+          callback,
+          (action) => (available() ? als.run(scope, action) : action()),
+          available,
+        );
+      } finally {
+        contexts--;
+        if (closed && contexts === 0) als.disable();
+      }
     },
     currentContext,
     setEnabled(next) {

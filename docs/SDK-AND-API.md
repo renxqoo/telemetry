@@ -4,7 +4,7 @@
 
 ## 1. 项目、身份与权限
 
-一个项目对应一个独立数据域，项目内区分环境。服务帐号凭证固定绑定一个项目、允许的环境和服务，以及 `write:server`、`read:events`、`read:errors` 权限子集。浏览器公开写入标识绑定项目、环境、服务和允许的 Origin；不具有查询权限。
+一个项目对应一个独立数据域，项目内区分环境。服务帐号凭证固定绑定一个项目、允许的环境和服务，以及服务端、日志、链路和项目管理对应的权限子集。浏览器公开写入标识绑定项目、环境、服务和允许的 Origin；不具有查询权限。
 
 环境、服务等请求字段必须与认证范围匹配。服务端根据端点与有效凭证设置 `source=browser|server`；载荷不得自行指定可信来源、接收时间或认证主体。浏览器的用户 ID、请求 ID 仅作不可信关联信息，不能作为身份认证依据。
 
@@ -32,13 +32,14 @@
 | --- | --- |
 | `id` | UUID v4，小写规范形式；SDK 创建后重试保持不变 |
 | `occurred_at` | UTC ISO 时间，毫秒精度，例如 `2026-11-01T02:00:00.000Z`；是客户端时间，非排序权威 |
-| `kind` | `event` 或 `error` |
-| `name` | 1–64 字节，匹配 `[a-z][a-z0-9_.-]*`；普通事件名须在项目配置注册 |
+| `kind` | `event`、`error` 或 `log`。日志单独成批，见[结构化日志](LOGS.md) |
+| `level` | 仅 log 必填。TRACE、DEBUG、INFO、WARN、ERROR、FATAL |
+| `name` | 1–64 字节，匹配 `[a-z][a-z0-9_.-]*`；严格模式按类别在项目中注册 |
 | `properties` | 最多 32 个注册键，整个对象 ≤ 2 KiB；值为有限安全数字、布尔、≤256 字节字符串或 null，不允许任意嵌套对象 |
 | `context` | 可选的 `request_id`、`trace_id`、`span_id`、`user_id`、`session_id`、`route`；trace/span 配对规则见下文，其余字段 ≤128 字节，route ≤256 字节 |
 | `truncated` | 可选布尔值，表示 SDK 已裁剪允许裁剪的字段，默认 false |
 | `sample_rate` | 可选有限数字，0 < 值 ≤ 1，表示显式配置的采样比例，默认 1；不作为可信计费或自动放大计数依据 |
-| `error` | 仅 error 事件必需，event 事件不得提供 |
+| `error` | 仅 error 必填，其余类别不得提供 |
 
 未知结构字段拒绝。项目属性按注册类型与值约束检查。金额只可作为明确单位的分析属性发送，不作为账务依据。客户端发生时间偏差单独标记，接收时间与保留期限由存储事务确定。
 
@@ -135,7 +136,7 @@ await telemetry.close({ timeoutMs: 2000 });
 | 端点 | 认证与结果 |
 | --- | --- |
 | `POST /v1/ingest/browser` | 公开 project_key；Origin、环境、服务约束；source 固定 browser |
-| `POST /v1/ingest/server` | `Authorization: Bearer <write-token>`；要求 write:server；source 固定 server |
+| `POST /v1/ingest/server` | `Authorization: Bearer <write-token>`；日志要求 write:logs，事件和异常要求 write:server；source 固定 server |
 
 正常请求 `Content-Type: application/json`，`Content-Encoding` 支持缺省、`identity` 或单层 `gzip`。压缩前与解压后字节上限均为 32 KiB（超限返回 `413 payload_too_large`），其他或重复编码返回 `415 unsupported_media`，损坏的 gzip 返回 `400 invalid_request`；该规则同时适用于 `/v1/ingest/{browser,server}` 与需要 `write:server` 的 `/v1/profiles/server`，浏览器 CORS 预检允许 `Content-Type, Content-Encoding`。浏览器可通过同源固定代理路径访问；代理剥离 Cookie、认证头和上游私密头，不给浏览器路径注入服务端写入凭证。跨域方式只开放明确 Origin，浏览器写入不使用 Cookie 认证。浏览器 SDK 的 `identify(userId)` 只为事件设置用户标识。画像与持久化设备关联由服务端在确认业务身份后写入。告警规则响应只返回渠道类型和签名密钥配置状态，渠道 URL 和密钥通过写入接口配置。告警规则的 `source` 默认为 `server`，需要浏览器信号时显式选择 `browser` 或 `all`。`trace_latency` 仅有服务端信号。普通风险指标可以混合来源，需要可信来源的统计通过 `POST /v1/analytics/query` 的 `filters` 传入 `[{"field":"source","op":"eq","value":"server"}]`。
 
@@ -217,11 +218,13 @@ await telemetry.close({ timeoutMs: 2000 });
 | API | 必需范围与能力 |
 | --- | --- |
 | `GET /v1/events` | read:events；environment、from、to；source、name、service、release、request_id、trace_id、span_id、user_id 为可选精确筛选 |
+| `GET /v1/logs` | read:logs。按事件列表条件及 level 精确筛选 |
+| `GET /v1/logs/{source}/{id}` | read:logs。指定 environment 和 service |
 | `GET /v1/errors` | read:errors；environment、from、to；固定 error 类别，可筛选 code、fingerprint、service、release、request_id |
 | `GET /v1/events/{source}/{id}` | read:events；指定 environment 和 service；error-only 凭证使用下面的错误详情端点 |
 | `GET /v1/errors/{source}/{id}` | read:errors；指定 environment 和 service；只返回 kind=error 的记录 |
 
-项目和 allowedServices 从当前凭证与有效配置取得。列表未指定 service 时，只查询允许服务集合；指定 service 必须属于该集合。allowedKinds 由端点和当前权限确定：events 端点允许 event/error，errors 端点固定只允许 error。详情、收据与到期判断同时受服务与类别范围限制，越范围记录统一视为 404，不能通过收据存在性泄漏另一服务或普通事件的数据。
+项目和 allowedServices 从当前凭证与有效配置取得。列表未指定 service 时，只查询允许服务集合；指定 service 必须属于该集合。allowedKinds 由端点和当前权限确定：events 端点允许 event/error，errors 端点固定只允许 error，logs 端点固定只允许 log。详情、收据与到期判断同时受服务与类别范围限制，越范围记录统一视为 404，不能通过收据存在性泄漏另一服务或普通事件的数据。
 
 详情在完成同事务审计后，把 found 映射为 200、expired 映射为 410 event_expired、absent 映射为 404 not_found。只有可见且类别匹配的过期收据可以产生 410；错误详情查询普通事件 ID 时始终返回 404，包括普通事件已删除、仅剩收据的情况。收据不再保留后返回 404，不承诺无限期判断到期；依赖或审计失败仍返回 503。
 
@@ -237,7 +240,7 @@ v1 分页与导出始终采用 live-pagination，不提供跨页严格快照。�
 
 ## 6. CLI 与版本演进
 
-CLI 提供 events list、errors list、events get、errors get、export、symbolicate 和 doctor；源码入口为 `bun packages/cli/src/main.ts`，构建入口为 `bun dist/packages/cli/src/main.js`。list/get 调用 HTTP API，详情必须携带环境、服务、来源和 ID。export 逐页写 NDJSON 和附属清单，记录时间范围、筛选摘要、条数、是否完成及 live-pagination 语义。退出状态为 0 完成、1 运行失败、2 参数错误、3 部分导出；半份文件不得标为完整导出。
+CLI 提供 events list、errors list、logs list、events get、errors get、logs get、export、symbolicate 和 doctor；源码入口为 `bun packages/cli/src/main.ts`，构建入口为 `bun dist/packages/cli/src/main.js`。list/get 调用 HTTP API，详情必须携带环境、服务、来源和 ID。export 逐页写 NDJSON 和附属清单，记录时间范围、筛选摘要、条数、是否完成及 live-pagination 语义。退出状态为 0 完成、1 运行失败、2 参数错误、3 部分导出；半份文件不得标为完整导出。
 
 symbolicate 仅从显式指定的本地构建目录读取，与 service/release/build_id 匹配；拒绝目录逃逸和任意网络下载。结构化帧使用行号从 1、列号从 0 开始的协议，CLI 转换成源码映射库要求的坐标并用人工样本验收。doctor 输出版本、端点连通性和权限范围，不输出秘密或完整连接串。
 
@@ -263,4 +266,4 @@ Next.js 接入依据是 OneAster Client 当前安装包的本地文档；实际�
 
 tracing/server 导出、OTLP 接收、trace 查询及 CLI 的独立契约见 [链路规格](design/TRACES-SPEC.md)，接入见 [tracing SDK](../packages/sdk/TRACING.md)。trace 不是 event/error，不共享事件白名单或逐项 ACK；写读分别需要 write:traces/read:traces。
 
-event/error 可显式传入 context.span_id，必须同时提供合法非零 32 位十六进制 trace_id，span_id 为非零 16 位十六进制，二者规范化小写。SDK 使用 `{traceId,spanId}`。省略 span_id 时，旧 trace_id 仍按宽松文本契约接受。`/v1/events` 的 span_id 精确筛选也必须配合法 trace_id；不会自动跨表拼接或扩大查询权限。
+event/error/log 可显式传入 context.span_id，必须同时提供合法非零 32 位十六进制 trace_id，span_id 为非零 16 位十六进制，二者规范化小写。SDK 使用 `{traceId,spanId}`。省略 span_id 时，旧 trace_id 仍按宽松文本契约接受。`/v1/events`、`/v1/errors` 和 `/v1/logs` 的 span_id 精确筛选也必须配合法 trace_id；不会自动跨表拼接或扩大查询权限。

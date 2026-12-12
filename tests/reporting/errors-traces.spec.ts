@@ -221,8 +221,16 @@ test('published TS tracer to Go checkout and panic preserves parentage, nanoseco
       .split('\n')
       .map((line) => JSON.parse(line)),
   ).toEqual(page.items);
-  const events = Array.from((await reconcile(stack, 3)).values());
-  for (const event of events) {
+  const records = Array.from((await reconcile(stack, 3, 1)).values());
+  const logs = records.filter((event) => event.kind === 'log');
+  expect(logs).toHaveLength(1);
+  expect(logs[0]).toMatchObject({
+    name: 'checkout.stage',
+    level: 'WARN',
+    properties: { step: 'retry' },
+  });
+  const events = records.filter((event) => event.kind !== 'log');
+  for (const event of records) {
     expect(event.context).toMatchObject({
       trace_id: traceId,
       request_id: requestId,
@@ -232,7 +240,7 @@ test('published TS tracer to Go checkout and panic preserves parentage, nanoseco
   expect(
     events.map((event) => event.error?.type ?? String(event.properties.action)).sort(),
   ).toEqual(['CheckoutError', 'PanicError', 'go_checkout']);
-  expect(JSON.stringify([rows.rows, page, events])).not.toContain('PRIVATE_');
+  expect(JSON.stringify([rows.rows, page, records])).not.toContain('PRIVATE_');
   const series = await api<AnalyticsTimeseriesResponse>(
     '/v1/analytics/timeseries?' + new URLSearchParams({ environment: 'test', from, to }),
   );
@@ -243,5 +251,7 @@ test('published TS tracer to Go checkout and panic preserves parentage, nanoseco
       field,
     ).toBe(totals[field]);
   }
-  console.log('Traces: 4 spans, 1 checkout, 2 linked errors, 4 single-span CLI pages');
+  console.log(
+    'Verified 4 spans, 1 checkout, 1 linked log, 2 linked errors and 4 single-span CLI pages.',
+  );
 });

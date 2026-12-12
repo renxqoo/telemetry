@@ -27,6 +27,7 @@ import type {
   ErrorIssue,
   ErrorItem,
   EventKind,
+  LogLevel,
   IngestRejectionsResponse,
   IssueDetail,
   IssueStatus,
@@ -73,7 +74,7 @@ export interface QueryAccess {
   allowedKinds: EventKind[];
   actorKeyId: string;
   requestId: string;
-  queryKind: 'events' | 'errors' | 'event' | 'error';
+  queryKind: 'events' | 'errors' | 'event' | 'error' | 'logs' | 'log';
   queryDigest: string;
   auditRetentionDays: number;
 }
@@ -84,6 +85,7 @@ export interface PageKey {
   id: string;
 }
 export interface EventQuery {
+  level?: LogLevel;
   from: string;
   to: string;
   limit: number;
@@ -469,7 +471,7 @@ export interface AnalyticsGenericQuery {
   from: string;
   to: string;
   event_name?: string;
-  kind?: EventKind;
+  kind?: Exclude<EventKind, 'log'>;
   service?: string;
   metric: AnalyticsMetricOp;
   metric_property?: string;
@@ -494,7 +496,7 @@ export interface AnalyticsBreakdownQuery {
   dimension: AnalyticsBreakdownDimension;
   service?: string;
   source?: Source;
-  kind?: EventKind;
+  kind?: Exclude<EventKind, 'log'>;
   event_name?: string;
   limit: number;
 }
@@ -541,7 +543,7 @@ export interface AnalyticsDistributionQuery {
   from: string;
   to: string;
   event_name: string;
-  kind?: EventKind;
+  kind?: Exclude<EventKind, 'log'>;
   service?: string;
   mode: 'frequency' | 'property';
   property?: string;

@@ -17,28 +17,40 @@ const telemetry = createBrowserClient({
   events: {
     model_viewed: { model_id: { type: 'string', maxBytes: 128 } },
   },
+  logs: {
+    'provider.retry': { attempt: { type: 'number', minimum: 1, required: true } },
+  },
+  logLevel: 'INFO',
+  logSampleRate: 1,
   errorProperties: {
     operation: { type: 'string', enum: ['generate'] },
   },
 });
 
 telemetry.track('model_viewed', { model_id: 'model-example' });
+telemetry.warn('provider.retry', { attempt: 2 }, { requestId: 'req-17' });
 telemetry.captureError(new Error('Private message'), { operation: 'generate' });
 await telemetry.flush({ timeoutMs: 5000 });
 await telemetry.close({ timeoutMs: 2000 });
 ```
 
-`events` 是事件与属性的显式白名单；省略它时不接受普通事件。属性规则包含 `type`、`nullable`、`required`、`enum`、数字 `minimum`/`maximum` 和字符串 `maxBytes`。`__proto__` 为保留属性键。配置应与 Collector 项目策略一致，服务端仍独立校验。
+严格模式下，`events` 和 `logs` 分别注册普通事件与结构化日志。省略某一项时，该类记录不会入队。属性规则包含 `type`、`nullable`、`required`、`enum`、数字 `minimum`/`maximum` 和字符串 `maxBytes`。`__proto__` 为保留属性键。配置应与 Collector 项目策略一致，服务端仍独立校验。
 
-`captureError` 不读取、复制或解析调用方的原始 message、stack 或 cause，错误的 frames 数组为空。错误类型取安全 name，仅 `errorCodes` 内的错误 code 可上传；`safeMessages` 将已注册 code 映射到静态安全文案。`operation` 仅映射到 `errorProperties` 中注册的 operation，其他上下文支持 requestId、traceId、spanId、userId、sessionId、route。
+浏览器、Next.js 和服务端客户端均提供 `trace`、`debug`、`info`、`warn`、`error`、`fatal`，签名统一为 `(name, properties?, context?)`。名称应是稳定的机器可读标识，例如 `provider.retry`。方法返回入队 ID 或 `null`。日志记录的 `kind` 为 `log`，`level` 为对应的大写级别。记录 ERROR 或 FATAL 日志不会创建异常记录，采集异常请调用 `captureError`。
 
-SDK 不从文本生成栈帧；Collector 的结构化 ErrorFrame 协议和 CLI 本地符号化能力独立保留。原始栈不属于 SDK 采集字段，省略它不设置 `truncated`；上下文发生裁剪时仍设置该标记。
+`logLevel` 是最低采集级别，按 TRACE、DEBUG、INFO、WARN、ERROR、FATAL 递增，默认 INFO。`logSampleRate` 单独控制日志采样，范围为 0 到 1，默认 1，设为 0 关闭日志。日志与普通事件共用公共属性、`eventFilter` 和请求上下文。`standard` 模式接受动态字段，并应用同一套脱敏规则。只发送受控的业务字段，避免记录提示词、模型输出、请求正文和密钥。
+
+严格模式默认的 `captureError` 不读取、复制或解析调用方的原始 message、stack 或 cause，错误的 frames 数组为空。错误类型取安全 name，仅 `errorCodes` 内的错误 code 可上传；`safeMessages` 将已注册 code 映射到静态安全文案。`operation` 仅映射到 `errorProperties` 中注册的 operation，其他上下文支持 requestId、traceId、spanId、userId、sessionId、route。
+
+关闭 `captureStackFrames` 时 SDK 不从文本生成栈帧。Collector 的结构化 ErrorFrame 协议和 CLI 本地符号化能力独立保留。原始栈不属于 SDK 采集字段，省略它不设置 `truncated`；上下文发生裁剪时仍设置该标记。
 
 服务端创建函数为 `createServerClient`，使用 `writeToken`，不接受 `projectKey`，不安装进程错误监听，不提供 identify/reset。每次调用显式传入用户或请求上下文。浏览器 `identify` 只接受不透明标识，帐号切换或退出调用 `reset()`（默认清空 `user_id` 并轮换 `session_id`，保留持久化 `device_id`；传 `reset({ resetDevice: true })` 可一并轮换 `device_id`）；已排队事件保留原用户与会话快照。
 
-每次请求最多 20 事件、32 KiB，每事件最多 8 KiB。默认内存队列最多 200 事件/256 KiB，普通事件最多占 150 个位置，错误可淘汰未在途的普通事件。普通事件达到完整批次（`batchSize` 或 `batchBytes`）立即发出，余量按默认 1 秒间隔合并发送，错误立即调度；每实例同一时刻最多一个请求。`limits` 只允许在协议上界内调整队列、批次和重试预算。
+日志与普通事件使用同一上报地址。每个请求只发送日志，或发送普通事件和异常。单批最多 20 条、32 KiB，每条最多 8 KiB。普通事件和日志分别达到批次阈值（`batchSize` 或 `batchBytes`）时立即调度，余量按默认 1 秒间隔合并。异常立即调度。每实例同一时刻最多一个常规请求，优先发送到期的异常和普通事件。`limits` 只允许在协议上界内调整队列、批次和重试预算。
 
-默认不采样；`sampleRate.event` 和 `sampleRate.error` 可显式设置 0 到 1（含端点）。0 关闭对应类别的采集并计入 `sampled`，另一类别独立生效；只有保留事件才携带大于 0 的采样比例。每事件最多尝试 5 次，自首次发送起最多 60 秒，429 在实例范围遵守 Retry-After 与退避且保持当前端点；常规请求和离页补发在收到 429 响应头时登记冷却。冷却同时约束已排队事件、新事件、flush 和离页补发，仍受每事件重试总预算约束。来自反代或网关的非 JSON 401/403 仍锁定鉴权失败并丢弃队列，400/404/415 立即丢弃，413 触发分批/丢弃；其他未知结果轮换配置内端点，保留原 ID 与快照。
+默认内存队列最多 200 条、256 KiB，日志与普通事件合计最多占 150 个位置。队列空间不足时，普通事件可淘汰未在途的日志，异常先淘汰未在途的日志，再淘汰未在途的普通事件。入队 ID 无法证明已落库，需按 ID 与服务端收据或查询结果核对。`getDiagnostics().dropped` 累计记录级别过低（`log_level`）、日志名称非法或未注册（`unregistered_log`）、采样丢弃（`sampled`）、异常预留与容量不足（`error_reserve`、`queue_capacity`）、被淘汰（`evicted_log`、`evicted_event`）等原因的数量。
+
+普通事件和异常的采样率由 `sampleRate.event` 和 `sampleRate.error` 分别设置。范围为 0 到 1，默认 1。设为 0 关闭对应类别的采集并计入 `sampled`。每事件最多尝试 5 次，自首次发送起最多 60 秒，429 在实例范围遵守 Retry-After 与退避且保持当前端点；常规请求和离页补发在收到 429 响应头时登记冷却。冷却同时约束已排队事件、新事件、flush 和离页补发，仍受每事件重试总预算约束。401 会锁定日志与事件并清空共用队列。403 只锁定并清空被拒绝的类别，日志与普通事件及异常分开处理。即使响应体为非 JSON 也遵守这些规则。400/404/415 立即丢弃，413 触发分批/丢弃；其他未知结果轮换配置内端点，保留原 ID 与快照。
 
 429 响应体为空、不是 JSON、不满足错误结构或在请求截止前未结束时，仍按已收到的响应头 Retry-After 等待并保留当前端点；未经完整校验的错误索引不用于丢弃事件。合法错误结构中的 retry_after_ms 与响应头取更长等待时间。超长冷却采用有界的分段定时器等待，不提前发送。
 
@@ -72,7 +84,7 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
 
 停用采集会清空未发送的事件、计时器和错误去重记录，并取消在途的离页补发和正在准备或发送的画像请求。画像输入读取失败或校验期间停用采集时返回 false。重新开启后，页面停留时间从重新开启时计算。采集过程中执行的回调如果停用或关闭客户端，该次采集返回 null。离页补发和常规请求共用每个事件的尝试次数上限。启用链路的统一入口要求 flush 和 close 的 timeoutMs 为 1–30000 的整数，超出范围时两路均不启动该操作。
 
-离线队列绑定项目、环境、服务、release 和 build ID。干跑队列仅留在内存，离页补送沿用干跑地址。画像写入只有收到 Collector 可重试且明确未提交的错误时才自动换端点。响应丢失或提交结果未知时，调用方可先查画像确认结果。
+浏览器离线队列绑定项目、环境、服务、release、build ID 和采集模式。持久化快照最多保留 100 条，序列化后最长 131072 个 UTF-16 代码单元。优先保留最近的普通事件和异常，剩余空间存放最近的日志。恢复时使用入队时的身份与上下文。干跑队列仅留在内存，离页补送沿用干跑地址。画像写入只有收到 Collector 可重试且明确未提交的错误时才自动换端点。响应丢失或提交结果未知时，调用方可先查画像确认结果。
 
 - **浏览器**：`createBrowserTelemetry({ dsn })` 或全局单例 `telemetry.init({ dsn })`（`@oneaster/telemetry/browser`）
 - **可选轻量浏览器插件**（独立零 Zod/零 React 入口 `@oneaster/telemetry/browser/plugins`，按需引入、不增加核心包体积）：
@@ -81,4 +93,4 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
   - `installWebVitalsPlugin`：基于 `PerformanceObserver` 采集 `LCP`、`CLS`、`INP`、`TTFB` 及 Core Web Vitals 评级 -> `web_vital`。
   - `installBrowserPlugins(client?, { exposure, autoClick, webVitals })`：组合安装并返回统一清理函数（省略 `client` 时自动绑定全局 `telemetry` 单例）。
 - **Next.js 前端**：`initNextTelemetry({ dsn })`（默认 `autoPageView: true`，适合 `instrumentation-client.ts`）+ 全局单例 `telemetry` + 内置 `<TelemetryProvider>` / `useTelemetry()` / `<TelemetryErrorBoundary>`（`@oneaster/telemetry/next/client`）
-- **Node/Bun 服务端一体化（事件 + 错误 + 链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用 `track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`；同时导出 `deterministicEventId(businessKey)`，并在 `CaptureContext` 支持可选 `eventId`（UUID v4）与 `occurredAt`（UTC ISO-8601 或 `Date`）用于 Outbox 重试幂等与业务真实时间回填。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。
+- **Node/Bun 服务端一体化（事件、日志、异常与链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用日志方法、`track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`；同时导出 `deterministicEventId(businessKey)`，并在 `CaptureContext` 支持可选 `eventId`（UUID v4）与 `occurredAt`（UTC ISO-8601 或 `Date`）用于 Outbox 重试幂等与业务真实时间回填。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。

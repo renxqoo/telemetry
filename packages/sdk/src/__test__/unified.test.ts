@@ -605,3 +605,145 @@ describe('unified ergonomic SDKs', () => {
     await reqSrv.close({ timeoutMs: 2000 });
   });
 });
+describe('structured logs across adapters', () => {
+  it('correlates redacted log properties to the enclosing server span without creating exceptions', async () => {
+    const { requests, transport } = ackTransport();
+    const sdk = createTelemetry({
+      dsn: 'https://writer.0123456789abcdef0123456789abcdef@telemetry.example.com/production/core-api',
+      logLevel: 'DEBUG',
+      transport,
+    });
+    try {
+      sdk.registerProperties({ model: 'small' });
+      const ctx = await sdk.withSpan({ name: 'gateway.upstream' }, async (span) => {
+        await Promise.resolve();
+        expect(sdk.trace('verbose')).toBeNull();
+        const id = sdk.debug(
+          'provider.result',
+          { api_key: 'private', input_tokens: 23 },
+          { requestId: 'req-1' },
+        );
+        const error = sdk.error('provider.timeout');
+        return { id, error, ...span.context };
+      });
+      const done = await sdk.flush();
+      expect(done.events.acknowledgedIds).toEqual([ctx.id, ctx.error]);
+      expect(done.traces?.confirmedSpans).toBe(1);
+      const body = requests.find((r) => r.url.endsWith('/v1/ingest/server'))!.body;
+      expect(body.events).toMatchObject([
+        {
+          id: ctx.id,
+          name: 'provider.result',
+          kind: 'log',
+          level: 'DEBUG',
+          properties: { model: 'small', api_key: '[REDACTED]', input_tokens: 23 },
+          context: { trace_id: ctx.traceId, span_id: ctx.spanId, request_id: 'req-1' },
+        },
+        {
+          id: ctx.error,
+          kind: 'log',
+          level: 'ERROR',
+          context: { trace_id: ctx.traceId, span_id: ctx.spanId },
+        },
+      ]);
+      expect(JSON.stringify(body)).not.toContain('private');
+    } finally {
+      await sdk.close();
+    }
+  });
+
+  function installOfflineStorage() {
+    const values = new Map<string, string>();
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      localStorage: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+        removeItem: (key: string) => values.delete(key),
+      },
+    });
+  }
+
+  it('restores separate offline browser batches with original identity and clears disabled logs', async () => {
+    installOfflineStorage();
+    const { requests, transport } = ackTransport();
+    const options = {
+      dsn: 'https://pub_logs@telemetry.example.com/production/web',
+      autoPageView: false,
+      autoPageLeave: false,
+      autoContext: false,
+      transport,
+    };
+    expect(telemetry.info('before.init')).toBeNull();
+    const first = initNextTelemetry(options);
+    const clients = [first];
+    try {
+      telemetry.identify('u-1');
+      const log = telemetry.warn('upstream.retry', { attempt: 2 });
+      const event = telemetry.track('submitted');
+      first.reset();
+      const restored = createBrowserTelemetry(options);
+      clients.push(restored);
+      const result = await restored.flush();
+      expect(new Set(result.acknowledgedIds)).toEqual(new Set([log, event]));
+      expect(requests).toHaveLength(2);
+      const sent = requests.flatMap((r) => r.body.events);
+      expect(sent.find((e) => e.id === log)).toMatchObject({
+        kind: 'log',
+        level: 'WARN',
+        properties: { attempt: 2 },
+        context: { user_id: 'u-1' },
+      });
+      telemetry.info('pending');
+      telemetry.setEnabled(false);
+      expect(telemetry.fatal('ignored')).toBeNull();
+      const empty = createBrowserTelemetry(options);
+      clients.push(empty);
+      expect(empty.getDiagnostics().queuedEvents).toBe(0);
+    } finally {
+      await Promise.all(clients.map((client) => client.close({ timeoutMs: 0 })));
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([1, 7])(
+    'an offline log burst preserves events and exceptions at a property count of %i',
+    async (fields) => {
+      installOfflineStorage();
+      const { requests, transport } = ackTransport();
+      const options = {
+        dsn: 'https://pub_offline@telemetry.example.com/production/web',
+        autoContext: false,
+        transport,
+      };
+      const client = createBrowserTelemetry(options);
+      const clients = [client];
+      try {
+        const event = client.track('settled');
+        const error = client.captureError(new Error('failure'));
+        const props = Object.fromEntries(
+          Array.from({ length: fields }, (_, i) => ['field_' + i, 'a'.repeat(220)]),
+        );
+        const logs = Array.from({ length: 101 }, () => client.info('provider.chunk', props));
+        const restored = createBrowserTelemetry(options);
+        clients.push(restored);
+        client.setEnabled(false);
+        const result = await restored.flush();
+        expect(result.acknowledgedIds).toContain(event);
+        expect(result.acknowledgedIds).toContain(error);
+        const retained = requests
+          .flatMap((r) => r.body.events)
+          .filter((e) => e.kind === 'log')
+          .map((e) => e.id);
+        expect(retained.length).toBeGreaterThan(0);
+        if (fields === 1) expect(retained).toHaveLength(98);
+        else expect(retained.length).toBeLessThan(98);
+        expect(retained).toEqual(logs.slice(-retained.length));
+      } finally {
+        await Promise.all(clients.map((item) => item.close({ timeoutMs: 0 })));
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+});

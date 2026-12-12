@@ -52,7 +52,7 @@ describe('Go SDK to Collector PostgreSQL Query API closed loop', () => {
     await Promise.all([collectorStore.close(options), queryStore.close(options)]);
   });
 
-  it('ingests Go events, sanitized errors with Go frames, and cross-language TS-to-Go OTLP traces', async () => {
+  it('ingests Go events, logs, sanitized errors with Go frames, and cross-language TS-to-Go OTLP traces', async () => {
     const requestId = `go-loop-${randomUUID()}`;
     const tsTracer = createTracer({
       endpoints: [collectorUrl],
@@ -101,6 +101,26 @@ describe('Go SDK to Collector PostgreSQL Query API closed loop', () => {
       },
     });
     expect(eventsBody.items[0]!.context?.span_id).toMatch(/^[a-f0-9]{16}$/);
+
+    const logsRes = await fetch(
+      `${queryUrl}/v1/logs?environment=test&request_id=${encodeURIComponent(requestId)}&trace_id=${rootSpan.context.traceId}`,
+      { headers: auth },
+    );
+    expect(logsRes.status).toBe(200);
+    const logs = (await logsRes.json()) as EventPage;
+    expect(logs.items).toHaveLength(1);
+    expect(logs.items[0]).toMatchObject({
+      name: 'checkout.stage',
+      kind: 'log',
+      level: 'WARN',
+      properties: { step: 'retry' },
+      context: {
+        request_id: requestId,
+        route: '/go/checkout',
+        trace_id: rootSpan.context.traceId,
+        span_id: eventsBody.items[0]!.context!.span_id,
+      },
+    });
 
     const errorsRes = await fetch(
       `${queryUrl}/v1/errors?environment=test&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&request_id=${encodeURIComponent(requestId)}`,

@@ -2,11 +2,14 @@ import {
   canonicalize,
   isValidCalendarDate,
   isValidInstant,
+  logLevels,
   utf8Bytes,
   validateEvent,
 } from '../../protocol/src/index.js';
 import type {
   Envelope,
+  EventKind,
+  LogLevel,
   Mechanism,
   PropertyValue,
   TelemetryEvent,
@@ -114,6 +117,8 @@ export function createClient(
   const dryRunMode = config.debug === 'dry_run';
   let totalDropped = 0;
   let queuedBytes = 0;
+  let ordinaryCount = 0;
+  const ordinaryLimit = config.limits.queueCapacity - config.limits.errorReserve;
   let state: 'active' | 'flushing' | 'closing' | 'closed' = 'active';
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
@@ -127,7 +132,8 @@ export function createClient(
   let sessionId: string | undefined;
   let deviceId: string | undefined;
   let contextProvider: (() => Partial<CaptureContext>) | undefined;
-  let authorizationFailed = false;
+  let eventAuthorizationFailed = false;
+  let logAuthorizationFailed = false;
   let enabled = true;
   let generation = 0;
   let supplementing = false;
@@ -177,6 +183,7 @@ export function createClient(
     if (index < 0) return false;
     queue.splice(index, 1);
     queuedBytes -= entry.bytes;
+    if (entry.event.kind !== 'error') ordinaryCount -= 1;
     if (reason) count(reason);
     return true;
   }
@@ -240,18 +247,21 @@ export function createClient(
     }
     const due = queue.filter((entry) => entry.readyAt <= now && eligibleForAttempt(entry));
     if (due.length === 0) return [];
+    const logBatch = due.every((entry) => entry.event.kind === 'log');
+    const ordinaryKind = logBatch ? 'log' : 'event';
     const coalesceOrdinary = due.some(
-      (entry) => entry.attempts === 0 && entry.event.kind === 'event',
+      (entry) => entry.attempts === 0 && entry.event.kind === ordinaryKind,
     );
     const eligible = queue
       .filter(
         (entry) =>
+          (entry.event.kind === 'log') === logBatch &&
           eligibleForAttempt(entry) &&
           (entry.readyAt <= now ||
             (coalesceOrdinary &&
               !entry.inFlight &&
               entry.attempts === 0 &&
-              entry.event.kind === 'event')),
+              entry.event.kind === ordinaryKind)),
       )
       .sort(
         (left, right) => Number(right.event.kind === 'error') - Number(left.event.kind === 'error'),
@@ -391,8 +401,13 @@ export function createClient(
       return;
     }
     if (result.status === 401 || result.status === 403) {
-      authorizationFailed = true;
-      for (const entry of queue.slice()) dropEntry(entry, 'authorization');
+      const logBatch = entries[0]!.event.kind === 'log';
+      if (result.status === 401 || logBatch) logAuthorizationFailed = true;
+      if (result.status === 401 || !logBatch) eventAuthorizationFailed = true;
+      for (const entry of queue.slice()) {
+        if (result.status === 401 || (entry.event.kind === 'log') === logBatch)
+          dropEntry(entry, 'authorization');
+      }
       finish();
       return;
     }
@@ -491,8 +506,33 @@ export function createClient(
     }
   }
 
+  function reserveSpace(kind: EventKind, bytes: number): boolean {
+    const reserved = kind !== 'error' && ordinaryCount >= ordinaryLimit;
+    const { queueBytes, queueCapacity } = config.limits;
+    if (!reserved && queue.length < queueCapacity && queuedBytes + bytes <= queueBytes) return true;
+    if (kind !== 'log' && bytes <= queueBytes) {
+      const evictable: Entry[] = [];
+      let projectedBytes = queuedBytes + bytes;
+      for (const target of ['log', 'event'] as const) {
+        if (target === 'event' && kind !== 'error') break;
+        for (const entry of queue) {
+          if (entry.inFlight || entry.event.kind !== target) continue;
+          evictable.push(entry);
+          projectedBytes -= entry.bytes;
+          if (projectedBytes <= queueBytes) {
+            for (const item of evictable)
+              removeQuiet(item, item.event.kind === 'log' ? 'evicted_log' : 'evicted_event');
+            return true;
+          }
+        }
+      }
+    }
+    count(reserved ? 'error_reserve' : 'queue_capacity');
+    return false;
+  }
+
   function enqueue(event: TelemetryEvent, captureGeneration: number): string | null {
-    if (!allowed(captureGeneration)) return null;
+    if (!allowed(captureGeneration, event.kind === 'log')) return null;
     const serialized = canonicalize(event);
     const snapshot = freezeEvent(validateEvent(JSON.parse(serialized)));
     const eventFilter = config.eventFilter;
@@ -513,49 +553,11 @@ export function createClient(
         count(decision === false ? 'filtered' : 'filter_failure');
         return null;
       }
-      if (!allowed(captureGeneration)) return null;
+      if (!allowed(captureGeneration, snapshot.kind === 'log')) return null;
     }
     const bytes = utf8Bytes(serialized);
-    const ordinaryLimit = config.limits.queueCapacity - config.limits.errorReserve;
-    if (
-      snapshot.kind === 'event' &&
-      queue.filter((entry) => entry.event.kind === 'event').length >= ordinaryLimit
-    ) {
-      count('error_reserve');
-      return null;
-    }
-    if (
-      queue.length >= config.limits.queueCapacity ||
-      queuedBytes + bytes > config.limits.queueBytes
-    ) {
-      if (snapshot.kind !== 'error' || bytes > config.limits.queueBytes) {
-        count('queue_capacity');
-        return null;
-      }
-      const evictables: Entry[] = [];
-      let projectedCount = queue.length;
-      let projectedBytes = queuedBytes;
-      for (const entry of queue) {
-        if (
-          projectedCount < config.limits.queueCapacity &&
-          projectedBytes + bytes <= config.limits.queueBytes
-        )
-          break;
-        if (!entry.inFlight && entry.event.kind === 'event') {
-          evictables.push(entry);
-          projectedCount -= 1;
-          projectedBytes -= entry.bytes;
-        }
-      }
-      if (
-        projectedCount >= config.limits.queueCapacity ||
-        projectedBytes + bytes > config.limits.queueBytes
-      ) {
-        count('queue_capacity');
-        return null;
-      }
-      for (const entry of evictables) removeQuiet(entry, 'evicted_event');
-    }
+    if (!reserveSpace(snapshot.kind, bytes)) return null;
+    if (snapshot.kind !== 'error') ordinaryCount += 1;
     const enqueuedAt = performance.now();
     queue.push({
       event: snapshot,
@@ -569,13 +571,16 @@ export function createClient(
       batchLimit: config.limits.batchSize,
     });
     queuedBytes += bytes;
-    const freshOrdinary = queue.filter(
-      (entry) =>
-        !entry.inFlight &&
-        entry.attempts === 0 &&
-        entry.event.kind === 'event' &&
-        entry.readyAt > enqueuedAt,
-    );
+    const freshOrdinary =
+      snapshot.kind === 'error'
+        ? []
+        : queue.filter(
+            (entry) =>
+              !entry.inFlight &&
+              entry.attempts === 0 &&
+              entry.event.kind === snapshot.kind &&
+              entry.readyAt > enqueuedAt,
+          );
     let freshBytes = envelopeOverhead;
     let fullCount = 0;
     for (let index = 0; index < freshOrdinary.length; index += 1) {
@@ -598,8 +603,6 @@ export function createClient(
   if (queuePersistence) {
     const restored = queuePersistence.load();
     const seenIds = new Set<string>();
-    const ordinaryLimit = config.limits.queueCapacity - config.limits.errorReserve;
-    let ordinaryCount = 0;
     let pruned = false;
     for (const rawEvent of restored) {
       try {
@@ -608,7 +611,7 @@ export function createClient(
           pruned = true;
           continue;
         }
-        if (validated.kind === 'event' && ordinaryCount >= ordinaryLimit) {
+        if (validated.kind !== 'error' && ordinaryCount >= ordinaryLimit) {
           pruned = true;
           continue;
         }
@@ -619,7 +622,7 @@ export function createClient(
           queuedBytes + bytes <= config.limits.queueBytes
         ) {
           seenIds.add(validated.id);
-          if (validated.kind === 'event') ordinaryCount += 1;
+          if (validated.kind !== 'error') ordinaryCount += 1;
           queue.push({
             event: validated,
             bytes,
@@ -661,7 +664,7 @@ export function createClient(
     return out;
   }
 
-  function allowed(captureGeneration = generation): boolean {
+  function allowed(captureGeneration = generation, log = false): boolean {
     if (filtering) {
       count('filter_failure');
       return false;
@@ -670,6 +673,7 @@ export function createClient(
       count('disabled');
       return false;
     }
+    const authorizationFailed = log ? logAuthorizationFailed : eventAuthorizationFailed;
     if (state === 'closing' || state === 'closed' || authorizationFailed) {
       count(state === 'closed' || state === 'closing' ? 'closed' : 'authorization');
       return false;
@@ -799,21 +803,27 @@ export function createClient(
     }
   }
 
-  function track(
+  function captureNamed(
+    level: LogLevel | undefined,
     name: string,
     properties: TrackProperties = {},
     context?: CaptureContext,
   ): string | null {
     try {
-      if (!allowed()) return null;
-      const captureGeneration = generation;
-      const validName =
-        typeof name === 'string' && /^[a-z][a-z0-9_.-]*$/.test(name) && utf8Bytes(name) <= 64;
-      if (!validName || (config.mode === 'strict' && !Object.hasOwn(config.events, name))) {
-        count('unregistered_event');
+      if (!allowed(generation, level !== undefined)) return null;
+      if (level && logLevels.indexOf(level) < logLevels.indexOf(config.logLevel)) {
+        count('log_level');
         return null;
       }
-      const rate = config.sampleRate.event;
+      const captureGeneration = generation;
+      const registry = level ? config.logs : config.events;
+      const validName =
+        typeof name === 'string' && /^[a-z][a-z0-9_.-]*$/.test(name) && utf8Bytes(name) <= 64;
+      if (!validName || (config.mode === 'strict' && !Object.hasOwn(registry, name))) {
+        count(level ? 'unregistered_log' : 'unregistered_event');
+        return null;
+      }
+      const rate = level ? config.sampleRate.log : config.sampleRate.event;
       if (rate < 1 && Math.random() >= rate) {
         count('sampled');
         return null;
@@ -822,7 +832,7 @@ export function createClient(
         superProps.size > 0 ? { ...evaluateSuperProperties(), ...properties } : properties;
       const sanitized = safeProperties(
         effectiveProperties,
-        Object.hasOwn(config.events, name) ? config.events[name]! : {},
+        Object.hasOwn(registry, name) ? registry[name]! : {},
         config.mode,
         config.redactKeys,
       );
@@ -842,7 +852,8 @@ export function createClient(
         {
           id: eventMeta.id,
           occurred_at: eventMeta.occurredAt,
-          kind: 'event',
+          kind: level ? 'log' : 'event',
+          ...(level ? { level } : {}),
           name,
           properties: sanitized.properties,
           context: normalized.context,
@@ -857,8 +868,15 @@ export function createClient(
     }
   }
 
+  const track = captureNamed.bind(undefined, undefined);
   return {
     track,
+    trace: captureNamed.bind(undefined, 'TRACE'),
+    debug: captureNamed.bind(undefined, 'DEBUG'),
+    info: captureNamed.bind(undefined, 'INFO'),
+    warn: captureNamed.bind(undefined, 'WARN'),
+    error: captureNamed.bind(undefined, 'ERROR'),
+    fatal: captureNamed.bind(undefined, 'FATAL'),
     registerProperties(properties: SuperProperties) {
       if (state === 'closing' || state === 'closed') return;
       for (const [key, value] of Object.entries(properties)) {
@@ -922,8 +940,9 @@ export function createClient(
           timer = undefined;
         }
         cancelRequests();
-        for (const entry of queue.slice()) remove(entry, 'disabled');
+        for (const entry of queue.slice()) removeQuiet(entry, 'disabled');
         queuePersistence?.clear();
+        notify();
       }
     },
     isEnabled() {
@@ -945,7 +964,7 @@ export function createClient(
         cleanups.clear();
         const before = totalDropped;
         const result = await flush(options);
-        for (const entry of queue.slice()) remove(entry, 'close_unconfirmed');
+        for (const entry of queue.slice()) removeQuiet(entry, 'close_unconfirmed');
         state = 'closed';
         if (timer !== undefined) {
           clearTimeout(timer);
@@ -959,6 +978,7 @@ export function createClient(
         contextProvider = undefined;
         config.token = undefined;
         config.events = {};
+        config.logs = {};
         config.errorProperties = {};
         config.errorCodes = [];
         config.safeMessages = {};

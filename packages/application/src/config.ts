@@ -80,26 +80,49 @@ const origin = z.url().refine((value) => {
     return false;
   }
 });
+export const accountPermissions = z
+  .array(
+    z.enum([
+      'write:server',
+      'write:logs',
+      'write:traces',
+      'read:events',
+      'read:errors',
+      'read:logs',
+      'read:traces',
+      'manage:issues',
+      'manage:alerts',
+      'manage:sourcemaps',
+      'admin:control',
+    ]),
+  )
+  .min(1);
+export const eventQuotaSchema = z.strictObject({
+  events_per_second: z.number().positive().finite(),
+  burst: z.number().int().min(20),
+});
+const retentionDays = z.number().int().min(1).max(3660);
+const retentionFields = z.strictObject({
+  trace_days: retentionDays,
+  log_days: retentionDays,
+  event_days: retentionDays,
+  receipt_days: retentionDays,
+  audit_days: retentionDays,
+});
+const retentionSchema = retentionFields.extend({
+  trace_days: retentionDays.default(30),
+  log_days: retentionDays.optional(),
+});
+export const retentionPatchSchema = retentionFields
+  .partial()
+  .refine((patch) => Object.keys(patch).length > 0);
+export const logRules = z.record(identifier, propertyMap).optional();
 const account = z.strictObject({
   key_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   secret_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   environments: strings,
   services: strings,
-  permissions: z
-    .array(
-      z.enum([
-        'write:server',
-        'write:traces',
-        'read:events',
-        'read:errors',
-        'read:traces',
-        'manage:issues',
-        'manage:alerts',
-        'manage:sourcemaps',
-        'admin:control',
-      ]),
-    )
-    .min(1),
+  permissions: accountPermissions,
 });
 const project = z.strictObject({
   id: projectIdSchema,
@@ -109,6 +132,7 @@ const project = z.strictObject({
   environments: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 32)),
   services: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 64)),
   events: z.record(identifier, propertyMap).default({}),
+  logs: logRules,
   error_policy: z
     .strictObject({
       properties: propertyMap.default({}),
@@ -127,6 +151,7 @@ const project = z.strictObject({
       environment: z.string(),
       service: z.string(),
       origins: z.array(origin).min(1),
+      allow_logs: z.boolean().optional(),
     }),
   ),
   service_accounts: z.array(account),
@@ -137,10 +162,8 @@ const project = z.strictObject({
       burst: z.number().int().min(1),
     })
     .default({ spans_per_second: 2000, burst: 4000 }),
-  quota: z.strictObject({
-    events_per_second: z.number().positive().finite(),
-    burst: z.number().int().min(20),
-  }),
+  quota: eventQuotaSchema,
+  log_quota: eventQuotaSchema.optional(),
   allow_browser_profiles: z.boolean().optional(),
   browser_ip_quota: z
     .strictObject({
@@ -178,6 +201,12 @@ const schema = z
         })
         .default({ page_bytes: traceBounds.minPageBytes }),
       max_concurrent: z.number().int().positive(),
+      ingest_queue: z
+        .strictObject({
+          capacity: z.number().int().positive().safe(),
+          wait_ms: z.number().int().positive().max(maxTimerMs),
+        })
+        .optional(),
       request_timeout_ms: z.number().int().positive().max(maxTimerMs),
       body_timeout_ms: z.number().int().positive().max(maxTimerMs),
       shutdown_timeout_ms: z.number().int().positive().max(maxTimerMs),
@@ -189,12 +218,7 @@ const schema = z
           values.every((value, index) => index === 0 || value > values[index - 1]!),
         ),
     }),
-    retention: z.strictObject({
-      trace_days: z.number().int().min(1).max(3660).default(30),
-      event_days: z.number().int().min(1).max(3660),
-      receipt_days: z.number().int().min(1).max(3660),
-      audit_days: z.number().int().min(1).max(3660),
-    }),
+    retention: retentionSchema,
     projects: z
       .array(project.transform(({ allow_browser_profiles: _retired, ...value }) => value))
       .min(1),
@@ -209,6 +233,13 @@ const schema = z
     )
       issue();
     if (value.limits.body_timeout_ms > value.limits.request_timeout_ms) issue();
+    const queue = value.limits.ingest_queue;
+    if (
+      queue &&
+      (queue.capacity > value.limits.max_concurrent ||
+        queue.wait_ms >= value.limits.request_timeout_ms)
+    )
+      issue();
     if (value.profile === 'ha' && value.endpoints.some((url) => new URL(url).protocol !== 'https:'))
       issue();
     if (

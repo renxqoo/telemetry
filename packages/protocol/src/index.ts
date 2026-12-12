@@ -8,6 +8,7 @@ import {
   validateEndpointUrl,
   type EndpointValidationOptions,
 } from './schema.js';
+import { logLevels, type LogLevel, type EventKind } from './types.js';
 import type {
   Envelope,
   ErrorItem,
@@ -444,7 +445,8 @@ function parseEventDirect(
   const keys = Object.keys(raw);
   let id: string | undefined;
   let occurredAt: string | undefined;
-  let kind: 'event' | 'error' | undefined;
+  let kind: EventKind | undefined;
+  let level: LogLevel | undefined;
   let name: string | undefined;
   let propsResult: { properties: Properties; canonical: string } | undefined;
   let ctxResult: { context: EventContext; canonical: string } | undefined;
@@ -462,8 +464,11 @@ function parseEventDirect(
       if (typeof val !== 'string' || !isValidInstant(val)) throw new ProtocolError(code);
       occurredAt = val;
     } else if (key === 'kind') {
-      if (val !== 'event' && val !== 'error') throw new ProtocolError(code);
+      if (val !== 'event' && val !== 'error' && val !== 'log') throw new ProtocolError(code);
       kind = val;
+    } else if (key === 'level') {
+      level = logLevels.find((candidate) => candidate === val);
+      if (!level) throw new ProtocolError(code);
     } else if (key === 'name') {
       const text = validateText(val, 64, 1, code);
       if (!eventNamePattern.test(text)) throw new ProtocolError(code);
@@ -492,6 +497,7 @@ function parseEventDirect(
     propsResult === undefined
   )
     throw new ProtocolError(code);
+  if ((kind === 'log') !== (level !== undefined)) throw new ProtocolError(code);
   if (kind === 'error' ? errorPayload === undefined : errorPayload !== undefined)
     throw new ProtocolError(code);
 
@@ -502,6 +508,7 @@ function parseEventDirect(
     name,
     properties: propsResult.properties,
   };
+  if (level !== undefined) event.level = level;
   if (ctxResult !== undefined) event.context = ctxResult.context;
   if (truncated !== undefined) event.truncated = truncated;
   if (sampleRate !== undefined) event.sample_rate = sampleRate;
@@ -519,7 +526,7 @@ function parseEventDirect(
     first = false;
   }
   if (!first) canonical += ',';
-  canonical += `"id":${JSON.stringify(id)},"kind":"${kind}","name":${JSON.stringify(name)},"occurred_at":"${occurredAt}","properties":${propsResult.canonical}`;
+  canonical += `"id":${JSON.stringify(id)},"kind":"${kind}"${level ? `,"level":"${level}"` : ''},"name":${JSON.stringify(name)},"occurred_at":"${occurredAt}","properties":${propsResult.canonical}`;
   if (sampleRate !== undefined) canonical += `,"sample_rate":${String(sampleRate)}`;
   if (truncated !== undefined) canonical += `,"truncated":${truncated ? 'true' : 'false'}`;
   canonical += '}';
@@ -676,6 +683,10 @@ export function parseEnvelopeWithCanonicals(
     const seen = new Set<string>();
     for (let index = 0; index < events.length; index++) {
       const event = events[index]!;
+      if ((event.kind === 'log') !== (events[0]!.kind === 'log'))
+        throw new ProtocolError('invalid_event', [
+          { index, id: event.id, reason: 'mixed_log_batch' },
+        ]);
       if (seen.has(event.id))
         throw new ProtocolError('invalid_event', [{ index, id: event.id, reason: 'duplicate_id' }]);
       seen.add(event.id);

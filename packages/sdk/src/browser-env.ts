@@ -6,6 +6,8 @@ const deviceStorageKey = '__oa_telemetry_device_id';
 const sessionStorageKey = '__oa_telemetry_session';
 const utmStorageKey = '__oa_telemetry_utm';
 const queueStoragePrefix = '__oa_telemetry_q_';
+const queueStorageLimit = 100;
+const queueStorageCharLimit = 131072;
 const defaultSessionTimeoutMs = 30 * 60 * 1000;
 const utmKeys = [
   ['utm_source', 'utmSource'],
@@ -298,6 +300,7 @@ export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
 
 export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapter {
   const storageKey = `${queueStoragePrefix}${scopeKey}`;
+  const serialized = new WeakMap<TelemetryEvent, string>();
   return {
     load(): TelemetryEvent[] {
       const raw = readStorage('local', storageKey);
@@ -305,7 +308,7 @@ export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapt
       try {
         const parsed = JSON.parse(raw);
         if (!Array.isArray(parsed)) return [];
-        return parsed.slice(0, 100) as TelemetryEvent[];
+        return parsed.slice(0, queueStorageLimit) as TelemetryEvent[];
       } catch {
         return [];
       }
@@ -315,13 +318,27 @@ export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapt
         removeStorage('local', storageKey);
         return;
       }
-      const bounded = events.slice(-100);
-      let payload = JSON.stringify(bounded);
-      while (payload.length > 131072 && bounded.length > 1) {
-        bounded.shift();
-        payload = JSON.stringify(bounded);
+      const parts: string[] = [];
+      let length = 2;
+      for (const logs of [false, true]) {
+        const group: string[] = [];
+        for (let i = events.length - 1; i >= 0; i--) {
+          if (parts.length + group.length >= queueStorageLimit) break;
+          const event = events[i]!;
+          if ((event.kind === 'log') !== logs) continue;
+          let item = serialized.get(event);
+          if (item === undefined) {
+            item = JSON.stringify(event);
+            serialized.set(event, item);
+          }
+          const next = length + item.length + (parts.length || group.length ? 1 : 0);
+          if (next > queueStorageCharLimit) break;
+          length = next;
+          group.push(item);
+        }
+        parts.push(...group.reverse());
       }
-      if (payload.length <= 131072) writeStorage('local', storageKey, payload);
+      writeStorage('local', storageKey, `[${parts.join(',')}]`);
     },
     clear(): void {
       removeStorage('local', storageKey);

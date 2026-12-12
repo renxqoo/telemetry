@@ -28,6 +28,8 @@ type Options struct {
 	CaptureSafeMessage *bool
 	RedactKeys         []string
 	Events             map[string]PropertyDefinitions
+	Logs               map[string]PropertyDefinitions
+	MinLogLevel        LogLevel
 	ErrorProperties    PropertyDefinitions
 	ErrorCodes         []string
 	SafeMessages       map[string]string
@@ -93,6 +95,8 @@ func New(opts Options) (*Telemetry, error) {
 		CaptureSafeMessage: captureMsg,
 		RedactKeys:         opts.RedactKeys,
 		Events:             opts.Events,
+		Logs:               opts.Logs,
+		MinLogLevel:        opts.MinLogLevel,
 		ErrorProperties:    opts.ErrorProperties,
 		ErrorCodes:         opts.ErrorCodes,
 		SafeMessages:       opts.SafeMessages,
@@ -154,6 +158,10 @@ func (t *Telemetry) Tracer() *Tracer { return t.tracer }
 
 func (t *Telemetry) Track(ctx context.Context, name string, properties map[string]any, capture *CaptureContext) string {
 	return t.client.Track(ctx, name, properties, capture)
+}
+
+func (t *Telemetry) Log(ctx context.Context, level LogLevel, name string, properties map[string]any, capture *CaptureContext) string {
+	return t.client.Log(ctx, level, name, properties, capture)
 }
 
 func (t *Telemetry) RegisterProperties(properties map[string]any) {

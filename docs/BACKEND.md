@@ -130,8 +130,10 @@ fingerprint v2 使用项目、环境、服务、来源、错误类型、已注�
 | 表 | 关键字段、键与约束 | 依据 |
 | --- | --- | --- |
 | ingest_receipts | 主键 project_id / environment / service / source / event_id；kind、payload_digest、first_received_at、retain_until、tombstone_until、first_operation_id、confirmation_nonce、policy_version；另设身份加 kind 的唯一约束 | 唯一事件身份、类别授权、冲突检查、固定保留期与重复确认屏障 |
-| telemetry_events | project_id / environment / received_at / service / source / event_id 复合主键；occurred_at、release、build_id、kind、name、properties、context、error、fingerprint、policy_version、retain_until | 不可变事件与有界检索；按 received_at UTC 日分区，主键顺序直接服务默认分页 |
+| telemetry_events | project_id / environment / received_at / service / source / event_id 复合主键；occurred_at、release、build_id、kind、level、name、properties、context、error、fingerprint、policy_version、retain_until | 不可变事件与有界检索；按 received_at UTC 日分区，主键顺序直接服务默认分页 |
 | query_audit | audit_id、project_id、environment、actor_key_id、request_id、query_kind、query_digest、as_of、row_count、created_at、retain_until | 查询访问记录、到期判定时刻和同一事务中的同步写入屏障 |
+
+[结构化日志](LOGS.md)与事件复用收据和按日分区的明细表。level 列仅对 log 非空，日志的 error 和 fingerprint 必须为空。日志列表与指定等级的列表各有部分索引。日志独立成批和调度，复用提交与审计规则，凭证需要 read:logs 且 allowedKinds 固定为 log。日志不写产品聚合、身份关联、Issue 或告警。产品 SQL 排除日志行，建议显式选择所需列。
 
 source、kind 设检查约束；事件与收据的 kind 均非空且不可变。收据与事件始终在同一写入事务（`append_events_tx` 或慢路）中成对落盘并校验类别一致，维护清理按 `NOT EXISTS` 先删事件再删收据；热写入表不设逐行外键锁以消除高并发写入的收据行锁与重复索引开销。收据身份主键仍不包含 kind，同身份改换类别仍是载荷冲突。收据保留 kind 到 tombstone_until，事件物理删除后仍可执行类别授权。
 

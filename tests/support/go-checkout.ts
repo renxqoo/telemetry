@@ -7,6 +7,9 @@ import { createTestConfiguration } from './config.js';
 export function createCheckoutFixture(origin?: string) {
   const fixture = createTestConfiguration(origin);
   const project = fixture.configuration.projects[0]!;
+  project.logs = {
+    'checkout.stage': { step: { type: 'string', nullable: false, required: true } },
+  };
   project.error_policy = {
     properties: {
       step: { type: 'string', nullable: false },
@@ -14,8 +17,13 @@ export function createCheckoutFixture(origin?: string) {
     codes: ['expected_failure'],
     safe_messages: ['Controlled test error'],
   };
-  project.service_accounts[0]!.permissions = ['write:server', 'write:traces'];
-  project.service_accounts[1]!.permissions = ['read:events', 'read:errors', 'read:traces'];
+  project.service_accounts[0]!.permissions = ['write:server', 'write:traces', 'write:logs'];
+  project.service_accounts[1]!.permissions = [
+    'read:events',
+    'read:errors',
+    'read:traces',
+    'read:logs',
+  ];
   project.trace_policy = {
     ...structuredClone(emptyTracePolicy),
     span_names: ['ts.gateway.call', 'POST /go/checkout', 'go.db.query', 'GET /go/panic'],

@@ -1621,3 +1621,176 @@ describe('sdk production regressions', () => {
     ).toThrow();
   });
 });
+describe('structured logs', () => {
+  it('rejects invalid level, rate and log declarations at setup', () => {
+    expect(() => browser({ logLevel: 'info' as 'INFO' })).toThrow();
+    expect(() => browser({ logSampleRate: Number.NaN })).toThrow();
+    expect(() => browser({ logSampleRate: -0.1 })).toThrow();
+    expect(() => browser({ logSampleRate: 1.1 })).toThrow();
+    expect(() => browser({ logs: { 'Invalid name': {} } })).toThrow();
+    expect(() => browser({ logs: { retry: { n: { type: 'string', maxBytes: 257 } } } })).toThrow();
+  });
+
+  it('enforces independent strict log names, property rules and default INFO threshold', async () => {
+    const transport = accept();
+    const client = browser({
+      transport,
+      logs: { 'upstream.retry': { attempt: { type: 'number', required: true, minimum: 1 } } },
+    });
+    expect(client.trace('upstream.retry', { attempt: 1 })).toBeNull();
+    expect(client.debug('upstream.retry', { attempt: 1 })).toBeNull();
+    expect(client.info('model_viewed')).toBeNull();
+    expect(client.track('upstream.retry', { attempt: 1 })).toBeNull();
+    expect(client.info('upstream.retry')).toBeNull();
+    expect(client.warn('upstream.retry', { attempt: 0 })).toBeNull();
+    expect(client.error('upstream.retry', { attempt: 1, extra: true })).toBeNull();
+    const ids = [
+      client.info('upstream.retry', { attempt: 1 }),
+      client.warn('upstream.retry', { attempt: 2 }),
+      client.error('upstream.retry', { attempt: 3 }),
+      client.fatal('upstream.retry', { attempt: 4 }),
+    ];
+    const result = client.close();
+    await settle();
+    expect((await result).acknowledgedIds).toEqual(ids);
+    expect(transport).toHaveBeenCalledTimes(1);
+    const sent = payload(transport.mock.calls[0][1]).events;
+    expect(sent.map((event) => event.level)).toEqual(['INFO', 'WARN', 'ERROR', 'FATAL']);
+    expect(sent.every((event) => event.kind === 'log' && !event.error)).toBe(true);
+    expect(client.info('upstream.retry', { attempt: 1 })).toBeNull();
+  });
+
+  it('samples logs independently and applies the filter to the immutable log snapshot', async () => {
+    const transport = accept();
+    const off = browser({ transport, mode: 'standard', logSampleRate: 0 });
+    expect(off.fatal('failed')).toBeNull();
+    const eventId = off.track('done');
+    const pending = off.flush();
+    await settle();
+    expect((await pending).acknowledgedIds).toEqual([eventId]);
+
+    vi.spyOn(Math, 'random').mockReturnValue(0.2);
+    const client = browser({
+      transport,
+      mode: 'standard',
+      logLevel: 'TRACE',
+      sampleRate: { event: 0, error: 0 },
+      logSampleRate: 0.5,
+      eventFilter(event) {
+        return Object.isFrozen(event) && event.level !== 'DEBUG';
+      },
+    });
+    const id = client.trace('request.start');
+    expect(client.debug('request.details')).toBeNull();
+    const flushed = client.flush();
+    await settle();
+    expect((await flushed).acknowledgedIds).toEqual([id]);
+    expect(payload(transport.mock.calls[1][1]).events).toMatchObject([
+      { id, level: 'TRACE', kind: 'log', sample_rate: 0.5 },
+    ]);
+    expect(client.getDiagnostics().dropped.filtered).toBe(1);
+  });
+
+  it('does not count a partial log batch towards the ordinary event threshold', async () => {
+    const transport = accept();
+    const client = browser({ transport, mode: 'standard', limits: { batchSize: 2 } });
+    const first = client.info('call.start');
+    const event = client.track('completed');
+    await settle(100);
+    expect(transport).not.toHaveBeenCalled();
+    const second = client.warn('call.retry');
+    await settle();
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(payload(transport.mock.calls[0][1]).events.map((e) => e.id)).toEqual([first, second]);
+    await settle(899);
+    expect(payload(transport.mock.calls[1][1]).events.map((e) => e.id)).toEqual([event]);
+  });
+
+  it('sheds queued logs before events and never charges logs to the exception reserve', async () => {
+    const transport = accept();
+    const client = browser({
+      transport,
+      mode: 'standard',
+      limits: { queueCapacity: 4, errorReserve: 1 },
+    });
+    const event = client.track('paid');
+    client.info('upstream.start');
+    client.warn('upstream.retry');
+    expect(client.fatal('upstream.failed')).toBeNull();
+    const next = client.track('settled');
+    const a = client.captureError(new Error('failure'));
+    const b = client.captureError(new Error('second'));
+    const result = client.flush();
+    await settle();
+    expect((await result).acknowledgedIds).toEqual([a, b, event, next]);
+    expect(client.getDiagnostics().dropped).toEqual({ error_reserve: 1, evicted_log: 2 });
+  });
+
+  it('keeps the queued log when evicting it would still leave too little space for a new event', async () => {
+    const transport = accept();
+    const client = browser({ transport, mode: 'standard', limits: { queueBytes: 600 } });
+    const event = client.track('paid');
+    const log = client.info('attempt');
+    expect(event).toBeTruthy();
+    expect(log).toBeTruthy();
+    expect(client.track('large', { first: 'a'.repeat(140), second: 'b'.repeat(140) })).toBeNull();
+    const result = client.flush();
+    await settle();
+    expect((await result).acknowledgedIds).toEqual([event, log]);
+    expect(client.getDiagnostics().dropped).toEqual({ queue_capacity: 1 });
+  });
+
+  it('stops both log and event submissions after a 401 on their shared credential', async () => {
+    const transport = vi.fn<typeof fetch>(async () => new Response(null, { status: 401 }));
+    const client = browser({ transport, mode: 'standard' });
+    client.info('attempt');
+    client.track('started');
+    const pending = client.flush();
+    await settle();
+    expect(await pending).toMatchObject({ droppedCount: 2, pendingIds: [], acknowledgedIds: [] });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(client.info('retry')).toBeNull();
+    expect(client.captureError(new Error('expired'))).toBeNull();
+  });
+
+  it.each(['event', 'log'])(
+    'isolates a 403 for %s writes from the other signal',
+    async (forbidden) => {
+      const transport = vi.fn<typeof fetch>(async (_url, init) => {
+        const body = payload(init);
+        if (body.events.some((e) => e.kind === forbidden)) return failure(403, 'forbidden');
+        return acknowledgement(body);
+      });
+      const client = browser({ transport, mode: 'standard' });
+      const log = client.info('upstream.start');
+      const event = client.track('paid');
+      const flushed = client.flush();
+      await settle();
+      expect((await flushed).acknowledgedIds).toEqual([forbidden === 'event' ? log : event]);
+      expect(client.info('upstream.end') === null).toBe(forbidden === 'log');
+      expect(client.track('paid') === null).toBe(forbidden === 'event');
+    },
+  );
+
+  it('keeps log retries on the original snapshot and applies 429 cooldown to pending events', async () => {
+    const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
+      transport.mock.calls.length === 1
+        ? failure(429, 'quota_exceeded', {}, { 'retry-after': '2' })
+        : acknowledgement(payload(init)),
+    );
+    const client = browser({ transport, mode: 'standard', limits: { batchSize: 1 } });
+    const id = client.info('first');
+    await settle();
+    const event = client.track('next');
+    const pending = client.flush();
+    await settle(1998);
+    expect(transport).toHaveBeenCalledTimes(1);
+    await settle(10);
+    expect(new Set((await pending).acknowledgedIds)).toEqual(new Set([event, id]));
+    const logs = transport.mock.calls
+      .map((call) => payload(call[1]).events)
+      .filter((events) => events[0]?.kind === 'log');
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toEqual(logs[0]);
+  });
+});

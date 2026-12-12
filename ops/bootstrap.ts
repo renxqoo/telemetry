@@ -71,6 +71,7 @@ try {
       },
       retention: {
         event_days: 30,
+        log_days: 7,
         receipt_days: 7,
         audit_days: 90,
         trace_days: 30,
@@ -91,6 +92,7 @@ try {
               environment,
               service: 'web',
               origins: [browserOrigin],
+              allow_logs: true,
             },
           ],
           service_accounts: [
@@ -99,7 +101,7 @@ try {
               secret_sha256: sha(writeSecret),
               environments: [environment, 'staging'],
               services: ['web', 'api'],
-              permissions: ['write:server', 'write:traces'],
+              permissions: ['write:server', 'write:traces', 'write:logs'],
             },
             {
               key_id: 'operator',
@@ -108,6 +110,7 @@ try {
               services: ['web', 'api'],
               permissions: [
                 'read:events',
+                'read:logs',
                 'read:errors',
                 'read:traces',
                 'manage:issues',

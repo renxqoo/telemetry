@@ -143,7 +143,21 @@ type ErrorData struct {
 	Frames      []ErrorFrame `json:"frames"`
 }
 
+type LogLevel string
+
+const (
+	LogLevelTrace LogLevel = "TRACE"
+	LogLevelDebug LogLevel = "DEBUG"
+	LogLevelInfo  LogLevel = "INFO"
+	LogLevelWarn  LogLevel = "WARN"
+	LogLevelError LogLevel = "ERROR"
+	LogLevelFatal LogLevel = "FATAL"
+)
+
+var logLevels = []LogLevel{LogLevelTrace, LogLevelDebug, LogLevelInfo, LogLevelWarn, LogLevelError, LogLevelFatal}
+
 type CaptureEvent struct {
+	Level      LogLevel       `json:"level,omitempty"`
 	ID         string         `json:"id"`
 	OccurredAt string         `json:"occurred_at"`
 	Kind       string         `json:"kind"`
@@ -156,6 +170,7 @@ type CaptureEvent struct {
 }
 
 type SampleRate struct {
+	Log   *float64
 	Event *float64
 	Error *float64
 }
@@ -191,6 +206,8 @@ type ClientOptions struct {
 	CaptureSafeMessage bool
 	RedactKeys         []string
 	Events             map[string]PropertyDefinitions
+	Logs               map[string]PropertyDefinitions
+	MinLogLevel        LogLevel
 	ErrorProperties    PropertyDefinitions
 	ErrorCodes         []string
 	SafeMessages       map[string]string
@@ -360,6 +377,9 @@ type Client struct {
 	disableGzip        bool
 	redactKeys         map[string]struct{}
 	events             map[string]PropertyDefinitions
+	logs               map[string]PropertyDefinitions
+	minLogRank         int
+	sampleLog          float64
 	errorProperties    PropertyDefinitions
 	errorCodes         map[string]struct{}
 	safeMessages       map[string]string
@@ -380,7 +400,8 @@ type Client struct {
 	endpointIndex   int
 	cooldownUntil   time.Time
 	expectedProj    string
-	authFailed      bool
+	eventAuthFailed bool
+	logAuthFailed   bool
 	dedupe          map[any]dedupeRecord
 	observers       map[*eventObserver]struct{}
 	superProps      map[string]any
@@ -605,6 +626,21 @@ func marshalCompact(v any) ([]byte, error) {
 	return out, nil
 }
 
+func cloneDefinitions(input map[string]PropertyDefinitions) (map[string]PropertyDefinitions, error) {
+	events := make(map[string]PropertyDefinitions, len(input))
+	for name, defs := range input {
+		if !isValidEventName(name) {
+			return nil, errInvalidConfig
+		}
+		cloned, err := clonePropertyDefinitions(defs)
+		if err != nil {
+			return nil, err
+		}
+		events[name] = cloned
+	}
+	return events, nil
+}
+
 func NewClient(options ClientOptions) (*Client, error) {
 	if options.DSN != "" {
 		parsed, err := ParseDSN(options.DSN)
@@ -665,16 +701,20 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	events := make(map[string]PropertyDefinitions, len(options.Events))
-	for name, defs := range options.Events {
-		if !isValidEventName(name) {
-			return nil, errInvalidConfig
-		}
-		cloned, err := clonePropertyDefinitions(defs)
-		if err != nil {
-			return nil, err
-		}
-		events[name] = cloned
+	events, err := cloneDefinitions(options.Events)
+	if err != nil {
+		return nil, err
+	}
+	logs, err := cloneDefinitions(options.Logs)
+	if err != nil {
+		return nil, err
+	}
+	if options.MinLogLevel == "" {
+		options.MinLogLevel = LogLevelInfo
+	}
+	minLogRank := slices.Index(logLevels, options.MinLogLevel)
+	if minLogRank < 0 {
+		return nil, errInvalidConfig
 	}
 	errorProps, err := clonePropertyDefinitions(options.ErrorProperties)
 	if err != nil {
@@ -705,7 +745,12 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if options.SampleRate.Error != nil {
 		sampleError = *options.SampleRate.Error
 	}
-	if math.IsNaN(sampleEvent) || sampleEvent < 0 || sampleEvent > 1 ||
+	sampleLog := 1.0
+	if options.SampleRate.Log != nil {
+		sampleLog = *options.SampleRate.Log
+	}
+	if math.IsNaN(sampleLog) || sampleLog < 0 || sampleLog > 1 ||
+		math.IsNaN(sampleEvent) || sampleEvent < 0 || sampleEvent > 1 ||
 		math.IsNaN(sampleError) || sampleError < 0 || sampleError > 1 {
 		return nil, errInvalidConfig
 	}
@@ -733,6 +778,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 		disableGzip:        options.DisableGzip,
 		redactKeys:         redactKeys,
 		events:             events,
+		logs:               logs,
+		minLogRank:         minLogRank,
+		sampleLog:          sampleLog,
 		errorProperties:    errorProps,
 		errorCodes:         errorCodes,
 		safeMessages:       safeMessages,
@@ -760,20 +808,40 @@ func NewClient(options ClientOptions) (*Client, error) {
 }
 
 func (c *Client) Track(ctx context.Context, name string, properties map[string]any, capture *CaptureContext) string {
+	return c.captureRecord(ctx, "event", "", name, properties, capture)
+}
+
+func (c *Client) Log(ctx context.Context, level LogLevel, name string, properties map[string]any, capture *CaptureContext) string {
+	return c.captureRecord(ctx, "log", level, name, properties, capture)
+}
+
+func (c *Client) captureRecord(ctx context.Context, kind string, level LogLevel, name string, properties map[string]any, capture *CaptureContext) string {
 	c.mu.Lock()
-	if !c.canAcceptOrCountLocked() {
+	if !c.canAcceptOrCountLocked(kind) {
 		c.mu.Unlock()
 		return ""
 	}
 	c.mu.Unlock()
-
+	definitions, rate := c.events, c.sampleEvent
+	if kind == "log" {
+		rank := slices.Index(logLevels, level)
+		if rank < 0 {
+			c.countDrop("invalid_log_level")
+			return ""
+		}
+		if rank < c.minLogRank {
+			c.countDrop("log_level")
+			return ""
+		}
+		definitions, rate = c.logs, c.sampleLog
+	}
 	if !isValidEventName(name) {
-		c.countDrop("unregistered_event")
+		c.countDrop("unregistered_" + kind)
 		return ""
 	}
-	defs, ok := c.events[name]
+	defs, ok := definitions[name]
 	if !ok && c.mode == PolicyStrict {
-		c.countDrop("unregistered_event")
+		c.countDrop("unregistered_" + kind)
 		return ""
 	}
 	mergedProps := c.mergeSuperProperties(properties)
@@ -793,14 +861,15 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 		return ""
 	}
 	truncated = truncated || propTrunc
-	if !sampleDecision(c.sampleEvent) {
+	if !sampleDecision(rate) {
 		c.countDrop("sampled_out")
 		return ""
 	}
 	event := CaptureEvent{
 		ID:         eventID,
 		OccurredAt: occurredAt,
-		Kind:       "event",
+		Kind:       kind,
+		Level:      level,
 		Name:       name,
 		Properties: props,
 		Context:    evCtx,
@@ -809,8 +878,7 @@ func (c *Client) Track(ctx context.Context, name string, properties map[string]a
 		t := true
 		event.Truncated = &t
 	}
-	if c.sampleEvent < 1 {
-		rate := c.sampleEvent
+	if rate < 1 {
 		event.SampleRate = &rate
 	}
 	return c.enqueue(event, nil)
@@ -835,7 +903,7 @@ func (c *Client) captureErrorInternal(ctx context.Context, err error, properties
 	}
 	key := errorDedupeKey(err)
 	c.mu.Lock()
-	if !c.canAcceptOrCountLocked() {
+	if !c.canAcceptOrCountLocked("error") {
 		c.mu.Unlock()
 		return ""
 	}
@@ -1591,6 +1659,48 @@ func (c *Client) runFilter(event CaptureEvent) (allowed bool, panicked bool) {
 	return c.eventFilter(cloneEventSnapshot(event)), false
 }
 
+func (c *Client) makeRoomLocked(kind string, size int) bool {
+	capacity := c.limits.QueueCapacity
+	if kind != "error" {
+		reserve := c.limits.ErrorReserve
+		for _, item := range c.queue {
+			if item.event.Kind == "error" {
+				reserve--
+			}
+		}
+		capacity -= max(0, reserve)
+	}
+	var evict []*eventEntry
+	bytes := c.queuedBytes + size
+	fits := func() bool { return len(c.queue)-len(evict) < capacity && bytes <= c.limits.QueueBytes }
+	if fits() {
+		return true
+	}
+	for _, candidate := range []string{"log", "event"} {
+		if kind == candidate {
+			break
+		}
+		for _, item := range c.queue {
+			if item.event.Kind != candidate || item.inFlight {
+				continue
+			}
+			evict = append(evict, item)
+			bytes -= item.bytes
+			if fits() {
+				for _, drop := range evict {
+					reason := "evicted_for_error"
+					if drop.event.Kind == "log" {
+						reason = "evicted_log"
+					}
+					c.removeLocked(drop, reason)
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *Client) enqueue(event CaptureEvent, dedupeKey any) string {
 	serialized, err := marshalCompact(event)
 	if err != nil || len(serialized) > maxEventJSONBytes {
@@ -1615,49 +1725,19 @@ func (c *Client) enqueue(event CaptureEvent, dedupeKey any) string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.canAcceptOrCountLocked() {
+	if !c.canAcceptOrCountLocked(event.Kind) {
 		return ""
 	}
 	now := time.Now()
 	if rec, exists := c.dedupe[dedupeKey]; exists && now.Sub(rec.seen) < c.limits.DedupeWindow {
 		return rec.id
 	}
-	ordinaryLimit := c.limits.QueueCapacity - c.limits.ErrorReserve
-	if event.Kind == "event" {
-		ordinaryCount := 0
-		for _, item := range c.queue {
-			if item.event.Kind == "event" {
-				ordinaryCount++
-			}
-		}
-		if ordinaryCount >= ordinaryLimit || len(c.queue) >= c.limits.QueueCapacity || c.queuedBytes+entryBytes > c.limits.QueueBytes {
-			c.countDropLocked("queue_overflow")
-			return ""
-		}
-	} else {
-		var evict []*eventEntry
-		simulatedBytes := c.queuedBytes
-		simulatedCount := len(c.queue)
-		for _, item := range c.queue {
-			if simulatedCount < c.limits.QueueCapacity && simulatedBytes+entryBytes <= c.limits.QueueBytes {
-				break
-			}
-			if item.event.Kind == "event" && !item.inFlight {
-				evict = append(evict, item)
-				simulatedCount--
-				simulatedBytes -= item.bytes
-			}
-		}
-		if simulatedCount >= c.limits.QueueCapacity || simulatedBytes+entryBytes > c.limits.QueueBytes {
-			c.countDropLocked("queue_overflow")
-			return ""
-		}
-		for _, item := range evict {
-			c.removeLocked(item, "evicted_for_error")
-		}
+	if !c.makeRoomLocked(event.Kind, entryBytes) {
+		c.countDropLocked("queue_overflow")
+		return ""
 	}
 	readyAt := now
-	if event.Kind == "event" {
+	if event.Kind != "error" {
 		readyAt = now.Add(c.limits.FlushInterval)
 	}
 	c.queue = append(c.queue, &eventEntry{
@@ -1670,10 +1750,11 @@ func (c *Client) enqueue(event CaptureEvent, dedupeKey any) string {
 	if dedupeKey != nil {
 		c.recordDedupeLocked(dedupeKey, event.ID, now)
 	}
-	freshCount, freshBytes := c.readyFreshBatchLocked()
+	logBatch := event.Kind == "log"
+	freshCount, freshBytes := c.readyFreshBatchLocked(logBatch)
 	if freshBytes >= c.limits.BatchBytes || freshCount >= c.limits.BatchSize {
 		for _, item := range c.queue {
-			if item.attempts == 0 && item.readyAt.After(now) {
+			if item.attempts == 0 && (item.event.Kind == "log") == logBatch && item.readyAt.After(now) {
 				item.readyAt = now
 			}
 		}
@@ -1682,11 +1763,11 @@ func (c *Client) enqueue(event CaptureEvent, dedupeKey any) string {
 	return event.ID
 }
 
-func (c *Client) readyFreshBatchLocked() (int, int) {
+func (c *Client) readyFreshBatchLocked(logs bool) (int, int) {
 	total := c.envelopeBaseLen
 	count := 0
 	for _, item := range c.queue {
-		if item.attempts == 0 && !item.inFlight {
+		if item.attempts == 0 && !item.inFlight && (item.event.Kind == "log") == logs {
 			if count > 0 {
 				total++
 			}
@@ -1697,8 +1778,15 @@ func (c *Client) readyFreshBatchLocked() (int, int) {
 	return count, total
 }
 
-func (c *Client) canAcceptOrCountLocked() bool {
-	if c.authFailed {
+func (c *Client) deniedLocked(kind string) bool {
+	if kind == "log" {
+		return c.logAuthFailed
+	}
+	return c.eventAuthFailed
+}
+
+func (c *Client) canAcceptOrCountLocked(kind string) bool {
+	if c.deniedLocked(kind) {
 		c.countDropLocked("authorization")
 		return false
 	}
@@ -2068,13 +2156,18 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 		return nil, wait
 	}
 	eligible := make([]*eventEntry, 0, len(c.queue))
-	hasDueOrdinary := false
+	hasDueEvent, hasDueLog := false, false
 	var nextWake time.Time
 	for _, item := range c.queue {
 		if !item.readyAt.After(now) {
 			eligible = append(eligible, item)
-			if item.attempts == 0 && item.event.Kind == "event" {
-				hasDueOrdinary = true
+			if item.attempts == 0 {
+				switch item.event.Kind {
+				case "event":
+					hasDueEvent = true
+				case "log":
+					hasDueLog = true
+				}
 			}
 		} else if nextWake.IsZero() || item.readyAt.Before(nextWake) {
 			nextWake = item.readyAt
@@ -2086,9 +2179,9 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 			}
 		}
 	}
-	if hasDueOrdinary {
+	if hasDueEvent || hasDueLog {
 		for _, item := range c.queue {
-			if item.readyAt.After(now) && item.attempts == 0 && item.event.Kind == "event" {
+			if item.readyAt.After(now) && item.attempts == 0 && (hasDueEvent && item.event.Kind == "event" || hasDueLog && item.event.Kind == "log") {
 				eligible = append(eligible, item)
 			}
 		}
@@ -2103,22 +2196,26 @@ func (c *Client) selectBatchLocked(now time.Time) ([]*eventEntry, time.Duration)
 		}
 		return nil, wait
 	}
-	slices.SortStableFunc(eligible, func(a, b *eventEntry) int {
-		aErr := a.event.Kind == "error"
-		bErr := b.event.Kind == "error"
-		if aErr == bErr {
+	priority := func(kind string) int {
+		switch kind {
+		case "error":
 			return 0
+		case "log":
+			return 2
+		default:
+			return 1
 		}
-		if aErr {
-			return -1
-		}
-		return 1
-	})
+	}
+	slices.SortStableFunc(eligible, func(a, b *eventEntry) int { return priority(a.event.Kind) - priority(b.event.Kind) })
+	logBatch := eligible[0].event.Kind == "log"
 	selected := make([]*eventEntry, 0, c.limits.BatchSize)
 	selectedIDs := make(map[string]struct{}, c.limits.BatchSize)
 	batchLimit := c.limits.BatchSize
 	batchBytes := c.envelopeBaseLen
 	for _, item := range eligible {
+		if (item.event.Kind == "log") != logBatch {
+			break
+		}
 		if _, exists := selectedIDs[item.event.ID]; exists {
 			continue
 		}
@@ -2390,9 +2487,17 @@ func (c *Client) handleResultLocked(batch []*eventEntry, res attemptResult) {
 		return
 	}
 	if res.status == http.StatusUnauthorized || res.status == http.StatusForbidden {
-		c.authFailed = true
+		if res.status == http.StatusUnauthorized {
+			c.logAuthFailed, c.eventAuthFailed = true, true
+		} else if batch[0].event.Kind == "log" {
+			c.logAuthFailed = true
+		} else {
+			c.eventAuthFailed = true
+		}
 		for _, item := range slices.Clone(c.queue) {
-			c.removeLocked(item, "authorization")
+			if c.deniedLocked(item.event.Kind) {
+				c.removeLocked(item, "authorization")
+			}
 		}
 		return
 	}
@@ -2694,7 +2799,7 @@ func (c *Client) sendProfile(ctx context.Context, mutation wireProfileMutation) 
 		return errInvalidConfig
 	}
 	c.mu.Lock()
-	if c.state == "closing" || c.state == "closed" || c.authFailed || c.writeToken == "" {
+	if c.state == "closing" || c.state == "closed" || c.eventAuthFailed || c.writeToken == "" {
 		c.mu.Unlock()
 		return errors.New("telemetry client closed or unauthorized")
 	}

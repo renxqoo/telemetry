@@ -18,8 +18,25 @@
   - `WithSpan` 原样返回业务错误并将 span 标记为失败。关闭后存量 span 停止记录，调用 `End` 释放其记录预算；`Close` 超时结算后 `PendingSpans` 归零。
   - 数组和字节属性在交给 Tracer 或 Span 时经过校验并生成快照。调用返回后可修改原始切片。
 - **`net/http` 中间件（`HTTPMiddleware`）**：
-  - 自动解析入站 W3C `traceparent`/`tracestate` 与 `X-Request-Id`，通过 `RouteResolver` 注入安全路由模板，创建服务端 span，并自动将 `request_id`/`route`/`trace_id`/`span_id` 关联到下游 `Track` 和 `CaptureError`。
+  - 自动解析入站 W3C `traceparent`/`tracestate` 与 `X-Request-Id`，通过 `RouteResolver` 注入安全路由模板，创建服务端 span，并自动将 `request_id`/`route`/`trace_id`/`span_id` 关联到下游 `Track`、`Log` 和 `CaptureError`。
   - 默认采集结构化 `PanicError`（覆盖 `RouteResolver` 与下游 handler panic）。panic 发生在响应提交或 `Hijack` 之前时返回 500，已提交或已劫持的响应流以 `http.ErrAbortHandler` 中止。设置 `Repanic` 会在采集后继续抛出原值。中间件按底层实现透传 `http.Hijacker`、`http.Flusher` 与 `http.ResponseController`。
+
+## 结构化日志
+
+服务端令牌需要 `write:logs`。同一客户端还要上报事件、错误时，需要另授 `write:server`。日志使用 `/v1/ingest/server`，每个日志批次只包含 `kind: "log"`，级别在各条记录的顶层 `level` 字段。使用稳定名称和结构化属性，避免把请求正文、凭据或原始异常文本拼进名称。
+
+```go
+id := tel.Log(ctx, telemetry.LogLevelWarn, "gateway.retry", map[string]any{
+    "attempt": 2,
+    "provider": "primary",
+}, &telemetry.CaptureContext{RequestID: requestID})
+```
+
+`Telemetry.Log` 和 `Client.Log` 都返回入队 ID，拒绝用空字符串表示。使用 `Flush` 或 `Close` 核对确认结果，一体化客户端的日志与事件共用 `Events` 结果。日志继承上下文、公共属性、事件过滤器和重试预算。标准模式执行属性脱敏，严格模式用独立的 `Logs map[string]PropertyDefinitions` 校验名称及属性。严格模式的服务端项目也需注册对应日志。
+
+`MinLogLevel` 默认 `LogLevelInfo`。按级别从低到高可选 `LogLevelTrace`、`LogLevelDebug`、`LogLevelInfo`、`LogLevelWarn`、`LogLevelError`、`LogLevelFatal`，上报值依次为 `TRACE`、`DEBUG`、`INFO`、`WARN`、`ERROR`、`FATAL`。`SampleRate.Log` 可独立设置 0 到 1 的采样率，默认 1。低于阈值和未采样分别计入 `log_level`、`sampled_out`。
+
+所有日志级别均使用普通队列容量，不占用错误预留位。拥塞时事件与错误可优先淘汰尚未发送的日志，计入 `evicted_log`。403 只停止对应的日志或事件与错误上报，401 停止该客户端的两类上报。429 仍在客户端内共享冷却时间。
 
 ## 快速接入
 

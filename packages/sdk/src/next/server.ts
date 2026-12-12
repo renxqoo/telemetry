@@ -9,6 +9,7 @@ export type {
   TelemetryClient,
   CaptureContext,
   CaptureEvent,
+  LogLevel,
 } from '../types.js';
 
 export type FlushableTelemetryClient = AdaptableTelemetryClient & {

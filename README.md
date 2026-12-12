@@ -4,6 +4,8 @@
 
 ## 核心能力
 
+- **[结构化日志](docs/LOGS.md)** 支持六级日志、独立读写权限、查询审计、采样、配额与保留期。使用请求 ID 和链路标识关联日志、事件和异常。服务端 [withStreamSpan](packages/sdk/TRACING.md) 记录首个非空响应块与流结束原因。
+
 - **统一极简 SDK（TS/JS + React + Next + Go）**：单 DSN 或根地址一键初始化（`createTelemetry`、`createBrowserTelemetry`、`initNextTelemetry`、Go `telemetry.New`）；埋点、错误与链路一体化入口，TS 服务端 `AsyncLocalStorage` 与 Go `context.Context` 自动透传关联 `trace_id`/`span_id`。
 - **安全开箱模式与严格合规模式**：项目级 `policy_mode: "standard" | "strict"`。`standard` 默认支持动态事件/属性/错误码/Span，内置全链路精确 PII 脱敏引擎（敏感键名、Bearer/JWT、API Key、邮箱、Luhn 银行卡、URL 凭证与查询参数；保留 `api_key_id`/`token_id`/`*_prefix` 等安全元信息键及 `input_tokens`/`output_tokens` 等数值 token 计数，同时继续扫描其值中的泄露密钥）及脱敏前端堆栈采集；`project.events` 属性策略支持 `required: true` 必填校验，高敏项目可切换 `strict` 强制双端白名单。Collector 在事件校验前即扣除配额，并为浏览器端点内置有界 LRU 单 IP 限流（`browser_ip_quota`，默认 60 events/s、burst 120，结合 `trusted_proxies` 抗 `X-Forwarded-For` 伪造）。用户画像通过认证的 `/v1/profiles/server` 修改，设备关联由可信服务端写入。
 - **服务端强幂等与业务时间戳**：TS（`deterministicEventId`）与 Go（`DeterministicEventID`）SDK 均支持在 `CaptureContext` 中显式传入确定性 UUID v4 `eventId` 与业务发生时间 `occurredAt`，供 Outbox 重试或异步抄送直接命中 Collector 幂等收据。
