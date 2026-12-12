@@ -77,11 +77,26 @@ M0–M6 已有实现及本地验证，M7 已提供部署工件，M8 仍受生产
 | test:unit | 规范化、授权、序列化、队列、计时和纯规则的行为用例与覆盖率 |
 | test:integration | Bun + PostgreSQL 的事务、RLS、保留、审计与查询；真实驱动 |
 | test:e2e | SDK、HTTP、CLI、浏览器和实际 Next 适配的完整路径 |
+| test:reporting | 独立构建并运行本机多进程上报对账 |
 | test:ha | 独立故障装置，复现确认、切换、隔离与三故障域验收 |
 
 各包输出 ESM 与声明文件，SDK 的通用入口不自动导入框架或数据库。服务和 CLI 构建后在目标 Node Linux 镜像验收；本机可运行不替代目标镜像。CI 固定运行时、依赖锁、镜像摘要和协议样本版本，制品不含秘密、生产数据或公开可访问的 source map。
 
 覆盖率范围与阈值由 vitest.config.ts 给出，优先保证确认、权限、并发和清理的关键分支均有行为断言。交付分别报告 statements、branches、functions、lines 及配置门禁结果；不得用局部数字声称全仓达标，也不为覆盖率添加复述实现的用例。
+
+### 上报对账
+
+在仓库根目录运行 `bun run test:reporting`。首次使用先执行 `bun x playwright install chromium`，并准备能运行 `go test -race` 的 Go 工具链。使用普通用户运行，确保 PATH 含 `initdb`、`pg_ctl`，或将 `TELEMETRY_PG_BIN` 指向所选版本的 bin 目录。命令会重建 `dist`，请与其他构建错开。已构建时可用 `bun run test:e2e --config tests/reporting/playwright.config.ts -g "multi-page"` 单独复跑订单场景。该套件独立于默认的 `bun run test`。
+
+[启动脚本](../tests/reporting/runtime.ts)为每个场景创建临时库与测试项目，执行迁移，通过回环地址启动 Collector、Query API 和 Worker，等三个进程的 `/ready` 都通过后再发数据。订单并发场景启动第二个 Collector。数据库对账连接只读。Webhook 发往本机 HTTP 接收器。场景结束时按逆序关闭进程、连接与监听器，清理本次临时目录。
+
+| 场景 | 通过依据 |
+| --- | --- |
+| [浏览器、画像与订单](../tests/reporting/browser.spec.ts) | 设备关联和改绑时，匿名记录按当前关联归属，显式用户保持不变。核对画像并发累加和跨服务漏斗。Chromium 断网关页后恢复队列，Playwright 在真实写入后截断一次响应，重试收据保持原接收时间和到期时间。另用真实配额触发 429 后恢复。 |
+| [批量订单](../tests/reporting/orders.spec.ts) | 523 笔订单预检零写入，两个进程向不同 Collector 导入同一批数据，共 523 次首次写入和 523 次重复确认。17 位买家，金额 0 至 522 分，共 136,503 分。拒绝的批次无部分提交，SDK 重组保留合法项的原始 ID。 |
+| [错误、告警与跨语言链路](../tests/reporting/errors-traces.spec.ts) | 核对 Issue 聚合、旧发布迟到、修复版本回归、Worker 投递记录与收到的 HTTP 请求。核对 TypeScript 到 Go 的父子 span、纳秒时长、业务事件和错误关联。 |
+
+[对账逻辑](../tests/reporting/reconcile.ts)在写入结束后用 43 条一页的 API 和 37 条一页的 CLI 读取同一接收时间段。检查每个 ID 对应的明细、收据、业务字段、时间和保留期，比较完整导出与 API 的内容、顺序及清单计数。任一断言失败时命令以非零状态退出。上述样本使用本机单库和生成的业务数据，生产容灾、持续负载、真实业务数据及第三方通知送达需另外验收。
 
 ## 5. 发布、接入与迁移边界
 

@@ -61,7 +61,10 @@ bun run typecheck
 bun run build
 bun run test
 bun run test:go
+bun run test:reporting
 ```
+
+`bun run test:reporting` 独立构建并启动本机服务。它用 Chromium、TypeScript、Go 和 CLI 发送测试数据，逐条核对 PostgreSQL 明细、收据、API 分页与 CLI 导出。需要 Playwright Chromium、可运行 `go test -race` 的工具链，以及 PATH 或 `TELEMETRY_PG_BIN` 中的 PostgreSQL 服务端程序。详见[上报对账](docs/DELIVERY.md#上报对账)。
 
 独立运行服务：`bun run ops:bootstrap`、`bun run collector`、`bun run query`、`bun run worker`、`bun run db:migrate`、`bun run db:maintain`。CLI 入口：`bun dist/packages/cli/src/main.js`（详见 [CLI 文档](packages/cli/README.md)）。生产 K8s 与原生 `systemd` 工件渲染：`bun run ops/render.ts INVENTORY_JSON OUT_DIR [--target k8s|systemd]`。
 

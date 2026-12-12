@@ -52,9 +52,10 @@ const duration = integer('--duration-ms', 600000, 3600000),
   traceRate = integer('--trace-rate', 0, 5000, 0),
   traceQueryRate = integer('--trace-query-rate', 0, 100, 0);
 const output = resolve(args.get('--out') ?? 'artifacts/load.json');
-const externalDatabaseUrl = process.env.TELEMETRY_LOAD_DATABASE_URL;
-const managedDatabase = externalDatabaseUrl ? undefined : await startPostgres();
-const databaseUrl = externalDatabaseUrl ?? managedDatabase!.url;
+await using resources = new AsyncDisposableStack();
+const databaseUrl =
+  process.env.TELEMETRY_LOAD_DATABASE_URL?.trim() ||
+  resources.adopt(await startPostgres(), (database) => database.stop()).url;
 const fixture = createTestConfiguration();
 fixture.configuration.projects[0].quota = {
   events_per_second: rate * 2,
@@ -450,5 +451,4 @@ try {
   await Promise.allSettled([collector.close(), query.close(), admin.end()]);
   const options = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 3000 };
   await Promise.allSettled([collectorStore.close(options), queryStore.close(options)]);
-  await managedDatabase?.stop();
 }

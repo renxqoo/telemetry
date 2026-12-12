@@ -25,6 +25,7 @@
     "ops:bootstrap": "bun run ops/bootstrap.ts",
     "db:migrate": "bun run scripts/migrate.ts",
     "db:maintain": "bun run scripts/maintain.ts",
+    "test:reporting": "bun run build:runtime && bun run test:e2e --config tests/reporting/playwright.config.ts",
     "test:load": "bun run scripts/load.ts",
     "test:ha": "bun run scripts/ha.ts",
     "test:probe": "bun run ops/probe.ts"

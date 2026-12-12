@@ -15,6 +15,7 @@
 - `bun run test:go` 与 `go vet -C sdk/go ./...` 验证 Go SDK 并发安全与静态检查。
 - `bun run test:unit` 只执行模块定向测试；含真实事务和复制的验收使用 `bun run test:integration`。完整覆盖数字与门禁以 integrated 报告为准。
 - `bun run test:e2e e2e/telemetry.spec.ts` 验证浏览器和 Next 实际适配；内部启动的服务和数据库在退出时清理。Next 应用只用于验收，不作为管理产品或生产入口。
+- `bun run test:reporting` 用独立进程验证构建产物，核对浏览器、服务端 SDK、Go、CLI 上报与数据库收据、查询、聚合及告警的结果。运行条件和定向复跑方法见[上报对账](../DELIVERY.md#上报对账)。
 
 覆盖门禁匹配所有 `packages/**/src/**/*.{ts,tsx}`，排除纯类型及测试文件；statements 75%、branches 65%、functions 75%、lines 75%。这些门禁不替代故障演练或业务正确性断言。
 
@@ -28,7 +29,9 @@ CLI 使用 `bun dist/packages/cli/src/main.js`。认证通过 `TELEMETRY_TOKEN`�
 
 ## 性能与故障装置
 
-`bun run test:load --duration-ms 600000 --rate 500 --query-rate 10 [--trace-rate 500 --trace-query-rate 10] --out artifacts/load.json` 启动隔离 PostgreSQL 和真实 API，以有界并发生成 95% 事件与 5% 错误（可选同时生成 OTLP spans 与 `/v1/spans` 查询），记录吞吐、失败、p50/p95/p99、内存和已确认与实际唯一事件/span 数。这个入口测试本机单节点与当前实现；生产验收仍需要跨故障域 N-1 负载。通过秘密注入提供 TELEMETRY_LOAD_DATABASE_URL 时，改用调用方管理的隔离 PostgreSQL 测试库，可在目标 Linux 镜像和独立数据卷中测量；该库必须为空的可销毁测试库，入口会迁移并写入真实样本，不负责删除外部库。测量开始前执行与服务启动相同的存储 readiness，失败时不开始计时。报告同时记录客户端事件循环延迟与有界失败时间样本。
+`bun run test:load --duration-ms 600000 --rate 500 --query-rate 10 [--trace-rate 500 --trace-query-rate 10] --out artifacts/load.json` 启动隔离 PostgreSQL 和真实 API，以有界并发生成 95% 事件与 5% 错误（可选同时生成 OTLP spans 与 `/v1/spans` 查询），记录吞吐、失败、p50/p95/p99、内存和已确认与实际唯一事件/span 数。这个入口测试本机单节点与当前实现。生产验收仍需要跨故障域 N-1 负载。测量开始前执行与服务启动相同的存储 readiness，失败时不开始计时。报告同时记录客户端事件循环延迟与有界失败时间样本。
+
+`TELEMETRY_LOAD_DATABASE_URL` 未设置、为空或仅含空白字符时，脚本创建临时 PostgreSQL 实例，在正常结束或执行抛错时关闭并移除。注入非空连接地址时，脚本使用调用方管理的隔离 PostgreSQL 测试库，可在目标 Linux 镜像和独立数据卷中测量。该库必须为空的可销毁测试库，入口会迁移并写入真实样本，调用方负责清理外部库。
 
 `bun run test:ha INVENTORY_JSON --execute-faults REPORT_JSON`在显式配置的三区根路径 HTTPS 端点执行故障与恢复命令，并核对全部已确认 event ID（配置 `confirmed_spans` 时同步核对已确认 trace/span）。凭证来自 TELEMETRY_HA_WRITE_TOKEN 与 TELEMETRY_HA_READ_TOKEN（可选 TELEMETRY_HA_TRACE_WRITE_TOKEN / TELEMETRY_HA_TRACE_READ_TOKEN）。配置严格字段见scripts/ha.ts的schema；fault/recover/observe各提供binary和args，不经过shell；必须指定fault_target_domain且属于fault_domains。observe独立读取实际拓扑并输出JSON：`members`固定3项，每项包含`id`、`fault_domain`、`state`（running/unreachable）、`role`（primary/replica/unknown）、`synchronous`布尔值；不得仅复述已执行命令或期望状态。
 

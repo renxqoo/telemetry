@@ -1,8 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
-import { promisify } from 'node:util';
 import {
   createCollector,
   createConfigManager,
@@ -10,42 +7,15 @@ import {
 } from '../../packages/application/src/index.js';
 import { createPostgresStore, migrate } from '../../packages/storage-postgres/src/index.js';
 import { createTracer, injectTraceContext } from '../../packages/sdk/src/tracing/server.js';
-import { createTestConfiguration } from '../support/config.js';
-import { emptyTracePolicy, type SpanPage } from '../../packages/protocol/src/traces/types.js';
+import { createCheckoutFixture, runGoCheckout } from '../support/go-checkout.js';
+import type { SpanPage } from '../../packages/protocol/src/traces/types.js';
 import type { EventPage } from '../../packages/protocol/src/types.js';
 
-const execFileAsync = promisify(execFile);
 const database = process.env.TELEMETRY_TEST_DATABASE_URL;
 if (!database) throw new Error('Run this test using bun run test:integration');
 
 describe('Go SDK to Collector PostgreSQL Query API closed loop', () => {
-  const fixture = createTestConfiguration();
-  const project = fixture.configuration.projects[0]!;
-  project.error_policy = {
-    properties: {
-      step: { type: 'string', nullable: false },
-    },
-    codes: ['expected_failure'],
-    safe_messages: ['Controlled test error'],
-  };
-  project.service_accounts[0]!.permissions = ['write:server', 'write:traces'];
-  project.service_accounts[1]!.permissions = ['read:events', 'read:errors', 'read:traces'];
-  project.trace_policy = {
-    ...structuredClone(emptyTracePolicy),
-    span_names: ['ts.gateway.call', 'POST /go/checkout', 'go.db.query', 'GET /go/panic'],
-    scope_names: ['oneaster.manual'],
-    scope_versions: ['1'],
-    span: {
-      'http.request.method': { type: 'string', max_bytes: 16 },
-      'http.route': { type: 'string', max_bytes: 64 },
-      'http.response.status_code': { type: 'int' },
-      'go.stage': { type: 'string', max_bytes: 32 },
-    },
-    tracestate_rules: {
-      vendor: { safe_values: ['ok'], max_value_bytes: 16 },
-    },
-    safe_messages: ['panic'],
-  };
+  const fixture = createCheckoutFixture();
   const config = createConfigManager(fixture.configuration);
   const collectorStore = createPostgresStore({
     connectionString: database,
@@ -99,28 +69,7 @@ describe('Go SDK to Collector PostgreSQL Query API closed loop', () => {
     );
 
     try {
-      await execFileAsync(
-        'go',
-        ['test', '-race', '-count=1', '-v', '-run', 'TestLiveCollectorClosedLoop', '.'],
-        {
-          cwd: resolve('sdk/go'),
-          env: {
-            ...process.env,
-            TELEMETRY_GO_INTEGRATION_COLLECTOR: collectorUrl,
-            TELEMETRY_GO_INTEGRATION_TOKEN: fixture.writeToken,
-            TELEMETRY_GO_INTEGRATION_PROJECT_ID: fixture.projectId,
-            TELEMETRY_GO_INTEGRATION_TRACEPARENT: headers.traceparent!,
-            TELEMETRY_GO_INTEGRATION_TRACESTATE: headers.tracestate ?? '',
-            TELEMETRY_GO_INTEGRATION_REQUEST_ID: requestId,
-          },
-          timeout: 30000,
-        },
-      ).catch((error: unknown) => {
-        const execError = error as { stdout?: string; stderr?: string; message?: string };
-        throw new Error(
-          `${execError.message ?? 'go test failed'}\n${execError.stdout ?? ''}${execError.stderr ?? ''}`,
-        );
-      });
+      await runGoCheckout(collectorUrl, fixture, headers, requestId);
       rootSpan.end();
       const tsFlush = await tsTracer.close({ timeoutMs: 5000 });
       expect(tsFlush.confirmedSpans).toBe(1);
