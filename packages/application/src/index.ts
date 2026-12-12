@@ -894,7 +894,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
       const dryRun = queryParam(request.url, 'dry_run') === 'true';
       let projected: TelemetryEvent[];
       try {
-        projected = projectEvents(envelope, project);
+        projected = projectEvents(envelope, project, source);
       } catch (error) {
         if (error instanceof HttpError) {
           if (dryRun) {
@@ -1076,6 +1076,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         environment: mutation.environment,
         user_id: mutation.user_id,
         ...(mutation.device_id ? { device_id: mutation.device_id } : {}),
+        ...(mutation.unlink ? { unlink: mutation.unlink } : {}),
         ...(safeSet ? { set: safeSet } : {}),
         ...(safeSetOnce ? { set_once: safeSetOnce } : {}),
         ...(mutation.increment ? { increment: mutation.increment } : {}),
@@ -1091,6 +1092,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
             environment: mutation.environment,
             userId: mutation.user_id,
             deviceId: mutation.device_id,
+            unlink: mutation.unlink,
             set: safeSet,
             setOnce: safeSetOnce,
             increment: mutation.increment,

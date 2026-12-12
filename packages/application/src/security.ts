@@ -6,7 +6,13 @@ import {
   sanitizeFrameFile,
   utf8Bytes,
 } from '../../protocol/src/index.js';
-import type { Envelope, Source, TelemetryEvent } from '../../protocol/src/types.js';
+import type {
+  Envelope,
+  Properties,
+  PropertyValue,
+  Source,
+  TelemetryEvent,
+} from '../../protocol/src/types.js';
 import {
   compileConfig,
   type CompiledAccount,
@@ -133,9 +139,46 @@ function permitted(value: unknown, rule: PropertyRule): boolean {
   );
 }
 
+function propertyFailure(
+  properties: Properties,
+  rules: Record<string, PropertyRule> | undefined,
+  standard: boolean,
+) {
+  const invalid = 'unregistered_event_or_property';
+  if (!rules) return standard ? undefined : invalid;
+  for (const key in properties) {
+    if (!Object.hasOwn(properties, key)) continue;
+    if (Object.hasOwn(rules, key)) {
+      if (!permitted(properties[key], rules[key]!)) return invalid;
+    } else if (!standard) return invalid;
+  }
+  for (const key in rules) {
+    if (Object.hasOwn(rules, key) && rules[key]!.required && !Object.hasOwn(properties, key))
+      return 'missing_required_property';
+  }
+  return undefined;
+}
+
+function compileMappings(rules: ProjectConfiguration['event_mappings']) {
+  if (!rules?.length) return undefined;
+  type Mapping = { to: string; conditions: [string, PropertyValue][] };
+  const index = { browser: new Map<string, Mapping[]>(), server: new Map<string, Mapping[]>() };
+  for (const { source, from, to, match } of rules) {
+    const entries = index[source].get(from) ?? [];
+    entries.push({ to, conditions: Object.entries(match ?? {}) });
+    index[source].set(from, entries);
+  }
+  return index;
+}
+
 const projectPolicyCache = new WeakMap<
   ProjectConfiguration,
-  { codes: Set<string>; safeMessages: Set<string>; redactKeys: Set<string> }
+  {
+    codes: Set<string>;
+    safeMessages: Set<string>;
+    redactKeys: Set<string>;
+    mappings: ReturnType<typeof compileMappings>;
+  }
 >();
 
 export function compiledProjectPolicy(project: ProjectConfiguration) {
@@ -146,6 +189,7 @@ export function compiledProjectPolicy(project: ProjectConfiguration) {
   }
   const compiled = {
     codes: new Set(project.error_policy.codes),
+    mappings: compileMappings(project.event_mappings),
     safeMessages: new Set(project.error_policy.safe_messages),
     redactKeys: new Set((project.redact_keys ?? []).map((key) => key.toLowerCase())),
   };
@@ -153,7 +197,11 @@ export function compiledProjectPolicy(project: ProjectConfiguration) {
   return compiled;
 }
 
-export function projectEvents(envelope: Envelope, project: ProjectConfiguration): TelemetryEvent[] {
+export function projectEvents(
+  envelope: Envelope,
+  project: ProjectConfiguration,
+  source: Source,
+): TelemetryEvent[] {
   const policy = compiledProjectPolicy(project);
   const standardMode = project.policy_mode === 'standard';
   const failures: { index: number; id: string; reason: string }[] = [];
@@ -168,53 +216,49 @@ export function projectEvents(envelope: Envelope, project: ProjectConfiguration)
         : definitions && Object.hasOwn(definitions, event.name)
           ? definitions[event.name]
           : undefined;
-    let valid = standardMode ? true : Boolean(rules);
-    let failureReason = 'unregistered_event_or_property';
-    if (valid && rules) {
-      for (const key in event.properties) {
-        if (!Object.hasOwn(event.properties, key)) continue;
-        if (Object.hasOwn(rules, key)) {
-          if (!permitted(event.properties[key], rules[key]!)) {
-            valid = false;
-            break;
-          }
-        } else if (!standardMode) {
-          valid = false;
-          break;
-        }
-      }
+    let failure = propertyFailure(event.properties, rules, standardMode);
+    if (
+      event.error?.code !== undefined &&
+      !(standardMode
+        ? standardCodePattern.test(event.error.code)
+        : policy.codes.has(event.error.code))
+    ) {
+      failure ??= 'unregistered_event_or_property';
     }
-    if (valid && rules) {
-      for (const ruleKey in rules) {
-        if (!Object.hasOwn(rules, ruleKey)) continue;
-        if (rules[ruleKey]!.required && !Object.hasOwn(event.properties, ruleKey)) {
-          valid = false;
-          failureReason = 'missing_required_property';
-          break;
-        }
-      }
-    }
-    if (valid && event.error?.code !== undefined) {
-      if (standardMode) {
-        if (!standardCodePattern.test(event.error.code)) valid = false;
-      } else if (!policy.codes.has(event.error.code)) {
-        valid = false;
-      }
-    }
-    if (!valid) {
-      failures.push({ index, id: event.id, reason: failureReason });
+    if (failure) {
+      failures.push({ index, id: event.id, reason: failure });
       continue;
     }
-    let projectedProperties = { ...event.properties };
-    let truncated = event.truncated;
-    if (standardMode || event.kind === 'log') {
-      const cleaned = redactProperties(projectedProperties, policy.redactKeys);
-      projectedProperties = cleaned.properties;
-      if (cleaned.truncated) truncated = true;
+    const mappings = event.kind === 'event' ? policy.mappings?.[source].get(event.name) : undefined;
+    const sanitized =
+      standardMode || event.kind === 'log' || mappings
+        ? redactProperties(event.properties, policy.redactKeys)
+        : undefined;
+    const matchProperties = sanitized?.properties ?? event.properties;
+    const mapping = mappings?.find(({ conditions }) =>
+      conditions.every(
+        ([key, value]) => Object.hasOwn(matchProperties, key) && matchProperties[key] === value,
+      ),
+    );
+    const cleaned = standardMode || event.kind === 'log' || mapping ? sanitized : undefined;
+    const projectedProperties = cleaned?.properties ?? { ...event.properties };
+    let truncated = cleaned?.truncated || event.truncated;
+    if (mapping) {
+      const target = project.events[mapping.to];
+      const reason =
+        propertyFailure(event.properties, target, standardMode) ??
+        (cleaned?.redacted || cleaned?.truncated
+          ? propertyFailure(projectedProperties, target, standardMode)
+          : undefined);
+      if (reason) {
+        failures.push({ index, id: event.id, reason });
+        continue;
+      }
     }
     if (!event.error) {
       result.push({
         ...event,
+        name: mapping?.to ?? event.name,
         properties: projectedProperties,
         ...(truncated !== undefined ? { truncated } : {}),
         ...(event.context ? { context: { ...event.context } } : {}),

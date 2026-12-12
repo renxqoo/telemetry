@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
+import { audienceDefinitionSchema } from './audience.js';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import {
+  isSensitiveKey,
   isValidInstant,
+  redactText,
   projectIdSchema,
   utf8Bytes,
   validateEndpointUrl,
@@ -69,6 +72,52 @@ const property = z
       context.addIssue({ code: 'custom', message: 'Numeric range requires number' });
   });
 const propertyMap = z.record(identifier, property);
+function catalogText(max: number) {
+  return z
+    .string()
+    .max(max)
+    .refine((value) => value.trim().length > 0 && !value.includes('\0'));
+}
+const matchValue = z.union([
+  z
+    .string()
+    .refine(
+      (value) => !value.includes('\0') && utf8Bytes(value) <= 256 && !redactText(value).redacted,
+    ),
+  z.number().refine((value) => !Number.isInteger(value) || Number.isSafeInteger(value)),
+  z.boolean(),
+  z.null(),
+]);
+export const eventCatalogFields = {
+  event_metadata: z
+    .record(
+      identifier,
+      z.strictObject({
+        display_name: catalogText(128),
+        owner: catalogText(128).optional(),
+        trigger: catalogText(512).optional(),
+        version: z.number().int().positive().safe().optional(),
+      }),
+    )
+    .optional(),
+  event_mappings: z
+    .array(
+      z.strictObject({
+        source: z.enum(['browser', 'server']),
+        from: identifier,
+        to: identifier,
+        match: z
+          .record(identifier, matchValue)
+          .refine((conditions) => {
+            const size = Object.keys(conditions).length;
+            return size > 0 && size <= 32;
+          })
+          .optional(),
+      }),
+    )
+    .max(128)
+    .optional(),
+};
 const origin = z.url().refine((value) => {
   try {
     const normalized = validateEndpointUrl(value, {
@@ -132,6 +181,7 @@ const project = z.strictObject({
   environments: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 32)),
   services: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 64)),
   events: z.record(identifier, propertyMap).default({}),
+  ...eventCatalogFields,
   logs: logRules,
   error_policy: z
     .strictObject({
@@ -164,6 +214,7 @@ const project = z.strictObject({
     .default({ spans_per_second: 2000, burst: 4000 }),
   quota: eventQuotaSchema,
   log_quota: eventQuotaSchema.optional(),
+  audiences: audienceDefinitionSchema.optional(),
   allow_browser_profiles: z.boolean().optional(),
   browser_ip_quota: z
     .strictObject({
@@ -260,6 +311,29 @@ const schema = z
     for (const item of value.projects) {
       if (ids.has(item.id)) issue();
       ids.add(item.id);
+      if (
+        item.audiences?.tags.some(
+          (tag) =>
+            tag.kind === 'event' &&
+            tag.service !== undefined &&
+            !item.services.includes(tag.service),
+        )
+      )
+        issue();
+      for (const name of Object.keys(item.event_metadata ?? {}))
+        if (!Object.hasOwn(item.events, name)) issue();
+      if (item.event_mappings?.length) {
+        const redacted = new Set(item.redact_keys?.map((key) => key.toLowerCase()));
+        for (const { from, to, match } of item.event_mappings) {
+          if (
+            from === to ||
+            !Object.hasOwn(item.events, to) ||
+            (item.policy_mode !== 'standard' && !Object.hasOwn(item.events, from)) ||
+            Object.keys(match ?? {}).some((key) => isSensitiveKey(key, redacted))
+          )
+            issue();
+        }
+      }
       for (const key of item.browser_keys) {
         if (
           keys.has(key.key) ||

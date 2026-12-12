@@ -115,11 +115,12 @@ test('Chromium anonymous visit, login, profile link and server checkout keep the
   });
   expect(funnel.steps.map((step) => step.users)).toEqual([1, 1]);
   await link('second');
-  expect(ids((await timeline()).events)).toEqual([visit.cart!, order].sort());
+  expect(ids((await timeline()).events)).toEqual([visit.view!, visit.cart!, order].sort());
   const second = await api<UserTimelineResponse>(
     '/v1/users/second/timeline?environment=test&' + new URLSearchParams(range()),
   );
-  expect(ids(second.events)).toEqual([visit.view]);
+  expect(second.linked_device_ids).toEqual([deviceId]);
+  expect(ids(second.events)).toEqual([]);
   const events = await reconcile(stack, 3);
   expect(events.get(visit.view!)).toMatchObject({
     source: 'browser',

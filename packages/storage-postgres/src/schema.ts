@@ -1,6 +1,6 @@
 import { Client } from 'pg';
 import { traceSchema } from './trace-schema.js';
-import { productSchema } from './product-schema.js';
+import { identityEpochSql, productSchema } from './product-schema.js';
 import { StoreError } from '../../storage-contract/src/index.js';
 import {
   budget,
@@ -97,7 +97,8 @@ ALTER TABLE telemetry.telemetry_events
  ADD COLUMN IF NOT EXISTS ctx_device_id text GENERATED ALWAYS AS (context->>'device_id') STORED,
  ADD COLUMN IF NOT EXISTS ctx_session_id text GENERATED ALWAYS AS (context->>'session_id') STORED,
  ADD COLUMN IF NOT EXISTS ctx_country text GENERATED ALWAYS AS (context->>'country') STORED,
- ADD COLUMN IF NOT EXISTS level text;
+ ADD COLUMN IF NOT EXISTS level text,
+ ADD COLUMN IF NOT EXISTS identity_epoch bigint;
 DO $$ DECLARE idx_name text; idx_def text; constraint_name text; BEGIN
  FOR constraint_name IN
   SELECT conname FROM pg_constraint
@@ -316,6 +317,7 @@ DECLARE
  v_total integer;
  v_ins integer;
  v_ev integer;
+ v_epochs jsonb;
  v_sync text;
  v_msg text;
  v_fsync text;
@@ -344,21 +346,21 @@ BEGIN
   RETURNING 1
  ) SELECT count(*) INTO v_ins FROM ins;
  IF v_ins = v_total THEN
-  INSERT INTO telemetry.telemetry_events
-   (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level)
-  SELECT p_project_id,p_environment,p_service,p_source,v_now,u.id,u.kind,u.occurred_at,
-         p_release,p_build_id,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,
-         p_policy_version,v_retain,u.level
-  FROM unnest(p_ids,p_kinds,p_occurred_ats,p_names,p_properties,p_contexts,p_errors,p_fingerprints,p_truncateds,p_sample_rates,p_levels)
-    AS u(id,kind,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate,level);
-  GET DIAGNOSTICS v_ev = ROW_COUNT;
-  IF v_ev <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
   IF p_kinds[1] <> 'log' THEN
-   PERFORM telemetry.record_event_aggregates(
+   v_epochs := telemetry.record_event_aggregates(
     p_project_id,p_environment,p_service,p_source,p_release,v_now,v_retain,
     p_ids,p_kinds,p_names,p_contexts,p_errors,p_fingerprints
    );
   END IF;
+  INSERT INTO telemetry.telemetry_events
+   (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level,identity_epoch)
+  SELECT p_project_id,p_environment,p_service,p_source,v_now,u.id,u.kind,u.occurred_at,
+         p_release,p_build_id,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,
+         p_policy_version,v_retain,u.level,${identityEpochSql('v_epochs')}
+  FROM unnest(p_ids,p_kinds,p_occurred_ats,p_names,p_properties,p_contexts,p_errors,p_fingerprints,p_truncateds,p_sample_rates,p_levels)
+    AS u(id,kind,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate,level);
+  GET DIAGNOSTICS v_ev = ROW_COUNT;
+  IF v_ev <> v_total THEN RAISE EXCEPTION 'storage_integrity_error'; END IF;
   PERFORM telemetry.assert_safe_session(p_require_ha);
   RETURN QUERY SELECT true,v_now,v_retain;
   RETURN;
@@ -849,6 +851,7 @@ export async function maintain(
     traceAuditsDeleted: 0,
     rollupsCompacted: 0,
     rollupsDeleted: 0,
+    identityHistoryDeleted: 0,
     sourceMapsDeleted: 0,
     alertDeliveriesDeleted: 0,
   };
@@ -1007,6 +1010,37 @@ export async function maintain(
       if (!hasTime()) break;
       deletedInPass = 0;
       const acquired = await runPhase(async (now) => {
+        const history = await client.query(
+          `WITH horizon AS MATERIALIZED (
+ SELECT pg_snapshot_xmin(pg_current_snapshot()) AS oldest, pg_current_xact_id() AS next_id
+), candidates AS MATERIALIZED (
+ SELECT h.ctid, h.project_id, h.environment, h.device_id, h.identity_epoch,
+        COALESCE(h.drain_before,next_id) AS barrier, oldest
+ FROM telemetry.identity_history h CROSS JOIN horizon
+ WHERE h.recheck_at <= $1 AND (h.drain_before IS NULL OR h.drain_before <= oldest)
+ ORDER BY h.recheck_at LIMIT $2
+), expiry AS MATERIALIZED (
+ SELECT c.ctid, c.barrier, c.barrier>c.oldest AS pending,
+  CASE WHEN c.barrier<=c.oldest THEN (
+   SELECT max(e.retain_until) FROM telemetry.telemetry_events e
+   WHERE e.project_id=c.project_id AND e.environment=c.environment AND e.ctx_device_id=c.device_id
+     AND NULLIF(e.ctx_user_id,'') IS NULL AND e.kind <> 'log'
+     AND COALESCE(e.identity_epoch,0)=c.identity_epoch AND e.retain_until > $1
+  ) END AS until
+ FROM candidates c
+), scheduled AS (
+ UPDATE telemetry.identity_history h SET drain_before=x.barrier, recheck_at=COALESCE(x.until,h.recheck_at)
+ FROM expiry x WHERE h.ctid=x.ctid AND (x.pending OR x.until IS NOT NULL)
+ RETURNING 1
+), removed AS (
+ DELETE FROM telemetry.identity_history h USING expiry x
+ WHERE h.ctid=x.ctid AND NOT x.pending AND x.until IS NULL RETURNING 1
+)
+SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS deleted FROM removed`,
+          [now, batchSize],
+        );
+        const historyCount = Number(history.rows[0].deleted);
+        result.identityHistoryDeleted = (result.identityHistoryDeleted ?? 0) + historyCount;
         const removedSpans = await client.query(
           'WITH doomed AS (SELECT tableoid,ctid FROM telemetry.trace_spans WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_spans s USING doomed d WHERE s.tableoid=d.tableoid AND s.ctid=d.ctid',
           [now, batchSize],
@@ -1090,6 +1124,8 @@ export async function maintain(
           spansCount +
           spanReceiptsCount +
           eventsCount +
+          historyCount +
+          Number(history.rows[0].scheduled) +
           receiptsCount +
           traceAuditsCount +
           auditsCount +

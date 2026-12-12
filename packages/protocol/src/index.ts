@@ -731,6 +731,7 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
   let service: string | undefined;
   let userId: string | undefined;
   let deviceId: string | undefined;
+  let unlink = false;
   let setProps: Properties | undefined;
   let setOnceProps: Properties | undefined;
   let incrementProps: Record<string, number> | undefined;
@@ -749,6 +750,9 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
       userId = validateText(val, 128, 1, 'invalid_request');
     } else if (key === 'device_id') {
       deviceId = validateText(val, 128, 1, 'invalid_request');
+    } else if (key === 'unlink') {
+      if (val !== true) throw new ProtocolError('invalid_request');
+      unlink = true;
     } else if (key === 'set') {
       setProps = parseProperties(val, 'invalid_request').properties;
     } else if (key === 'set_once') {
@@ -783,7 +787,12 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
     }
   }
 
-  if (!environment || !userId) throw new ProtocolError('invalid_request');
+  if (
+    !environment ||
+    !userId ||
+    (unlink && (!deviceId || setProps || setOnceProps || incrementProps || unsetKeys))
+  )
+    throw new ProtocolError('invalid_request');
   const hasOp =
     Boolean(deviceId) ||
     Boolean(setProps && Object.keys(setProps).length) ||
@@ -798,6 +807,7 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
     ...(service !== undefined ? { service } : {}),
     user_id: userId,
     ...(deviceId !== undefined ? { device_id: deviceId } : {}),
+    ...(unlink ? { unlink: true as const } : {}),
     ...(setProps !== undefined ? { set: setProps } : {}),
     ...(setOnceProps !== undefined ? { set_once: setOnceProps } : {}),
     ...(incrementProps !== undefined ? { increment: incrementProps } : {}),

@@ -1,3 +1,4 @@
+import { buildAudienceQuery, buildAudienceSet, audienceAccountSql } from './audience.js';
 import { randomUUID } from 'node:crypto';
 import { rollupQuery, retentionQuery } from './rollup-window.js';
 import { traceHistogramBoundsMs } from './product-schema.js';
@@ -28,6 +29,7 @@ import type {
   AnalyticsTimeseriesPoint,
   AnalyticsTimeseriesResponse,
   AnalyticsTopItem,
+  AudienceMember,
   ErrorFrame,
   ErrorIssue,
   IngestRejectionsResponse,
@@ -80,6 +82,8 @@ import {
 import type { Budget, Connection } from './connections.js';
 import {
   actorExprSql,
+  analyticsActorSql,
+  identityBindingsSql,
   identityJoinSql,
   buildFilterClauses,
   resolveFieldExpr,
@@ -88,6 +92,7 @@ import {
 } from './product-analytics.js';
 
 export interface ProductStoreRuntime {
+  hashAllowedServices(this: void, services: readonly string[]): string;
   role: 'collector' | 'query' | 'worker';
   requireHa: boolean;
   transaction<T>(
@@ -1163,7 +1168,92 @@ RETURNING o.*`,
     },
   };
 
+  async function auditAudience(
+    connection: Connection,
+    value: Budget,
+    access: ProductAccess,
+    rowCount: number,
+  ) {
+    await query(
+      connection,
+      `INSERT INTO telemetry.query_audit
+ (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
+ VALUES(gen_random_uuid(),$1,$2,$3,$4,'events',$5,$6,ARRAY['event'],transaction_timestamp(),$7,statement_timestamp(),statement_timestamp()+$8::int*interval '24 hours')`,
+      [
+        access.projectId,
+        access.environment,
+        access.actorKeyId,
+        access.requestId,
+        access.queryDigest,
+        runtime.hashAllowedServices(access.allowedServices),
+        rowCount,
+        access.auditRetentionDays,
+      ],
+      value,
+    );
+  }
+
+  async function setAnalyticsScope(
+    connection: Connection,
+    value: Budget,
+    access: ProductAccess,
+    allowedKinds: string[],
+    input: Pick<AnalyticsGenericQuery, 'time_zone' | 'time_field'>,
+  ) {
+    if (
+      (input.time_field !== undefined &&
+        input.time_field !== 'received_at' &&
+        input.time_field !== 'occurred_at') ||
+      (input.time_zone !== undefined &&
+        (input.time_zone.length > 64 ||
+          !/^(?:UTC|[A-Za-z_]+(?:\/[A-Za-z_][A-Za-z0-9_+-]*)+)$/.test(input.time_zone)))
+    )
+      throw new StoreError('invalid_request');
+
+    const scope = setScopeSql(access, allowedKinds);
+    if (input.time_zone && input.time_zone !== 'UTC') {
+      scope.sql += `, timezone($${scope.params.push(input.time_zone)}::text, statement_timestamp())`;
+    }
+    try {
+      await query(connection, scope.sql, scope.params, value);
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === '22023')
+        throw new StoreError('invalid_request');
+      throw error;
+    }
+  }
+
   const analytics: AnalyticsStore = {
+    async audience(input, access, operation) {
+      if (runtime.role !== 'query' || !access.allowWildcardService)
+        throw new StoreError('forbidden');
+      const kinds = resolveAllowedKinds(access, ['event']);
+      const selection = buildAudienceQuery(input, access);
+      return transaction(operation, 'telemetry_events', async (connection, value) => {
+        await setAnalyticsScope(connection, value, access, kinds, input);
+        const response = await query(connection, selection.sql, selection.params, value);
+        const { items, total } = response.rows[0] as { items: AudienceMember[]; total: string };
+        const more = items.length > input.limit;
+        if (more) items.pop();
+        for (const member of items) {
+          if (member.first_activity_at)
+            member.first_activity_at = new Date(member.first_activity_at).toISOString();
+          if (member.last_activity_at)
+            member.last_activity_at = new Date(member.last_activity_at).toISOString();
+        }
+        await auditAudience(connection, value, access, items.length);
+        return {
+          verified: false,
+          result: {
+            range: { from: input.from, to: input.to },
+            total: Number(total),
+            items,
+            next_after_user_id: more ? items.at(-1)!.user_id : null,
+          },
+        };
+      });
+    },
+
     async timeseries(
       input: AnalyticsTimeseriesQuery,
       access: ProductAccess,
@@ -1549,6 +1639,7 @@ ${perActorCte}${finalSql}`,
  SELECT COALESCE(${dimExpr}, 'unknown') AS dim_value,
   e.ctx_user_id,
   e.ctx_device_id,
+  e.identity_epoch,
   CASE WHEN NULLIF(e.ctx_user_id,'') IS NULL AND NULLIF(e.ctx_device_id,'') IS NULL THEN NULLIF(e.ctx_session_id,'') ELSE NULL END AS sid,
   count(*) FILTER (WHERE e.kind='event')::bigint AS event_count,
   count(*) FILTER (WHERE e.kind='error')::bigint AS error_count,
@@ -1561,15 +1652,15 @@ ${perActorCte}${finalSql}`,
    AND ($7::text IS NULL OR e.source=$7)
    AND ($8::text IS NULL OR e.kind=$8)
    AND ($9::text IS NULL OR e.name=$9)
- GROUP BY 1, 2, 3, 4
+ GROUP BY 1, 2, 3, 4, 5
 )
 SELECT r.dim_value,
   sum(r.event_count)::bigint AS event_count,
   sum(r.error_count)::bigint AS error_count,
-  count(DISTINCT COALESCE(NULLIF(r.ctx_user_id,''), il.user_id, NULLIF(r.ctx_device_id,''), r.sid))::bigint AS unique_users
+  count(DISTINCT ${analyticsActorSql("COALESCE(NULLIF(r.ctx_user_id,''), il.user_id)", "NULLIF(r.ctx_device_id,'')", 'r.sid')})::bigint AS unique_users
 FROM raw_agg r
-LEFT JOIN telemetry.identity_links il
-  ON il.project_id=$1 AND il.environment=$2
+LEFT JOIN ${identityBindingsSql} il
+  ON il.project_id=$1 AND il.environment=$2 AND il.identity_epoch=COALESCE(r.identity_epoch,0)
  AND NULLIF(r.ctx_user_id,'') IS NULL
  AND r.ctx_device_id IS NOT NULL
  AND il.device_id=NULLIF(r.ctx_device_id,'')
@@ -1616,6 +1707,20 @@ LIMIT $10`,
         access,
         input.kind ? [input.kind] : ['event', 'error'],
       );
+      if (
+        (input.compare !== undefined && input.compare !== 'previous_period') ||
+        (input.time_zone !== undefined && !input.granularity)
+      )
+        throw new StoreError('invalid_request');
+      if (input.audience && (!access.allowWildcardService || input.kind !== 'event'))
+        throw new StoreError('forbidden');
+      const timeColumn = input.time_field === 'occurred_at' ? 'e.occurred_at' : 'e.received_at';
+      const fromMs = Date.parse(input.from);
+      const durationMs = Date.parse(input.to) - fromMs;
+      if (!Number.isFinite(durationMs) || durationMs <= 0 || durationMs > 30 * 86400000)
+        throw new StoreError('invalid_request');
+      const previous = input.compare ? new Date(fromMs - durationMs) : undefined;
+      if (previous && previous.getUTCFullYear() < 1) throw new StoreError('invalid_request');
       const groupBy = input.group_by ?? [];
       if (groupBy.length > 3) throw new StoreError('invalid_request');
       const limit = Math.min(
@@ -1623,9 +1728,20 @@ LIMIT $10`,
         Math.max(1, Number.isFinite(input.limit) ? Math.floor(input.limit) : 50),
       );
       return transaction(operation, 'telemetry_events', async (connection, value) => {
-        const scope = setScopeSql(access, allowedKinds);
-        await query(connection, scope.sql, scope.params, value);
-        const params: unknown[] = [
+        await setAnalyticsScope(connection, value, access, allowedKinds, input);
+        const cohort = input.audience
+          ? buildAudienceSet(
+              {
+                ...input.audience,
+                from: input.from,
+                to: input.to,
+                time_field: input.time_field,
+                time_zone: input.time_zone,
+              },
+              access,
+            )
+          : undefined;
+        const params: unknown[] = cohort?.params ?? [
           access.projectId,
           access.environment,
           access.allowedServices,
@@ -1636,8 +1752,8 @@ LIMIT $10`,
           'e.project_id=$1',
           'e.environment=$2',
           'e.service=ANY($3::text[])',
-          'e.received_at >= $4::timestamptz',
-          'e.received_at < $5::timestamptz',
+          `${timeColumn} >= ${previous ? 'period.starts_at' : '$4::timestamptz'}`,
+          `${timeColumn} < ${previous ? 'period.ends_at' : '$5::timestamptz'}`,
           'e.retain_until > statement_timestamp()',
         ];
         if (input.service) {
@@ -1652,6 +1768,7 @@ LIMIT $10`,
           params.push(input.event_name);
           whereParts.push(`e.name=$${params.length}`);
         }
+        if (cohort) whereParts.push(`${audienceAccountSql} IN (SELECT user_id FROM cohort)`);
         const filterBuilt = buildFilterClauses(input.filters, params);
         whereParts.push(...filterBuilt.clauses);
         let needsProfile = filterBuilt.needsProfile;
@@ -1663,8 +1780,9 @@ LIMIT $10`,
 
         if (input.granularity) {
           const unit = input.granularity === 'day' ? 'day' : 'hour';
+          params.push(input.time_zone ?? 'UTC');
           innerGroupSelects.push(
-            `date_trunc('${unit}', e.received_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS bucket`,
+            `date_trunc('${unit}', ${timeColumn}, $${params.length}::text) AS bucket`,
           );
           outerGroupSelects.push('bucket');
           colPos += 1;
@@ -1694,23 +1812,18 @@ LIMIT $10`,
           input.metric === 'min' ||
           input.metric === 'max';
 
-        const orderClause = input.granularity
-          ? 'ORDER BY 1 ASC, metric_value DESC NULLS LAST'
-          : 'ORDER BY metric_value DESC NULLS LAST, event_count DESC';
+        const rowOrder = input.granularity
+          ? 'bucket ASC, metric_value DESC NULLS LAST'
+          : 'metric_value DESC NULLS LAST, event_count DESC';
 
         let sqlText: string;
         if (canTwoStage) {
           let innerExtra = '';
-          let outerMetricSqlDeferred = 'COALESCE(sum(r.event_count), 0)::double precision';
-          let outerMetricSqlDirect = 'COALESCE(sum(event_count), 0)::double precision';
-          const deferredActor =
-            "COALESCE(NULLIF(r.ctx_user_id,''), il.user_id, NULLIF(r.ctx_device_id,''), r.sid)";
+          let outerMetricSql = 'COALESCE(sum(event_count), 0)::double precision';
           if (input.metric === 'unique_users') {
-            outerMetricSqlDeferred = `count(DISTINCT ${deferredActor})::double precision`;
-            outerMetricSqlDirect = 'count(actor)::double precision';
+            outerMetricSql = 'count(actor)::double precision';
           } else if (input.metric === 'avg_per_user') {
-            outerMetricSqlDeferred = `CASE WHEN count(DISTINCT ${deferredActor}) > 0 THEN COALESCE(sum(r.event_count), 0)::double precision / count(DISTINCT ${deferredActor})::double precision ELSE 0 END`;
-            outerMetricSqlDirect =
+            outerMetricSql =
               'CASE WHEN count(actor) > 0 THEN COALESCE(sum(event_count), 0)::double precision / count(actor)::double precision ELSE 0 END';
           } else if (
             input.metric === 'sum' ||
@@ -1727,20 +1840,16 @@ LIMIT $10`,
             const numExpr = safeNumericSqlExpr(resolved.expr, resolved.jsonExpr);
             if (input.metric === 'sum') {
               innerExtra = `, sum(${numExpr}) AS m_sum`;
-              outerMetricSqlDeferred = 'COALESCE(sum(r.m_sum), 0)';
-              outerMetricSqlDirect = 'COALESCE(sum(m_sum), 0)';
+              outerMetricSql = 'COALESCE(sum(m_sum), 0)';
             } else if (input.metric === 'avg') {
               innerExtra = `, sum(${numExpr}) AS m_sum, count(${numExpr})::bigint AS m_cnt`;
-              outerMetricSqlDeferred = 'sum(r.m_sum) / NULLIF(sum(r.m_cnt), 0)';
-              outerMetricSqlDirect = 'sum(m_sum) / NULLIF(sum(m_cnt), 0)';
+              outerMetricSql = 'sum(m_sum) / NULLIF(sum(m_cnt), 0)';
             } else if (input.metric === 'min') {
               innerExtra = `, min(${numExpr}) AS m_min`;
-              outerMetricSqlDeferred = 'min(r.m_min)';
-              outerMetricSqlDirect = 'min(m_min)';
+              outerMetricSql = 'min(m_min)';
             } else {
               innerExtra = `, max(${numExpr}) AS m_max`;
-              outerMetricSqlDeferred = 'max(r.m_max)';
-              outerMetricSqlDirect = 'max(m_max)';
+              outerMetricSql = 'max(m_max)';
             }
           }
           const outerGroupClause = groupCols.length ? `GROUP BY ${groupCols.join(', ')}` : '';
@@ -1748,57 +1857,25 @@ LIMIT $10`,
             ? `${innerGroupSelects.join(', ')}, `
             : '';
           params.push(limit);
-          if (!needsProfile) {
-            const innerGroupPositions = [
-              ...groupCols,
-              String(colPos + 1),
-              String(colPos + 2),
-              String(colPos + 3),
-            ].join(', ');
-            const outerSelectPrefix = outerGroupSelects.length
-              ? `${outerGroupSelects.map((c) => `r.${c}`).join(', ')}, `
-              : '';
-            sqlText = `WITH raw_agg AS (
- SELECT ${innerSelectPrefix}e.ctx_user_id, e.ctx_device_id,
-  CASE WHEN NULLIF(e.ctx_user_id,'') IS NULL AND NULLIF(e.ctx_device_id,'') IS NULL THEN NULLIF(e.ctx_session_id,'') ELSE NULL END AS sid,
-  count(*)::bigint AS event_count${innerExtra}
- FROM telemetry.telemetry_events e
- WHERE ${whereParts.join(' AND ')}
- GROUP BY ${innerGroupPositions}
-)
-SELECT ${outerSelectPrefix}${outerMetricSqlDeferred} AS metric_value,
- COALESCE(sum(r.event_count), 0)::bigint AS event_count,
- count(DISTINCT ${deferredActor})::bigint AS unique_users
-FROM raw_agg r
-LEFT JOIN telemetry.identity_links il
-  ON il.project_id=$1 AND il.environment=$2
- AND NULLIF(r.ctx_user_id,'') IS NULL
- AND r.ctx_device_id IS NOT NULL
- AND il.device_id=NULLIF(r.ctx_device_id,'')
-${outerGroupClause}
-${orderClause}
-LIMIT $${params.length}`;
-          } else {
-            const innerGroupPositions = [...groupCols, String(colPos + 1)].join(', ');
-            const outerSelectPrefix = outerGroupSelects.length
-              ? `${outerGroupSelects.join(', ')}, `
-              : '';
-            sqlText = `WITH per_actor AS (
+          const innerGroupPositions = [...groupCols, String(colPos + 1)].join(', ');
+          const outerSelectPrefix = outerGroupSelects.length
+            ? `${outerGroupSelects.join(', ')}, `
+            : '';
+          sqlText = `WITH per_actor AS (
  SELECT ${innerSelectPrefix}${actorExpr} AS actor, count(*)::bigint AS event_count${innerExtra}
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
- ${profileJoinSql}
+ ${needsProfile ? profileJoinSql : ''}
  WHERE ${whereParts.join(' AND ')}
  GROUP BY ${innerGroupPositions}
 )
-SELECT ${outerSelectPrefix}${outerMetricSqlDirect} AS metric_value,
+SELECT ${outerSelectPrefix}${outerMetricSql} AS metric_value,
  COALESCE(sum(event_count), 0)::bigint AS event_count,
  count(actor)::bigint AS unique_users
 FROM per_actor
 ${outerGroupClause}
-${orderClause}
+ORDER BY ${rowOrder}
 LIMIT $${params.length}`;
-          }
         } else {
           if (!input.metric_property) throw new StoreError('invalid_request');
           const mp = input.metric_property.includes('.')
@@ -1829,17 +1906,31 @@ LIMIT $${params.length}`;
  ${profileJoin}
  WHERE ${whereParts.join(' AND ')}
  ${groupClause}
- ${orderClause}
+ ORDER BY ${rowOrder}
  LIMIT $${params.length}`;
         }
 
+        if (previous) {
+          params.push(previous.toISOString());
+          sqlText = `SELECT period.is_previous, result.*
+FROM (VALUES (false,$4::timestamptz,$5::timestamptz), (true,$${params.length}::timestamptz,$4::timestamptz))
+ AS period(is_previous, starts_at, ends_at)
+CROSS JOIN LATERAL (${sqlText}) result
+ORDER BY period.is_previous, ${rowOrder}`;
+        }
+        if (cohort)
+          sqlText = `WITH cohort AS MATERIALIZED (${cohort.sql}) SELECT * FROM (${sqlText}) metrics ORDER BY ${previous ? 'is_previous, ' : ''}${rowOrder}`;
         const res = await query(connection, sqlText, params, value);
-        const rows: AnalyticsQueryRow[] = res.rows.map((row) => {
+        if (cohort) await auditAudience(connection, value, access, res.rows.length);
+        const rows: AnalyticsQueryRow[] = [];
+        const previousRows: AnalyticsQueryRow[] = [];
+        for (const row of res.rows) {
           const group: Record<string, string> = {};
           for (const g of groupAliases) group[g.field] = String(row[g.alias] ?? 'unknown');
           const rawVal = row.metric_value == null ? Number.NaN : Number(row.metric_value);
           const numericVal = Number.isFinite(rawVal) ? round4(rawVal) : null;
-          return {
+          const target = row.is_previous ? previousRows : rows;
+          target.push({
             ...(input.granularity && row.bucket
               ? { bucket: new Date(row.bucket).toISOString() }
               : {}),
@@ -1847,13 +1938,23 @@ LIMIT $${params.length}`;
             value: numericVal,
             event_count: Number(row.event_count ?? 0),
             unique_users: Number(row.unique_users ?? 0),
-          };
-        });
+          });
+        }
         return {
           verified: false,
           result: {
             metric: input.metric,
             ...(input.granularity ? { granularity: input.granularity } : {}),
+            ...(input.time_field ? { time_field: input.time_field } : {}),
+            ...(input.time_zone ? { time_zone: input.time_zone } : {}),
+            ...(previous
+              ? {
+                  previous_period: {
+                    range: { from: previous.toISOString(), to: input.from },
+                    rows: previousRows,
+                  },
+                }
+              : {}),
             range: { from: input.from, to: input.to },
             rows,
           },
@@ -2855,7 +2956,7 @@ FROM summary s`,
             `SELECT out_project_id AS project_id, out_environment AS environment, out_user_id AS user_id,
  out_properties AS properties, out_first_seen_at AS first_seen_at,
  out_last_seen_at AS last_seen_at, out_updated_at AS updated_at
- FROM telemetry.mutate_user_profile_tx($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8::text[],clock_timestamp(),$9::boolean)`,
+ FROM telemetry.mutate_user_profile_tx($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8::text[],clock_timestamp(),$9::boolean,$10::boolean)`,
             [
               input.projectId,
               input.environment,
@@ -2866,6 +2967,7 @@ FROM summary s`,
               input.increment ? JSON.stringify(input.increment) : null,
               input.unset && input.unset.length ? input.unset : null,
               runtime.requireHa,
+              input.unlink ?? false,
             ],
             value,
           );
@@ -2875,7 +2977,8 @@ FROM summary s`,
           }
           throw error;
         }
-        const row = res.rows[0]!;
+        const row = res.rows[0];
+        if (!row) throw new StoreError(input.unlink ? 'not_found' : 'storage_integrity_error');
         const linksRes = await query(
           connection,
           `SELECT device_id FROM telemetry.identity_links
@@ -2946,7 +3049,7 @@ FROM summary s`,
         const byDeviceRes = await query(
           connection,
           `SELECT user_id FROM telemetry.identity_links
- WHERE project_id=$1 AND environment=$2 AND device_id=$3`,
+ WHERE project_id=$1 AND environment=$2 AND device_id=$3 AND user_id IS NOT NULL`,
           [access.projectId, access.environment, input.actorId],
           value,
         );
@@ -2963,7 +3066,6 @@ FROM summary s`,
           value,
         );
         const linkedDeviceIds = linkedRes.rows.map((r) => String(r.device_id));
-        const deviceFilter = [...new Set([...linkedDeviceIds, input.actorId])];
 
         const profileRes = await query(
           connection,
@@ -2980,16 +3082,22 @@ FROM summary s`,
         const dir = input.order === 'asc' ? 'ASC' : 'DESC';
         const eventsRes = await query(
           connection,
-          `SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version
- FROM telemetry.telemetry_events
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
-   AND received_at >= $4::timestamptz AND received_at < $5::timestamptz
-   AND retain_until > clock_timestamp()
-   AND ($6::text IS NULL OR service=$6)
-   AND ((ctx_user_id IS NOT NULL AND ctx_user_id=$7)
-     OR (NULLIF(ctx_user_id,'') IS NULL AND ctx_device_id IS NOT NULL AND ctx_device_id=ANY($8::text[])))
- ORDER BY occurred_at ${dir}, received_at ${dir}
- LIMIT $9`,
+          `SELECT e.project_id,e.environment,e.service,e.source,e.event_id,e.occurred_at,e.kind,e.name,e.properties,e.context,e.error,e.fingerprint,e.truncated,e.sample_rate,e.release,e.build_id,e.received_at,e.retain_until,e.policy_version
+ FROM telemetry.telemetry_events e
+ ${identityJoinSql}
+ WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
+   AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
+   AND e.retain_until > transaction_timestamp()
+   AND ($6::text IS NULL OR e.service=$6)
+   AND (e.ctx_user_id=$7 OR
+    (NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL
+     AND e.ctx_device_id=ANY(ARRAY(SELECT $7::text UNION ALL
+       SELECT device_id FROM ${identityBindingsSql} binding
+       WHERE binding.project_id=$1 AND binding.environment=$2 AND binding.user_id=$7))
+     AND (il.user_id=$7 OR (il.user_id IS NULL AND e.ctx_device_id=$7 AND $9::boolean AND NOT EXISTS (
+       SELECT 1 FROM telemetry.identity_history h WHERE h.project_id=$1 AND h.environment=$2 AND h.user_id=$7)))))
+ ORDER BY e.occurred_at ${dir}, e.received_at ${dir}, e.event_id ${dir}
+ LIMIT $8`,
           [
             access.projectId,
             access.environment,
@@ -2998,8 +3106,8 @@ FROM summary s`,
             input.to,
             input.service ?? null,
             resolvedUserId,
-            deviceFilter,
             limit,
+            !profile && !linkedDeviceIds.length && !byDeviceRes.rows.length,
           ],
           value,
         );

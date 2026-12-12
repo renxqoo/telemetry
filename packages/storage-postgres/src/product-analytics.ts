@@ -1,10 +1,23 @@
 import type { AnalyticsFilter } from '../../protocol/src/types.js';
 import { StoreError } from '../../storage-contract/src/index.js';
 
-export const actorExprSql =
-  "COALESCE(NULLIF(e.ctx_user_id,''), il.user_id, NULLIF(e.ctx_device_id,''), NULLIF(e.ctx_session_id,''))";
-export const identityJoinSql =
-  "LEFT JOIN telemetry.identity_links il ON il.project_id=e.project_id AND il.environment=e.environment AND NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL AND il.device_id=NULLIF(e.ctx_device_id,'')";
+export function analyticsActorSql(account: string, device: string, session: string) {
+  return `COALESCE('u:' || (${account}), 'd:' || (${device}), 's:' || (${session}))`;
+}
+
+export const actorExprSql = analyticsActorSql(
+  "COALESCE(NULLIF(e.ctx_user_id,''), il.user_id)",
+  "NULLIF(e.ctx_device_id,'')",
+  "NULLIF(e.ctx_session_id,'')",
+);
+export const identityBindingsSql = `(
+ SELECT project_id, environment, device_id, identity_epoch, user_id FROM telemetry.identity_links WHERE user_id IS NOT NULL
+ UNION ALL
+ SELECT project_id, environment, device_id, identity_epoch, user_id FROM telemetry.identity_history
+)`;
+export const identityJoinSql = `LEFT JOIN ${identityBindingsSql} il ON il.project_id=e.project_id AND il.environment=e.environment
+ AND NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL
+ AND il.device_id=NULLIF(e.ctx_device_id,'') AND il.identity_epoch=COALESCE(e.identity_epoch,0)`;
 
 const keyPattern = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const allowedContextKeys = new Set([

@@ -208,6 +208,42 @@ export interface AlertDelivery {
   created_at: string;
   sent_at?: string;
 }
+export type AudienceTag =
+  | { name: string; kind: 'profile'; property: string; value: Exclude<PropertyValue, null> }
+  | {
+      name: string;
+      kind: 'event';
+      event_name: string;
+      service?: string;
+      source?: Source;
+      properties?: Properties;
+      metric?: 'count' | 'active_days';
+      min?: number;
+      max?: number;
+    };
+
+export interface AudienceDefinition {
+  tags: AudienceTag[];
+  segments: { name: string; all?: string[]; any?: string[]; none?: string[] }[];
+}
+
+export interface AudienceMember {
+  user_id: string;
+  event_count: number;
+  active_days: number;
+  first_activity_at: string | null;
+  last_activity_at: string | null;
+  tags: string[];
+  segments: string[];
+}
+
+export interface AudienceResponse {
+  range: { from: string; to: string };
+  total: number;
+  items: AudienceMember[];
+  next_after_user_id: string | null;
+}
+
 export interface AnalyticsTimeseriesPoint {
   bucket: string;
   event_count: number;
@@ -270,11 +306,19 @@ export interface AnalyticsQueryRow {
   unique_users: number;
 }
 
-export interface AnalyticsQueryResponse {
-  metric: AnalyticsMetricOp;
-  granularity?: AnalyticsGranularity;
+export type AnalyticsTimeField = 'received_at' | 'occurred_at';
+
+export interface AnalyticsQueryPeriod {
   range: { from: string; to: string };
   rows: AnalyticsQueryRow[];
+}
+
+export interface AnalyticsQueryResponse extends AnalyticsQueryPeriod {
+  metric: AnalyticsMetricOp;
+  granularity?: AnalyticsGranularity;
+  time_field?: AnalyticsTimeField;
+  time_zone?: string;
+  previous_period?: AnalyticsQueryPeriod;
 }
 
 export interface AnalyticsFunnelStep {
@@ -432,6 +476,7 @@ export interface ProfileMutationRequest {
   service?: string;
   user_id: string;
   device_id?: string;
+  unlink?: true;
   set?: Properties;
   set_once?: Properties;
   increment?: Record<string, number>;

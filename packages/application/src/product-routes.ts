@@ -20,6 +20,7 @@ import type {
 } from '../../storage-contract/src/index.js';
 import {
   accountPermissions,
+  eventCatalogFields,
   eventQuotaSchema,
   logRules,
   retentionPatchSchema,
@@ -28,6 +29,7 @@ import {
   type ConfigManager,
   type Configuration,
 } from './config.js';
+import { audienceDefinitionSchema, audienceQuerySchema, audienceFields } from './audience.js';
 import { cursorCodec, type CursorKey } from './cursor.js';
 import { HttpError } from './errors.js';
 import { getRequestId, jsonResponse, queryParam, requestPathWithQuery } from './http.js';
@@ -120,6 +122,8 @@ const analyticsFilterSchema = z.strictObject({
 });
 
 const analyticsQuerySchema = z.strictObject({
+  ...audienceFields,
+  compare: z.literal('previous_period').optional(),
   environment: z.string().min(1).max(32),
   from: z.string().refine(isValidInstant).optional(),
   to: z.string().refine(isValidInstant).optional(),
@@ -313,6 +317,7 @@ const sourceMapUploadSchema = z.strictObject({
 });
 
 const projectCreateSchema = z.strictObject({
+  audiences: audienceDefinitionSchema.optional(),
   id: z
     .string()
     .refine((value) => projectIdSchema.safeParse(value).success)
@@ -328,6 +333,7 @@ const projectCreateSchema = z.strictObject({
       burst: z.number().int().min(1),
     })
     .default({ events_per_second: 60, burst: 120 }),
+  ...eventCatalogFields,
   logs: logRules,
   log_quota: eventQuotaSchema.optional(),
   events: z.record(z.string(), z.record(z.string(), z.any())).default({}),
@@ -359,6 +365,7 @@ const projectCreateSchema = z.strictObject({
 });
 
 const projectPatchSchema = z.strictObject({
+  audiences: audienceDefinitionSchema.optional(),
   name: z.string().min(1).max(128).optional(),
   policy_mode: z.enum(['standard', 'strict']).optional(),
   environments: z.array(z.string().min(1).max(32)).min(1).optional(),
@@ -370,6 +377,7 @@ const projectPatchSchema = z.strictObject({
       burst: z.number().int().min(1),
     })
     .optional(),
+  ...eventCatalogFields,
   logs: logRules,
   log_quota: eventQuotaSchema.optional(),
   events: z.record(z.string(), z.record(z.string(), z.any())).optional(),
@@ -520,6 +528,21 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (scopedProjectId !== undefined && scopedProjectId !== targetProjectId) {
       throw new HttpError('forbidden');
     }
+  }
+
+  function resolveAudience(identity: CompiledAccount, body: { tag?: string; segment?: string }) {
+    if (
+      !identity.permissions.has('read:events') ||
+      !identity.project.services.every((service) => identity.services.has(service))
+    )
+      throw new HttpError('forbidden');
+    const definition = identity.project.audiences ?? { tags: [], segments: [] };
+    if (
+      (body.tag && !definition.tags.some((tag) => tag.name === body.tag)) ||
+      (body.segment && !definition.segments.some((segment) => segment.name === body.segment))
+    )
+      throw new HttpError('invalid_request');
+    return { definition, tag: body.tag, segment: body.segment };
   }
 
   function buildProductAccess(
@@ -870,12 +893,17 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
     const body = parseBody(analyticsQuerySchema, await runtime.readJson(request));
+    if (body.time_zone && !body.granularity) throw new HttpError('invalid_request');
     const hasReadEvents = identity.permissions.has('read:events');
     const hasReadErrors = identity.permissions.has('read:errors');
     if (body.kind === 'event' && !hasReadEvents) throw new HttpError('forbidden');
     if (body.kind === 'error' && !hasReadErrors) throw new HttpError('forbidden');
-    const effectiveKind =
-      body.kind ?? (hasReadEvents && hasReadErrors ? undefined : hasReadEvents ? 'event' : 'error');
+    const audience = body.tag || body.segment ? resolveAudience(identity, body) : undefined;
+    if (audience && body.kind === 'error') throw new HttpError('invalid_request');
+    const effectiveKind = audience
+      ? 'event'
+      : (body.kind ??
+        (hasReadEvents && hasReadErrors ? undefined : hasReadEvents ? 'event' : 'error'));
     const { from, to } = parseTimeRange(body.from, body.to, runtime.now(), 86400000, 30 * 86400000);
     const access = buildProductAccess(
       request,
@@ -884,6 +912,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
+    if (audience)
+      access.queryDigest = hash({
+        route: access.queryDigest,
+        body,
+        range: { from, to },
+        revision: configuration.revision,
+      });
     return jsonResponse(
       await runHeavyAnalytics(request, configuration, (op) =>
         store.analytics!.query(
@@ -895,6 +930,10 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
             service: body.service,
             metric: body.metric,
             metric_property: body.metric_property,
+            time_field: body.time_field,
+            time_zone: body.time_zone,
+            compare: body.compare,
+            audience,
             filters: body.filters,
             group_by: body.group_by,
             granularity: body.granularity,
@@ -955,6 +994,46 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         ),
       ),
     );
+  });
+
+  app.post('/v1/analytics/audience', async (c) => {
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const request = c.req.raw;
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+
+    const body = parseBody(audienceQuerySchema, await runtime.readJson(request));
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      body.environment,
+      undefined,
+      ['event'],
+    );
+    const audience = resolveAudience(identity, body);
+    const range = parseTimeRange(body.from, body.to, runtime.now(), 7 * 86400000, 30 * 86400000);
+    access.queryDigest = hash({
+      route: access.queryDigest,
+      body,
+      range,
+      revision: configuration.revision,
+    });
+    const result = await runHeavyAnalytics(request, configuration, (op) =>
+      store.analytics!.audience(
+        {
+          ...range,
+          ...audience,
+          time_field: body.time_field,
+          time_zone: body.time_zone,
+          user_id: body.user_id,
+          after_user_id: body.after_user_id,
+          limit: body.limit,
+        },
+        access,
+        op,
+      ),
+    );
+    return jsonResponse(result);
   });
 
   app.get('/v1/diagnostics/rejections', async (c) => {
@@ -1633,12 +1712,15 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       environments: body.environments,
       services: body.services,
       events: body.events,
+      ...(body.event_metadata ? { event_metadata: body.event_metadata } : {}),
+      ...(body.event_mappings ? { event_mappings: body.event_mappings } : {}),
       ...(body.logs ? { logs: body.logs } : {}),
       ...(body.log_quota ? { log_quota: body.log_quota } : {}),
       error_policy: body.error_policy,
       browser_keys: [],
       service_accounts: [],
       trace_policy: emptyTracePolicy,
+      ...(body.audiences ? { audiences: body.audiences } : {}),
       quota: body.quota,
       trace_quota: body.trace_quota,
       query_quota: body.query_quota,

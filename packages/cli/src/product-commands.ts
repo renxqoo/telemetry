@@ -29,6 +29,9 @@ export interface ProductCliHelpers {
 const safeReadFlags =
   fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
 
+const projectJsonFields = ['events', 'event_metadata', 'event_mappings', 'audiences'];
+const projectJsonOptions = projectJsonFields.flatMap((field) => [field, field + '_file']);
+
 export const productCommandOptions: Record<string, string[]> = {
   'issues list': [
     'environment',
@@ -88,6 +91,11 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics query': [
+    'tag',
+    'segment',
+    'time_field',
+    'time_zone',
+    'compare',
     'environment',
     'metric',
     'metric_property',
@@ -192,6 +200,7 @@ export const productCommandOptions: Record<string, string[]> = {
   'projects list': ['credentials'],
   'projects create': [
     'name',
+    ...projectJsonOptions,
     'policy_mode',
     'environments',
     'services',
@@ -207,8 +216,7 @@ export const productCommandOptions: Record<string, string[]> = {
     'services',
     'redact_keys',
     'browser_ip_quota',
-    'events',
-    'events_file',
+    ...projectJsonOptions,
     'error_policy',
     'credentials',
   ],
@@ -224,6 +232,19 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'keys revoke-account': ['project', 'key_id', 'credentials'],
+  'analytics audience': [
+    'time_field',
+    'time_zone',
+    'environment',
+    'user_id',
+    'tag',
+    'segment',
+    'after_user_id',
+    'from',
+    'to',
+    'limit',
+    'credentials',
+  ],
   'users profile': ['environment', 'id', 'credentials'],
   'users timeline': ['environment', 'id', 'from', 'to', 'service', 'limit', 'order', 'credentials'],
   'diagnostics rejections': [
@@ -236,6 +257,36 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
 };
+
+async function projectJson(
+  options: Record<string, string>,
+  helpers: ProductCliHelpers,
+): Promise<Record<string, unknown>> {
+  const patch: Record<string, unknown> = {};
+  for (const key of projectJsonFields) {
+    const fileKey = key + '_file';
+    const file = options[fileKey];
+    let raw = options[key];
+    if (file && raw) helpers.fail(`Use either --${key} or --${fileKey}, not both.`, 2);
+    if (file) {
+      const handle = await open(file, safeReadFlags);
+      try {
+        const info = await handle.stat();
+        if (!info.isFile() || info.size > 1024 * 1024) helpers.fail(`Invalid --${fileKey}.`, 2);
+        raw = await handle.readFile('utf8');
+      } finally {
+        await handle.close();
+      }
+    }
+    if (raw === undefined) continue;
+    try {
+      patch[key] = JSON.parse(raw);
+    } catch {
+      helpers.fail(`Invalid --${file ? fileKey : key} JSON.`, 2);
+    }
+  }
+  return patch;
+}
 
 function splitCsv(raw: string): string[] {
   return raw
@@ -423,6 +474,11 @@ export async function runProductCommand(
       metric: options.metric ?? 'count',
     };
     if (options.metric_property) body.metric_property = options.metric_property;
+    if (options.time_field) body.time_field = options.time_field;
+    if (options.time_zone) body.time_zone = options.time_zone;
+    if (options.compare) body.compare = options.compare;
+    if (options.tag) body.tag = options.tag;
+    if (options.segment) body.segment = options.segment;
     if (options.event_name) body.event_name = options.event_name;
     if (options.kind) body.kind = options.kind;
     if (options.service) body.service = options.service;
@@ -440,6 +496,28 @@ export async function runProductCommand(
     }
     await helpers.writeJson(
       await helpers.request('/v1/analytics/query', auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'analytics audience') {
+    helpers.ensure(options, ['environment']);
+    const body: Record<string, unknown> = { environment: options.environment };
+    for (const key of [
+      'from',
+      'to',
+      'time_field',
+      'time_zone',
+      'user_id',
+      'after_user_id',
+      'tag',
+      'segment',
+    ]) {
+      if (options[key]) body[key] = options[key];
+    }
+    if (options.limit) body.limit = Number(options.limit);
+    await helpers.writeJson(
+      await helpers.request('/v1/analytics/audience', auth, { method: 'POST', body }),
     );
     return 0;
   }
@@ -789,7 +867,8 @@ export async function runProductCommand(
 
   if (command === 'projects create') {
     helpers.ensure(options, ['name']);
-    const body: Record<string, unknown> = { name: options.name };
+    const body = await projectJson(options, helpers);
+    body.name = options.name;
     if (options.policy_mode) body.policy_mode = options.policy_mode;
     if (options.environments) body.environments = splitCsv(options.environments);
     if (options.services) body.services = splitCsv(options.services);
@@ -820,9 +899,7 @@ export async function runProductCommand(
   if (command === 'projects update') {
     helpers.ensure(options, ['id']);
     if (!projectIdSchema.safeParse(options.id).success) helpers.fail('Invalid project ID.', 2);
-    if (options.events && options.events_file)
-      helpers.fail('Use either --events or --events_file, not both.', 2);
-    const body: Record<string, unknown> = {};
+    const body = await projectJson(options, helpers);
     if (options.name) body.name = options.name;
     if (options.policy_mode) body.policy_mode = options.policy_mode;
     if (options.environments) body.environments = splitCsv(options.environments);
@@ -833,29 +910,6 @@ export async function runProductCommand(
         body.browser_ip_quota = JSON.parse(options.browser_ip_quota);
       } catch {
         helpers.fail('Invalid --browser_ip_quota JSON.', 2);
-      }
-    }
-    if (options.events) {
-      try {
-        body.events = JSON.parse(options.events);
-      } catch {
-        helpers.fail('Invalid --events JSON.', 2);
-      }
-    }
-    if (options.events_file) {
-      const handle = await open(options.events_file, safeReadFlags);
-      let raw: string;
-      try {
-        const info = await handle.stat();
-        if (!info.isFile() || info.size > 1024 * 1024) helpers.fail('Invalid --events_file.', 2);
-        raw = await handle.readFile('utf8');
-      } finally {
-        await handle.close();
-      }
-      try {
-        body.events = JSON.parse(raw);
-      } catch {
-        helpers.fail('Invalid --events_file JSON.', 2);
       }
     }
     if (options.error_policy) {

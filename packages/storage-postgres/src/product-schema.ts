@@ -1,3 +1,18 @@
+import { actorExprSql, analyticsActorSql, identityJoinSql } from './product-analytics.js';
+
+const batchAnalyticsActorSql = analyticsActorSql(
+  "COALESCE(NULLIF(u.ctx->>'user_id',''), v_users->>(u.ctx->>'device_id'))",
+  "NULLIF(u.ctx->>'device_id','')",
+  "NULLIF(u.ctx->>'session_id','')",
+);
+const batchActorSql =
+  "COALESCE(NULLIF(u.ctx->>'user_id',''), v_users->>(u.ctx->>'device_id'), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id',''))";
+
+export function identityEpochSql(epochs: string) {
+  return `CASE WHEN ${epochs} IS NOT NULL AND NULLIF(u.context->>'user_id','') IS NULL
+ THEN (${epochs}->>(u.context->>'device_id'))::bigint END`;
+}
+
 export const traceHistogramBoundsMs = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];
 
 export function traceHistogramCounts(duration: string): string {
@@ -257,13 +272,45 @@ CREATE TABLE IF NOT EXISTS telemetry.identity_links (
  project_id text NOT NULL,
  environment text NOT NULL,
  device_id text NOT NULL,
- user_id text NOT NULL,
+ user_id text,
+ identity_epoch bigint NOT NULL DEFAULT 0,
  first_linked_at timestamptz NOT NULL,
  last_linked_at timestamptz NOT NULL,
  PRIMARY KEY (project_id, environment, device_id)
 );
 CREATE INDEX IF NOT EXISTS identity_links_user_idx ON telemetry.identity_links
  (project_id, environment, user_id);
+
+CREATE TABLE IF NOT EXISTS telemetry.identity_history (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ device_id text NOT NULL,
+ identity_epoch bigint NOT NULL,
+ user_id text NOT NULL,
+ first_linked_at timestamptz NOT NULL,
+ closed_at timestamptz NOT NULL,
+ drain_before xid8,
+ recheck_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY (project_id,environment,device_id,identity_epoch)
+);
+CREATE INDEX IF NOT EXISTS identity_history_user_idx ON telemetry.identity_history (project_id,environment,user_id);
+CREATE INDEX IF NOT EXISTS identity_history_recheck_idx ON telemetry.identity_history (recheck_at);
+
+CREATE OR REPLACE FUNCTION telemetry.archive_device_binding()
+ RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+BEGIN
+ IF OLD.user_id IS NOT NULL THEN
+  INSERT INTO telemetry.identity_history (project_id,environment,device_id,identity_epoch,user_id,first_linked_at,closed_at)
+  VALUES (OLD.project_id,OLD.environment,OLD.device_id,OLD.identity_epoch,OLD.user_id,OLD.first_linked_at,clock_timestamp());
+ END IF;
+ NEW.identity_epoch := OLD.identity_epoch + 1;
+ NEW.first_linked_at := NEW.last_linked_at;
+ RETURN NEW;
+END $$;
+REVOKE ALL ON FUNCTION telemetry.archive_device_binding() FROM PUBLIC;
+CREATE OR REPLACE TRIGGER archive_device_binding BEFORE UPDATE OF user_id ON telemetry.identity_links
+ FOR EACH ROW WHEN (OLD.user_id IS DISTINCT FROM NEW.user_id)
+ EXECUTE FUNCTION telemetry.archive_device_binding();
 
 CREATE TABLE IF NOT EXISTS telemetry.hourly_active_users (
  project_id text NOT NULL,
@@ -283,18 +330,21 @@ CREATE INDEX IF NOT EXISTS hau_retain_idx ON telemetry.hourly_active_users USING
 DO $$ BEGIN
  IF (SELECT count(*) FROM pg_attribute
       WHERE attrelid IN ('telemetry.daily_active_users'::regclass, 'telemetry.hourly_active_users'::regclass)
-        AND attname='kind' AND NOT attisdropped) <> 2 THEN
+        AND attname='kind' AND NOT attisdropped) <> 2
+ OR NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='telemetry.identity_links'::regclass
+                 AND attname='identity_epoch' AND NOT attisdropped) THEN
   LOCK TABLE telemetry.telemetry_events IN SHARE MODE;
+  ALTER TABLE telemetry.identity_links
+   ALTER COLUMN user_id DROP NOT NULL,
+   ADD COLUMN IF NOT EXISTS identity_epoch bigint NOT NULL DEFAULT 0;
   TRUNCATE telemetry.daily_active_users, telemetry.hourly_active_users;
   ALTER TABLE telemetry.daily_active_users ADD COLUMN IF NOT EXISTS kind text NOT NULL CHECK (kind='event');
   ALTER TABLE telemetry.hourly_active_users ADD COLUMN IF NOT EXISTS kind text NOT NULL CHECK (kind='event');
   WITH actors AS MATERIALIZED (
    SELECT e.project_id,e.environment,e.received_at,e.service,e.name,e.retain_until,
-          md5(COALESCE(NULLIF(e.ctx_user_id,''), il.user_id, NULLIF(e.ctx_device_id,''), NULLIF(e.ctx_session_id,''))) AS user_hash
+          md5(${actorExprSql}) AS user_hash
    FROM telemetry.telemetry_events e
-   LEFT JOIN telemetry.identity_links il
-     ON il.project_id=e.project_id AND il.environment=e.environment
-    AND NULLIF(e.ctx_user_id,'') IS NULL AND il.device_id=NULLIF(e.ctx_device_id,'')
+   ${identityJoinSql}
    WHERE e.kind='event' AND e.retain_until > statement_timestamp()
   ), inserted_hourly AS (
    INSERT INTO telemetry.hourly_active_users (project_id,environment,bucket_hour,service,event_name,user_hash,retain_until,kind)
@@ -356,7 +406,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
   'error_issues','issue_shards','issue_affected_users',
   'event_rollups_hourly','trace_rollups_hourly','daily_active_users','hourly_active_users',
   'source_maps','alert_rules','alert_outbox','alert_deliveries',
-  'control_settings','control_audit','identity_links','user_profiles','ingest_rejections'
+  'control_settings','control_audit','identity_links','identity_history','user_profiles','ingest_rejections'
  ] LOOP
   IF NOT EXISTS (
    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -474,7 +524,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
   END IF;
  END LOOP;
 
- FOREACH relation IN ARRAY ARRAY['identity_links','user_profiles'] LOOP
+ FOREACH relation IN ARRAY ARRAY['identity_links','identity_history','user_profiles'] LOOP
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='collector_env_scope') THEN
    EXECUTE format('CREATE POLICY collector_env_scope ON telemetry.%I TO telemetry_collector USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true))) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)))',relation);
   END IF;
@@ -505,7 +555,8 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
 END $$;
 
 DROP FUNCTION IF EXISTS telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],timestamptz[],jsonb[],jsonb[],jsonb[],text[]);
-CREATE OR REPLACE FUNCTION telemetry.record_event_aggregates(
+DROP FUNCTION IF EXISTS telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]);
+CREATE FUNCTION telemetry.record_event_aggregates(
  p_project_id text,
  p_environment text,
  p_service text,
@@ -519,13 +570,16 @@ CREATE OR REPLACE FUNCTION telemetry.record_event_aggregates(
  p_contexts jsonb[],
  p_errors jsonb[],
  p_fingerprints text[]
-) RETURNS void
+) RETURNS jsonb
  LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE
  v_bucket timestamptz;
  v_day date;
  v_shard smallint;
  v_has_identity boolean := false;
+ v_has_anonymous boolean;
+ v_users jsonb;
+ v_epochs jsonb;
  v_has_actor boolean := false;
  v_new_fps text[] := ARRAY[]::text[];
  v_reg_fps text[] := ARRAY[]::text[];
@@ -552,44 +606,55 @@ BEGIN
 
  SELECT
   COALESCE(bool_or(NULLIF(u.ctx->>'device_id','') IS NOT NULL AND NULLIF(u.ctx->>'user_id','') IS NOT NULL), false),
+  bool_or(NULLIF(u.ctx->>'device_id','') IS NOT NULL AND NULLIF(u.ctx->>'user_id','') IS NULL),
   COALESCE(bool_or(u.kind='event' AND COALESCE(NULLIF(u.ctx->>'user_id',''), NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL), false)
- INTO v_has_identity, v_has_actor
+ INTO v_has_identity, v_has_anonymous, v_has_actor
  FROM unnest(p_contexts,p_kinds) AS u(ctx,kind)
  WHERE u.ctx IS NOT NULL;
 
+ IF v_has_anonymous THEN
+  SELECT jsonb_object_agg(i.device_id,i.user_id),
+         jsonb_object_agg(i.device_id,i.identity_epoch) FILTER (WHERE i.identity_epoch<>0)
+  INTO v_users,v_epochs
+  FROM telemetry.identity_links i
+  WHERE i.project_id=p_project_id AND i.environment=p_environment
+    AND i.device_id=ANY(ARRAY(
+     SELECT DISTINCT NULLIF(ctx->>'device_id','') FROM unnest(p_contexts) AS u(ctx)
+     WHERE NULLIF(ctx->>'user_id','') IS NULL AND NULLIF(ctx->>'device_id','') IS NOT NULL
+    ));
+ END IF;
+
  IF p_source = 'server' AND v_has_identity THEN
-  INSERT INTO telemetry.identity_links
-   (project_id,environment,device_id,user_id,first_linked_at,last_linked_at)
-  SELECT p_project_id,p_environment,g.device_id,g.user_id,p_now,p_now
-  FROM (
-   SELECT DISTINCT ON (NULLIF(u.ctx->>'device_id',''))
-    NULLIF(u.ctx->>'device_id','') AS device_id,
-    NULLIF(u.ctx->>'user_id','') AS user_id
-   FROM unnest(p_ids,p_contexts) AS u(id,ctx)
-   WHERE u.ctx IS NOT NULL
-     AND NULLIF(u.ctx->>'device_id','') IS NOT NULL
-     AND NULLIF(u.ctx->>'user_id','') IS NOT NULL
-   ORDER BY NULLIF(u.ctx->>'device_id',''), u.id DESC
-  ) g
-  ORDER BY g.device_id COLLATE "C"
-  ON CONFLICT (project_id,environment,device_id)
-  DO UPDATE SET user_id = EXCLUDED.user_id,
-                last_linked_at = GREATEST(telemetry.identity_links.last_linked_at, EXCLUDED.last_linked_at)
-  WHERE telemetry.identity_links.user_id IS DISTINCT FROM EXCLUDED.user_id
-     OR telemetry.identity_links.last_linked_at < EXCLUDED.last_linked_at - interval '5 minutes';
+  WITH linked AS (
+   INSERT INTO telemetry.identity_links
+    (project_id,environment,device_id,user_id,first_linked_at,last_linked_at)
+   SELECT p_project_id,p_environment,g.device_id,g.user_id,p_now,p_now
+   FROM (
+    SELECT u.ctx->>'device_id' AS device_id, min(u.ctx->>'user_id') AS user_id
+    FROM unnest(p_contexts) AS u(ctx)
+    WHERE NULLIF(u.ctx->>'device_id','') IS NOT NULL AND NULLIF(u.ctx->>'user_id','') IS NOT NULL
+    GROUP BY u.ctx->>'device_id'
+    HAVING min(u.ctx->>'user_id')=max(u.ctx->>'user_id')
+   ) g
+   ORDER BY g.device_id COLLATE "C"
+   ON CONFLICT (project_id,environment,device_id)
+   DO UPDATE SET user_id = EXCLUDED.user_id,
+                 last_linked_at = GREATEST(telemetry.identity_links.last_linked_at, EXCLUDED.last_linked_at)
+   WHERE telemetry.identity_links.user_id IS DISTINCT FROM EXCLUDED.user_id
+      OR telemetry.identity_links.last_linked_at < EXCLUDED.last_linked_at - interval '5 minutes'
+   RETURNING device_id,user_id,identity_epoch
+  )
+  SELECT COALESCE(v_users,'{}'::jsonb) || COALESCE(jsonb_object_agg(device_id,user_id),'{}'::jsonb)
+  INTO v_users FROM linked WHERE v_has_anonymous AND identity_epoch=0;
  END IF;
 
  IF v_has_actor THEN
   WITH actors AS MATERIALIZED (
    SELECT DISTINCT u.name,
-          md5(COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id',''))) AS user_hash
+          md5(${batchAnalyticsActorSql}) AS user_hash
    FROM unnest(p_names,p_contexts,p_kinds) AS u(name,ctx,kind)
-   LEFT JOIN telemetry.identity_links il
-     ON il.project_id=p_project_id AND il.environment=p_environment
-    AND NULLIF(u.ctx->>'user_id','') IS NULL
-    AND il.device_id=NULLIF(u.ctx->>'device_id','')
    WHERE u.kind='event' AND u.ctx IS NOT NULL
-     AND COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
+     AND ${batchActorSql} IS NOT NULL
   ),
   ins_dau AS (
    INSERT INTO telemetry.daily_active_users
@@ -629,15 +694,14 @@ BEGIN
   INSERT INTO telemetry.issue_affected_users
    (project_id,environment,fingerprint,user_hash,service,first_seen_at)
   SELECT DISTINCT p_project_id,p_environment,u.fp,
-         md5(COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id',''))),
+         CASE WHEN v_epochs ? (u.ctx->>'device_id')
+                   AND NULLIF(u.ctx->>'user_id','') IS NULL AND (v_users->>(u.ctx->>'device_id')) IS NULL
+              THEN 'd:' || md5(u.ctx->>'device_id')
+              ELSE md5(${batchActorSql}) END,
          p_service,p_now
   FROM unnest(p_kinds,p_fingerprints,p_contexts) AS u(kind,fp,ctx)
-  LEFT JOIN telemetry.identity_links il
-    ON il.project_id=p_project_id AND il.environment=p_environment
-   AND NULLIF(u.ctx->>'user_id','') IS NULL
-   AND il.device_id=NULLIF(u.ctx->>'device_id','')
   WHERE u.kind='error' AND u.fp IS NOT NULL AND u.ctx IS NOT NULL
-    AND COALESCE(NULLIF(u.ctx->>'user_id',''), il.user_id, NULLIF(u.ctx->>'device_id',''), NULLIF(u.ctx->>'session_id','')) IS NOT NULL
+    AND ${batchActorSql} IS NOT NULL
   ON CONFLICT DO NOTHING;
 
   WITH dedup AS (
@@ -770,6 +834,7 @@ BEGIN
     AND i.fingerprint = d.fp
     AND i.last_seen_at <= p_now;
  END IF;
+ RETURN v_epochs;
 END $$;
 
 CREATE OR REPLACE FUNCTION telemetry.record_trace_rollups(
@@ -846,7 +911,8 @@ CREATE OR REPLACE FUNCTION telemetry.mutate_user_profile_tx(
  p_increment jsonb,
  p_unset text[],
  p_now timestamptz,
- p_require_ha boolean DEFAULT false
+ p_require_ha boolean,
+ p_unlink boolean
 ) RETURNS TABLE(
  out_project_id text,
  out_environment text,
@@ -871,7 +937,17 @@ BEGIN
  PERFORM set_config('telemetry.project_id',p_project_id,true),
          set_config('telemetry.environment',p_environment,true);
 
- IF p_device_id IS NOT NULL AND p_device_id <> '' THEN
+ IF p_unlink THEN
+  UPDATE telemetry.identity_links SET user_id=NULL, last_linked_at=GREATEST(last_linked_at,p_now)
+  WHERE project_id=p_project_id AND environment=p_environment AND device_id=p_device_id AND user_id=p_user_id;
+  IF NOT FOUND THEN
+   PERFORM telemetry.assert_safe_session(p_require_ha);
+   RETURN QUERY SELECT u.project_id,u.environment,u.user_id,u.properties,u.first_seen_at,u.last_seen_at,u.updated_at
+   FROM telemetry.user_profiles u
+   WHERE u.project_id=p_project_id AND u.environment=p_environment AND u.user_id=p_user_id;
+   RETURN;
+  END IF;
+ ELSIF p_device_id IS NOT NULL AND p_device_id <> '' THEN
   INSERT INTO telemetry.identity_links
    (project_id,environment,device_id,user_id,first_linked_at,last_linked_at)
   VALUES (p_project_id,p_environment,p_device_id,p_user_id,p_now,p_now)
@@ -1107,8 +1183,8 @@ REVOKE ALL ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,tex
 GRANT EXECUTE ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]) TO telemetry_collector;
 REVOKE ALL ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) TO telemetry_collector;
-REVOKE ALL ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean) TO telemetry_collector;
 REVOKE ALL ON FUNCTION telemetry.eval_funnel_stream(integer,double precision,integer[],double precision[],text[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.eval_funnel_stream(integer,double precision,integer[],double precision[],text[]) TO telemetry_query;
 REVOKE ALL ON FUNCTION telemetry.eval_interval_stream(double precision,boolean[],boolean[],double precision[]) FROM PUBLIC;
@@ -1119,7 +1195,7 @@ GRANT EXECUTE ON FUNCTION telemetry.eval_path_stream(text,boolean,text,text,inte
 REVOKE ALL ON telemetry.error_issues,telemetry.issue_shards,telemetry.issue_affected_users,
  telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,
  telemetry.source_maps,telemetry.alert_rules,telemetry.alert_outbox,telemetry.alert_deliveries,
- telemetry.control_settings,telemetry.control_audit,telemetry.identity_links,telemetry.user_profiles,telemetry.ingest_rejections FROM PUBLIC;
+ telemetry.control_settings,telemetry.control_audit,telemetry.identity_links,telemetry.identity_history,telemetry.user_profiles,telemetry.ingest_rejections FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA telemetry TO telemetry_worker;
 CREATE OR REPLACE FUNCTION telemetry.count_alert_window(p_rule_id uuid, p_as_of timestamptz) RETURNS bigint
@@ -1208,6 +1284,8 @@ GRANT EXECUTE ON FUNCTION telemetry.trace_alert_window(uuid,timestamptz) TO tele
 GRANT EXECUTE ON FUNCTION telemetry.sync_replica_available() TO telemetry_worker;
 GRANT SELECT ON telemetry.schema_version TO telemetry_worker;
 
+GRANT INSERT ON telemetry.identity_history TO telemetry_collector;
+GRANT SELECT ON telemetry.identity_history TO telemetry_query;
 GRANT SELECT,INSERT,UPDATE ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.identity_links,telemetry.user_profiles TO telemetry_collector;
 GRANT SELECT,INSERT ON telemetry.issue_affected_users,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.alert_outbox,telemetry.ingest_rejections TO telemetry_collector;
 GRANT UPDATE (retain_until) ON telemetry.daily_active_users,telemetry.hourly_active_users TO telemetry_collector;

@@ -22,8 +22,11 @@ import type {
   AnalyticsRetentionResponse,
   AnalyticsSessionsResponse,
   AnalyticsSqlResponse,
+  AnalyticsTimeField,
   AnalyticsTimeseriesResponse,
   AnalyticsTopItem,
+  AudienceDefinition,
+  AudienceResponse,
   ErrorIssue,
   ErrorItem,
   EventKind,
@@ -468,6 +471,10 @@ export interface AnalyticsFunnelQuery {
 }
 
 export interface AnalyticsGenericQuery {
+  audience?: Pick<AudienceQuery, 'definition' | 'tag' | 'segment'>;
+  time_field?: AnalyticsTimeField;
+  time_zone?: string;
+  compare?: 'previous_period';
   from: string;
   to: string;
   event_name?: string;
@@ -564,7 +571,25 @@ export interface AnalyticsIntervalQuery {
   buckets_ms?: number[];
 }
 
+export interface AudienceQuery {
+  time_field?: AnalyticsTimeField;
+  time_zone?: string;
+  from: string;
+  to: string;
+  definition: AudienceDefinition;
+  user_id?: string;
+  after_user_id?: string;
+  tag?: string;
+  segment?: string;
+  limit: number;
+}
+
 export interface AnalyticsStore {
+  audience(
+    query: AudienceQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AudienceResponse>;
   timeseries(
     query: AnalyticsTimeseriesQuery,
     access: ProductAccess,
@@ -627,6 +652,7 @@ export interface ProfileMutationInput {
   environment: string;
   userId: string;
   deviceId?: string;
+  unlink?: true;
   set?: Properties;
   setOnce?: Properties;
   increment?: Record<string, number>;

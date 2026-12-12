@@ -43,6 +43,7 @@ export interface MaintenanceResult {
   traceAuditsDeleted: number;
   rollupsCompacted?: number;
   rollupsDeleted?: number;
+  identityHistoryDeleted?: number;
   sourceMapsDeleted?: number;
   alertDeliveriesDeleted?: number;
 }

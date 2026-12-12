@@ -4,6 +4,7 @@ import {
   createGlobalFlusherBudget,
 } from './coalescer.js';
 import { createTraceStore } from './traces.js';
+import { identityEpochSql } from './product-schema.js';
 import { createProductStores } from './product.js';
 import type {
   CanonicalBatch,
@@ -381,11 +382,40 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           (event) => receiptById.get(event.payload.id)!.first_operation_id === operationId,
         );
         if (freshSorted.length) {
+          let epochs: string | null = null;
+          if (freshSorted[0]!.payload.kind !== 'log') {
+            const freshFirst = receiptById.get(freshSorted[0]!.payload.id)!;
+            const aggregates = await connections.query(
+              connection,
+              `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::jsonb[],$13::text[])::text AS epochs`,
+              [
+                current.projectId,
+                current.environment,
+                current.service,
+                current.source,
+                current.release,
+                new Date(freshFirst.first_received_at).toISOString(),
+                new Date(freshFirst.retain_until).toISOString(),
+                freshSorted.map((e) => e.payload.id),
+                freshSorted.map((e) => e.payload.kind),
+                freshSorted.map((e) => e.payload.name),
+                freshSorted.map((e) =>
+                  e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
+                ),
+                freshSorted.map((e) =>
+                  e.payload.error !== undefined ? JSON.stringify(e.payload.error) : null,
+                ),
+                freshSorted.map((e) => e.fingerprint ?? null),
+              ],
+              value,
+            );
+            epochs = aggregates.rows[0]!.epochs;
+          }
           const ins = await connections.query(
             connection,
             `INSERT INTO telemetry.telemetry_events
- (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level)
- SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,u.occurred_at,$6,$7,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,r.policy_version,r.retain_until,u.level
+ (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level,identity_epoch)
+ SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,u.occurred_at,$6,$7,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,r.policy_version,r.retain_until,u.level,${identityEpochSql('$18::jsonb')}
  FROM unnest($1::text[],$9::timestamptz[],$10::text[],$11::jsonb[],$12::jsonb[],$13::jsonb[],$14::text[],$15::boolean[],$16::double precision[],$17::text[])
   AS u(id,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate,level)
  JOIN telemetry.ingest_receipts r ON r.project_id=$2 AND r.environment=$3 AND r.service=$4 AND r.source=$5 AND r.event_id=u.id
@@ -412,37 +442,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               freshSorted.map((e) => e.payload.truncated ?? null),
               freshSorted.map((e) => e.payload.sample_rate ?? null),
               freshSorted.map((e) => e.payload.level ?? null),
+              epochs,
             ],
             value,
           );
           if (ins.rowCount !== freshSorted.length) throw new StoreError('storage_integrity_error');
-          if (freshSorted[0]!.payload.kind !== 'log') {
-            const freshFirst = receiptById.get(freshSorted[0]!.payload.id)!;
-            await connections.query(
-              connection,
-              `SELECT telemetry.record_event_aggregates($1,$2,$3,$4,$5,$6::timestamptz,$7::timestamptz,$8::text[],$9::text[],$10::text[],$11::jsonb[],$12::jsonb[],$13::text[])`,
-              [
-                current.projectId,
-                current.environment,
-                current.service,
-                current.source,
-                current.release,
-                new Date(freshFirst.first_received_at).toISOString(),
-                new Date(freshFirst.retain_until).toISOString(),
-                freshSorted.map((e) => e.payload.id),
-                freshSorted.map((e) => e.payload.kind),
-                freshSorted.map((e) => e.payload.name),
-                freshSorted.map((e) =>
-                  e.payload.context !== undefined ? JSON.stringify(e.payload.context) : null,
-                ),
-                freshSorted.map((e) =>
-                  e.payload.error !== undefined ? JSON.stringify(e.payload.error) : null,
-                ),
-                freshSorted.map((e) => e.fingerprint ?? null),
-              ],
-              value,
-            );
-          }
         }
         const duplicateEvents = events.filter(
           (event) => receiptById.get(event.payload.id)!.first_operation_id !== operationId,
@@ -586,7 +590,16 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     maxGroupItems: maxCoalescedEvents,
     poolWaitMs: settings.poolWaitMs,
     itemCount: (batch) => batch.events.length,
-    itemKeys: (batch) => batch.events.map((e) => e.payload.id),
+    itemKeys: (batch) => {
+      const keys = batch.events.map((e) => e.payload.id);
+      if (batch.scope.source === 'server') {
+        for (const { payload } of batch.events) {
+          if (payload.kind !== 'log' && payload.context?.user_id && payload.context.device_id)
+            keys.push('device:' + payload.context.device_id);
+        }
+      }
+      return keys;
+    },
     serialKeys: (batch) => {
       const fingerprints: string[] = [];
       for (const event of batch.events)
@@ -897,6 +910,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
   });
 
   const productStores = createProductStores({
+    hashAllowedServices,
     role: options.role,
     requireHa,
     transaction,
@@ -994,7 +1008,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  (SELECT count(*)=2 FROM pg_inherits WHERE NOT inhdetachpending AND
    ((inhparent='telemetry.telemetry_events'::regclass AND inhrelid=to_regclass('telemetry.events_'||today.suffix))
    OR (inhparent='telemetry.trace_spans'::regclass AND inhrelid=to_regclass('telemetry.spans_'||today.suffix)))) AS partition_ready,
- (SELECT count(*)=3 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass])) AS policies_ready,
+ (SELECT count(*)=5 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass,'telemetry.identity_links'::regclass,'telemetry.identity_history'::regclass]))
+ AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='telemetry.identity_links'::regclass AND tgname='archive_device_binding' AND tgenabled IN ('A','O')) AS policies_ready,
  (SELECT count(*)=2 FROM pg_index WHERE indisvalid AND indisready AND indrelid='telemetry.telemetry_events'::regclass
    AND indexrelid IN (to_regclass('telemetry.telemetry_logs_page_idx'),to_regclass('telemetry.telemetry_logs_level_idx'))) AS logs_ready,
  CASE WHEN $1='collector' THEN
@@ -1003,6 +1018,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
    AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[])','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[])','EXECUTE')
+   AND has_table_privilege(current_user,'telemetry.identity_history','INSERT')
+   AND has_column_privilege(current_user,'telemetry.telemetry_events','identity_epoch','INSERT')
    AND has_column_privilege(current_user,'telemetry.alert_outbox','source','INSERT')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','first_expiry','UPDATE')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','has_anonymous_device','UPDATE')
@@ -1011,12 +1028,14 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.hourly_active_users','kind','INSERT')
    AND has_column_privilege(current_user,'telemetry.daily_active_users','retain_until','UPDATE')
    AND has_column_privilege(current_user,'telemetry.hourly_active_users','retain_until','UPDATE')
-   AND has_function_privilege(current_user,'telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean)','EXECUTE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
    AND has_column_privilege(current_user,'telemetry.alert_rules','source','UPDATE')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','first_expiry','SELECT')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','has_anonymous_device','SELECT')
    AND has_column_privilege(current_user,'telemetry.trace_rollups_hourly','first_expiry','SELECT')
+   AND has_table_privilege(current_user,'telemetry.identity_history','SELECT')
+   AND has_column_privilege(current_user,'telemetry.telemetry_events','identity_epoch','SELECT')
    AND has_column_privilege(current_user,'telemetry.daily_active_users','kind','SELECT')
    AND has_column_privilege(current_user,'telemetry.hourly_active_users','kind','SELECT')
    AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text)','EXECUTE')

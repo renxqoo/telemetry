@@ -2685,14 +2685,14 @@ describe('PostgreSQL product storage capabilities', () => {
             account,
             operation(),
           );
-          expect.soft(points).toMatchObject([{ unique_users: 1, event_count: 2 }]);
+          expect.soft(points).toMatchObject([{ unique_users: rebind ? 2 : 1, event_count: 2 }]);
         }
         const { cohorts } = await query.analytics!.retention(
           { ...range, cohort_event: 'cohort', return_event: 'returned', periods: 1 },
           account,
           operation(),
         );
-        expect.soft(cohorts).toMatchObject([{ cohort_size: 1, retained: [1, 0] }]);
+        expect.soft(cohorts).toMatchObject([{ cohort_size: rebind ? 2 : 1, retained: [1, 0] }]);
       }
     },
   );
@@ -3278,7 +3278,7 @@ describe('PostgreSQL product storage capabilities', () => {
 
       await expect(
         admin.query(
-          `SELECT telemetry.mutate_user_profile_tx($1,'production','u_ha',NULL,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,ARRAY[]::text[],now(),true)`,
+          `SELECT telemetry.mutate_user_profile_tx($1,'production','u_ha',NULL,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,ARRAY[]::text[],now(),true,false)`,
           [p],
         ),
       ).rejects.toThrow(/storage_unsafe_session/);
