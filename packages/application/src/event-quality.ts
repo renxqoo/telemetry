@@ -1,0 +1,217 @@
+import { isSensitiveKey, redactText } from '../../protocol/src/index.js';
+import type { StoredEvent, IngestRejection, Properties } from '../../protocol/src/types.js';
+import { HttpError } from './errors.js';
+import type { ProjectConfiguration } from './config.js';
+
+type Metrics = keyof NonNullable<NonNullable<ProjectConfiguration['event_governance']>['quality']>;
+type Counter = { present: number; type_errors: number; types: Map<string, number> };
+type Stats = { count: number; fields: Map<string, Counter> };
+function stats() {
+  return { count: 0, fields: new Map<string, Counter>() };
+}
+function counter() {
+  return { present: 0, type_errors: 0, types: new Map<string, number>() };
+}
+function difference(current: number, total: number, old: number, previous: number) {
+  return Math.abs(current * previous - old * total) / (total * previous);
+}
+function typeMap(properties: Properties, redacted?: Set<string>) {
+  return Object.fromEntries(
+    Object.entries(properties)
+      .filter(([key]) => !redacted || visibleKey(key, redacted))
+      .map(([key, value]) => [key, value === null ? 'null' : typeof value]),
+  );
+}
+function visibleKey(key: string, redacted: Set<string>) {
+  return (
+    /^[a-z][a-z0-9_.-]{0,63}$/.test(key) &&
+    !isSensitiveKey(key, redacted) &&
+    !redactText(key).redacted
+  );
+}
+function observed(project: ProjectConfiguration, rows: StoredEvent[], redacted: Set<string>) {
+  const events = new Map<string, Stats>();
+  let observedFields = 0;
+  const visible = (key: string) => visibleKey(key, redacted);
+  for (const row of rows) {
+    if (row.name === 'visual_signal' && project.visual_rules) continue;
+    const entry = events.get(row.name) ?? stats();
+    entry.count++;
+    events.set(row.name, entry);
+    const schema = Object.hasOwn(project.events, row.name) ? project.events[row.name] : undefined;
+    for (const [key, type] of Object.entries(typeMap(row.properties))) {
+      if (!visible(key)) continue;
+      if (!entry.fields.has(key) && ++observedFields > 10000)
+        throw new HttpError('payload_too_large');
+      const field = entry.fields.get(key) ?? counter();
+      field.present++;
+      field.types.set(type, (field.types.get(type) ?? 0) + 1);
+      const rule = schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
+      if (rule && type !== rule.type && !(type === 'null' && rule.nullable)) field.type_errors++;
+      entry.fields.set(key, field);
+    }
+  }
+  return { events, visible };
+}
+function visualHealth(project: ProjectConfiguration, rows: StoredEvent[]) {
+  const channel = project.visual_rules;
+  if (!channel) return [];
+  const rules = channel.versions
+    .filter(
+      (release) =>
+        (release.version === channel.active_version && channel.rollout_percent !== 100) ||
+        (release.version === channel.candidate_version && !!channel.rollout_percent),
+    )
+    .flatMap((release) =>
+      release.rules.map((rule) => ({
+        version: release.version,
+        id: rule.id,
+        target: rule.to,
+        hits: 0,
+        selector_missing: 0,
+      })),
+    );
+  const byKey = new Map(rules.map((rule) => [JSON.stringify([rule.version, rule.id]), rule]));
+  for (const event of rows) {
+    if (event.source !== 'browser') continue;
+    const { rule_id, rule_version, status } = event.properties;
+    const rule = byKey.get(JSON.stringify([rule_version, rule_id]));
+    if (!rule) continue;
+    if (event.name === 'visual_signal' && status === 'selector_missing') rule.selector_missing++;
+    else if (event.name === rule.target) rule.hits++;
+  }
+  return rules.map((rule) => ({
+    ...rule,
+    status: rule.selector_missing ? 'selector_missing' : rule.hits ? 'active' : 'no_hits',
+  }));
+}
+
+export function qualityReport(
+  project: ProjectConfiguration,
+  rows: StoredEvent[],
+  previous: StoredEvent[],
+  rejections: IngestRejection[],
+  redacted: Set<string>,
+) {
+  const thresholds = project.event_governance?.quality;
+  const alerts: {
+    metric: Metrics;
+    value: number;
+    threshold: number;
+    event?: string;
+    property?: string;
+  }[] = [];
+  function check(metric: Metrics, value: number, event?: string, property?: string) {
+    const threshold = thresholds?.[metric];
+    if (threshold !== undefined && value >= threshold)
+      alerts.push({ metric, value, threshold, event, property });
+  }
+  const { events, visible } = observed(project, rows, redacted);
+  const prior = observed(project, previous, redacted).events;
+  const metrics = {
+    unknown_events: 0,
+    unknown_properties: 0,
+    type_errors: 0,
+    deprecated_events: 0,
+    invalid_rules: 0,
+    silent_rules: 0,
+    rejected_events: 0,
+  };
+  const details = [];
+  for (const name of new Set([...events.keys(), ...prior.keys()])) {
+    const now = events.get(name) ?? stats();
+    const before = prior.get(name) ?? stats();
+    const schema = Object.hasOwn(project.events, name) ? project.events[name] : undefined;
+    const deprecated = !!project.event_metadata?.[name]?.deprecated;
+    if (!schema) metrics.unknown_events += now.count;
+    if (deprecated) metrics.deprecated_events += now.count;
+    const volumeChange = before.count ? (now.count - before.count) / before.count : null;
+    if (volumeChange !== null) check('drift_rate', Math.abs(volumeChange), name);
+    const fields = [];
+    const fieldNames = new Set([
+      ...Object.keys(schema ?? {}).filter(visible),
+      ...now.fields.keys(),
+      ...before.fields.keys(),
+    ]);
+    for (const key of fieldNames) {
+      const field = now.fields.get(key) ?? counter();
+      const old = before.fields.get(key) ?? counter();
+      const registered =
+        !!(schema && Object.hasOwn(schema, key)) ||
+        Object.hasOwn(project.event_governance?.common_properties ?? {}, key);
+      const missing_rate = now.count ? (now.count - field.present) / now.count : 0;
+      if (!registered) metrics.unknown_properties += field.present;
+      metrics.type_errors += field.type_errors;
+      if (now.count && registered) check('missing_rate', missing_rate, name, key);
+      let drift = 0;
+      if (before.count && now.count) {
+        for (const type of new Set([...field.types.keys(), ...old.types.keys()])) {
+          drift = Math.max(
+            drift,
+            difference(
+              field.types.get(type) ?? 0,
+              now.count,
+              old.types.get(type) ?? 0,
+              before.count,
+            ),
+          );
+        }
+        drift = Math.max(drift, difference(field.present, now.count, old.present, before.count));
+        check('drift_rate', drift, name, key);
+      }
+      fields.push({
+        key,
+        registered,
+        missing_rate,
+        types: Object.fromEntries(field.types),
+        type_errors: field.type_errors,
+        drift,
+      });
+    }
+    details.push({
+      name,
+      registered: !!schema,
+      deprecated,
+      count: now.count,
+      previous_count: before.count,
+      volume_change: volumeChange,
+      fields,
+    });
+  }
+  const rejects = [];
+  for (const row of rejections) {
+    const sample = row.sample;
+    if (sample?.kind !== 'event' || !row.event_name) continue;
+    const name = row.event_name;
+    const schema = Object.hasOwn(project.events, name) ? project.events[name] : undefined;
+    const types = sample.property_types as Record<string, string> | undefined;
+    const keys = Object.keys(types ?? {}).filter(visible);
+    const unknown = keys.filter((key) => !schema || !Object.hasOwn(schema, key));
+    const invalid = keys.filter((key) => {
+      const rule = schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
+      return rule && types?.[key] !== rule.type && !(types?.[key] === 'null' && rule.nullable);
+    });
+    const missing = Object.entries(schema ?? {})
+      .filter(([key, rule]) => types && rule.required && !Object.hasOwn(types, key) && visible(key))
+      .map(([key]) => key);
+    metrics.rejected_events++;
+    if (!schema && name !== 'visual_signal') metrics.unknown_events++;
+    metrics.unknown_properties += unknown.length;
+    metrics.type_errors += invalid.length;
+    rejects.push({ name, reason: row.reason, missing, unknown, invalid });
+  }
+  const rules = visualHealth(project, rows);
+  metrics.silent_rules = rules.filter((rule) => rule.status === 'no_hits').length;
+  metrics.invalid_rules = rules.filter((rule) => rule.selector_missing > 0).length;
+  for (const [name, value] of Object.entries(metrics)) check(name as Metrics, value);
+  return {
+    metrics,
+    alerts,
+    quality: details,
+    rules,
+    rejection_samples: rejects,
+    rejection_samples_limited: rejections.length === 200,
+  };
+}
+
+export { typeMap };

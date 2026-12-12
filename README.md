@@ -12,7 +12,10 @@
 - **错误 Issue 聚合与 SourceMap 闭环**：基于 16 分片防热锁计数与受影响用户去重实时聚合 Issue，支持 `open`/`resolved`/`ignored` 状态流转与已解决回归自动检测；支持服务端 SourceMap 上传（`POST /v1/sourcemaps`）在线按需还原（`?symbolicate=true`）与 CLI 本地离线还原。
 - **实时多通道告警引擎**：事务型 Outbox + 多副本 HA Worker（`apps/worker`）。Worker 使用 `SKIP LOCKED` 领取待处理记录，并在数据库租约期内评估阈值规则。进程退出后的未完成记录可重新领取，Webhook 可能重复投递。支持新错误、回归、错误数阈值、Trace P95 延迟以及业务事件峰值和骤降告警，内置冷却去重和 Webhook（HMAC 签名）、飞书、钉钉及 Slack 通道。
 - **[事件目录与采集规则](docs/EVENT-CATALOG.md)** 支持为事件登记业务名称、负责人、触发条件和版本。可按来源及已上报属性将点击、曝光等动作归入业务事件，用 `dry_run` 预览匹配结果。
-- **[标签与分群](docs/AUDIENCES.md)** 按当前画像、事件次数和活跃天数查询成员，支持零次事件、组合标签与单个账户查询。[行为分析](docs/ANALYTICS-TIME.md) 可对同一批用户按发生或接收时间、业务时区对比相邻两期。
+- **[事件治理和可视化采集规则](docs/EVENT-GOVERNANCE.md)** 提供规则版本、灰度发布、属性变换、虚拟事件、历史回算与数据质量巡检。网页监听由接入方负责。
+- **[账号与画像](docs/ACCOUNTS.md)** 支持关联多套标识、合并和撤销、组织成员、画像批量更新、自动规则、历史版本与遗忘任务。
+- **[标签与分群](docs/AUDIENCES.md)** 按画像、静态名单、事件顺序、数值、错误及 Trace 组合人群。[行为模型](docs/BEHAVIOR-MODELS.md)支持留存、生命周期、归因、组合指标和漏斗下钻，时间口径见[分析时间与对比](docs/ANALYTICS-TIME.md)。
+- **[异步分析和定时分群](docs/ANALYTICS-JOBS.md)** 提供可复用的成员快照、人数趋势、入群退群变化和[任务通知](docs/ANALYSIS-ALERTS.md)。升级前阅读[迁移步骤](docs/ANALYTICS-DELIVERY.md)。
 - **PostgreSQL 产品分析与用户画像引擎**：16 分片小时级事件与链路（12 桶对数延迟直方图）预聚合 + 真实小时/日 UV 表 + [按代次记录的设备绑定](docs/IDENTITY.md)（首次登录串联匿名访问，换号和解绑保留原归属）+ `user_profiles` 原子画像（`set`/`set_once`/`increment`/`unset`）+ 隐私安全粗粒度地域维度（Collector 基于可信代理 CDN/Nginx 头或本地 MaxMind `.mmdb` 自动补齐 `country`/`region`/`city`，不存储原始 IP），支持受控只读 SQL 分析与 CSV 导出（`POST /v1/analytics/sql`）、通用属性聚合分析（`POST /v1/analytics/query`）、滑动重锚与同属性关联漏斗、N 天留存、用户路径分析（`POST /v1/analytics/path`）、Session 会话聚合（`GET /v1/analytics/sessions`）、频次与属性分布（`POST /v1/analytics/distribution`）、事件间隔耗时（`POST /v1/analytics/interval`）、单用户行为时间线（`/v1/users/:id/timeline`）、`?dry_run=true` 实时校验、脏数据隔离诊断（`/v1/diagnostics/rejections`）与 CLI NDJSON 批量历史数据导入（`import`）及 CSV 导出。
 - **动态配置控制面**：PostgreSQL 持久化控制面（`TELEMETRY_CONFIG_SOURCE=database`）+ Admin API/CLI 动态管理项目、浏览器密钥与服务端 Token（创建自动返回 DSN，库内仅存 SHA-256），配置变更自动热生效，支持永不过期或显式有效期窗口。
 - **强持久性与高可用底座**：PostgreSQL 同步事务确认、幂等收据表、强制 RLS 隔离、审计屏障、Group Commit 批量合并、分区维护与分片压缩；提供一键 `docker-compose.yml`、原生 Linux `systemd` 与三区 Patroni HA 渲染模板。

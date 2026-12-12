@@ -1,11 +1,11 @@
+import { eventCatalogFields, validCatalog, validVisualTransition } from './event-catalog.js';
 import { createHash } from 'node:crypto';
 import { audienceDefinitionSchema } from './audience.js';
 import { isIP } from 'node:net';
 import { z } from 'zod';
 import {
-  isSensitiveKey,
   isValidInstant,
-  redactText,
+  isSensitiveKey,
   projectIdSchema,
   utf8Bytes,
   validateEndpointUrl,
@@ -72,52 +72,6 @@ const property = z
       context.addIssue({ code: 'custom', message: 'Numeric range requires number' });
   });
 const propertyMap = z.record(identifier, property);
-function catalogText(max: number) {
-  return z
-    .string()
-    .max(max)
-    .refine((value) => value.trim().length > 0 && !value.includes('\0'));
-}
-const matchValue = z.union([
-  z
-    .string()
-    .refine(
-      (value) => !value.includes('\0') && utf8Bytes(value) <= 256 && !redactText(value).redacted,
-    ),
-  z.number().refine((value) => !Number.isInteger(value) || Number.isSafeInteger(value)),
-  z.boolean(),
-  z.null(),
-]);
-export const eventCatalogFields = {
-  event_metadata: z
-    .record(
-      identifier,
-      z.strictObject({
-        display_name: catalogText(128),
-        owner: catalogText(128).optional(),
-        trigger: catalogText(512).optional(),
-        version: z.number().int().positive().safe().optional(),
-      }),
-    )
-    .optional(),
-  event_mappings: z
-    .array(
-      z.strictObject({
-        source: z.enum(['browser', 'server']),
-        from: identifier,
-        to: identifier,
-        match: z
-          .record(identifier, matchValue)
-          .refine((conditions) => {
-            const size = Object.keys(conditions).length;
-            return size > 0 && size <= 32;
-          })
-          .optional(),
-      }),
-    )
-    .max(128)
-    .optional(),
-};
 const origin = z.url().refine((value) => {
   try {
     const normalized = validateEndpointUrl(value, {
@@ -314,24 +268,37 @@ const schema = z
       if (
         item.audiences?.tags.some(
           (tag) =>
-            tag.kind === 'event' &&
-            tag.service !== undefined &&
-            !item.services.includes(tag.service),
+            ('service' in tag &&
+              tag.service !== undefined &&
+              !item.services.includes(tag.service)) ||
+            (tag.kind === 'list' && !item.environments.includes(tag.environment)),
         )
       )
         issue();
-      for (const name of Object.keys(item.event_metadata ?? {}))
-        if (!Object.hasOwn(item.events, name)) issue();
-      if (item.event_mappings?.length) {
-        const redacted = new Set(item.redact_keys?.map((key) => key.toLowerCase()));
-        for (const { from, to, match } of item.event_mappings) {
+      if (!validCatalog(item)) issue();
+      if (item.profile_rules?.length) {
+        const keys = new Set(item.redact_keys?.map((k) => k.toLowerCase()));
+        const fields = new Set<string>();
+        for (const rule of item.profile_rules) {
+          const props = item.events[rule.event];
+          const attr =
+            rule.property && Object.hasOwn(props ?? {}, rule.property)
+              ? props?.[rule.property]
+              : undefined;
           if (
-            from === to ||
-            !Object.hasOwn(item.events, to) ||
-            (item.policy_mode !== 'standard' && !Object.hasOwn(item.events, from)) ||
-            Object.keys(match ?? {}).some((key) => isSensitiveKey(key, redacted))
+            !item.services.includes(rule.service) ||
+            !Object.hasOwn(item.events, rule.event) ||
+            fields.has(rule.field) ||
+            isSensitiveKey(rule.field, keys) ||
+            (rule.op === 'count'
+              ? rule.property !== undefined
+              : !attr ||
+                !rule.property ||
+                isSensitiveKey(rule.property, keys) ||
+                (rule.op === 'add' && attr.type !== 'string'))
           )
             issue();
+          fields.add(rule.field);
         }
       }
       for (const key of item.browser_keys) {
@@ -503,6 +470,13 @@ export function createConfigManager(
         next.createdAtMs < active.createdAtMs
       )
         throw new Error('Configuration rollback refused');
+      const channels = new Map(
+        active.config.value.projects.map((project) => [project.id, project.visual_rules]),
+      );
+      for (const project of next.config.value.projects) {
+        if (!validVisualTransition(channels.get(project.id), project.visual_rules))
+          throw new Error('Invalid visual release change');
+      }
       active = next;
       return next.config;
     },

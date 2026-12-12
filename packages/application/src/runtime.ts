@@ -1,6 +1,7 @@
 import { constants } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { z } from 'zod';
+import { runAnalysisLoop } from './analytics-jobs.js';
 import { createConfigManager, type ConfigManager, type Configuration } from './config.js';
 import { withOperationDeadline } from './http.js';
 import {
@@ -154,6 +155,7 @@ export async function startService(
   let activeConfig: ConfigManager | undefined;
   let shutdownTimeoutMs = 2000;
   let app: ReturnType<typeof createCollector> | undefined;
+  let analysisLoop: Promise<void> | undefined;
   let workerInstance: ReturnType<typeof createAlertWorker> | undefined;
   let poll: ReturnType<typeof setInterval> | undefined;
 
@@ -258,7 +260,7 @@ export async function startService(
     const timer = setTimeout(() => controller.abort(), timeout);
     const stoppedWorker = workerInstance?.stop(controller.signal);
     try {
-      await Promise.race([Promise.all([app?.close(), stoppedWorker]), expired]);
+      await Promise.race([Promise.all([app?.close(), stoppedWorker, analysisLoop]), expired]);
     } finally {
       if (controller.signal.aborted) {
         clearTimeout(timer);
@@ -338,6 +340,8 @@ export async function startService(
     lifecycle.signal.throwIfAborted();
     await app.listen({ host: env.HOST ?? '127.0.0.1', port });
     lifecycle.signal.throwIfAborted();
+    if (role === 'query' && store.jobs)
+      analysisLoop = runAnalysisLoop(store, config, lifecycle.signal);
     workerInstance?.start();
     startConfigPolling(config, configuration);
     return { app, config, close: shutdown };

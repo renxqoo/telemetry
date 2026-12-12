@@ -1,3 +1,5 @@
+import { typeMap } from './event-quality.js';
+import { visualRequest, visualRelease } from './visual-rules.js';
 import { Hono } from 'hono';
 import { createAdmission } from './admission.js';
 import { routePath } from 'hono/route';
@@ -438,7 +440,11 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     }
 
     let corsOrigin: string | undefined;
-    if (role === 'collector' && route === '/v1/ingest/browser' && request.method === 'POST') {
+    if (
+      role === 'collector' &&
+      (route === '/v1/ingest/browser' || route === '/v1/browser/rules') &&
+      request.method === 'POST'
+    ) {
       const origin = request.headers.get('origin') ?? undefined;
       if (
         request.headers.get('authorization') ||
@@ -787,22 +793,53 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
   const consumeBrowserRequestQuota = createTokenBucket(undefined, browserIpBucketCapacity);
   const consumeBrowserIpQuota = createTokenBucket(undefined, browserIpBucketCapacity);
 
-  app.options('/v1/ingest/browser', (c) => {
-    const request = c.req.raw;
-    const origin = request.headers.get('origin') ?? undefined;
-    if (!hasAllowedBrowserOrigin(instance.context(request).configuration, origin))
-      throw new HttpError('forbidden');
-    return new Response(null, {
-      status: 204,
-      headers: {
-        'access-control-allow-origin': origin!,
-        vary: 'Origin',
-        'access-control-allow-methods': 'POST',
-        'access-control-allow-headers': 'Content-Type, Content-Encoding',
-        'access-control-expose-headers': 'Retry-After',
-        'access-control-max-age': '600',
-      },
+  for (const route of ['/v1/ingest/browser', '/v1/browser/rules'])
+    app.options(route, (c) => {
+      const request = c.req.raw;
+      const origin = request.headers.get('origin') ?? undefined;
+      if (!hasAllowedBrowserOrigin(instance.context(request).configuration, origin))
+        throw new HttpError('forbidden');
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'access-control-allow-origin': origin!,
+          vary: 'Origin',
+          'access-control-allow-methods': 'POST',
+          'access-control-allow-headers': 'Content-Type, Content-Encoding',
+          'access-control-expose-headers': 'Retry-After',
+          'access-control-max-age': '600',
+        },
+      });
     });
+
+  app.post('/v1/browser/rules', async (c) => {
+    const request = c.req.raw;
+    const context = instance.context(request);
+    const { configuration, corsOrigin } = context;
+    const compiled = compileConfig(configuration);
+    if (!corsOrigin) throw new HttpError('forbidden');
+    const clientIp = resolveClientIp(
+      { headers: request.headers, remoteAddress: getRequestRemoteAddress(request) },
+      configuration,
+    );
+    if (clientIp) {
+      const quota = compiled.browserRequestQuotasByOrigin.get(corsOrigin)!;
+      consumeBrowserRequestQuota(
+        configuration,
+        corsOrigin + '\0' + clientIp,
+        1,
+        quota.events_per_second,
+        quota.burst,
+      );
+    }
+    const input = visualRequest.safeParse(await instance.readJson(request, 1024));
+    if (!input.success) throw new HttpError('invalid_request');
+    const entry = compiled.browserKeysByKey.get(input.data.project_key);
+    if (!entry || !entry.origins.has(corsOrigin)) {
+      context.corsOrigin = undefined;
+      throw new HttpError('forbidden');
+    }
+    return jsonResponse(visualRelease(entry.project.id, entry.project.visual_rules, input.data));
   });
 
   for (const source of ['browser', 'server'] as const)
@@ -919,19 +956,30 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
             const toRecord = error.items.slice(0, 3);
             for (const item of toRecord) {
               const rawEvent = envelope.events[item.index];
+              const types =
+                rawEvent &&
+                project.event_governance &&
+                rawEvent.kind === 'event' &&
+                rawEvent.name !== 'visual_signal'
+                  ? { property_types: typeMap(rawEvent.properties, policy.redactKeys) }
+                  : {};
               const safeSample = rawEvent
-                ? strictMode
-                  ? {
-                      kind: rawEvent.kind,
-                      name: rawEvent.name,
-                      property_keys: Object.keys(rawEvent.properties).slice(0, 32),
-                    }
-                  : {
-                      kind: rawEvent.kind,
-                      name: rawEvent.name,
-                      properties: redactProperties(rawEvent.properties, policy.redactKeys)
-                        .properties,
-                    }
+                ? rawEvent.name === 'visual_signal'
+                  ? { kind: rawEvent.kind, name: rawEvent.name }
+                  : strictMode
+                    ? {
+                        ...types,
+                        kind: rawEvent.kind,
+                        name: rawEvent.name,
+                        property_keys: Object.keys(rawEvent.properties).slice(0, 32),
+                      }
+                    : {
+                        ...types,
+                        kind: rawEvent.kind,
+                        name: rawEvent.name,
+                        properties: redactProperties(rawEvent.properties, policy.redactKeys)
+                          .properties,
+                      }
                 : undefined;
               await instance
                 .operation(
@@ -1000,6 +1048,16 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
           fingerprint: fingerprint(project.id, envelope, source, projectedEvent),
         });
       }
+      const rules =
+        identity &&
+        !isLog &&
+        project.profile_rules?.filter(
+          (rule) =>
+            rule.service === envelope.service &&
+            projected.some(
+              (e) => e.kind === 'event' && e.context?.user_id && e.name === rule.event,
+            ),
+        );
       const receipt = await instance.operation(
         request,
         (operationOptions) =>
@@ -1019,6 +1077,9 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
                 receiptDays: configuration.retention.receipt_days,
               },
               events,
+              ...(identity && rules && rules.length
+                ? { autoProfiles: { actor: identity.account.key_id, rules } }
+                : {}),
             },
             operationOptions,
           ),
@@ -1037,73 +1098,112 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
       );
     });
 
-  app.post('/v1/profiles/server', async (c) => {
-    const request = c.req.raw;
-    const { configuration } = instance.context(request);
-    const { project, permissions, environments, services } = authenticateAccount(
-      configuration,
-      request.headers.get('authorization') ?? undefined,
-    );
-    if (!permissions.has('write:server')) throw new HttpError('forbidden');
-    if (!options.store.profiles) throw new HttpError('storage_unavailable');
-    const mutation = parseProfileMutation(
-      await decodeIngestJsonBody(instance, request, ingestBodyLimitBytes),
-    );
-    if (
-      !environments.has(mutation.environment) ||
-      (mutation.service && !services.has(mutation.service))
-    )
-      throw new HttpError('forbidden');
-    consumeQuota(
-      configuration,
-      `${project.id}:server`,
-      1,
-      project.quota.events_per_second,
-      project.quota.burst,
-    );
-    const redactSet = compiledProjectPolicy(project).redactKeys;
-    const safeSet = mutation.set ? redactProperties(mutation.set, redactSet).properties : undefined;
-    const safeSetOnce = mutation.set_once
-      ? redactProperties(mutation.set_once, redactSet).properties
-      : undefined;
-    const dryRun = queryParam(request.url, 'dry_run') === 'true';
-    if (dryRun) {
-      return jsonResponse({
-        dry_run: true,
-        valid: true,
-        request_id: getRequestId(request),
-        project_id: project.id,
-        environment: mutation.environment,
-        user_id: mutation.user_id,
-        ...(mutation.device_id ? { device_id: mutation.device_id } : {}),
-        ...(mutation.unlink ? { unlink: mutation.unlink } : {}),
-        ...(safeSet ? { set: safeSet } : {}),
-        ...(safeSetOnce ? { set_once: safeSetOnce } : {}),
-        ...(mutation.increment ? { increment: mutation.increment } : {}),
-        ...(mutation.unset ? { unset: mutation.unset } : {}),
-      });
-    }
-    const profile = await instance.operation(
-      request,
-      (operationOptions) =>
-        options.store.profiles!.mutate(
-          {
-            projectId: project.id,
-            environment: mutation.environment,
-            userId: mutation.user_id,
-            deviceId: mutation.device_id,
-            unlink: mutation.unlink,
-            set: safeSet,
-            setOnce: safeSetOnce,
-            increment: mutation.increment,
-            unset: mutation.unset,
-          },
-          operationOptions,
-        ),
-      true,
-    );
-    return jsonResponse({ request_id: getRequestId(request), profile });
-  });
+  for (const batch of [false, true]) {
+    app.post(batch ? '/v1/profiles/batch' : '/v1/profiles/server', async (c) => {
+      const request = c.req.raw;
+      const { configuration } = instance.context(request);
+      const { project, account, permissions, environments, services } = authenticateAccount(
+        configuration,
+        request.headers.get('authorization') ?? undefined,
+      );
+      if (!permissions.has('write:server')) throw new HttpError('forbidden');
+      const profiles = options.store.profiles;
+      if (!profiles || (batch && !profiles.mutateBatch)) throw new HttpError('storage_unavailable');
+      const raw = await decodeIngestJsonBody(instance, request, ingestBodyLimitBytes);
+      const key = request.headers.get('idempotency-key');
+      if (
+        (key !== null && !/^[A-Za-z0-9_.:-]{1,128}$/.test(key)) ||
+        (batch && (!Array.isArray(raw) || !raw.length || raw.length > 20 || !key))
+      )
+        throw new HttpError('invalid_request');
+      const mutations = (batch && Array.isArray(raw) ? raw : [raw]).map(parseProfileMutation);
+      if (
+        mutations.some(
+          (m) => !environments.has(m.environment) || (m.service && !services.has(m.service)),
+        )
+      )
+        throw new HttpError('forbidden');
+      if (mutations.some((m) => m.environment !== mutations[0]!.environment))
+        throw new HttpError('invalid_request');
+      consumeQuota(
+        configuration,
+        `${project.id}:server`,
+        mutations.length,
+        project.quota.events_per_second,
+        project.quota.burst,
+      );
+      const redactSet = compiledProjectPolicy(project).redactKeys;
+      if (mutations.some((m) => m.increment && redactProperties(m.increment, redactSet).redacted))
+        throw new HttpError('invalid_request');
+      function cleanSets(input?: Record<string, string[]>) {
+        if (!input) return;
+        return Object.fromEntries(
+          Object.entries(input).map(([field, values]) => [
+            field,
+            values.map((item) => {
+              const safe = redactProperties({ [field]: item }, redactSet).properties[field];
+              if (typeof safe !== 'string') throw new HttpError('invalid_request');
+              return safe;
+            }),
+          ]),
+        );
+      }
+      const sanitized = mutations.map((m) => ({
+        ...m,
+        set: m.set ? redactProperties(m.set, redactSet).properties : undefined,
+        set_once: m.set_once ? redactProperties(m.set_once, redactSet).properties : undefined,
+        add: cleanSets(m.add),
+        remove: cleanSets(m.remove),
+      }));
+      if (queryParam(request.url, 'dry_run') === 'true')
+        return jsonResponse({
+          dry_run: true,
+          valid: true,
+          request_id: getRequestId(request),
+          project_id: project.id,
+          ...(batch ? { items: sanitized } : sanitized[0]),
+        });
+      const receipt = key
+        ? {
+            key: sha256Hex(key),
+            digest: hash({ actor: account.key_id, batch, mutations }),
+            days: configuration.retention.receipt_days,
+          }
+        : undefined;
+      const inputs = sanitized.map((m) => ({
+        actorKeyId: account.key_id,
+        receipt,
+        projectId: project.id,
+        environment: m.environment,
+        userId: m.user_id,
+        deviceId: m.device_id,
+        unlink: m.unlink,
+        set: m.set,
+        setOnce: m.set_once,
+        increment: m.increment,
+        unset: m.unset,
+        add: m.add,
+        remove: m.remove,
+        expires: m.expires_at,
+      }));
+      const result = batch
+        ? {
+            profiles: await instance.operation(
+              request,
+              (op) => profiles.mutateBatch!(inputs, op),
+              true,
+            ),
+          }
+        : {
+            profile: await instance.operation(
+              request,
+              (op) => profiles.mutate(inputs[0]!, op),
+              true,
+            ),
+          };
+      return jsonResponse({ request_id: getRequestId(request), ...result });
+    });
+  }
 
   return instance.httpApp;
 }

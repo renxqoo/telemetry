@@ -5,6 +5,8 @@ import {
 } from './coalescer.js';
 import { createTraceStore } from './traces.js';
 import { identityEpochSql } from './product-schema.js';
+import { applyAutoProfiles } from './auto-profiles.js';
+import { createAccountStore } from './accounts.js';
 import { createProductStores } from './product.js';
 import type {
   CanonicalBatch,
@@ -321,6 +323,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
         );
         const fastRow = fastRes.rows[0]!;
         if (fastRow.fast) {
+          if (batch.autoProfiles) await applyAutoProfiles(productRuntime, connection, value, batch);
           const receivedAtIso = new Date(fastRow.received_at).toISOString();
           const retainUntilIso = new Date(fastRow.retain_until).toISOString();
           const acknowledged: Acknowledgement[] = [];
@@ -522,6 +525,14 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             throw new StoreError('storage_integrity_error');
           }
         }
+        if (batch.autoProfiles && freshSorted.length)
+          await applyAutoProfiles(
+            productRuntime,
+            connection,
+            value,
+            batch,
+            new Set(freshSorted.map((e) => e.payload.id)),
+          );
         const acknowledged: Acknowledgement[] = events.map((event) => {
           const row = receiptById.get(event.payload.id)!;
           return {
@@ -722,6 +733,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     const leftMs = operation.deadlineAtMs - Date.now();
     if (
       storeClosing ||
+      batch.autoProfiles ||
       settings.maxConnections < 2 ||
       settings.poolWaitMs < 50 ||
       leftMs < Math.max(settings.statementTimeoutMs * 2, 1000)
@@ -909,15 +921,17 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     verify,
   });
 
-  const productStores = createProductStores({
+  const productRuntime = {
     hashAllowedServices,
     role: options.role,
     requireHa,
     transaction,
     query: connections.query,
-  });
+  };
+  const productStores = createProductStores(productRuntime);
 
   return {
+    accounts: createAccountStore(productRuntime),
     capabilities: {
       driver: 'postgresql',
       contractVersion: 2,
@@ -936,6 +950,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     issues: productStores.issues,
     alerts: productStores.alerts,
     analytics: productStores.analytics,
+    jobs: productStores.jobs,
     sourcemaps: productStores.sourcemaps,
     control: productStores.control,
     profiles: productStores.profiles,
@@ -1009,7 +1024,12 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    ((inhparent='telemetry.telemetry_events'::regclass AND inhrelid=to_regclass('telemetry.events_'||today.suffix))
    OR (inhparent='telemetry.trace_spans'::regclass AND inhrelid=to_regclass('telemetry.spans_'||today.suffix)))) AS partition_ready,
  (SELECT count(*)=5 AND bool_and(relrowsecurity AND relforcerowsecurity) FROM pg_class WHERE oid=ANY(ARRAY['telemetry.ingest_receipts'::regclass,'telemetry.telemetry_events'::regclass,'telemetry.query_audit'::regclass,'telemetry.identity_links'::regclass,'telemetry.identity_history'::regclass]))
- AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='telemetry.identity_links'::regclass AND tgname='archive_device_binding' AND tgenabled IN ('A','O')) AS policies_ready,
+ AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='telemetry.identity_links'::regclass AND tgname='archive_device_binding' AND tgenabled IN ('A','O')) AND ($1<>'query' OR (
+  has_function_privilege(current_user,'telemetry.claim_analytics_job()','EXECUTE')
+  AND (SELECT count(*)=6 FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid
+  WHERE c.oid IN ('telemetry.analytics_jobs'::regclass,'telemetry.analytics_members'::regclass,'telemetry.analytics_versions'::regclass)
+  AND c.relrowsecurity AND c.relforcerowsecurity AND p.polname IN ('analysis_actor','analysis_owner'))
+ )) AS policies_ready,
  (SELECT count(*)=2 FROM pg_index WHERE indisvalid AND indisready AND indrelid='telemetry.telemetry_events'::regclass
    AND indexrelid IN (to_regclass('telemetry.telemetry_logs_page_idx'),to_regclass('telemetry.telemetry_logs_level_idx'))) AS logs_ready,
  CASE WHEN $1='collector' THEN
@@ -1028,7 +1048,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.hourly_active_users','kind','INSERT')
    AND has_column_privilege(current_user,'telemetry.daily_active_users','retain_until','UPDATE')
    AND has_column_privilege(current_user,'telemetry.hourly_active_users','retain_until','UPDATE')
-   AND has_function_privilege(current_user,'telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean,jsonb)','EXECUTE')
  ELSE has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.query_audit','INSERT')
    AND has_column_privilege(current_user,'telemetry.alert_rules','source','UPDATE')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','first_expiry','SELECT')

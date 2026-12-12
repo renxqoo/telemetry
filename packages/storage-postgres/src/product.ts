@@ -1,5 +1,16 @@
+import { audiencePredicate, memberPage, memberPageSql, comparisonRange } from './analysis-scope.js';
+import { buildModelQuery } from './behavior-models.js';
+import { calendarRetention } from './calendar-retention.js';
+import {
+  accountIdSql,
+  liveProfilesSql,
+  readCurrentProfileSql,
+  memberSql,
+  resolveSql,
+} from './accounts-sql.js';
 import { buildAudienceQuery, buildAudienceSet, audienceAccountSql } from './audience.js';
 import { randomUUID } from 'node:crypto';
+import { createAnalyticsJobs } from './analytics-jobs.js';
 import { rollupQuery, retentionQuery } from './rollup-window.js';
 import { traceHistogramBoundsMs } from './product-schema.js';
 import type {
@@ -126,8 +137,7 @@ function boundedAnalyticsInput(name: 'matched' | 'recent', selection: string): s
  input_budget AS MATERIALIZED (SELECT count(*) > ${analyticsInputLimit} AS exceeded FROM candidates),
  ${name} AS (SELECT * FROM candidates WHERE NOT (SELECT exceeded FROM input_budget))`;
 }
-const profileJoinSql =
-  "LEFT JOIN telemetry.user_profiles up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=COALESCE(NULLIF(e.ctx_user_id,''), il.user_id)";
+const profileJoinSql = `LEFT JOIN ${liveProfilesSql} up ON up.project_id=e.project_id AND up.environment=e.environment AND up.user_id=${accountIdSql}`;
 
 function resolveAllowedKinds(
   access: ProductAccess,
@@ -155,6 +165,10 @@ function mapUserProfileRow(row: Record<string, any>, linkedDeviceIds: string[]):
     user_id: String(row.user_id),
     properties: (row.properties ?? {}) as Properties,
     linked_device_ids: linkedDeviceIds,
+    ...(row.version !== undefined ? { version: Number(row.version) } : {}),
+    ...(row.collections && Object.keys(row.collections).length
+      ? { collections: row.collections }
+      : {}),
     first_seen_at: new Date(row.first_seen_at).toISOString(),
     last_seen_at: new Date(row.last_seen_at).toISOString(),
     updated_at: new Date(row.updated_at).toISOString(),
@@ -218,8 +232,14 @@ function estimateQuantileMs(
 
 function setScopeSql(access: ProductAccess, kinds: string[]) {
   return {
-    sql: `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',$3::text[]::text,true),set_config('telemetry.kinds',$4::text[]::text,true)`,
-    params: [access.projectId, access.environment, access.allowedServices, kinds],
+    sql: `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',$3::text[]::text,true),set_config('telemetry.kinds',$4::text[]::text,true),set_config('telemetry.analytics_scope',$5,true)`,
+    params: [
+      access.projectId,
+      access.environment,
+      access.allowedServices,
+      [...new Set([...kinds, ...(access.audienceKinds ?? [])])],
+      access.jobScope ?? '',
+    ],
   };
 }
 
@@ -372,6 +392,7 @@ function mapStoredEventRow(r: Record<string, any>): StoredEvent {
 }
 
 export function createProductStores(runtime: ProductStoreRuntime): {
+  jobs: ReturnType<typeof createAnalyticsJobs>;
   issues: IssueStore;
   alerts: AlertStore;
   analytics: AnalyticsStore;
@@ -1178,7 +1199,7 @@ RETURNING o.*`,
       connection,
       `INSERT INTO telemetry.query_audit
  (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
- VALUES(gen_random_uuid(),$1,$2,$3,$4,'events',$5,$6,ARRAY['event'],transaction_timestamp(),$7,statement_timestamp(),statement_timestamp()+$8::int*interval '24 hours')`,
+ VALUES(gen_random_uuid(),$1,$2,$3,$4,'events',$5,$6,$9::text[],transaction_timestamp(),$7,statement_timestamp(),statement_timestamp()+$8::int*interval '24 hours')`,
       [
         access.projectId,
         access.environment,
@@ -1188,6 +1209,7 @@ RETURNING o.*`,
         runtime.hashAllowedServices(access.allowedServices),
         rowCount,
         access.auditRetentionDays,
+        ['event', ...(access.audienceKinds ?? [])],
       ],
       value,
     );
@@ -1224,6 +1246,46 @@ RETURNING o.*`,
   }
 
   const analytics: AnalyticsStore = {
+    async model(input, access, operation) {
+      if (runtime.role !== 'query') throw new StoreError('forbidden');
+      const kinds = resolveAllowedKinds(access, ['event']);
+      const range = { from: input.from, to: input.to };
+      const length = Date.parse(range.to) - Date.parse(range.from);
+      if (!Number.isFinite(length) || length <= 0 || length > 30 * 86400000)
+        throw new StoreError('invalid_request');
+      const selection = buildModelQuery(input, access, profileJoinSql, analyticsInputLimit);
+      return transaction(operation, 'telemetry_events', async (connection, value) => {
+        await setAnalyticsScope(connection, value, access, kinds, input);
+        const res = await query(connection, selection.sql, selection.params, value);
+        const row = res.rows[0]!;
+        if (row.exceeded) throw new StoreError('invalid_request');
+        if (
+          input.model === 'attribution' &&
+          row.data.channels.some((entry: { value: number }) => !Number.isFinite(entry.value))
+        )
+          throw new StoreError('invalid_request');
+        const members =
+          'drilldown' in input && input.drilldown
+            ? memberPage(row.members, input.drilldown.limit)
+            : undefined;
+        if (
+          input.model === 'metric' &&
+          (!row.data.terms.every((v: unknown) => v === null || Number.isFinite(v)) ||
+            (row.data.value !== null && !Number.isFinite(row.data.value)))
+        )
+          throw new StoreError('invalid_request');
+        await auditAudience(
+          connection,
+          value,
+          access,
+          members?.items.length ?? row.data.channels?.length ?? 1,
+        );
+        return {
+          verified: false,
+          result: { model: input.model, range, ...row.data, ...(members ? { members } : {}) },
+        };
+      });
+    },
     async audience(input, access, operation) {
       if (runtime.role !== 'query' || !access.allowWildcardService)
         throw new StoreError('forbidden');
@@ -1260,7 +1322,10 @@ RETURNING o.*`,
       operation: OperationOptions,
     ): Promise<AnalyticsTimeseriesResponse> {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
-      const allowedKinds = resolveAllowedKinds(access, ['event', 'error', 'span']);
+      const allowedKinds = resolveAllowedKinds(
+        access,
+        input.audience ? ['event'] : ['event', 'error', 'span'],
+      );
       const eventErrorKinds = allowedKinds.filter((k) => k === 'event' || k === 'error');
       const canReadSpans = allowedKinds.includes('span');
       const canReadEvents = allowedKinds.includes('event');
@@ -1322,6 +1387,7 @@ RETURNING o.*`,
         for (const r of userRows) {
           ensureBucket(new Date(r.bucket).toISOString()).unique_users = Number(r.uv ?? 0);
         }
+        if (input.audience) await auditAudience(connection, value, access, eventRows.length);
         const points = [...merged.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
         return {
           verified: false,
@@ -1340,6 +1406,7 @@ RETURNING o.*`,
       operation: OperationOptions,
     ): Promise<AnalyticsTopItem[]> {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
+      if (input.audience && input.kind !== 'events') throw new StoreError('invalid_request');
       const requiredKind =
         input.kind === 'spans' ? 'span' : input.kind === 'errors' ? 'error' : 'event';
       const allowedKinds = resolveAllowedKinds(access, [requiredKind]);
@@ -1357,6 +1424,7 @@ RETURNING o.*`,
             allowedKinds,
           );
           const res = await query(connection, sql, params, value);
+          if (input.audience) await auditAudience(connection, value, access, res.rows.length);
           return {
             verified: false,
             result: res.rows.map((r) => ({
@@ -1443,6 +1511,7 @@ RETURNING o.*`,
         const windowIdx = params.length;
 
         const profileJoin = needsProfile ? profileJoinSql : '';
+        const membership = audiencePredicate(input, access, params);
         const extraWhere = globalFilters.clauses.length
           ? ` AND ${globalFilters.clauses.join(' AND ')}`
           : '';
@@ -1493,6 +1562,25 @@ RETURNING o.*`,
   WHERE ev.max_step >= 0
  )`;
 
+        const drill = input.drilldown;
+        let page = '';
+        if (drill) {
+          if (
+            !Number.isInteger(drill.step) ||
+            drill.step < 1 ||
+            drill.step > input.steps.length ||
+            (drill.status === 'dropped' && drill.step === input.steps.length) ||
+            (drill.group && !groupExpr)
+          )
+            throw new StoreError('invalid_request');
+          const group = drill.group ? ` AND actor_group=$${params.push(drill.group)}` : '';
+          page = memberPageSql(
+            drill,
+            params,
+            `SELECT substr(actor,3) AS user_id FROM per_actor WHERE actor LIKE 'u:%' AND max_step ${drill.status === 'converted' ? '>=' : '='} $${params.push(drill.step - 1)}::int${group}`,
+          );
+        }
+        const selected = page ? ', ' + page + ' AS members' : '';
         const finalSql = groupExpr
           ? `,
  overall AS (
@@ -1505,11 +1593,11 @@ RETURNING o.*`,
   ORDER BY s_0 DESC, grp ASC
   LIMIT 50
  )
- SELECT *, ${analyticsInputExceeded} FROM overall
+ SELECT *, ${analyticsInputExceeded}${selected} FROM overall
  UNION ALL
- SELECT *, ${analyticsInputExceeded} FROM grouped`
+ SELECT *, ${analyticsInputExceeded}${page ? ',NULL::jsonb AS members' : ''} FROM grouped`
           : `
- SELECT true AS is_overall, NULL::text AS grp, ${stepCountCols}, ${analyticsInputExceeded} FROM per_actor`;
+ SELECT true AS is_overall, NULL::text AS grp, ${stepCountCols}, ${analyticsInputExceeded}${selected} FROM per_actor`;
 
         const res = await query(
           connection,
@@ -1530,7 +1618,7 @@ RETURNING o.*`,
    AND e.name = ANY($6::text[])
    AND e.context IS NOT NULL
    AND ${actorExprSql} IS NOT NULL
-   AND (${stepConds.join(' OR ')})${joinWhere}${extraWhere}`,
+   AND (${stepConds.join(' OR ')})${joinWhere}${extraWhere}${membership}`,
           )},
 ${perActorCte}${finalSql}`,
           params,
@@ -1540,6 +1628,9 @@ ${perActorCte}${finalSql}`,
         const readCounts = (row: Record<string, any> | undefined): number[] =>
           input.steps.map((_, idx) => Number(row?.[`s_${idx}`] ?? 0));
         const overallRow = res.rows.find((r) => Boolean(r.is_overall));
+        const members = drill ? memberPage(overallRow!.members, drill.limit) : undefined;
+        if (members || input.audience)
+          await auditAudience(connection, value, access, members?.items.length ?? res.rows.length);
         const overallSteps = buildFunnelStepResults(input.steps, readCounts(overallRow));
         const groups: AnalyticsFunnelGroupResult[] | undefined = groupExpr
           ? res.rows
@@ -1555,6 +1646,7 @@ ${perActorCte}${finalSql}`,
             range: { from: input.from, to: input.to },
             window_seconds: input.window_seconds,
             steps: overallSteps,
+            ...(members ? { members } : {}),
             ...(groups ? { groups } : {}),
           },
         };
@@ -1570,10 +1662,18 @@ ${perActorCte}${finalSql}`,
       const allowedKinds = resolveAllowedKinds(access, ['event']);
       const periods = Math.min(30, Math.max(1, input.periods));
       return transaction(operation, 'telemetry_events', async (connection, value) => {
-        const scope = setScopeSql(access, allowedKinds);
-        await query(connection, scope.sql, scope.params, value);
-        const { sql, params } = retentionQuery(input, access, periods);
+        await setAnalyticsScope(connection, value, access, allowedKinds, input);
+        const custom =
+          input.audience ||
+          input.cohort_mode === 'first' ||
+          input.time_field === 'occurred_at' ||
+          (input.granularity && input.granularity !== 'day') ||
+          (input.time_zone && input.time_zone !== 'UTC');
+        const { sql, params } = custom
+          ? calendarRetention(input, access, periods)
+          : retentionQuery(input, access, periods);
         const res = await query(connection, sql, params, value);
+        if (input.audience) await auditAudience(connection, value, access, res.rows.length);
         const map = new Map<string, { size: number; retained: number[] }>();
         for (const r of res.rows) {
           const day = String(r.cohort_day);
@@ -1633,6 +1733,19 @@ ${perActorCte}${finalSql}`,
       return transaction(operation, 'telemetry_events', async (connection, value) => {
         const scope = setScopeSql(access, allowedKinds);
         await query(connection, scope.sql, scope.params, value);
+        const params: unknown[] = [
+          access.projectId,
+          access.environment,
+          access.allowedServices,
+          input.from,
+          input.to,
+          input.service ?? null,
+          input.source ?? null,
+          input.kind ?? null,
+          input.event_name ?? null,
+          limit,
+        ];
+        const membership = audiencePredicate(input, access, params);
         const res = await query(
           connection,
           `WITH raw_agg AS (
@@ -1645,42 +1758,35 @@ ${perActorCte}${finalSql}`,
   count(*) FILTER (WHERE e.kind='error')::bigint AS error_count,
   count(*)::bigint AS total_count
  FROM telemetry.telemetry_events e
+ ${input.audience ? identityJoinSql : ''}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > statement_timestamp()
    AND ($6::text IS NULL OR e.service=$6)
    AND ($7::text IS NULL OR e.source=$7)
    AND ($8::text IS NULL OR e.kind=$8)
-   AND ($9::text IS NULL OR e.name=$9)
+   AND ($9::text IS NULL OR e.name=$9)${membership}
  GROUP BY 1, 2, 3, 4, 5
 )
 SELECT r.dim_value,
   sum(r.event_count)::bigint AS event_count,
   sum(r.error_count)::bigint AS error_count,
-  count(DISTINCT ${analyticsActorSql("COALESCE(NULLIF(r.ctx_user_id,''), il.user_id)", "NULLIF(r.ctx_device_id,'')", 'r.sid')})::bigint AS unique_users
+  count(DISTINCT ${analyticsActorSql("COALESCE(mapped.account_id,NULLIF(r.ctx_user_id,''), il.user_id)", "NULLIF(r.ctx_device_id,'')", 'r.sid')})::bigint AS unique_users
 FROM raw_agg r
 LEFT JOIN ${identityBindingsSql} il
   ON il.project_id=$1 AND il.environment=$2 AND il.identity_epoch=COALESCE(r.identity_epoch,0)
  AND NULLIF(r.ctx_user_id,'') IS NULL
  AND r.ctx_device_id IS NOT NULL
  AND il.device_id=NULLIF(r.ctx_device_id,'')
+LEFT JOIN telemetry.account_aliases mapped ON mapped.project_id=$1 AND mapped.environment=$2 AND mapped.namespace='user'
+ AND mapped.external_id=COALESCE(NULLIF(r.ctx_user_id,''),il.user_id)
 GROUP BY 1
 ORDER BY sum(r.total_count) DESC, 1 ASC
 LIMIT $10`,
-          [
-            access.projectId,
-            access.environment,
-            access.allowedServices,
-            input.from,
-            input.to,
-            input.service ?? null,
-            input.source ?? null,
-            input.kind ?? null,
-            input.event_name ?? null,
-            limit,
-          ],
+          params,
           value,
         );
+        if (input.audience) await auditAudience(connection, value, access, res.rows.length);
         return {
           verified: false,
           result: {
@@ -1708,19 +1814,13 @@ LIMIT $10`,
         input.kind ? [input.kind] : ['event', 'error'],
       );
       if (
-        (input.compare !== undefined && input.compare !== 'previous_period') ||
-        (input.time_zone !== undefined && !input.granularity)
+        (input.time_zone !== undefined && !input.granularity) ||
+        (input.event_name && input.event_names)
       )
         throw new StoreError('invalid_request');
       if (input.audience && (!access.allowWildcardService || input.kind !== 'event'))
         throw new StoreError('forbidden');
       const timeColumn = input.time_field === 'occurred_at' ? 'e.occurred_at' : 'e.received_at';
-      const fromMs = Date.parse(input.from);
-      const durationMs = Date.parse(input.to) - fromMs;
-      if (!Number.isFinite(durationMs) || durationMs <= 0 || durationMs > 30 * 86400000)
-        throw new StoreError('invalid_request');
-      const previous = input.compare ? new Date(fromMs - durationMs) : undefined;
-      if (previous && previous.getUTCFullYear() < 1) throw new StoreError('invalid_request');
       const groupBy = input.group_by ?? [];
       if (groupBy.length > 3) throw new StoreError('invalid_request');
       const limit = Math.min(
@@ -1729,6 +1829,26 @@ LIMIT $10`,
       );
       return transaction(operation, 'telemetry_events', async (connection, value) => {
         await setAnalyticsScope(connection, value, access, allowedKinds, input);
+        const interval =
+          input.compare === 'previous_week'
+            ? '1 week'
+            : input.compare === 'previous_month'
+              ? '1 month'
+              : input.compare === 'previous_year'
+                ? '1 year'
+                : undefined;
+        const shifted = interval
+          ? ((
+              await query(
+                connection,
+                `SELECT (($1::timestamptz AT TIME ZONE $3::text)-$4::interval) AT TIME ZONE $3::text AS starts_at,
+                 (($2::timestamptz AT TIME ZONE $3::text)-$4::interval) AT TIME ZONE $3::text AS ends_at`,
+                [input.from, input.to, input.time_zone ?? 'UTC', interval],
+                value,
+              )
+            ).rows[0] as { starts_at: Date; ends_at: Date })
+          : undefined;
+        const previous = comparisonRange(input, shifted);
         const cohort = input.audience
           ? buildAudienceSet(
               {
@@ -1768,7 +1888,10 @@ LIMIT $10`,
           params.push(input.event_name);
           whereParts.push(`e.name=$${params.length}`);
         }
-        if (cohort) whereParts.push(`${audienceAccountSql} IN (SELECT user_id FROM cohort)`);
+        if (input.event_names)
+          whereParts.push(`e.name=ANY($${params.push(input.event_names)}::text[])`);
+        if (cohort)
+          whereParts.push(`(${audienceAccountSql} IN (SELECT user_id FROM cohort)) IS TRUE`);
         const filterBuilt = buildFilterClauses(input.filters, params);
         whereParts.push(...filterBuilt.clauses);
         let needsProfile = filterBuilt.needsProfile;
@@ -1911,9 +2034,9 @@ LIMIT $${params.length}`;
         }
 
         if (previous) {
-          params.push(previous.toISOString());
+          params.push(previous.from, previous.to);
           sqlText = `SELECT period.is_previous, result.*
-FROM (VALUES (false,$4::timestamptz,$5::timestamptz), (true,$${params.length}::timestamptz,$4::timestamptz))
+FROM (VALUES (false,$4::timestamptz,$5::timestamptz), (true,$${params.length - 1}::timestamptz,$${params.length}::timestamptz))
  AS period(is_previous, starts_at, ends_at)
 CROSS JOIN LATERAL (${sqlText}) result
 ORDER BY period.is_previous, ${rowOrder}`;
@@ -1950,7 +2073,7 @@ ORDER BY period.is_previous, ${rowOrder}`;
             ...(previous
               ? {
                   previous_period: {
-                    range: { from: previous.toISOString(), to: input.from },
+                    range: previous,
                     rows: previousRows,
                   },
                 }
@@ -2121,7 +2244,7 @@ ORDER BY period.is_previous, ${rowOrder}`;
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
  ${profileJoin}
- WHERE ${whereParts.join(' AND ')}`,
+ WHERE ${whereParts.join(' AND ')}${audiencePredicate(input, access, params)}`,
           )},
 actor_streams AS (
  SELECT actor,
@@ -2172,6 +2295,7 @@ SELECT
           params,
           value,
         );
+        if (input.audience) await auditAudience(connection, value, access, res.rows.length);
         const row = res.rows[0];
         if (row?.input_exceeded) throw new StoreError('invalid_request');
         const rawEdges = Array.isArray(row?.edges_json) ? row.edges_json : [];
@@ -2232,6 +2356,17 @@ SELECT
           : 'NULL::text';
         const groupSql = dimension ? 'GROUP BY GROUPING SETS ((), (dim_val))' : '';
         const durationPropSql = safeNumericSqlExpr("e.properties->>'duration_ms'");
+        const params: unknown[] = [
+          access.projectId,
+          access.environment,
+          access.allowedServices,
+          input.from,
+          input.to,
+          input.service ?? null,
+          input.source ?? null,
+          limit + 1,
+        ];
+        const membership = audiencePredicate(input, access, params);
         const result = await query(
           connection,
           `WITH sessions AS (
@@ -2254,7 +2389,7 @@ SELECT
    AND e.retain_until > statement_timestamp()
    AND e.ctx_session_id <> ''
    AND ($6::text IS NULL OR e.service=$6)
-   AND ($7::text IS NULL OR e.source=$7)
+   AND ($7::text IS NULL OR e.source=$7)${membership}
  GROUP BY 1, 2
 )
 SELECT
@@ -2273,18 +2408,10 @@ FROM sessions
 ${groupSql}
 ORDER BY is_summary DESC, total_sessions DESC, dim_val ASC
 LIMIT $8`,
-          [
-            access.projectId,
-            access.environment,
-            access.allowedServices,
-            input.from,
-            input.to,
-            input.service ?? null,
-            input.source ?? null,
-            limit + 1,
-          ],
+          params,
           value,
         );
+        if (input.audience) await auditAudience(connection, value, access, result.rows.length);
         return {
           verified: false,
           result: {
@@ -2357,7 +2484,7 @@ LIMIT $8`,
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
  ${profileJoin}
- WHERE ${whereParts.join(' AND ')}
+ WHERE ${whereParts.join(' AND ')}${audiencePredicate(input, access, params)}
    AND e.context IS NOT NULL
    AND ${actorExprSql} IS NOT NULL
  GROUP BY ${actorExprSql}
@@ -2368,7 +2495,7 @@ LIMIT $8`,
               : `prop.${input.property!}`;
             const resolvedProp = resolveFieldExpr(propField, params);
             needsProfile ||= resolvedProp.needsProfile;
-            const idJoin = needsProfile ? identityJoinSql : '';
+            const idJoin = needsProfile || input.audience ? identityJoinSql : '';
             const profileJoin = needsProfile ? profileJoinSql : '';
             samplesCte = `samples AS MATERIALIZED (
  SELECT v AS val
@@ -2377,7 +2504,7 @@ LIMIT $8`,
   FROM telemetry.telemetry_events e
   ${idJoin}
   ${profileJoin}
-  WHERE ${whereParts.join(' AND ')}
+  WHERE ${whereParts.join(' AND ')}${audiencePredicate(input, access, params)}
  ) t
  WHERE v IS NOT NULL
 )`;
@@ -2449,6 +2576,7 @@ CROSS JOIN edge_arr ea`,
             params,
             value,
           );
+          if (input.audience) await auditAudience(connection, value, access, res.rows.length);
           const row = res.rows[0];
           const totalSamples = Number(row?.n ?? 0);
           if (totalSamples === 0) {
@@ -2600,7 +2728,7 @@ CROSS JOIN edge_arr ea`,
    AND e.name = ANY($6::text[])
    AND e.context IS NOT NULL
    AND ${actorExprSql} IS NOT NULL
-   AND ((${startCond}) OR (${endCond}))${joinWhere}${serviceClause}`,
+   AND ((${startCond}) OR (${endCond}))${joinWhere}${serviceClause}${audiencePredicate(input, access, params)}`,
             )},
 streams AS (
  SELECT actor,
@@ -2636,6 +2764,7 @@ FROM summary s`,
             params,
             value,
           );
+          if (input.audience) await auditAudience(connection, value, access, res.rows.length);
           const row = res.rows[0];
           if (row?.input_exceeded) throw new StoreError('invalid_request');
           const matchedPairs = Number(row?.matched_pairs ?? 0);
@@ -2945,10 +3074,55 @@ FROM summary s`,
     },
   };
 
-  const profiles: ProfileStore = {
-    async mutate(input: ProfileMutationInput, operation: OperationOptions): Promise<UserProfile> {
-      if (runtime.role !== 'collector') throw new StoreError('forbidden');
-      return transaction(operation, null, async (connection, value) => {
+  async function writeProfiles(
+    inputs: ProfileMutationInput[],
+    operation: OperationOptions,
+  ): Promise<UserProfile[]> {
+    if (runtime.role !== 'collector') throw new StoreError('forbidden');
+    const first = inputs[0];
+    if (
+      !first ||
+      inputs.length > 20 ||
+      inputs.some(
+        (row) => row.projectId !== first.projectId || row.environment !== first.environment,
+      )
+    )
+      throw new StoreError('invalid_request');
+    return transaction(operation, null, async (connection, value) => {
+      const receipt = first.receipt;
+      const key = [first.projectId, first.environment, receipt?.key];
+      if (receipt) {
+        await query(
+          connection,
+          `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true)`,
+          [first.projectId, first.environment],
+          value,
+        );
+        const created = await query(
+          connection,
+          `INSERT INTO telemetry.profile_receipts(project_id,environment,key,digest,users,retain_until)
+       VALUES($1,$2,$3,$4,$5,statement_timestamp()+$6::int*interval '24 hours')
+       ON CONFLICT DO NOTHING RETURNING key`,
+          [...key, receipt.digest, inputs.map((m) => m.userId), receipt.days],
+          value,
+        );
+        if (!created.rowCount) {
+          const row = (
+            await query(
+              connection,
+              `SELECT digest,response FROM telemetry.profile_receipts WHERE project_id=$1 AND environment=$2 AND key=$3`,
+              key,
+              value,
+            )
+          ).rows[0];
+          if (!row || !Array.isArray(row.response)) throw new StoreError('storage_unavailable');
+          if (row.digest !== receipt.digest) throw new StoreError('event_conflict');
+          if (!row.response.length) throw new StoreError('event_expired');
+          return { verified: false, result: row.response as UserProfile[] };
+        }
+      }
+      const results: UserProfile[] = [];
+      for (const input of inputs) {
         let res: { rows: Record<string, any>[]; rowCount: number | null };
         try {
           res = await query(
@@ -2956,7 +3130,7 @@ FROM summary s`,
             `SELECT out_project_id AS project_id, out_environment AS environment, out_user_id AS user_id,
  out_properties AS properties, out_first_seen_at AS first_seen_at,
  out_last_seen_at AS last_seen_at, out_updated_at AS updated_at
- FROM telemetry.mutate_user_profile_tx($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8::text[],clock_timestamp(),$9::boolean,$10::boolean)`,
+ FROM telemetry.mutate_user_profile_tx($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,$8::text[],clock_timestamp(),$9::boolean,$10::boolean,$11::jsonb)`,
             [
               input.projectId,
               input.environment,
@@ -2968,6 +3142,12 @@ FROM summary s`,
               input.unset && input.unset.length ? input.unset : null,
               runtime.requireHa,
               input.unlink ?? false,
+              JSON.stringify({
+                actor: input.actorKeyId,
+                add: input.add,
+                remove: input.remove,
+                expires: input.expires,
+              }),
             ],
             value,
           );
@@ -2975,27 +3155,41 @@ FROM summary s`,
           if (error instanceof Error && error.message.includes('profile_limit_exceeded')) {
             throw new StoreError('payload_too_large');
           }
+          if (error instanceof Error && error.message.includes('profile_field_conflict'))
+            throw new StoreError('invalid_request');
           throw error;
         }
         const row = res.rows[0];
         if (!row) throw new StoreError(input.unlink ? 'not_found' : 'storage_integrity_error');
         const linksRes = await query(
           connection,
-          `SELECT device_id FROM telemetry.identity_links
+          `SELECT version,collections,ARRAY(SELECT device_id FROM telemetry.identity_links
  WHERE project_id=$1 AND environment=$2 AND user_id=$3
- ORDER BY last_linked_at DESC LIMIT 32`,
+ ORDER BY last_linked_at DESC LIMIT 32) AS links
+ FROM telemetry.user_profiles WHERE project_id=$1 AND environment=$2 AND user_id=$3`,
           [input.projectId, input.environment, input.userId],
           value,
         );
-        return {
-          verified: true,
-          result: mapUserProfileRow(
-            row,
-            linksRes.rows.map((l) => String(l.device_id)),
-          ),
-        };
-      });
+
+        const extra = linksRes.rows[0]!;
+        results.push(mapUserProfileRow({ ...row, ...extra }, extra.links));
+      }
+      if (receipt)
+        await query(
+          connection,
+          `UPDATE telemetry.profile_receipts SET response=$4::jsonb WHERE project_id=$1 AND environment=$2 AND key=$3`,
+          [...key, JSON.stringify(results)],
+          value,
+        );
+      return { verified: true, result: results };
+    });
+  }
+
+  const profiles: ProfileStore = {
+    async mutate(input, operation) {
+      return (await writeProfiles([input], operation))[0]!;
     },
+    mutateBatch: writeProfiles,
 
     async get(
       userId: string,
@@ -3007,18 +3201,19 @@ FROM summary s`,
       return transaction(operation, null, async (connection, value) => {
         const scope = setScopeSql(access, allowedKinds);
         await query(connection, scope.sql, scope.params, value);
+        userId = (
+          await query(connection, resolveSql, [access.projectId, access.environment, userId], value)
+        ).rows[0]!.user_id;
         const res = await query(
           connection,
-          `SELECT project_id, environment, user_id, properties, first_seen_at, last_seen_at, updated_at
- FROM telemetry.user_profiles
- WHERE project_id=$1 AND environment=$2 AND user_id=$3`,
+          readCurrentProfileSql,
           [access.projectId, access.environment, userId],
           value,
         );
         const linksRes = await query(
           connection,
           `SELECT device_id FROM telemetry.identity_links
- WHERE project_id=$1 AND environment=$2 AND user_id=$3
+ WHERE project_id=$1 AND environment=$2 AND user_id IN (${memberSql})
  ORDER BY last_linked_at DESC LIMIT 64`,
           [access.projectId, access.environment, userId],
           value,
@@ -3053,14 +3248,24 @@ FROM summary s`,
           [access.projectId, access.environment, input.actorId],
           value,
         );
-        const resolvedUserId = byDeviceRes.rows.length
+        const localUserId = byDeviceRes.rows.length
           ? String(byDeviceRes.rows[0]!.user_id)
           : input.actorId;
+        const resolvedUserId = String(
+          (
+            await query(
+              connection,
+              resolveSql,
+              [access.projectId, access.environment, localUserId],
+              value,
+            )
+          ).rows[0]!.user_id,
+        );
 
         const linkedRes = await query(
           connection,
           `SELECT device_id FROM telemetry.identity_links
- WHERE project_id=$1 AND environment=$2 AND user_id=$3
+ WHERE project_id=$1 AND environment=$2 AND user_id IN (${memberSql})
  ORDER BY last_linked_at DESC LIMIT 64`,
           [access.projectId, access.environment, resolvedUserId],
           value,
@@ -3069,9 +3274,7 @@ FROM summary s`,
 
         const profileRes = await query(
           connection,
-          `SELECT project_id, environment, user_id, properties, first_seen_at, last_seen_at, updated_at
- FROM telemetry.user_profiles
- WHERE project_id=$1 AND environment=$2 AND user_id=$3`,
+          readCurrentProfileSql,
           [access.projectId, access.environment, resolvedUserId],
           value,
         );
@@ -3089,12 +3292,12 @@ FROM summary s`,
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > transaction_timestamp()
    AND ($6::text IS NULL OR e.service=$6)
-   AND (e.ctx_user_id=$7 OR
+   AND (e.ctx_user_id IN (${memberSql.replaceAll('$3', '$7')}) OR
     (NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL
      AND e.ctx_device_id=ANY(ARRAY(SELECT $7::text UNION ALL
        SELECT device_id FROM ${identityBindingsSql} binding
-       WHERE binding.project_id=$1 AND binding.environment=$2 AND binding.user_id=$7))
-     AND (il.user_id=$7 OR (il.user_id IS NULL AND e.ctx_device_id=$7 AND $9::boolean AND NOT EXISTS (
+       WHERE binding.project_id=$1 AND binding.environment=$2 AND binding.user_id IN (${memberSql.replaceAll('$3', '$7')})))
+     AND (${accountIdSql}=$7 OR (il.user_id IS NULL AND e.ctx_device_id=$7 AND $9::boolean AND NOT EXISTS (
        SELECT 1 FROM telemetry.identity_history h WHERE h.project_id=$1 AND h.environment=$2 AND h.user_id=$7)))))
  ORDER BY e.occurred_at ${dir}, e.received_at ${dir}, e.event_id ${dir}
  LIMIT $8`,
@@ -3279,5 +3482,14 @@ FROM summary s`,
     },
   };
 
-  return { issues, alerts, analytics, sourcemaps, control, profiles, diagnostics };
+  return {
+    jobs: createAnalyticsJobs(runtime),
+    issues,
+    alerts,
+    analytics,
+    sourcemaps,
+    control,
+    profiles,
+    diagnostics,
+  };
 }

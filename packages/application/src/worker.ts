@@ -1,3 +1,4 @@
+import { analysisAlert, isAnalysisKind } from '../../protocol/src/analysis-alert.js';
 import { createHash, createHmac } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
@@ -349,6 +350,39 @@ export function createAlertWorker(options: AlertWorkerOptions) {
     const alerts = options.store.alerts;
     if (!alerts) return;
     const { op } = lease;
+    if (isAnalysisKind(item.kind)) {
+      if (!item.rule_id || item.service !== '') return;
+      const parsed = analysisAlert.safeParse(item.payload);
+      if (!parsed.success || parsed.data.kind !== item.kind) return;
+      const signal = parsed.data;
+      const rule = await alerts.getRuleByIdForWorker(item.rule_id, op());
+      if (
+        !rule?.enabled ||
+        rule.project_id !== item.project_id ||
+        rule.environment !== item.environment ||
+        rule.kind !== signal.kind ||
+        rule.service ||
+        rule.source !== 'all'
+      )
+        return;
+      const membership = signal.kind === 'audience_change';
+      const label = membership ? 'Audience Change' : 'Data Quality';
+      const counts = membership
+        ? `${signal.joined} joined, ${signal.departed} departed`
+        : `${signal.alerts} quality alerts`;
+      await dispatchToRule(
+        rule,
+        `${signal.kind}:${signal.job_id}`,
+        `[${label}] ${rule.name}`,
+        `Job ${signal.job_id} v${signal.version}, ${counts}`,
+        signal,
+        false,
+        stats,
+        lease,
+        item,
+      );
+      return;
+    }
     if (item.kind === 'test') {
       if (!item.rule_id) return;
       const matched = await alerts.getRuleByIdForWorker(item.rule_id, op());

@@ -10,7 +10,9 @@ export type AlertRuleKind =
   | 'error_threshold'
   | 'trace_latency'
   | 'event_threshold'
-  | 'event_drop';
+  | 'event_drop'
+  | 'audience_change'
+  | 'data_quality';
 export type AlertChannelType = 'webhook' | 'feishu' | 'dingtalk' | 'slack';
 export type AlertRuleSource = Source | 'all';
 export type AlertDeliveryStatus = 'pending' | 'sent' | 'failed' | 'suppressed';
@@ -208,19 +210,49 @@ export interface AlertDelivery {
   created_at: string;
   sent_at?: string;
 }
-export type AudienceTag =
-  | { name: string; kind: 'profile'; property: string; value: Exclude<PropertyValue, null> }
+export type AudienceCondition =
   | {
-      name: string;
-      kind: 'event';
-      event_name: string;
+      property: string;
+      op?: 'eq' | 'neq' | 'gt' | 'gte' | 'lt' | 'lte' | 'contains' | 'prefix';
+      value: Exclude<PropertyValue, null>;
+    }
+  | { property: string; op: 'between'; value: number[] };
+export type AudienceTag = { name: string; expires_at?: string } & (
+  | ({ kind: 'profile' } & AudienceCondition)
+  | { kind: 'list'; environment: string; user_ids: string[] }
+  | { kind: 'sequence'; steps: string[]; service?: string; window_seconds?: number }
+  | {
+      kind: 'trace';
+      service?: string;
+      span_name?: string;
+      status_code?: number;
+      min_duration_ms?: number;
+      min?: number;
+      max?: number;
+      window_seconds?: number;
+    }
+  | {
+      kind: 'error' | 'event';
+      event_name?: string;
       service?: string;
       source?: Source;
       properties?: Properties;
-      metric?: 'count' | 'active_days';
+      where?: AudienceCondition[];
+      measure?: string;
+      window_seconds?: number;
+      metric?:
+        | 'count'
+        | 'active_days'
+        | 'sum'
+        | 'min'
+        | 'max'
+        | 'avg'
+        | 'first_age_seconds'
+        | 'last_age_seconds';
       min?: number;
       max?: number;
-    };
+    }
+);
 
 export interface AudienceDefinition {
   tags: AudienceTag[];
@@ -321,6 +353,22 @@ export interface AnalyticsQueryResponse extends AnalyticsQueryPeriod {
   previous_period?: AnalyticsQueryPeriod;
 }
 
+export interface AnalysisMembers {
+  total: number;
+  items: { user_id: string }[];
+  next_after_user_id: string | null;
+}
+export type LifecycleState = 'new' | 'active' | 'dormant' | 'churned' | 'returning';
+export type AnalysisModelResponse = {
+  range: { from: string; to: string };
+  members?: AnalysisMembers;
+} & (
+  | { model: 'lifecycle'; counts: Record<LifecycleState, number> }
+  | { model: 'sequence'; users: number }
+  | { model: 'metric'; terms: (number | null)[]; value: number | null }
+  | { model: 'attribution'; channels: { channel: string; conversions: number; value: number }[] }
+);
+
 export interface AnalyticsFunnelStep {
   name: string;
   service?: string;
@@ -338,6 +386,7 @@ export interface AnalyticsFunnelGroupResult {
   steps: AnalyticsFunnelStepResult[];
 }
 export interface AnalyticsFunnelResponse {
+  members?: AnalysisMembers;
   range: { from: string; to: string };
   window_seconds: number;
   steps: AnalyticsFunnelStepResult[];
@@ -471,6 +520,9 @@ export interface SourceMapMeta {
   retain_until: string;
 }
 export interface ProfileMutationRequest {
+  add?: Record<string, string[]>;
+  remove?: Record<string, string[]>;
+  expires_at?: Record<string, string | null>;
   schema_version?: '1';
   environment: string;
   service?: string;
@@ -483,6 +535,8 @@ export interface ProfileMutationRequest {
   unset?: string[];
 }
 export interface UserProfile {
+  version?: number;
+  collections?: Record<string, string[]>;
   project_id: string;
   environment: string;
   user_id: string;

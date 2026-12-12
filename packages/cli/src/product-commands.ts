@@ -29,9 +29,18 @@ export interface ProductCliHelpers {
 const safeReadFlags =
   fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
 
-const projectJsonFields = ['events', 'event_metadata', 'event_mappings', 'audiences'];
+const projectJsonFields = [
+  'events',
+  'event_metadata',
+  'event_mappings',
+  'event_governance',
+  'visual_rules',
+  'profile_rules',
+  'audiences',
+];
 const projectJsonOptions = projectJsonFields.flatMap((field) => [field, field + '_file']);
 
+const taskOptions = ['async', 'save_as', 'interval_seconds'];
 export const productCommandOptions: Record<string, string[]> = {
   'issues list': [
     'environment',
@@ -69,7 +78,22 @@ export const productCommandOptions: Record<string, string[]> = {
   'alerts delete': ['environment', 'id', 'credentials'],
   'alerts test': ['environment', 'id', 'credentials'],
   'alerts deliveries': ['environment', 'rule_id', 'limit', 'credentials'],
+  'analytics job': [
+    'environment',
+    'id',
+    'action',
+    'version',
+    'limit',
+    'changes',
+    'after_user_id',
+    'credentials',
+  ],
+  'analytics model': [...taskOptions, 'spec', 'environment', 'credentials'],
   'analytics timeseries': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
     'environment',
     'granularity',
     'from',
@@ -78,8 +102,26 @@ export const productCommandOptions: Record<string, string[]> = {
     'event_name',
     'credentials',
   ],
-  'analytics top': ['environment', 'kind', 'from', 'to', 'service', 'limit', 'credentials'],
+  'analytics top': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
+    'environment',
+    'kind',
+    'from',
+    'to',
+    'service',
+    'limit',
+    'credentials',
+  ],
   'analytics funnel': [
+    ...taskOptions,
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
+    'drilldown',
     'environment',
     'steps',
     'window',
@@ -90,9 +132,25 @@ export const productCommandOptions: Record<string, string[]> = {
     'group_by',
     'credentials',
   ],
+  'analytics governance': [
+    ...taskOptions,
+    'environment',
+    'service',
+    'from',
+    'to',
+    'include_events',
+    'candidate',
+    'credentials',
+  ],
   'analytics query': [
+    ...taskOptions,
+    'compare_from',
+    'compare_to',
+    'event_names',
     'tag',
     'segment',
+    'snapshot_id',
+    'snapshot_version',
     'time_field',
     'time_zone',
     'compare',
@@ -111,6 +169,14 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics retention': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
+    'cohort_mode',
+    'granularity',
+    'time_field',
+    'time_zone',
     'environment',
     'cohort_event',
     'return_event',
@@ -121,6 +187,10 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics breakdown': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
     'environment',
     'dimension',
     'from',
@@ -134,6 +204,10 @@ export const productCommandOptions: Record<string, string[]> = {
   ],
   'analytics sql': ['environment', 'sql', 'limit', 'format', 'out', 'credentials'],
   'analytics path': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
     'environment',
     'direction',
     'mode',
@@ -149,6 +223,10 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics sessions': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
     'environment',
     'service',
     'source',
@@ -159,6 +237,10 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics distribution': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
     'environment',
     'event_name',
     'mode',
@@ -172,6 +254,10 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'analytics interval': [
+    'tag',
+    'segment',
+    'snapshot_id',
+    'snapshot_version',
     'environment',
     'start_event',
     'end_event',
@@ -233,18 +319,23 @@ export const productCommandOptions: Record<string, string[]> = {
   ],
   'keys revoke-account': ['project', 'key_id', 'credentials'],
   'analytics audience': [
+    ...taskOptions,
     'time_field',
     'time_zone',
     'environment',
     'user_id',
     'tag',
     'segment',
+    'snapshot_id',
+    'snapshot_version',
     'after_user_id',
     'from',
     'to',
     'limit',
     'credentials',
   ],
+  'accounts manage': ['environment', 'projects', 'spec', 'spec_file', 'credentials'],
+  'accounts query': ['environment', 'spec', 'spec_file', 'credentials'],
   'users profile': ['environment', 'id', 'credentials'],
   'users timeline': ['environment', 'id', 'from', 'to', 'service', 'limit', 'order', 'credentials'],
   'diagnostics rejections': [
@@ -258,12 +349,13 @@ export const productCommandOptions: Record<string, string[]> = {
   ],
 };
 
-async function projectJson(
+async function jsonOptions(
   options: Record<string, string>,
   helpers: ProductCliHelpers,
+  fields: string[],
 ): Promise<Record<string, unknown>> {
   const patch: Record<string, unknown> = {};
-  for (const key of projectJsonFields) {
+  for (const key of fields) {
     const fileKey = key + '_file';
     const file = options[fileKey];
     let raw = options[key];
@@ -420,9 +512,79 @@ export async function runProductCommand(
     return 0;
   }
 
+  if (command === 'accounts manage' || command === 'accounts query') {
+    const manage = command === 'accounts manage';
+    helpers.ensure(options, manage ? ['environment', 'projects'] : ['environment']);
+    const { spec } = await jsonOptions(options, helpers, ['spec']);
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec))
+      helpers.fail('Expected --spec or --spec_file JSON object.', 2);
+    const body = {
+      environment: options.environment,
+      ...(manage ? { projects: splitCsv(options.projects!), change: spec } : { query: spec }),
+    };
+    await helpers.writeJson(
+      await helpers.request(manage ? '/v1/accounts/manage' : '/v1/accounts/query', auth, {
+        method: 'POST',
+        body,
+      }),
+    );
+    return 0;
+  }
+  if (command === 'analytics job') {
+    helpers.ensure(options, ['environment', 'id']);
+    const action = options.action;
+    if (
+      action &&
+      (!['retry', 'refresh', 'cancel'].includes(action) ||
+        options.after_user_id ||
+        options.changes ||
+        options.version ||
+        options.limit)
+    )
+      helpers.fail('Invalid job action or pagination options.', 2);
+    const params = buildParams(options, [
+      'environment',
+      'version',
+      'limit',
+      'changes',
+      'after_user_id',
+    ]);
+    const url = `/v1/analytics/jobs/${encodeURIComponent(options.id!)}${action ? '/' + action : ''}?${params}`;
+    await helpers.writeJson(
+      await helpers.request(url, auth, action ? { method: 'POST', body: {} } : undefined),
+    );
+    return 0;
+  }
+  function taskPath(path: string) {
+    const params = buildParams(options, taskOptions);
+    return params.size ? path + '?' + params.toString() : path;
+  }
+  if (command === 'analytics model') {
+    helpers.ensure(options, ['environment', 'spec']);
+    let spec: unknown;
+    try {
+      spec = JSON.parse(options.spec!);
+    } catch {
+      helpers.fail('Invalid --spec JSON.', 2);
+    }
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec))
+      helpers.fail('Expected --spec JSON object.', 2);
+    await helpers.writeJson(
+      await helpers.request(taskPath('/v1/analytics/model'), auth, {
+        method: 'POST',
+        body: { ...spec, environment: options.environment },
+      }),
+    );
+    return 0;
+  }
+
   if (command === 'analytics timeseries') {
     helpers.ensure(options, ['environment']);
     const params = buildParams(options, [
+      'tag',
+      'segment',
+      'snapshot_id',
+      'snapshot_version',
       'environment',
       'granularity',
       'from',
@@ -436,7 +598,18 @@ export async function runProductCommand(
 
   if (command === 'analytics top') {
     helpers.ensure(options, ['environment']);
-    const params = buildParams(options, ['environment', 'kind', 'from', 'to', 'service', 'limit']);
+    const params = buildParams(options, [
+      'tag',
+      'segment',
+      'snapshot_id',
+      'snapshot_version',
+      'environment',
+      'kind',
+      'from',
+      'to',
+      'service',
+      'limit',
+    ]);
     await helpers.writeJson(await helpers.request(`/v1/analytics/top?${params}`, auth));
     return 0;
   }
@@ -449,8 +622,19 @@ export async function runProductCommand(
       environment: options.environment,
       steps,
     };
+    if (options.tag) body.tag = options.tag;
+    if (options.segment) body.segment = options.segment;
+    if (options.snapshot_id) body.snapshot_id = options.snapshot_id;
+    if (options.snapshot_version) body.snapshot_version = Number(options.snapshot_version);
     if (options.from) body.from = options.from;
     if (options.to) body.to = options.to;
+    if (options.drilldown) {
+      try {
+        body.drilldown = JSON.parse(options.drilldown);
+      } catch {
+        helpers.fail('Invalid --drilldown JSON.', 2);
+      }
+    }
     if (options.window) body.window_seconds = Number(options.window);
     if (options.join_property) body.join_property = options.join_property;
     if (options.group_by) body.group_by = options.group_by;
@@ -462,7 +646,31 @@ export async function runProductCommand(
       }
     }
     await helpers.writeJson(
-      await helpers.request('/v1/analytics/funnel', auth, { method: 'POST', body }),
+      await helpers.request(taskPath('/v1/analytics/funnel'), auth, { method: 'POST', body }),
+    );
+    return 0;
+  }
+
+  if (command === 'analytics governance') {
+    helpers.ensure(options, ['environment', 'from', 'to']);
+    if (options.include_events !== undefined && !['true', 'false'].includes(options.include_events))
+      helpers.fail('Invalid --include_events.', 2);
+    const body: Record<string, unknown> = {
+      environment: options.environment,
+      from: options.from,
+      to: options.to,
+      service: options.service,
+      include_events: options.include_events === 'true',
+    };
+    if (options.candidate !== undefined) {
+      try {
+        body.candidate = JSON.parse(options.candidate);
+      } catch {
+        helpers.fail('Invalid --candidate JSON.', 2);
+      }
+    }
+    await helpers.writeJson(
+      await helpers.request(taskPath('/v1/analytics/governance'), auth, { method: 'POST', body }),
     );
     return 0;
   }
@@ -476,9 +684,14 @@ export async function runProductCommand(
     if (options.metric_property) body.metric_property = options.metric_property;
     if (options.time_field) body.time_field = options.time_field;
     if (options.time_zone) body.time_zone = options.time_zone;
+    if (options.compare_from) body.compare_from = options.compare_from;
+    if (options.compare_to) body.compare_to = options.compare_to;
+    if (options.event_names) body.event_names = splitCsv(options.event_names);
     if (options.compare) body.compare = options.compare;
     if (options.tag) body.tag = options.tag;
     if (options.segment) body.segment = options.segment;
+    if (options.snapshot_id) body.snapshot_id = options.snapshot_id;
+    if (options.snapshot_version) body.snapshot_version = Number(options.snapshot_version);
     if (options.event_name) body.event_name = options.event_name;
     if (options.kind) body.kind = options.kind;
     if (options.service) body.service = options.service;
@@ -495,7 +708,7 @@ export async function runProductCommand(
       }
     }
     await helpers.writeJson(
-      await helpers.request('/v1/analytics/query', auth, { method: 'POST', body }),
+      await helpers.request(taskPath('/v1/analytics/query'), auth, { method: 'POST', body }),
     );
     return 0;
   }
@@ -512,12 +725,14 @@ export async function runProductCommand(
       'after_user_id',
       'tag',
       'segment',
+      'snapshot_id',
+      'snapshot_version',
     ]) {
       if (options[key]) body[key] = options[key];
     }
     if (options.limit) body.limit = Number(options.limit);
     await helpers.writeJson(
-      await helpers.request('/v1/analytics/audience', auth, { method: 'POST', body }),
+      await helpers.request(taskPath('/v1/analytics/audience'), auth, { method: 'POST', body }),
     );
     return 0;
   }
@@ -553,6 +768,14 @@ export async function runProductCommand(
   if (command === 'analytics retention') {
     helpers.ensure(options, ['environment', 'cohort_event']);
     const params = buildParams(options, [
+      'tag',
+      'segment',
+      'snapshot_id',
+      'snapshot_version',
+      'cohort_mode',
+      'granularity',
+      'time_field',
+      'time_zone',
       'environment',
       'cohort_event',
       'return_event',
@@ -568,6 +791,10 @@ export async function runProductCommand(
   if (command === 'analytics breakdown') {
     helpers.ensure(options, ['environment', 'dimension']);
     const params = buildParams(options, [
+      'tag',
+      'segment',
+      'snapshot_id',
+      'snapshot_version',
       'environment',
       'dimension',
       'from',
@@ -647,6 +874,10 @@ export async function runProductCommand(
     if (options.max_steps) body.max_steps = Number(options.max_steps);
     if (options.session_gap_seconds) body.session_gap_seconds = Number(options.session_gap_seconds);
     if (options.service) body.service = options.service;
+    if (options.tag) body.tag = options.tag;
+    if (options.segment) body.segment = options.segment;
+    if (options.snapshot_id) body.snapshot_id = options.snapshot_id;
+    if (options.snapshot_version) body.snapshot_version = Number(options.snapshot_version);
     if (options.from) body.from = options.from;
     if (options.to) body.to = options.to;
     if (options.limit) body.limit = Number(options.limit);
@@ -666,6 +897,10 @@ export async function runProductCommand(
   if (command === 'analytics sessions') {
     helpers.ensure(options, ['environment']);
     const params = buildParams(options, [
+      'tag',
+      'segment',
+      'snapshot_id',
+      'snapshot_version',
       'environment',
       'service',
       'source',
@@ -688,6 +923,10 @@ export async function runProductCommand(
     if (options.property) body.property = options.property;
     if (options.service) body.service = options.service;
     if (options.kind) body.kind = options.kind;
+    if (options.tag) body.tag = options.tag;
+    if (options.segment) body.segment = options.segment;
+    if (options.snapshot_id) body.snapshot_id = options.snapshot_id;
+    if (options.snapshot_version) body.snapshot_version = Number(options.snapshot_version);
     if (options.from) body.from = options.from;
     if (options.to) body.to = options.to;
     if (options.buckets) {
@@ -719,6 +958,10 @@ export async function runProductCommand(
     if (options.join_property) body.join_property = options.join_property;
     if (options.window) body.window_seconds = Number(options.window);
     if (options.service) body.service = options.service;
+    if (options.tag) body.tag = options.tag;
+    if (options.segment) body.segment = options.segment;
+    if (options.snapshot_id) body.snapshot_id = options.snapshot_id;
+    if (options.snapshot_version) body.snapshot_version = Number(options.snapshot_version);
     if (options.from) body.from = options.from;
     if (options.to) body.to = options.to;
     if (options.start_filters) {
@@ -867,7 +1110,7 @@ export async function runProductCommand(
 
   if (command === 'projects create') {
     helpers.ensure(options, ['name']);
-    const body = await projectJson(options, helpers);
+    const body = await jsonOptions(options, helpers, projectJsonFields);
     body.name = options.name;
     if (options.policy_mode) body.policy_mode = options.policy_mode;
     if (options.environments) body.environments = splitCsv(options.environments);
@@ -899,7 +1142,7 @@ export async function runProductCommand(
   if (command === 'projects update') {
     helpers.ensure(options, ['id']);
     if (!projectIdSchema.safeParse(options.id).success) helpers.fail('Invalid project ID.', 2);
-    const body = await projectJson(options, helpers);
+    const body = await jsonOptions(options, helpers, projectJsonFields);
     if (options.name) body.name = options.name;
     if (options.policy_mode) body.policy_mode = options.policy_mode;
     if (options.environments) body.environments = splitCsv(options.environments);

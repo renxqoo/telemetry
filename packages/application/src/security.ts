@@ -1,6 +1,10 @@
+import { visualSignal } from './visual-rules.js';
+import { matches, transform } from './event-transform.js';
+import type { Mapping } from './event-catalog.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   canonicalize,
+  validateEvent,
   redactProperties,
   redactText,
   sanitizeFrameFile,
@@ -161,11 +165,12 @@ function propertyFailure(
 
 function compileMappings(rules: ProjectConfiguration['event_mappings']) {
   if (!rules?.length) return undefined;
-  type Mapping = { to: string; conditions: [string, PropertyValue][] };
-  const index = { browser: new Map<string, Mapping[]>(), server: new Map<string, Mapping[]>() };
-  for (const { source, from, to, match } of rules) {
+  type Entry = { rule: Mapping; conditions: [string, PropertyValue][] };
+  const index = { browser: new Map<string, Entry[]>(), server: new Map<string, Entry[]>() };
+  for (const rule of rules) {
+    const { source, from, match } = rule;
     const entries = index[source].get(from) ?? [];
-    entries.push({ to, conditions: Object.entries(match ?? {}) });
+    entries.push({ rule, conditions: Object.entries(match ?? {}) });
     index[source].set(from, entries);
   }
   return index;
@@ -197,6 +202,88 @@ export function compiledProjectPolicy(project: ProjectConfiguration) {
   return compiled;
 }
 
+export function catalogFailure(
+  project: ProjectConfiguration,
+  name: string,
+  properties: Properties,
+) {
+  const metadata = project.event_metadata?.[name];
+  if (metadata?.retired) return 'retired_event';
+  if (
+    metadata?.compatible_versions &&
+    (typeof properties.event_version !== 'number' ||
+      !metadata.compatible_versions.includes(properties.event_version))
+  )
+    return 'incompatible_event_version';
+  const rules = Object.hasOwn(project.events, name) ? project.events[name] : undefined;
+  return propertyFailure(properties, rules, project.policy_mode === 'standard');
+}
+
+export function projectBusinessEvent(
+  raw: TelemetryEvent,
+  project: ProjectConfiguration,
+  source: Source,
+  policy = compiledProjectPolicy(project),
+): TelemetryEvent | string {
+  const settings = project.event_governance;
+  if (settings?.virtual_events?.some((definition) => definition.name === raw.name))
+    return 'virtual_event';
+  const visual = raw.name === 'visual_signal' && project.visual_rules;
+  let event = raw;
+  if (raw.name === 'visual_signal' && !visual) return 'invalid_visual_signal';
+  if (visual) {
+    const signal = source === 'browser' ? visualSignal(project.id, visual, raw) : undefined;
+    if (!signal) return 'invalid_visual_signal';
+    if (signal.name === 'visual_signal') return signal;
+    event = signal;
+  }
+  const defaults = settings?.common_properties;
+  const properties = defaults ? { ...defaults, ...event.properties } : event.properties;
+  const failure = catalogFailure(project, event.name, properties);
+  if (failure) return failure;
+  const mappings = visual ? undefined : policy.mappings?.[source].get(event.name);
+  const shouldClean = project.policy_mode === 'standard' || !!visual || !!defaults;
+  let cleaned =
+    shouldClean || mappings ? redactProperties(properties, policy.redactKeys) : undefined;
+  const matchProperties = cleaned?.properties ?? properties;
+  const rule = mappings?.find(
+    ({ conditions, rule }) =>
+      (!rule.versions ||
+        (typeof properties.event_version === 'number' &&
+          rule.versions.includes(properties.event_version))) &&
+      matches(matchProperties, conditions),
+  )?.rule;
+  const name = rule?.to ?? event.name;
+  const changes = rule && (rule.transforms || rule.compute || rule.target_version !== undefined);
+  if (rule) {
+    const output = changes ? transform(properties, rule) : properties;
+    if (!output) return 'invalid_transformation';
+    if (changes) cleaned = redactProperties(output, policy.redactKeys);
+    const reason =
+      catalogFailure(project, name, output) ??
+      (cleaned?.redacted || cleaned?.truncated
+        ? catalogFailure(project, name, cleaned.properties)
+        : undefined);
+    if (reason) return reason;
+  }
+  if (!shouldClean && !rule) cleaned = undefined;
+  const result = {
+    ...event,
+    name,
+    properties: cleaned?.properties ?? { ...properties },
+    ...(cleaned?.truncated ? { truncated: true } : {}),
+    ...(event.context ? { context: { ...event.context } } : {}),
+  };
+  if (defaults || changes || visual) {
+    try {
+      return validateEvent(result);
+    } catch {
+      return 'invalid_transformation';
+    }
+  }
+  return result;
+}
+
 export function projectEvents(
   envelope: Envelope,
   project: ProjectConfiguration,
@@ -209,12 +296,17 @@ export function projectEvents(
   const result: TelemetryEvent[] = [];
   for (let index = 0; index < rawEvents.length; index += 1) {
     const event = rawEvents[index]!;
-    const definitions = event.kind === 'log' ? project.logs : project.events;
+    if (event.kind === 'event') {
+      const projected = projectBusinessEvent(event, project, source, policy);
+      if (typeof projected === 'string') failures.push({ index, id: event.id, reason: projected });
+      else result.push(projected);
+      continue;
+    }
     const rules =
       event.kind === 'error'
         ? project.error_policy.properties
-        : definitions && Object.hasOwn(definitions, event.name)
-          ? definitions[event.name]
+        : project.logs && Object.hasOwn(project.logs, event.name)
+          ? project.logs[event.name]
           : undefined;
     let failure = propertyFailure(event.properties, rules, standardMode);
     if (
@@ -229,36 +321,15 @@ export function projectEvents(
       failures.push({ index, id: event.id, reason: failure });
       continue;
     }
-    const mappings = event.kind === 'event' ? policy.mappings?.[source].get(event.name) : undefined;
-    const sanitized =
-      standardMode || event.kind === 'log' || mappings
+    const cleaned =
+      standardMode || event.kind === 'log'
         ? redactProperties(event.properties, policy.redactKeys)
         : undefined;
-    const matchProperties = sanitized?.properties ?? event.properties;
-    const mapping = mappings?.find(({ conditions }) =>
-      conditions.every(
-        ([key, value]) => Object.hasOwn(matchProperties, key) && matchProperties[key] === value,
-      ),
-    );
-    const cleaned = standardMode || event.kind === 'log' || mapping ? sanitized : undefined;
     const projectedProperties = cleaned?.properties ?? { ...event.properties };
     let truncated = cleaned?.truncated || event.truncated;
-    if (mapping) {
-      const target = project.events[mapping.to];
-      const reason =
-        propertyFailure(event.properties, target, standardMode) ??
-        (cleaned?.redacted || cleaned?.truncated
-          ? propertyFailure(projectedProperties, target, standardMode)
-          : undefined);
-      if (reason) {
-        failures.push({ index, id: event.id, reason });
-        continue;
-      }
-    }
     if (!event.error) {
       result.push({
         ...event,
-        name: mapping?.to ?? event.name,
         properties: projectedProperties,
         ...(truncated !== undefined ? { truncated } : {}),
         ...(event.context ? { context: { ...event.context } } : {}),

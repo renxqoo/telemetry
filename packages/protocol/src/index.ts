@@ -732,6 +732,7 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
   let userId: string | undefined;
   let deviceId: string | undefined;
   let unlink = false;
+  const extensions: Pick<ProfileMutationRequest, 'add' | 'remove' | 'expires_at'> = {};
   let setProps: Properties | undefined;
   let setOnceProps: Properties | undefined;
   let incrementProps: Record<string, number> | undefined;
@@ -750,6 +751,35 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
       userId = validateText(val, 128, 1, 'invalid_request');
     } else if (key === 'device_id') {
       deviceId = validateText(val, 128, 1, 'invalid_request');
+    } else if (key === 'add' || key === 'remove' || key === 'expires_at') {
+      if (
+        !isPlainObject(val) ||
+        Object.hasOwn(val, '__proto__') ||
+        !Object.keys(val).length ||
+        Object.keys(val).length > 32
+      )
+        throw new ProtocolError('invalid_request');
+      for (const field of Object.keys(val)) {
+        validateText(field, 128, 1, 'invalid_request');
+        const item = readDataProp(val, field);
+        if (key === 'expires_at') {
+          if (item !== null && (typeof item !== 'string' || !isValidInstant(item)))
+            throw new ProtocolError('invalid_request');
+          (extensions.expires_at ??= {})[field] = item;
+        } else {
+          if (!Array.isArray(item) || !item.length || item.length > 64)
+            throw new ProtocolError('invalid_request');
+          const members = Array.from({ length: item.length }, (_, i) =>
+            validateText(
+              readDataProp(item as unknown as Record<string, unknown>, String(i)),
+              128,
+              1,
+              'invalid_request',
+            ),
+          );
+          (extensions[key] ??= {})[field] = [...new Set(members)];
+        }
+      }
     } else if (key === 'unlink') {
       if (val !== true) throw new ProtocolError('invalid_request');
       unlink = true;
@@ -790,10 +820,17 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
   if (
     !environment ||
     !userId ||
-    (unlink && (!deviceId || setProps || setOnceProps || incrementProps || unsetKeys))
+    (unlink &&
+      (Object.keys(extensions).length ||
+        !deviceId ||
+        setProps ||
+        setOnceProps ||
+        incrementProps ||
+        unsetKeys))
   )
     throw new ProtocolError('invalid_request');
   const hasOp =
+    Object.keys(extensions).length > 0 ||
     Boolean(deviceId) ||
     Boolean(setProps && Object.keys(setProps).length) ||
     Boolean(setOnceProps && Object.keys(setOnceProps).length) ||
@@ -802,6 +839,7 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
   if (!hasOp) throw new ProtocolError('invalid_request');
 
   const out: ProfileMutationRequest = {
+    ...extensions,
     schema_version: '1',
     environment,
     ...(service !== undefined ? { service } : {}),

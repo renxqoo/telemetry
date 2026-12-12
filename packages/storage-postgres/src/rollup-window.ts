@@ -1,3 +1,4 @@
+import { audiencePredicate } from './analysis-scope.js';
 import type {
   AnalyticsRetentionQuery,
   AnalyticsTimeseriesQuery,
@@ -23,6 +24,7 @@ function rollupSamples(
   from: number,
   to: number,
   names?: string[],
+  selection?: AnalyticsTimeseriesQuery | AnalyticsTopQuery,
 ) {
   const first = Math.ceil(from / hourMs) * hourMs;
   const end = Math.floor(to / hourMs) * hourMs;
@@ -53,11 +55,13 @@ function rollupSamples(
   const common = scope + filter;
   const where = common + (nameFilter ? ' AND e.name' + nameFilter : '');
   let prefix = '';
-  if (first < end) {
+  if (first < end && !selection?.audience) {
     const hourFilter = `e.bucket_hour >= ${instant(first)} AND e.bucket_hour < ${instant(end)}`;
     const rollups = spans ? 'trace_rollups_hourly' : 'event_rollups_hourly';
     const recheck = users
-      ? `e.has_anonymous_device AND EXISTS (SELECT 1 FROM telemetry.identity_links WHERE project_id=$1 AND environment=$2)`
+      ? `((e.has_anonymous_device AND EXISTS (SELECT 1 FROM telemetry.identity_links WHERE project_id=$1 AND environment=$2))
+ OR EXISTS(SELECT 1 FROM telemetry.account_aliases WHERE project_id=$1 AND environment=$2 AND namespace='user' AND account_id IS NOT NULL)
+ OR EXISTS(SELECT 1 FROM telemetry.account_erasure WHERE project_id=$1 AND environment=$2 AND (completed_at IS NULL OR completed_at>=e.bucket_hour)))`
       : `COALESCE(e.first_expiry,e.bucket_hour+interval '24 hours') <= transaction_timestamp()`;
     prefix = `WITH recheck AS MATERIALIZED (
  SELECT DISTINCT e.bucket_hour FROM telemetry.${rollups} e
@@ -79,7 +83,7 @@ function rollupSamples(
     ranges.push(`SELECT ${instant(from)} AS lo, ${instant(to)} AS hi`);
   }
   const bucket = "date_trunc('hour',e.received_at,'UTC') AS bucket_hour";
-  const bounded = `${where} AND e.received_at >= bounds.lo AND e.received_at < bounds.hi`;
+  const bounded = `${where} AND e.received_at >= bounds.lo AND e.received_at < bounds.hi${selection ? audiencePredicate(selection, access, params) : ''}`;
   let raw: string;
   if (spans) {
     raw = `SELECT ${bucket}, name, service, count(*) AS span_count,
@@ -91,8 +95,8 @@ function rollupSamples(
  FROM telemetry.telemetry_events e ${identityJoinSql}
  WHERE ${bounded} AND ${actorExprSql} IS NOT NULL`;
   } else {
-    raw = `SELECT ${bucket}, name, service, kind, count(*) AS event_count
- FROM telemetry.telemetry_events e WHERE ${bounded} GROUP BY 1,2,3,4`;
+    raw = `SELECT ${bucket}, e.name, e.service, e.kind, count(*) AS event_count
+ FROM telemetry.telemetry_events e ${selection?.audience ? identityJoinSql : ''} WHERE ${bounded} GROUP BY 1,2,3,4`;
   }
   parts.push(
     `SELECT rows.* FROM (${ranges.join(' UNION ALL ')}) bounds CROSS JOIN LATERAL (${raw}) rows`,
@@ -118,6 +122,7 @@ export function rollupQuery(
     Date.parse(input.from),
     Date.parse(input.to),
     !spans && !top && input.event_name !== undefined ? [input.event_name] : undefined,
+    input,
   );
   const group = top
     ? 'name AS key, service'

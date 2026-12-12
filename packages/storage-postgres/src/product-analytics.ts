@@ -1,3 +1,4 @@
+import { accountJoinSql, accountIdSql } from './accounts-sql.js';
 import type { AnalyticsFilter } from '../../protocol/src/types.js';
 import { StoreError } from '../../storage-contract/src/index.js';
 
@@ -6,7 +7,7 @@ export function analyticsActorSql(account: string, device: string, session: stri
 }
 
 export const actorExprSql = analyticsActorSql(
-  "COALESCE(NULLIF(e.ctx_user_id,''), il.user_id)",
+  accountIdSql,
   "NULLIF(e.ctx_device_id,'')",
   "NULLIF(e.ctx_session_id,'')",
 );
@@ -17,7 +18,8 @@ export const identityBindingsSql = `(
 )`;
 export const identityJoinSql = `LEFT JOIN ${identityBindingsSql} il ON il.project_id=e.project_id AND il.environment=e.environment
  AND NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL
- AND il.device_id=NULLIF(e.ctx_device_id,'') AND il.identity_epoch=COALESCE(e.identity_epoch,0)`;
+ AND il.device_id=NULLIF(e.ctx_device_id,'') AND il.identity_epoch=COALESCE(e.identity_epoch,0)
+${accountJoinSql}`;
 
 const keyPattern = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 const allowedContextKeys = new Set([

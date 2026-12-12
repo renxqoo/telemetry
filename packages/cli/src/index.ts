@@ -77,6 +77,7 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
       'projects',
       'keys',
       'users',
+      'accounts',
       'diagnostics',
     ].includes(command)
   ) {
@@ -103,7 +104,7 @@ function argumentsFor(argv: string[]): { command: string; options: Record<string
     ].includes(command)
   )
     throw new CliError(
-      'Expected events/logs/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys/users/diagnostics, export, import, symbolicate or doctor.',
+      'Expected events/logs/errors/traces/issues/alerts/analytics/sourcemaps/projects/keys/users/accounts/diagnostics, export, import, symbolicate or doctor.',
       2,
     );
   const allowed = knownProduct

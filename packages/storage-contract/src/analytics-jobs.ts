@@ -1,0 +1,68 @@
+import type {
+  AnalyticsFunnelQuery,
+  AnalysisModelQuery,
+  AnalyticsGenericQuery,
+  AudienceQuery,
+  OperationOptions,
+  ProductAccess,
+} from './index.js';
+
+export type AnalyticsTask =
+  | { kind: 'query'; input: AnalyticsGenericQuery }
+  | { kind: 'audience'; input: AudienceQuery }
+  | { kind: 'model'; input: AnalysisModelQuery }
+  | {
+      kind: 'governance';
+      input: {
+        environment: string;
+        from: string;
+        to: string;
+        service?: string;
+        include_events?: boolean;
+      };
+    }
+  | { kind: 'funnel'; input: AnalyticsFunnelQuery };
+
+export interface AnalysisJob {
+  id: string;
+  ticket: string;
+  task: AnalyticsTask;
+  access: ProductAccess;
+  interval_seconds?: number;
+}
+export interface AnalysisSchedule {
+  name?: string;
+  interval_seconds?: number;
+}
+export interface AnalysisPage {
+  version?: number;
+  after_user_id?: string;
+  limit: number;
+  changes: boolean;
+}
+export interface AnalyticsJobs {
+  enqueue(
+    task: AnalyticsTask,
+    schedule: AnalysisSchedule,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<{ id: string }>;
+  claim(op: OperationOptions): Promise<AnalysisJob | null>;
+  finish(
+    job: AnalysisJob,
+    output: { result?: unknown; members?: string[]; error?: string },
+    op: OperationOptions,
+  ): Promise<void>;
+  read(
+    id: string,
+    page: AnalysisPage,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<Record<string, unknown>>;
+  action(
+    id: string,
+    action: 'retry' | 'cancel' | 'refresh',
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<void>;
+}

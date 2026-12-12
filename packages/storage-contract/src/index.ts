@@ -6,6 +6,8 @@ import type {
   AlertRule,
   AlertRuleKind,
   AlertRuleSource,
+  LifecycleState,
+  AnalysisModelResponse,
   AnalyticsBreakdownDimension,
   AnalyticsBreakdownResponse,
   AnalyticsDistributionResponse,
@@ -54,6 +56,16 @@ export interface StoreCapabilities {
   auditedReadBarrier: boolean;
 }
 export interface CanonicalBatch {
+  autoProfiles?: {
+    actor: string;
+    rules: {
+      event: string;
+      service: string;
+      field: string;
+      op: 'count' | 'first' | 'last' | 'add';
+      property?: string;
+    }[];
+  };
   scope: {
     projectId: string;
     environment: string;
@@ -142,6 +154,7 @@ export interface StoreReadiness {
   reason?: string;
 }
 export interface TelemetryStore {
+  jobs?: import('./analytics-jobs.js').AnalyticsJobs;
   capabilities: StoreCapabilities;
   traces: TraceStore;
   writer: { appendBatch(batch: CanonicalBatch, options: OperationOptions): Promise<WriteReceipt> };
@@ -168,6 +181,7 @@ export interface TelemetryStore {
   sourcemaps?: SourceMapStore;
   control?: ControlStore;
   profiles?: ProfileStore;
+  accounts?: import('./accounts.js').AccountStore;
   diagnostics?: DiagnosticsStore;
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
@@ -251,6 +265,8 @@ export interface TraceStore {
 }
 
 export interface ProductAccess {
+  jobScope?: string;
+  audienceKinds?: ('error' | 'span')[];
   projectId: string;
   environment: string;
   allowedServices: string[];
@@ -339,7 +355,7 @@ export interface AlertOutboxItem {
   project_id: string;
   environment: string;
   service: string;
-  kind: 'new_issue' | 'issue_regression' | 'test';
+  kind: 'new_issue' | 'issue_regression' | 'test' | 'audience_change' | 'data_quality';
   source?: Source;
   fingerprint?: string;
   rule_id?: string;
@@ -444,39 +460,84 @@ export interface AlertStore {
   ): Promise<{ acquired: boolean; result?: T }>;
 }
 
-export interface AnalyticsTimeseriesQuery {
+export interface AudienceSelection {
   from: string;
   to: string;
+  audience?: Pick<
+    AudienceQuery,
+    'definition' | 'tag' | 'segment' | 'snapshot_id' | 'snapshot_version'
+  >;
+}
+export interface MemberPage {
+  limit: number;
+  after_user_id?: string;
+}
+export type AnalysisModelQuery = AudienceSelection & {
+  time_field?: AnalyticsTimeField;
+  time_zone?: string;
+  filters?: AnalyticsFilter[];
+  service?: string;
+} & (
+    | {
+        model: 'lifecycle';
+        event_name?: string;
+        drilldown?: MemberPage & { state: LifecycleState };
+      }
+    | {
+        model: 'sequence';
+        steps: string[];
+        mode: 'strict' | 'ordered';
+        window_seconds: number;
+        drilldown?: MemberPage;
+      }
+    | {
+        model: 'attribution';
+        touch_event: string;
+        conversion_event: string;
+        channel: string;
+        value_property?: string;
+        method: 'first' | 'last' | 'linear';
+        lookback_seconds: number;
+      }
+    | {
+        model: 'metric';
+        operation: 'add' | 'subtract' | 'multiply' | 'divide';
+        terms: {
+          events: string[];
+          metric: 'count' | 'unique_users' | 'sum' | 'avg' | 'min' | 'max';
+          property?: string;
+          filters?: AnalyticsFilter[];
+        }[];
+      }
+  );
+export interface AnalyticsTimeseriesQuery extends AudienceSelection {
   granularity: AnalyticsGranularity;
   service?: string;
   event_name?: string;
 }
 
-export interface AnalyticsTopQuery {
-  from: string;
-  to: string;
+export interface AnalyticsTopQuery extends AudienceSelection {
   kind: 'events' | 'errors' | 'spans';
   service?: string;
   limit: number;
 }
 
-export interface AnalyticsFunnelQuery {
-  from: string;
-  to: string;
+export interface AnalyticsFunnelQuery extends AudienceSelection {
   window_seconds: number;
+  drilldown?: MemberPage & { step: number; status: 'converted' | 'dropped'; group?: string };
   steps: AnalyticsFunnelStep[];
   filters?: AnalyticsFilter[];
   join_property?: string;
   group_by?: string;
 }
 
-export interface AnalyticsGenericQuery {
-  audience?: Pick<AudienceQuery, 'definition' | 'tag' | 'segment'>;
+export interface AnalyticsGenericQuery extends AudienceSelection {
+  event_names?: string[];
   time_field?: AnalyticsTimeField;
   time_zone?: string;
-  compare?: 'previous_period';
-  from: string;
-  to: string;
+  compare?: 'previous_period' | 'previous_week' | 'previous_month' | 'previous_year' | 'custom';
+  compare_from?: string;
+  compare_to?: string;
   event_name?: string;
   kind?: Exclude<EventKind, 'log'>;
   service?: string;
@@ -488,18 +549,18 @@ export interface AnalyticsGenericQuery {
   limit: number;
 }
 
-export interface AnalyticsRetentionQuery {
-  from: string;
-  to: string;
+export interface AnalyticsRetentionQuery extends AudienceSelection {
   cohort_event: string;
   return_event: string;
   service?: string;
+  granularity?: 'day' | 'week' | 'month';
+  cohort_mode?: 'first' | 'every';
+  time_field?: AnalyticsTimeField;
+  time_zone?: string;
   periods: number;
 }
 
-export interface AnalyticsBreakdownQuery {
-  from: string;
-  to: string;
+export interface AnalyticsBreakdownQuery extends AudienceSelection {
   dimension: AnalyticsBreakdownDimension;
   service?: string;
   source?: Source;
@@ -515,9 +576,7 @@ export interface AnalyticsSqlQuery {
   allowErrors?: boolean;
 }
 
-export interface AnalyticsPathQuery {
-  from: string;
-  to: string;
+export interface AnalyticsPathQuery extends AudienceSelection {
   direction: AnalyticsPathDirection;
   mode: AnalyticsPathMode;
   anchor_event: string;
@@ -529,9 +588,7 @@ export interface AnalyticsPathQuery {
   limit: number;
 }
 
-export interface AnalyticsSessionsQuery {
-  from: string;
-  to: string;
+export interface AnalyticsSessionsQuery extends AudienceSelection {
   service?: string;
   source?: Source;
   group_by?:
@@ -546,9 +603,7 @@ export interface AnalyticsSessionsQuery {
   limit: number;
 }
 
-export interface AnalyticsDistributionQuery {
-  from: string;
-  to: string;
+export interface AnalyticsDistributionQuery extends AudienceSelection {
   event_name: string;
   kind?: Exclude<EventKind, 'log'>;
   service?: string;
@@ -558,9 +613,7 @@ export interface AnalyticsDistributionQuery {
   filters?: AnalyticsFilter[];
 }
 
-export interface AnalyticsIntervalQuery {
-  from: string;
-  to: string;
+export interface AnalyticsIntervalQuery extends AudienceSelection {
   start_event: string;
   end_event: string;
   start_filters?: AnalyticsFilter[];
@@ -572,6 +625,8 @@ export interface AnalyticsIntervalQuery {
 }
 
 export interface AudienceQuery {
+  snapshot_id?: string;
+  snapshot_version?: number;
   time_field?: AnalyticsTimeField;
   time_zone?: string;
   from: string;
@@ -585,6 +640,11 @@ export interface AudienceQuery {
 }
 
 export interface AnalyticsStore {
+  model(
+    input: AnalysisModelQuery,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<AnalysisModelResponse>;
   audience(
     query: AudienceQuery,
     access: ProductAccess,
@@ -648,6 +708,11 @@ export interface AnalyticsStore {
 }
 
 export interface ProfileMutationInput {
+  actorKeyId?: string;
+  receipt?: { key: string; digest: string; days: number };
+  add?: Record<string, string[]>;
+  remove?: Record<string, string[]>;
+  expires?: Record<string, string | null>;
   projectId: string;
   environment: string;
   userId: string;
@@ -669,6 +734,7 @@ export interface UserTimelineQuery {
 }
 
 export interface ProfileStore {
+  mutateBatch?(inputs: ProfileMutationInput[], operation: OperationOptions): Promise<UserProfile[]>;
   mutate(input: ProfileMutationInput, options: OperationOptions): Promise<UserProfile>;
   get(
     userId: string,

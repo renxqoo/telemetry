@@ -1,4 +1,6 @@
+import { accountSchema, accountMaintenance, accountViews } from './accounts-schema.js';
 import { Client } from 'pg';
+import { jobsSchema } from './jobs-schema.js';
 import { traceSchema } from './trace-schema.js';
 import { identityEpochSql, productSchema } from './product-schema.js';
 import { StoreError } from '../../storage-contract/src/index.js';
@@ -754,7 +756,11 @@ GRANT SELECT ON telemetry.ingest_receipts, telemetry.telemetry_events TO telemet
 GRANT SELECT ON telemetry.telemetry_events TO telemetry_sql_reader;
 GRANT INSERT ON telemetry.query_audit TO telemetry_query;
 ${traceSchema}
+${jobsSchema}
+${accountSchema}
 ${productSchema}
+${accountViews}
+${accountMaintenance}
 RESET ROLE;
 GRANT telemetry_sql_reader TO telemetry_query WITH INHERIT FALSE, SET TRUE;
 GRANT telemetry_owner, telemetry_cleanup TO telemetry_maintainer;
@@ -1010,6 +1016,10 @@ export async function maintain(
       if (!hasTime()) break;
       deletedInPass = 0;
       const acquired = await runPhase(async (now) => {
+        const removedJobs = await client.query(
+          'DELETE FROM telemetry.analytics_jobs WHERE id IN (SELECT id FROM telemetry.analytics_jobs WHERE expires_at<=$1 ORDER BY expires_at LIMIT $2)',
+          [now, batchSize],
+        );
         const history = await client.query(
           `WITH horizon AS MATERIALIZED (
  SELECT pg_snapshot_xmin(pg_current_snapshot()) AS oldest, pg_current_xact_id() AS next_id
@@ -1041,6 +1051,10 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
         );
         const historyCount = Number(history.rows[0].deleted);
         result.identityHistoryDeleted = (result.identityHistoryDeleted ?? 0) + historyCount;
+        const accounts = await client.query(
+          'SELECT telemetry.process_account_erasure($1) AS changed',
+          [batchSize],
+        );
         const removedSpans = await client.query(
           'WITH doomed AS (SELECT tableoid,ctid FROM telemetry.trace_spans WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_spans s USING doomed d WHERE s.tableoid=d.tableoid AND s.ctid=d.ctid',
           [now, batchSize],
@@ -1121,9 +1135,11 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
         const deliveriesCount = (removedDeliveries.rowCount ?? 0) + (removedOutbox.rowCount ?? 0);
         result.alertDeliveriesDeleted = (result.alertDeliveriesDeleted ?? 0) + deliveriesCount;
         deletedInPass =
+          Number(accounts.rows[0].changed) +
           spansCount +
           spanReceiptsCount +
           eventsCount +
+          (removedJobs.rowCount ?? 0) +
           historyCount +
           Number(history.rows[0].scheduled) +
           receiptsCount +

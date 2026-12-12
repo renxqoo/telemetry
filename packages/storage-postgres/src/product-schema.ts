@@ -162,7 +162,7 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_rules (
  environment text NOT NULL,
  name text NOT NULL,
  enabled boolean NOT NULL DEFAULT true,
- kind text NOT NULL CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency','event_threshold','event_drop')),
+ kind text NOT NULL,
  service text,
  event_name text,
  threshold_value double precision,
@@ -175,22 +175,6 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_rules (
 ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS event_name text;
 ALTER TABLE telemetry.alert_rules ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT 'server'
  CHECK (source IN ('server','browser','all') AND (kind <> 'trace_latency' OR source <> 'browser'));
-DO $$ DECLARE c record; BEGIN
- FOR c IN
-  SELECT conname FROM pg_constraint
-  WHERE conrelid='telemetry.alert_rules'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%kind IN%'
- LOOP
-  EXECUTE format('ALTER TABLE telemetry.alert_rules DROP CONSTRAINT %I', c.conname);
- END LOOP;
- IF NOT EXISTS (
-  SELECT 1 FROM pg_constraint
-  WHERE conrelid='telemetry.alert_rules'::regclass AND conname='alert_rules_kind_check'
- ) THEN
-  ALTER TABLE telemetry.alert_rules
-   ADD CONSTRAINT alert_rules_kind_check
-   CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency','event_threshold','event_drop'));
- END IF;
-END $$;
 CREATE INDEX IF NOT EXISTS alert_rules_scope_idx ON telemetry.alert_rules
  (project_id, environment, enabled, kind);
 
@@ -199,7 +183,7 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_outbox (
  project_id text NOT NULL,
  environment text NOT NULL,
  service text NOT NULL,
- kind text NOT NULL CHECK (kind IN ('new_issue','issue_regression','test')),
+ kind text NOT NULL,
  fingerprint text,
  rule_id uuid,
  payload jsonb NOT NULL,
@@ -212,6 +196,25 @@ ALTER TABLE telemetry.alert_outbox ADD COLUMN IF NOT EXISTS claim_token uuid;
 ALTER TABLE telemetry.alert_outbox ADD COLUMN IF NOT EXISTS claim_until timestamptz;
 ALTER TABLE telemetry.alert_outbox ADD COLUMN IF NOT EXISTS source text
  CHECK (source IN ('server','browser'));
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.alert_rules'::regclass
+ AND conname='alert_rules_kind_check' AND pg_get_constraintdef(oid) LIKE '%audience_change%') THEN
+   ALTER TABLE telemetry.alert_rules DROP CONSTRAINT IF EXISTS alert_rules_kind_check,
+   ADD CONSTRAINT alert_rules_kind_check CHECK (kind IN ('new_issue','issue_regression','error_threshold','trace_latency','event_threshold','event_drop','audience_change','data_quality'));
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.alert_outbox'::regclass
+ AND conname='alert_outbox_kind_check' AND pg_get_constraintdef(oid) LIKE '%audience_change%') THEN
+   ALTER TABLE telemetry.alert_outbox DROP CONSTRAINT IF EXISTS alert_outbox_kind_check,
+   ADD CONSTRAINT alert_outbox_kind_check CHECK (kind IN ('new_issue','issue_regression','test','audience_change','data_quality'));
+ END IF;
+ IF NOT EXISTS(SELECT 1 FROM pg_policy WHERE polrelid='telemetry.alert_outbox'::regclass AND polname='collector_kinds') THEN
+ CREATE POLICY collector_kinds ON telemetry.alert_outbox AS RESTRICTIVE FOR INSERT TO telemetry_collector
+ WITH CHECK (kind NOT IN ('audience_change','data_quality'));
+ END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS analysis_alert_version ON telemetry.alert_outbox
+ (project_id,environment,rule_id,kind,(payload->>'job_id'),(payload->>'version'))
+ WHERE kind IN ('audience_change','data_quality');
 CREATE INDEX IF NOT EXISTS alert_outbox_pending_idx ON telemetry.alert_outbox
  (created_at) WHERE processed_at IS NULL;
 
@@ -359,7 +362,7 @@ END $$;
 
 DROP TABLE IF EXISTS telemetry.session_summaries;
 
-CREATE TABLE IF NOT EXISTS telemetry.user_profiles (
+CREATE TABLE IF NOT EXISTS telemetry.profile_records (
  project_id text NOT NULL,
  environment text NOT NULL,
  user_id text NOT NULL,
@@ -369,7 +372,7 @@ CREATE TABLE IF NOT EXISTS telemetry.user_profiles (
  updated_at timestamptz NOT NULL,
  PRIMARY KEY (project_id, environment, user_id)
 );
-CREATE INDEX IF NOT EXISTS user_profiles_updated_idx ON telemetry.user_profiles
+CREATE INDEX IF NOT EXISTS user_profiles_updated_idx ON telemetry.profile_records
  (project_id, environment, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS telemetry.ingest_rejections (
@@ -391,7 +394,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
 
  DO $$ DECLARE relation text; BEGIN
  FOREACH relation IN ARRAY ARRAY[
-  'event_rollups_hourly','trace_rollups_hourly','issue_shards','identity_links','user_profiles'
+  'event_rollups_hourly','trace_rollups_hourly','issue_shards','identity_links','profile_records'
  ] LOOP
   IF NOT EXISTS (
    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -406,7 +409,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
   'error_issues','issue_shards','issue_affected_users',
   'event_rollups_hourly','trace_rollups_hourly','daily_active_users','hourly_active_users',
   'source_maps','alert_rules','alert_outbox','alert_deliveries',
-  'control_settings','control_audit','identity_links','identity_history','user_profiles','ingest_rejections'
+  'control_settings','control_audit','identity_links','identity_history','profile_records','ingest_rejections'
  ] LOOP
   IF NOT EXISTS (
    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -504,7 +507,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
   END IF;
  END LOOP;
 
- FOREACH relation IN ARRAY ARRAY['identity_links','user_profiles'] LOOP
+ FOREACH relation IN ARRAY ARRAY['identity_links','profile_records'] LOOP
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='sql_reader_scope') THEN
    EXECUTE format('CREATE POLICY sql_reader_scope ON telemetry.%I FOR SELECT TO telemetry_sql_reader USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND ''event''=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.kinds'',true),'''')::text[],ARRAY[]::text[]))::text[]))',relation);
   ELSE
@@ -524,7 +527,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
   END IF;
  END LOOP;
 
- FOREACH relation IN ARRAY ARRAY['identity_links','identity_history','user_profiles'] LOOP
+ FOREACH relation IN ARRAY ARRAY['identity_links','identity_history','profile_records'] LOOP
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='collector_env_scope') THEN
    EXECUTE format('CREATE POLICY collector_env_scope ON telemetry.%I TO telemetry_collector USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true))) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)))',relation);
   END IF;
@@ -901,6 +904,7 @@ END $$;
 
 DROP FUNCTION IF EXISTS telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz);
 DROP FUNCTION IF EXISTS telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean);
+DROP FUNCTION IF EXISTS telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean);
 CREATE OR REPLACE FUNCTION telemetry.mutate_user_profile_tx(
  p_project_id text,
  p_environment text,
@@ -912,7 +916,8 @@ CREATE OR REPLACE FUNCTION telemetry.mutate_user_profile_tx(
  p_unset text[],
  p_now timestamptz,
  p_require_ha boolean,
- p_unlink boolean
+ p_unlink boolean,
+ p_meta jsonb DEFAULT '{}'
 ) RETURNS TABLE(
  out_project_id text,
  out_environment text,
@@ -925,6 +930,10 @@ CREATE OR REPLACE FUNCTION telemetry.mutate_user_profile_tx(
  LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
  v_existing jsonb;
+ v_expires jsonb;
+ v_collections jsonb;
+ v_set jsonb;
+ v_version integer;
  v_next jsonb;
  v_key text;
  v_val jsonb;
@@ -958,18 +967,21 @@ BEGIN
      OR telemetry.identity_links.last_linked_at < EXCLUDED.last_linked_at - interval '5 minutes';
  END IF;
 
- INSERT INTO telemetry.user_profiles
+ INSERT INTO telemetry.profile_records
   (project_id,environment,user_id,properties,first_seen_at,last_seen_at,updated_at)
  VALUES (p_project_id,p_environment,p_user_id,'{}'::jsonb,p_now,p_now,p_now)
  ON CONFLICT (project_id,environment,user_id) DO NOTHING;
 
- SELECT up.properties, up.first_seen_at, up.last_seen_at
- INTO v_existing, v_first, v_last
- FROM telemetry.user_profiles up
+ SELECT up.properties, up.first_seen_at, up.last_seen_at,up.expires,up.collections
+ INTO v_existing, v_first, v_last,v_expires,v_collections
+ FROM telemetry.profile_records up
  WHERE up.project_id=p_project_id AND up.environment=p_environment AND up.user_id=p_user_id
  FOR UPDATE;
 
- v_next := COALESCE(v_existing, '{}'::jsonb);
+ p_now:=clock_timestamp();
+ v_next := telemetry.live_fields(v_existing,v_expires,p_now);
+ v_collections:=telemetry.live_fields(v_collections,v_expires,p_now);
+ v_expires:=telemetry.live_fields(v_expires,v_expires,p_now);
 
  IF p_set_once IS NOT NULL AND jsonb_typeof(p_set_once) = 'object' THEN
   FOR v_key, v_val IN SELECT * FROM jsonb_each(p_set_once) LOOP
@@ -1001,18 +1013,39 @@ BEGIN
   v_next := v_next - p_unset;
  END IF;
 
- SELECT count(*)::integer INTO v_key_count FROM jsonb_object_keys(v_next);
- IF v_key_count > 64 OR octet_length(v_next::text) > 8192 THEN
+ IF p_unset IS NOT NULL THEN
+  v_collections:=v_collections-p_unset;
+  v_expires:=v_expires-p_unset;
+ END IF;
+ FOR v_key, v_val IN SELECT * FROM jsonb_each(p_meta->'add') LOOP
+  SELECT jsonb_agg(DISTINCT item ORDER BY item) INTO v_set FROM jsonb_array_elements(COALESCE(v_collections->v_key,'[]'::jsonb)||v_val) AS members(item);
+  IF jsonb_array_length(v_set)>64 THEN RAISE EXCEPTION 'profile_limit_exceeded'; END IF;
+  v_collections:=jsonb_set(v_collections,ARRAY[v_key],v_set);
+ END LOOP;
+ FOR v_key, v_val IN SELECT * FROM jsonb_each(p_meta->'remove') LOOP
+  IF v_collections?v_key THEN
+   v_collections:=jsonb_set(v_collections,ARRAY[v_key],(v_collections->v_key)-ARRAY(SELECT jsonb_array_elements_text(v_val)));
+  END IF;
+ END LOOP;
+ IF EXISTS (SELECT 1 FROM jsonb_object_keys(v_collections) k WHERE v_next?k) OR EXISTS(
+ SELECT 1 FROM jsonb_object_keys(p_meta->'expires') k WHERE NOT ((v_next||v_collections)?k)) THEN
+  RAISE EXCEPTION 'profile_field_conflict';
+ END IF;
+ v_expires:=jsonb_strip_nulls(v_expires||COALESCE(p_meta->'expires','{}'));
+ SELECT count(*)::integer INTO v_key_count FROM jsonb_object_keys(v_next||v_collections);
+ IF v_key_count > 64 OR octet_length((v_next||v_collections)::text) > 8192 THEN
   RAISE EXCEPTION 'profile_limit_exceeded';
  END IF;
 
- UPDATE telemetry.user_profiles up
- SET properties = v_next,
+ UPDATE telemetry.profile_records up
+ SET properties = v_next,collections=v_collections,expires=v_expires,version=up.version+1,
      last_seen_at = GREATEST(up.last_seen_at, p_now),
      updated_at = p_now
  WHERE up.project_id=p_project_id AND up.environment=p_environment AND up.user_id=p_user_id
- RETURNING up.project_id, up.environment, up.user_id, up.properties, up.first_seen_at, up.last_seen_at, up.updated_at
- INTO out_project_id, out_environment, out_user_id, out_properties, out_first_seen_at, out_last_seen_at, out_updated_at;
+ RETURNING up.project_id, up.environment, up.user_id, telemetry.live_fields(up.properties,up.expires,p_now), up.first_seen_at, up.last_seen_at, up.updated_at,up.version
+ INTO out_project_id, out_environment, out_user_id, out_properties, out_first_seen_at, out_last_seen_at, out_updated_at,v_version;
+ INSERT INTO telemetry.profile_history(project_id,environment,user_id,version,actor,properties,collections,expires,changed_at)
+ VALUES(p_project_id,p_environment,p_user_id,v_version,COALESCE(p_meta->>'actor','storage'),v_next,v_collections,v_expires,date_trunc('milliseconds',p_now));
 
  PERFORM telemetry.assert_safe_session(p_require_ha);
  RETURN NEXT;
@@ -1183,8 +1216,8 @@ REVOKE ALL ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,tex
 GRANT EXECUTE ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]) TO telemetry_collector;
 REVOKE ALL ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) TO telemetry_collector;
-REVOKE ALL ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean,jsonb) TO telemetry_collector;
 REVOKE ALL ON FUNCTION telemetry.eval_funnel_stream(integer,double precision,integer[],double precision[],text[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.eval_funnel_stream(integer,double precision,integer[],double precision[],text[]) TO telemetry_query;
 REVOKE ALL ON FUNCTION telemetry.eval_interval_stream(double precision,boolean[],boolean[],double precision[]) FROM PUBLIC;
@@ -1195,7 +1228,7 @@ GRANT EXECUTE ON FUNCTION telemetry.eval_path_stream(text,boolean,text,text,inte
 REVOKE ALL ON telemetry.error_issues,telemetry.issue_shards,telemetry.issue_affected_users,
  telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,
  telemetry.source_maps,telemetry.alert_rules,telemetry.alert_outbox,telemetry.alert_deliveries,
- telemetry.control_settings,telemetry.control_audit,telemetry.identity_links,telemetry.identity_history,telemetry.user_profiles,telemetry.ingest_rejections FROM PUBLIC;
+ telemetry.control_settings,telemetry.control_audit,telemetry.identity_links,telemetry.identity_history,telemetry.profile_records,telemetry.ingest_rejections FROM PUBLIC;
 
 GRANT USAGE ON SCHEMA telemetry TO telemetry_worker;
 CREATE OR REPLACE FUNCTION telemetry.count_alert_window(p_rule_id uuid, p_as_of timestamptz) RETURNS bigint
@@ -1286,19 +1319,19 @@ GRANT SELECT ON telemetry.schema_version TO telemetry_worker;
 
 GRANT INSERT ON telemetry.identity_history TO telemetry_collector;
 GRANT SELECT ON telemetry.identity_history TO telemetry_query;
-GRANT SELECT,INSERT,UPDATE ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.identity_links,telemetry.user_profiles TO telemetry_collector;
+GRANT SELECT,INSERT,UPDATE ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.identity_links,telemetry.profile_records TO telemetry_collector;
 GRANT SELECT,INSERT ON telemetry.issue_affected_users,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.alert_outbox,telemetry.ingest_rejections TO telemetry_collector;
 GRANT UPDATE (retain_until) ON telemetry.daily_active_users,telemetry.hourly_active_users TO telemetry_collector;
 GRANT SELECT ON telemetry.control_settings TO telemetry_collector, telemetry_worker;
 
 GRANT SELECT,UPDATE ON telemetry.error_issues TO telemetry_query;
-GRANT SELECT ON telemetry.issue_shards,telemetry.issue_affected_users,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.user_profiles,telemetry.ingest_rejections TO telemetry_query;
+GRANT SELECT ON telemetry.issue_shards,telemetry.issue_affected_users,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.profile_records,telemetry.ingest_rejections TO telemetry_query;
 GRANT SELECT,INSERT,UPDATE,DELETE ON telemetry.source_maps,telemetry.alert_rules TO telemetry_query;
 GRANT SELECT,INSERT ON telemetry.alert_deliveries,telemetry.alert_outbox TO telemetry_query;
 GRANT SELECT,INSERT,UPDATE ON telemetry.control_settings TO telemetry_query;
 GRANT SELECT,INSERT ON telemetry.control_audit TO telemetry_query;
 
-GRANT SELECT ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.user_profiles TO telemetry_sql_reader;
+GRANT SELECT ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.profile_records TO telemetry_sql_reader;
 
 GRANT SELECT ON telemetry.alert_rules,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.error_issues,telemetry.issue_shards TO telemetry_worker;
 GRANT SELECT,UPDATE ON telemetry.alert_outbox TO telemetry_worker;

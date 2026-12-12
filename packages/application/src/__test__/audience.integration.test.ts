@@ -88,6 +88,7 @@ describe('account activity, tags and segments', () => {
       device_id: string,
       ok: unknown,
       service = 'api',
+      units?: number,
     ) => {
       const response = await inject(collector, {
         method: 'POST',
@@ -106,7 +107,7 @@ describe('account activity, tags and segments', () => {
               name: 'completed',
               occurred_at: new Date().toISOString(),
               context: { user_id, device_id },
-              properties: { ok },
+              properties: { ok, units },
             },
           ],
         },
@@ -217,6 +218,136 @@ describe('account activity, tags and segments', () => {
       expect((await metric({ kind: 'error' })).statusCode).toBe(400);
       expect((await metric({}, 'scoped.' + secret)).statusCode).toBe(403);
       expect((await evaluate({ time_zone: 'Moon/Unknown' })).statusCode).toBe(400);
+      const dynamic = {
+        tags: [
+          { name: 'trial', kind: 'profile', property: 'plan', op: 'contains', value: 'ria' },
+          { name: 'early', kind: 'list', environment: 'test', user_ids: ['carol', 'outsider'] },
+          {
+            name: 'sum',
+            kind: 'event',
+            event_name: 'completed',
+            metric: 'sum',
+            measure: 'units',
+            min: 7,
+            window_seconds: 3600,
+          },
+          {
+            name: 'avg',
+            kind: 'event',
+            event_name: 'completed',
+            metric: 'avg',
+            measure: 'units',
+            min: 3.5,
+            max: 3.5,
+          },
+          {
+            name: 'maximum',
+            kind: 'event',
+            event_name: 'completed',
+            metric: 'max',
+            measure: 'units',
+            min: 5,
+          },
+          {
+            name: 'positive',
+            kind: 'event',
+            event_name: 'completed',
+            where: [{ property: 'units', op: 'between', value: [1, 4] }],
+            min: 1,
+          },
+          {
+            name: 'recent',
+            kind: 'event',
+            event_name: 'completed',
+            metric: 'last_age_seconds',
+            max: 600,
+          },
+          {
+            name: 'ordered',
+            kind: 'sequence',
+            steps: ['completed', 'completed', 'completed'],
+            window_seconds: 3600,
+          },
+          {
+            name: 'expired',
+            kind: 'profile',
+            property: 'plan',
+            value: 'trial',
+            expires_at: '2020-01-01T00:00:00.000Z',
+          },
+        ],
+        segments: [
+          { name: 'selected', any: ['@qualified', 'early'], none: ['@outside'] },
+          { name: 'outside', none: ['trial'] },
+          {
+            name: 'qualified',
+            all: ['trial', 'avg', 'sum', 'positive', 'maximum', 'ordered', 'recent'],
+          },
+        ],
+      };
+      await capture('anna', 'a-device', true, 'api', 2);
+      await capture('anna', 'a-device', true, 'api', 5);
+      const receipt = await configure(dynamic);
+      expect(receipt.statusCode, receipt.body).toBe(200);
+      const selected = await evaluate({ segment: 'selected' });
+      expect(selected.statusCode, selected.body).toBe(200);
+      expect(selected.json()).toMatchObject({
+        total: 2,
+        items: [
+          {
+            user_id: 'anna',
+            tags: ['trial', 'sum', 'avg', 'maximum', 'positive', 'recent', 'ordered'],
+            segments: ['selected', 'qualified'],
+          },
+          { user_id: 'carol', tags: ['trial', 'early', 'recent'], segments: ['selected'] },
+        ],
+      });
+      expect((await evaluate({ tag: 'early' })).json().total).toBe(2);
+      expect(
+        (
+          await configure({
+            tags: [
+              {
+                kind: 'list',
+                environment: 'test',
+                user_ids: ['phantom'],
+                expires_at: '2020-04-01T00:00:00.000Z',
+                name: 'closed',
+              },
+            ],
+            segments: [],
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect.soft((await evaluate({ user_id: 'phantom' })).json().items).toEqual([]);
+      expect(
+        (
+          await configure({
+            ...dynamic,
+            segments: [
+              { name: 'a', all: ['@b'] },
+              { name: 'b', any: ['@a'] },
+            ],
+          })
+        ).statusCode,
+      ).toBe(400);
+      expect(
+        (
+          await configure({
+            tags: [{ name: 'missing', kind: 'event', event_name: 'a', metric: 'avg', min: 1 }],
+            segments: [],
+          })
+        ).statusCode,
+      ).toBe(400);
+      expect(
+        (
+          await configure({
+            tags: [{ name: 'slow', kind: 'trace', min_duration_ms: 100, min: 1 }],
+            segments: [],
+          })
+        ).statusCode,
+      ).toBe(200);
+      expect((await evaluate({ tag: 'slow' })).statusCode).toBe(403);
       expect((await configure({ tags: [], segments: [] })).statusCode).toBe(200);
       expect((await evaluate({ user_id: 'anna' })).json().items).toMatchObject([
         { tags: [], segments: [] },
