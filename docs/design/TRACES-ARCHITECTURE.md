@@ -118,7 +118,7 @@ Hono 在接收层根据路由读取 Bun 请求流。事件与 Profile 的 JSON �
 - `(project_id,environment,service,received_at DESC,trace_id DESC,span_id DESC)`：服务过滤。
 - span_receipts `(tombstone_until)` 与 trace_spans `(retain_until)`、trace_query_audit `(retain_until)`：有界维护。
 
-name/status/duration 可先在限定项目/时间/分页预算内过滤，不首发 JSONB GIN 或每属性索引；在压测中若扫描量过大，再为真实组合加索引。跨 partition 查询仍必须带 received_at 范围。safe_payload 是权威安全记录；查询列是同事务生成的必要投影，不可独立异步更新。
+`span_name_idx` 按 `(project_id,environment,name,received_at DESC,trace_id DESC,span_id DESC)` 支持按操作名精确筛选和跨服务分页。服务权限和保留期限仍在读取时校验。status/duration 在限定的时间范围内过滤。跨分区查询必须带 received_at 范围。safe_payload 是权威安全记录，查询列由同一事务生成。
 
 trace_spans新增派生列safe_payload_bytes，integer NOT NULL，CHECK值在0–1 MiB内，保存上述安全投影的字节计量；与safe_payload及其他查询列同事务生成，重放不可修改。JSON字段的类型包装、转义和UTF-8均参与计量，不能采用PostgreSQL jsonb文本的空格格式或原始输入长度替代最终查询表示。可信接收元数据最多16 KiB，配置启用trace时校验项目/环境/服务及策略版本等可表达值；query编码器复核上界。源span的256 KiB、规范安全投影的1 MiB、查询页的4–8 MiB是不同预算，不能相互替代。
 

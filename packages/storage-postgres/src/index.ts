@@ -572,6 +572,13 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     poolWaitMs: settings.poolWaitMs,
     itemCount: (batch) => batch.events.length,
     itemKeys: (batch) => batch.events.map((e) => e.payload.id),
+    serialKeys: (batch) => {
+      const fingerprints: string[] = [];
+      for (const event of batch.events)
+        if (event.payload.kind === 'error' && event.fingerprint)
+          fingerprints.push(event.fingerprint);
+      return fingerprints;
+    },
     runSolo: appendBatchSolo,
     runGroup: async (batches, ctx) => {
       const scope = batches[0]!.scope;

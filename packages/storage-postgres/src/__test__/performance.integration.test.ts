@@ -1,7 +1,7 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
-import { createPostgresStore, migrate } from '../index.js';
+import { createPostgresStore, maintain, migrate } from '../index.js';
 import { budget, createConnections } from '../connections.js';
 import { startPostgres } from '../../../../tests/support/postgres.js';
 import { arb, forAllAsync } from '../../../../tests/support/property.js';
@@ -351,6 +351,183 @@ it('property: generated batches touch at most one rollup shard per event or span
     );
   } finally {
     await writer.close(operation());
+    await admin.end();
+    await database.stop();
+  }
+});
+
+it('regression: a locked issue must not exhaust writer slots and reject unrelated events', async () => {
+  const database = await startPostgres();
+  const blocker = new Client({ connectionString: database.url });
+  const writer = createPostgresStore({
+    connectionString: database.url,
+    profile: 'development',
+    role: 'collector',
+    instanceId: 'issue-writer',
+    nodeId: 'local',
+    maxConnections: 2,
+    poolWaitMs: 1000,
+    lockTimeoutMs: 3000,
+    statementTimeoutMs: 4000,
+  });
+  const projectId = randomUUID();
+  const operation = () => ({
+    signal: new AbortController().signal,
+    deadlineAtMs: Date.now() + 10000,
+  });
+  function eventBatch(fingerprint?: string): CanonicalBatch {
+    return {
+      scope: {
+        projectId,
+        environment: 'test',
+        service: 'api',
+        source: 'server',
+        release: 'v1',
+        buildId: 'build',
+        policyVersion: '1',
+        retentionDays: 30,
+        receiptDays: 7,
+      },
+      events: [
+        {
+          digest: 'b'.repeat(64),
+          fingerprint,
+          payload: {
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: fingerprint ? 'error' : 'event',
+            name: fingerprint ? 'runtime.error' : 'purchase',
+            properties: {},
+            ...(fingerprint
+              ? {
+                  error: { type: 'Error', handled: true, mechanism: 'manual' as const, frames: [] },
+                }
+              : {}),
+          },
+        },
+      ],
+    };
+  }
+  try {
+    await migrate(database.url);
+    await blocker.connect();
+    await writer.writer.appendBatch(eventBatch('busy'), operation());
+    await blocker.query('BEGIN');
+    const held = await blocker.query(
+      "SELECT 1 FROM telemetry.error_issues WHERE project_id=$1 AND fingerprint='busy' FOR UPDATE",
+      [projectId],
+    );
+    expect(held.rowCount).toBe(1);
+    const batches = [eventBatch('busy'), eventBatch('busy'), eventBatch('busy')];
+    const pending = Promise.allSettled(
+      batches.map((entry) => writer.writer.appendBatch(entry, operation())),
+    );
+    try {
+      await vi.waitFor(async () => {
+        const waiting = await blocker.query(
+          'SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))',
+        );
+        expect(waiting.rowCount).toBeGreaterThan(0);
+      });
+      const other = eventBatch();
+      await expect(writer.writer.appendBatch(other, operation())).resolves.toMatchObject({
+        acknowledged: [{ id: other.events[0].payload.id, status: 'stored' }],
+      });
+    } finally {
+      await blocker.query('ROLLBACK');
+      await pending;
+    }
+    expect(await pending).toMatchObject(
+      batches.map((entry) => ({
+        status: 'fulfilled',
+        value: { acknowledged: [{ id: entry.events[0].payload.id, status: 'stored' }] },
+      })),
+    );
+    const totals = await blocker.query(
+      `SELECT (SELECT sum(event_count)::int FROM telemetry.issue_shards WHERE project_id=$1 AND fingerprint='busy') AS errors,
+        (SELECT count(*)::int FROM telemetry.alert_outbox WHERE project_id=$1 AND kind='new_issue') AS alerts`,
+      [projectId],
+    );
+    expect(totals.rows).toEqual([{ errors: 4, alerts: 1 }]);
+  } finally {
+    await blocker.end();
+    await writer.close(operation());
+    await database.stop();
+  }
+});
+
+it('regression: maintenance does not fail at the collector read timeout during a permitted lock wait', async () => {
+  const database = await startPostgres();
+  const blocker = new Client({ connectionString: database.url });
+  const observer = new Client({ connectionString: database.url });
+  try {
+    await migrate(database.url);
+    await blocker.connect();
+    await observer.connect();
+    const pid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
+    await blocker.query('BEGIN');
+    await blocker.query('LOCK TABLE telemetry.trace_query_audit IN ACCESS EXCLUSIVE MODE');
+    const pending = maintain(database.url, {
+      lockTimeoutMs: 3000,
+      deadlineAtMs: Date.now() + 5000,
+    }).catch((error: unknown) => error);
+    try {
+      await vi.waitFor(async () => {
+        const result = await observer.query(
+          "SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)) AND starts_with(application_name,'telemetry:maintenance-admin:')",
+          [pid],
+        );
+        expect(result.rowCount).toBe(1);
+      });
+      await observer.query('SELECT pg_sleep(0.65)');
+    } finally {
+      await blocker.query('ROLLBACK');
+      await pending;
+    }
+    expect(await pending).toMatchObject({ acquired: true });
+  } finally {
+    await Promise.allSettled([blocker.end(), observer.end()]);
+    await database.stop();
+  }
+});
+
+it('regression: a rare span name must not scan thousands of unrelated spans under query RLS', async () => {
+  const database = await startPostgres();
+  const admin = new Client({ connectionString: database.url });
+  const projectId = randomUUID();
+  try {
+    await migrate(database.url);
+    await admin.connect();
+    await admin.query(
+      `INSERT INTO telemetry.trace_spans
+       (project_id,environment,trace_id,span_id,service,received_at,retain_until,policy_version,
+        name,kind,flags,status_message,start_ns,end_ns,status_code,duration_ns,safe_payload,safe_payload_bytes)
+       SELECT $1,'test',lpad(to_hex(n),32,'0'),repeat('1',16),CASE WHEN n=2 THEN 'private' ELSE 'api' END,
+        now(),now()+interval '1 day','1',CASE WHEN n<=2 THEN 'refund' ELSE 'checkout' END,
+        1,1,'',1,2,1,1,'{}',2 FROM generate_series(1,12000) AS n`,
+      [projectId],
+    );
+    await admin.query('ANALYZE telemetry.trace_spans');
+    await admin.query('BEGIN');
+    await admin.query('SET LOCAL ROLE telemetry_query');
+    await admin.query(
+      "SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment','test',true),set_config('telemetry.services','{api}',true),set_config('telemetry.kinds','{span}',true)",
+      [projectId],
+    );
+    const result = await admin.query(
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+       SELECT trace_id,span_id,safe_payload FROM telemetry.trace_spans
+       WHERE project_id=$1 AND environment='test' AND service=ANY($2::text[])
+         AND received_at >= now()-interval '1 hour' AND received_at < now()+interval '1 minute'
+         AND retain_until > now() AND name='refund'
+       ORDER BY received_at DESC,trace_id DESC,span_id DESC LIMIT 101`,
+      [projectId, ['api', 'private']],
+    );
+    const plan = result.rows[0]['QUERY PLAN'][0].Plan;
+    expect(plan['Actual Rows']).toBe(1);
+    expect(plan['Shared Hit Blocks'] + plan['Shared Read Blocks']).toBeLessThan(100);
+    await admin.query('ROLLBACK');
+  } finally {
     await admin.end();
     await database.stop();
   }

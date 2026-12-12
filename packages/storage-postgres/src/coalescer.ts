@@ -22,6 +22,7 @@ export function createGlobalFlusherBudget(maxFlushers: number): GlobalFlusherBud
 
 interface CoalesceWaiter<TInput, TResult> {
   input: TInput;
+  serialKeys: readonly string[];
   operation: OperationOptions;
   resolve: (value: TResult) => void;
   reject: (error: unknown) => void;
@@ -45,6 +46,7 @@ export interface CoalescingDispatcherOptions<TInput, TResult> {
   poolWaitMs: number;
   itemCount: (input: TInput) => number;
   itemKeys: (input: TInput) => readonly string[];
+  serialKeys?: (input: TInput) => readonly string[];
   runSolo: (input: TInput, operation: OperationOptions) => Promise<TResult>;
   runGroup: (inputs: readonly TInput[], ctx: CoalescedGroupContext) => Promise<readonly TResult[]>;
 }
@@ -56,6 +58,7 @@ export interface CoalescingDispatcher<TInput, TResult> {
 
 interface Lane<TInput, TResult> {
   queue: CoalesceWaiter<TInput, TResult>[];
+  activeKeys: Set<string>;
   flush: () => void;
   active: number;
 }
@@ -72,8 +75,26 @@ export function createCoalescingDispatcher<TInput, TResult>(
     waiter.operation.signal.removeEventListener('abort', waiter.onAbort);
   }
 
+  function createAdmissionCheck(lane: Lane<TInput, TResult>) {
+    const unavailable = new Set(lane.activeKeys);
+    function defer(waiter: CoalesceWaiter<TInput, TResult>) {
+      for (const key of waiter.serialKeys) unavailable.add(key);
+    }
+    function canAdmit(waiter: CoalesceWaiter<TInput, TResult>) {
+      if (!waiter.serialKeys.some((key) => unavailable.has(key))) return true;
+      defer(waiter);
+      return false;
+    }
+    return { canAdmit, defer };
+  }
+
   function markReady(lane: Lane<TInput, TResult>): void {
-    if (!closing && lane.active < options.maxLaneFlushers && lane.queue.length > 0) {
+    if (
+      !closing &&
+      lane.active < options.maxLaneFlushers &&
+      lane.queue.length > 0 &&
+      (!lane.activeKeys.size || lane.queue.some(createAdmissionCheck(lane).canAdmit))
+    ) {
       budget.ready.add(lane.flush);
     } else {
       budget.ready.delete(lane.flush);
@@ -103,10 +124,11 @@ export function createCoalescingDispatcher<TInput, TResult>(
   async function drainLane(laneKey: string, lane: Lane<TInput, TResult>): Promise<void> {
     lane.active += 1;
     budget.active += 1;
+    const group: CoalesceWaiter<TInput, TResult>[] = [];
     try {
       const now = Date.now();
       const admittedAt = performance.now();
-      const group: CoalesceWaiter<TInput, TResult>[] = [];
+      const admission = options.serialKeys ? createAdmissionCheck(lane) : undefined;
       const seenKeys = new Set<string>();
       let totalItems = 0;
       let idx = 0;
@@ -122,6 +144,10 @@ export function createCoalescingDispatcher<TInput, TResult>(
           waiter.settled = true;
           cleanupWaiter(waiter);
           waiter.reject(new StoreError(expired ? 'storage_unavailable' : 'overloaded'));
+          continue;
+        }
+        if (admission && !admission.canAdmit(waiter)) {
+          idx += 1;
           continue;
         }
         const count = options.itemCount(waiter.input);
@@ -140,6 +166,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
           }
         }
         if (collides) {
+          admission?.defer(waiter);
           idx += 1;
           continue;
         }
@@ -151,6 +178,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
         totalItems += count;
       }
       if (group.length === 0) return;
+      for (const waiter of group) for (const key of waiter.serialKeys) lane.activeKeys.add(key);
 
       if (group.length === 1) {
         const only = group[0]!;
@@ -243,6 +271,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
         }
       }
     } finally {
+      for (const waiter of group) for (const key of waiter.serialKeys) lane.activeKeys.delete(key);
       lane.active -= 1;
       budget.active -= 1;
       removeIdleLane(laneKey, lane);
@@ -261,6 +290,7 @@ export function createCoalescingDispatcher<TInput, TResult>(
       if (!lane) {
         const created: Lane<TInput, TResult> = {
           active: 0,
+          activeKeys: new Set(),
           queue: [],
           flush() {
             void drainLane(laneKey, created);
@@ -276,36 +306,29 @@ export function createCoalescingDispatcher<TInput, TResult>(
       return new Promise<TResult>((resolve, reject) => {
         const waiter: CoalesceWaiter<TInput, TResult> = {
           input,
+          serialKeys: options.serialKeys?.(input) ?? [],
           operation,
           resolve,
           reject,
           settled: false,
           queueExpires: performance.now() + options.poolWaitMs,
           timer: undefined as unknown as ReturnType<typeof setTimeout>,
-          onAbort: () => {
-            if (waiter.settled) return;
-            waiter.settled = true;
-            clearTimeout(waiter.timer);
-            const pos = lane.queue.indexOf(waiter);
-            if (pos >= 0) lane.queue.splice(pos, 1);
-            removeIdleLane(laneKey, lane);
-            reject(new StoreError('storage_unavailable'));
-          },
+          onAbort: () => withdraw('storage_unavailable'),
+        };
+        const withdraw = (code: 'storage_unavailable' | 'overloaded') => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          cleanupWaiter(waiter);
+          const pos = lane.queue.indexOf(waiter);
+          if (pos >= 0) lane.queue.splice(pos, 1);
+          removeIdleLane(laneKey, lane);
+          reject(new StoreError(code));
+          markReady(lane);
+          pumpBudget();
         };
         waiter.timer = setTimeout(
-          () => {
-            if (waiter.settled) return;
-            waiter.settled = true;
-            operation.signal.removeEventListener('abort', waiter.onAbort);
-            const pos = lane.queue.indexOf(waiter);
-            if (pos >= 0) lane.queue.splice(pos, 1);
-            removeIdleLane(laneKey, lane);
-            reject(
-              new StoreError(
-                operation.deadlineAtMs <= Date.now() ? 'storage_unavailable' : 'overloaded',
-              ),
-            );
-          },
+          () =>
+            withdraw(operation.deadlineAtMs <= Date.now() ? 'storage_unavailable' : 'overloaded'),
           Math.max(1, Math.min(options.poolWaitMs, leftMs)),
         );
         operation.signal.addEventListener('abort', waiter.onAbort, { once: true });

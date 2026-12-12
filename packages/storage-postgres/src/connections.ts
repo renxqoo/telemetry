@@ -859,18 +859,19 @@ export function createConnections(
     value: Budget,
     name?: string,
   ): Promise<QueryResult<Row>> {
-    remaining(value);
-    const pendingQuery = connection.client
-      .query<Row>(name ? { name, text, values } : { text, values })
-      .catch((error: unknown) => {
-        const code =
-          error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
-        if (!/^[0-9A-Z]{5}$/.test(code)) {
-          connection.transportFailed = true;
-          discard(connection);
-        }
-        throw error;
-      });
+    const timeout = remaining(value);
+    const config =
+      purpose === 'maintenance'
+        ? { name, text, values, query_timeout: timeout }
+        : { name, text, values };
+    const pendingQuery = connection.client.query<Row>(config).catch((error: unknown) => {
+      const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+      if (!/^[0-9A-Z]{5}$/.test(code)) {
+        connection.transportFailed = true;
+        discard(connection);
+      }
+      throw error;
+    });
     return guardedWait(pendingQuery, value, () => discard(connection));
   }
 

@@ -41,7 +41,7 @@ describe('trace HTTP SDK PostgreSQL API CLI closed loop', () => {
   const project = config.projects[0];
   project.service_accounts[0].permissions.push('write:traces');
   project.service_accounts[1].permissions.push('read:traces');
-  project.trace_policy.span_names = ['checkout', 'parent', 'child'];
+  project.trace_policy.span_names = ['checkout', 'parent', 'child', 'refund'];
   project.trace_policy.scope_names = ['manual', 'oneaster.manual'];
   project.trace_policy.scope_versions = ['1'];
   project.trace_policy.span = {
@@ -481,6 +481,41 @@ describe('trace HTTP SDK PostgreSQL API CLI closed loop', () => {
     ).toEqual(result.body.items.map((s) => s.span_id).sort());
     expect(errors).toContain('"complete":true');
   });
+  it('pages a single span name without skipping equal timestamps or mixing other names', async () => {
+    const body = requestBody();
+    const scope = body.resourceSpans[0].scopeSpans[0];
+    const sample = scope.spans[0];
+    const prefix = sample.traceId.slice(0, 31);
+    const entry = (suffix: string, id: string, name = 'refund') => ({
+      ...sample,
+      traceId: prefix + suffix,
+      spanId: id.padStart(16, '0'),
+      name,
+    });
+    scope.spans = [entry('1', 'a'), entry('2', 'b'), entry('3', 'd', 'checkout'), entry('1', 'c')];
+    const response = await send(body);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({});
+    const path = '/v1/spans?environment=test&name=refund&limit=2';
+    const first = await page(path);
+    expect(first.status).toBe(200);
+    expect(first.body.items.map((item) => item.span_id)).toEqual([
+      '000000000000000b',
+      '000000000000000c',
+    ]);
+    expect(first.body.next_cursor).toBeTypeOf('string');
+    const cursor = encodeURIComponent(first.body.next_cursor!);
+    expect((await page(path.replace('refund', 'checkout') + '&cursor=' + cursor)).status).toBe(400);
+    const last = await page(path + '&cursor=' + cursor);
+    expect(last.status).toBe(200);
+    expect(last.body.items.map((item) => item.span_id)).toEqual(['000000000000000a']);
+    expect(last.body.next_cursor).toBeNull();
+    const all = [...first.body.items, ...last.body.items];
+    expect(
+      all.every((item) => item.name === 'refund' && item.received_at === all[0].received_at),
+    ).toBe(true);
+  });
+
   it('binds cursor to filters and authorization and commits audit even for empty trace conclusions', async () => {
     const first = await page('/v1/spans?environment=test&limit=1');
     expect(first.body.next_cursor).toBeTypeOf('string');

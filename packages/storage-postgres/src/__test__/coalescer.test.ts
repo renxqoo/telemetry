@@ -17,6 +17,104 @@ function gate() {
 }
 
 describe('coalescer property invariants', () => {
+  it('a duplicate event ID must not let later writes overtake a waiting issue fingerprint', async () => {
+    const held = gate();
+    const batches: string[][] = [];
+    type Input = { id: string; events: string[]; issues: string[] };
+    const dispatcher = createCoalescingDispatcher<Input, string>({
+      budget: createGlobalFlusherBudget(1),
+      maxLaneFlushers: 1,
+      maxQueuePerLane: 8,
+      maxGroupSize: 4,
+      maxGroupItems: 8,
+      poolWaitMs: 1000,
+      itemCount: (input) => input.events.length,
+      itemKeys: (input) => input.events,
+      serialKeys: (input) => input.issues,
+      runSolo: async ({ id }) => {
+        if (id === 'hold') await held.promise;
+        else batches.push([id]);
+        return id;
+      },
+      runGroup: async (inputs) => {
+        const ids = inputs.map(({ id }) => id);
+        batches.push(ids);
+        return ids;
+      },
+    });
+    const enqueue = (id: string, events: string[], issues: string[]) =>
+      dispatcher.enqueue(
+        'events',
+        { id, events, issues },
+        {
+          signal: new AbortController().signal,
+          deadlineAtMs: Date.now() + 5000,
+        },
+      );
+    const pending = Promise.all([
+      enqueue('hold', ['h'], []),
+      enqueue('first', ['x'], ['a']),
+      enqueue('replay', ['x', 'y'], ['a', 'b']),
+      enqueue('later', ['z'], ['b']),
+    ]);
+    held.resolve();
+    await pending;
+    const replay = batches.findIndex((ids) => ids.includes('replay'));
+    const later = batches.findIndex((ids) => ids.includes('later'));
+    expect(replay).toBeGreaterThan(0);
+    expect(later).toBeGreaterThanOrEqual(replay);
+  });
+
+  it('keeps overlapping keys in order and wakes independent work when a blocked batch is cancelled', async () => {
+    const held = gate();
+    const started: string[] = [];
+    const dispatcher = createCoalescingDispatcher<{ id: string; keys: string[] }, string>({
+      budget: createGlobalFlusherBudget(2),
+      maxLaneFlushers: 2,
+      maxQueuePerLane: 8,
+      maxGroupSize: 4,
+      maxGroupItems: 8,
+      poolWaitMs: 1000,
+      itemCount: () => 1,
+      itemKeys: (input) => [input.id],
+      serialKeys: (input) => input.keys,
+      runSolo: async ({ id }) => {
+        started.push(id);
+        if (id === 'first') await held.promise;
+        return id;
+      },
+      runGroup: async (inputs) => {
+        const ids = inputs.map(({ id }) => id);
+        started.push(...ids);
+        return ids;
+      },
+    });
+    const enqueue = (id: string, keys: string[], controller = new AbortController()) =>
+      dispatcher.enqueue(
+        'events',
+        { id, keys },
+        { signal: controller.signal, deadlineAtMs: Date.now() + 5000 },
+      );
+    const controller = new AbortController();
+    const first = enqueue('first', ['a']);
+    const mixed = enqueue('mixed', ['a', 'b'], controller);
+    const second = enqueue('second', ['b']);
+    try {
+      await expect(enqueue('independent', ['c'])).resolves.toBe('independent');
+      expect(started).toEqual(['first', 'independent']);
+      controller.abort();
+      await expect(mixed).rejects.toMatchObject({
+        code: 'storage_unavailable',
+        outcome: 'not_committed',
+      });
+      await expect(second).resolves.toBe('second');
+    } finally {
+      held.resolve();
+      await Promise.allSettled([first, mixed, second]);
+    }
+    await expect(enqueue('last', ['a', 'b'])).resolves.toBe('last');
+  });
+
   it('property: short-deadline waiter timeout never poisons longer-deadline coalesced siblings', async () => {
     await forAllAsync(
       arb.record({

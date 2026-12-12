@@ -45,6 +45,7 @@ DO $$ DECLARE v_con text; BEGIN
 END $$;
 CREATE INDEX IF NOT EXISTS span_trace_idx ON telemetry.trace_spans(project_id,environment,trace_id,received_at DESC,span_id DESC);
 CREATE INDEX IF NOT EXISTS span_service_idx ON telemetry.trace_spans(project_id,environment,service,received_at DESC,trace_id DESC,span_id DESC);
+CREATE INDEX IF NOT EXISTS span_name_idx ON telemetry.trace_spans(project_id,environment,name,received_at DESC,trace_id DESC,span_id DESC);
 CREATE INDEX IF NOT EXISTS span_retain_idx ON telemetry.trace_spans USING brin(retain_until);
 CREATE INDEX IF NOT EXISTS span_expiry_idx ON telemetry.span_receipts USING brin(tombstone_until);
 DO $$ DECLARE relation text; BEGIN
