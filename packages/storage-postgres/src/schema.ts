@@ -72,7 +72,6 @@ CREATE TABLE IF NOT EXISTS telemetry.ingest_receipts (
  first_received_at timestamptz NOT NULL, retain_until timestamptz NOT NULL, tombstone_until timestamptz NOT NULL,
  first_operation_id uuid NOT NULL, confirmation_nonce uuid NOT NULL, policy_version text NOT NULL,
  PRIMARY KEY (project_id,environment,service,source,event_id),
- UNIQUE (project_id,environment,service,source,event_id,kind),
  CHECK (retain_until > first_received_at AND tombstone_until > retain_until)
 );
 CREATE TABLE IF NOT EXISTS telemetry.telemetry_events (
@@ -99,12 +98,24 @@ ALTER TABLE telemetry.telemetry_events
  ADD COLUMN IF NOT EXISTS ctx_session_id text GENERATED ALWAYS AS (context->>'session_id') STORED,
  ADD COLUMN IF NOT EXISTS ctx_country text GENERATED ALWAYS AS (context->>'country') STORED,
  ADD COLUMN IF NOT EXISTS level text;
-DO $$ DECLARE idx_name text; idx_def text; fk_name text; BEGIN
- FOR fk_name IN
+DO $$ DECLARE idx_name text; idx_def text; constraint_name text; BEGIN
+ FOR constraint_name IN
   SELECT conname FROM pg_constraint
   WHERE conrelid='telemetry.telemetry_events'::regclass AND contype='f'
  LOOP
-  EXECUTE format('ALTER TABLE telemetry.telemetry_events DROP CONSTRAINT IF EXISTS %I', fk_name);
+  EXECUTE format('ALTER TABLE telemetry.telemetry_events DROP CONSTRAINT IF EXISTS %I', constraint_name);
+ END LOOP;
+ FOR constraint_name IN
+  SELECT c.conname FROM pg_constraint c JOIN pg_index i ON i.indexrelid=c.conindid
+  WHERE c.conrelid='telemetry.ingest_receipts'::regclass AND c.contype='u'
+   AND i.indnatts=i.indnkeyatts
+   AND ARRAY(
+    SELECT a.attname FROM unnest(c.conkey) WITH ORDINALITY k(attnum,pos)
+    JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+    ORDER BY k.pos
+   )=ARRAY['project_id','environment','service','source','event_id','kind']::name[]
+ LOOP
+  EXECUTE format('ALTER TABLE telemetry.ingest_receipts DROP CONSTRAINT %I', constraint_name);
  END LOOP;
  FOREACH idx_name IN ARRAY ARRAY[
   'telemetry_request_idx','telemetry_trace_idx','telemetry_user_idx',

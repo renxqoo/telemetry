@@ -129,7 +129,7 @@ fingerprint v2 使用项目、环境、服务、来源、错误类型、已注�
 
 | 表 | 关键字段、键与约束 | 依据 |
 | --- | --- | --- |
-| ingest_receipts | 主键 project_id / environment / service / source / event_id；kind、payload_digest、first_received_at、retain_until、tombstone_until、first_operation_id、confirmation_nonce、policy_version；另设身份加 kind 的唯一约束 | 唯一事件身份、类别授权、冲突检查、固定保留期与重复确认屏障 |
+| ingest_receipts | 主键 project_id / environment / service / source / event_id；kind、payload_digest、first_received_at、retain_until、tombstone_until、first_operation_id、confirmation_nonce、policy_version | 唯一事件身份、类别授权、冲突检查、固定保留期与重复确认屏障 |
 | telemetry_events | project_id / environment / received_at / service / source / event_id 复合主键；occurred_at、release、build_id、kind、level、name、properties、context、error、fingerprint、policy_version、retain_until | 不可变事件与有界检索；按 received_at UTC 日分区，主键顺序直接服务默认分页 |
 | query_audit | audit_id、project_id、environment、actor_key_id、request_id、query_kind、query_digest、as_of、row_count、created_at、retain_until | 查询访问记录、到期判定时刻和同一事务中的同步写入屏障 |
 
@@ -156,10 +156,10 @@ source、kind 设检查约束；事件与收据的 kind 均非空且不可变。
 ## 6. 批量写入事务与提交确认
 
 1. 认证并规范化整批事件；重复的批内身份提前拒绝。生成本次 operation_id 与确认 nonce。
-2. 同一存储实例按项目、环境、服务、来源、release、build_id、策略版本和保留天数划分写入队列。事件与链路共享写入并发上限。合并器在同一队列内让涉及相同错误指纹的写入组依次执行，等待者不占连接，互不冲突的请求仍可并发。每组最多 32 个请求、200 条事件。相同错误指纹可以合并到同一组，事件 ID 重叠的请求分组处理。空闲时立即执行。每组结束后，各队列按就绪顺序重新竞争共享槽位。借用连接和处理排队请求前都检查单调时钟上的准入截止。遇到重复、冲突、提交前取消，或存储层确认合并组耗尽最短请求的截止预算时，在同一槽位逐个隔离重放存活请求。进入 COMMIT 之后取消的等待者收到 `confirmation_unknown`。跨队列、跨实例以及绕过合并器的独立事务仍由数据库协调。
+2. 同一存储实例按项目、环境、服务、来源、release、build_id、策略版本和保留天数划分写入队列。事件与链路共享写入并发上限。同一存储实例的合并器按项目、环境和错误指纹安排顺序。即使发布版本、构建或服务不同，命中同一 Issue 的写入组仍依次执行。等待者不占用连接，同一批涉及多个指纹时，后续请求不能越过先到且与自己共享指纹的批次。互不冲突的请求仍可并发。每组最多 32 个请求、200 条事件。同一写入队列内相同错误指纹可以合并到同一组，事件 ID 重叠的请求分组处理。空闲时立即执行。每组结束后，各队列按就绪顺序重新竞争共享槽位。借用连接和处理排队请求前都检查单调时钟上的准入截止。遇到重复、冲突、提交前取消，或存储层确认合并组耗尽最短请求的截止预算时，在同一槽位逐个隔离重放存活请求。进入 COMMIT 之后取消的等待者收到 `confirmation_unknown`。跨实例以及绕过合并器的独立事务仍由数据库协调。
 3. 借出一个专用数据库连接，先执行 `BEGIN` 与本地参数配置，再调用单入口 `append_events_tx` 完成 RLS scope 设置、收据写入和事件写入（按 `event_id` 升序排列减少并发死锁）。全量新事件快路直接一次插入收据与事件，不对 `ingest_receipts` 做额外 UPDATE，零死元组放大；若存在重复或冲突（`fast = false`），转慢路对既有收据按 `COLLATE "C"` 顺序加锁更新 `confirmation_nonce`、核对摘要与到期、补充插入新事件并核对重复事件存在性。HA 模式下遇到 409/410 冲突或过期时，回滚混合批次后通过独立同步事务更新冲突收据 `confirmation_nonce` 以过同步复制屏障。
 4. 新收据写入 `first_operation_id`、`kind`，并创建相同 `kind` 的安全事件。以返回的 `first_operation_id` 区分本次新建与既有收据，不依赖 `xmax` 等内部 MVCC 字段。重复收据核对原事件存在且类别一致，不覆盖原数据。
-5. 任一冲突或失败回滚整批。死锁、序列化失败等已确定回滚的错误可在总预算内重试事务一次；其他驱动错误不盲目重试。所有事务语句使用同一连接。[node-postgres 事务规则](https://node-postgres.com/features/transactions)
+5. 任一冲突或失败回滚整批。死锁、序列化失败和采集写入时的锁不可用（`55P03`）共享一次事务重试机会。必须在提交前确认回滚，重新借连接和执行 SQL 受首次数据阶段的截止时间约束。所有事务语句使用同一连接。[node-postgres 事务规则](https://node-postgres.com/features/transactions)
 6. 提交前核验同步设置与 client_min_messages=warning，安装独立提交截止与 notice 保护后进入 COMMIT 阶段，等待主库与至少一个异区同步备库持久化确认。新写入和全重复批次都产生 WAL，不允许无写入的重复快路。
 7. 收到有效提交完成且未发生不安全的复制取消警告、断连或截止时间超出后，才构造 200。无法证明确认则返回 confirmation_unknown 或断开，客户端按原 ID 重试。
 8. 在 finally 中回滚尚未进入 COMMIT 的未结束事务并归还健康连接；进入 COMMIT 后结果未知时不得假定 ROLLBACK 可以撤销本地提交，连接退出池并转交后端清理。

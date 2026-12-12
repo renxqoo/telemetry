@@ -115,6 +115,79 @@ describe('coalescer property invariants', () => {
     await expect(enqueue('last', ['a', 'b'])).resolves.toBe('last');
   });
 
+  it.each(['complete', 'cancel', 'expire'])(
+    'serializes overlapping issues across lanes and wakes successors on %s',
+    async (outcome) => {
+      const held = gate();
+      const started: string[] = [];
+      const dispatcher = createCoalescingDispatcher<{ id: string; keys: string[] }, string>({
+        budget: createGlobalFlusherBudget(2),
+        maxLaneFlushers: 2,
+        maxQueuePerLane: 8,
+        maxGroupSize: 4,
+        maxGroupItems: 8,
+        poolWaitMs: 1000,
+        itemCount: () => 1,
+        itemKeys: (input) => [input.id],
+        serialKeys: (input) => input.keys,
+        runSolo: async ({ id }) => {
+          started.push(id);
+          if (id === 'first') await held.promise;
+          return id;
+        },
+        runGroup: async (inputs) => {
+          const ids = inputs.map(({ id }) => id);
+          started.push(...ids);
+          return ids;
+        },
+      });
+      const cancel = new AbortController();
+      const enqueue = (lane: string, id: string, keys: string[]) =>
+        dispatcher.enqueue(
+          lane,
+          { id, keys },
+          {
+            signal: id === 'bridge' ? cancel.signal : new AbortController().signal,
+            deadlineAtMs: Date.now() + (id === 'bridge' && outcome === 'expire' ? 50 : 5000),
+          },
+        );
+      const first = enqueue('v1', 'first', ['a']);
+      const bridge = enqueue('v2', 'bridge', ['a', 'b', 'b']);
+      const second = enqueue('v3', 'second', ['b']);
+      const last = enqueue('v1', 'last', ['a']);
+      const pending = Promise.allSettled([first, bridge, second, last]);
+      try {
+        await expect(enqueue('v1', 'independent', ['c'])).resolves.toBe('independent');
+        expect(started).toEqual(['first', 'independent']);
+        if (outcome === 'complete') {
+          held.resolve();
+          await expect(bridge).resolves.toBe('bridge');
+        } else {
+          if (outcome === 'cancel') cancel.abort();
+          await expect(bridge).rejects.toMatchObject({
+            code: 'storage_unavailable',
+            outcome: 'not_committed',
+          });
+          await expect(second).resolves.toBe('second');
+          expect(started).toEqual(['first', 'independent', 'second']);
+        }
+      } finally {
+        held.resolve();
+        await pending;
+      }
+      await expect(Promise.all([first, second, last])).resolves.toEqual([
+        'first',
+        'second',
+        'last',
+      ]);
+      if (outcome === 'complete') {
+        expect(started.indexOf('bridge')).toBeLessThan(started.indexOf('second'));
+        expect(started.indexOf('bridge')).toBeLessThan(started.indexOf('last'));
+      }
+      await expect(enqueue('v4', 'reused', ['a', 'b'])).resolves.toBe('reused');
+    },
+  );
+
   it('property: short-deadline waiter timeout never poisons longer-deadline coalesced siblings', async () => {
     await forAllAsync(
       arb.record({

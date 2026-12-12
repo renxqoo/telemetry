@@ -356,7 +356,13 @@ it('property: generated batches touch at most one rollup shard per event or span
   }
 });
 
-it('regression: a locked issue must not exhaust writer slots and reject unrelated events', async () => {
+it('regression: a locked issue must not exhaust writer slots and reject unrelated events', () =>
+  checkLockedIssue(false));
+
+it('regression: a locked issue across releases and builds must leave capacity for unrelated writes', () =>
+  checkLockedIssue(true));
+
+async function checkLockedIssue(acrossReleases: boolean) {
   const database = await startPostgres();
   const blocker = new Client({ connectionString: database.url });
   const writer = createPostgresStore({
@@ -419,6 +425,10 @@ it('regression: a locked issue must not exhaust writer slots and reject unrelate
     );
     expect(held.rowCount).toBe(1);
     const batches = [eventBatch('busy'), eventBatch('busy'), eventBatch('busy')];
+    if (acrossReleases) {
+      batches[1]!.scope.release = 'v2';
+      batches[2]!.scope.buildId = 'new-build';
+    }
     const pending = Promise.allSettled(
       batches.map((entry) => writer.writer.appendBatch(entry, operation())),
     );
@@ -433,6 +443,17 @@ it('regression: a locked issue must not exhaust writer slots and reject unrelate
       await expect(writer.writer.appendBatch(other, operation())).resolves.toMatchObject({
         acknowledged: [{ id: other.events[0].payload.id, status: 'stored' }],
       });
+      if (acrossReleases) {
+        const otherProject = eventBatch('busy');
+        otherProject.scope.projectId = randomUUID();
+        const otherEnvironment = eventBatch('busy');
+        otherEnvironment.scope.environment = 'preview';
+        for (const independent of [otherProject, otherEnvironment]) {
+          await expect(writer.writer.appendBatch(independent, operation())).resolves.toMatchObject({
+            acknowledged: [{ id: independent.events[0].payload.id, status: 'stored' }],
+          });
+        }
+      }
     } finally {
       await blocker.query('ROLLBACK');
       await pending;
@@ -448,13 +469,30 @@ it('regression: a locked issue must not exhaust writer slots and reject unrelate
         (SELECT count(*)::int FROM telemetry.alert_outbox WHERE project_id=$1 AND kind='new_issue') AS alerts`,
       [projectId],
     );
-    expect(totals.rows).toEqual([{ errors: 4, alerts: 1 }]);
+    if (!acrossReleases) {
+      expect(totals.rows).toEqual([{ errors: 4, alerts: 1 }]);
+    } else {
+      expect(totals.rows).toEqual([{ errors: 5, alerts: 2 }]);
+      const rows = await blocker.query(
+        'SELECT event_id, release, build_id FROM telemetry.telemetry_events WHERE project_id=$1 AND environment=$2 AND kind=$3',
+        [projectId, 'test', 'error'],
+      );
+      expect(rows.rows).toEqual(
+        expect.arrayContaining(
+          batches.map(({ scope, events }) => ({
+            event_id: events[0]!.payload.id,
+            release: scope.release,
+            build_id: scope.buildId,
+          })),
+        ),
+      );
+    }
   } finally {
     await blocker.end();
     await writer.close(operation());
     await database.stop();
   }
-});
+}
 
 it('regression: maintenance does not fail at the collector read timeout during a permitted lock wait', async () => {
   const database = await startPostgres();

@@ -134,6 +134,57 @@ it('keeps old rows and receipts through a rerunnable upgrade and audits log deta
   expect(items[0]).not.toHaveProperty('level');
 });
 
+it('removes the redundant receipt index on upgrade without splitting identities by kind', async () => {
+  const project = randomUUID();
+  const original = batch(project, entry('second'), entry('first'));
+  const initial = await writer.writer.appendBatch(original, operation());
+  const indexes = async () =>
+    (
+      await admin.query(`SELECT indexrelid::regclass::text AS name FROM pg_index
+     WHERE indrelid='telemetry.ingest_receipts'::regclass ORDER BY indexrelid`)
+    ).rows;
+  await admin.query(`ALTER TABLE telemetry.ingest_receipts
+    ADD CONSTRAINT by_kind UNIQUE(project_id,environment,service,source,kind,event_id),
+    ADD CONSTRAINT receipt_lookup UNIQUE(project_id,environment,service,source,event_id) INCLUDE(kind)`);
+  try {
+    const retained = await indexes();
+    await admin.query(`ALTER TABLE telemetry.ingest_receipts ADD CONSTRAINT old_receipt_key
+      UNIQUE(project_id,environment,service,source,event_id,kind)`);
+    await migrate(database.url);
+    expect(await indexes()).toEqual(retained);
+    await migrate(database.url);
+    expect(await indexes()).toEqual(retained);
+  } finally {
+    await admin.query(`ALTER TABLE telemetry.ingest_receipts
+      DROP CONSTRAINT IF EXISTS by_kind, DROP CONSTRAINT IF EXISTS receipt_lookup,
+      DROP CONSTRAINT IF EXISTS old_receipt_key`);
+  }
+
+  await expect(
+    writer.writer.appendBatch(
+      batch(project, entry('fresh', 'WARN'), entry('first', 'INFO')),
+      operation(),
+    ),
+  ).rejects.toMatchObject({
+    code: 'event_conflict',
+    outcome: 'not_committed',
+    items: [{ index: 1, id: 'first', reason: 'payload_mismatch' }],
+  });
+  const replay = await writer.writer.appendBatch(original, operation());
+  expect(replay.acknowledged).toEqual([
+    { ...initial.acknowledged[0], id: 'second', status: 'already_present' },
+    { ...initial.acknowledged[1], id: 'first', status: 'already_present' },
+  ]);
+  const receipts = await admin.query(
+    'SELECT event_id,kind FROM telemetry.ingest_receipts WHERE project_id=$1 ORDER BY event_id',
+    [project],
+  );
+  expect(receipts.rows).toEqual([
+    { event_id: 'first', kind: 'event' },
+    { event_id: 'second', kind: 'event' },
+  ]);
+});
+
 it('uses only the first receipt on replay and isolates new and replayed logs from product activity', async () => {
   const project = randomUUID();
   const first = entry('first', 'ERROR');

@@ -192,7 +192,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           }
         }
         if (error === coalesceFallback) throw error;
-        if (attempt === 0 && ended && (code === '40P01' || code === '40001')) {
+        const retryable =
+          code === '40P01' ||
+          code === '40001' ||
+          (code === '55P03' && options.role === 'collector' && readTarget === null);
+        if (attempt === 0 && ended && !commitStarted && retryable) {
           remaining(dataBudget);
           continue;
         }
@@ -587,7 +591,9 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       const fingerprints: string[] = [];
       for (const event of batch.events)
         if (event.payload.kind === 'error' && event.fingerprint)
-          fingerprints.push(event.fingerprint);
+          fingerprints.push(
+            JSON.stringify([batch.scope.projectId, batch.scope.environment, event.fingerprint]),
+          );
       return fingerprints;
     },
     runSolo: appendBatchSolo,

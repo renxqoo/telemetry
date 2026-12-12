@@ -182,6 +182,7 @@ export function createConnections(
   const unresolved = new Map<string, string>();
   const cleaning = new Set<string>();
   const cleanupBackoff = new Map<string, { failures: number; until: number }>();
+  const cleanupRetries = new Map<string, ReturnType<typeof setTimeout>>();
   const pending = new Map<string, Backend>();
   const waiting = new Set<() => void>();
   let opening = 0;
@@ -326,7 +327,6 @@ export function createConnections(
         here.database !== backend.database
       )
         throw new Error('Cleanup physical target mismatch');
-      cleanupBackoff.delete(backend.nodeId);
       if (here.serverStarted !== backend.serverStarted) {
         pending.delete(key(backend));
         return true;
@@ -364,15 +364,33 @@ export function createConnections(
     }
   }
 
+  function retryCleanup(nodeId: string) {
+    if (purpose !== 'data' || closing || !reconciled || cleanupRetries.has(nodeId)) return;
+    const delay = (cleanupBackoff.get(nodeId)?.until ?? 0) - performance.now();
+    const timer = setTimeout(
+      () => {
+        cleanupRetries.delete(nodeId);
+        if (closing) return;
+        for (const backend of pending.values())
+          if (backend.nodeId === nodeId) scheduleCleanup(backend);
+      },
+      delay > 0 ? Math.ceil(delay) : settings.cleanupTimeoutMs,
+    );
+    timer.unref();
+    cleanupRetries.set(nodeId, timer);
+  }
+
   function scheduleCleanup(backend: Backend, force = false) {
     const backendKey = key(backend);
+    if (cleaning.has(backendKey)) return;
     const backoff = cleanupBackoff.get(backend.nodeId);
     if (
-      cleaning.has(backendKey) ||
       (!force && backoff && performance.now() < backoff.until) ||
       (cleanupActive.get(backend.nodeId) ?? 0) >= settings.maxCleanupConnections
-    )
+    ) {
+      retryCleanup(backend.nodeId);
       return;
+    }
     cleaning.add(backendKey);
     let cleared = false;
     const task = cleanupBackend(backend)
@@ -380,15 +398,20 @@ export function createConnections(
         cleared = removed;
       })
       .catch(() => {
-        const failures = (cleanupBackoff.get(backend.nodeId)?.failures ?? 0) + 1;
-        const delay = Math.min(2000, 100 * 2 ** Math.min(4, failures - 1));
-        cleanupBackoff.set(backend.nodeId, { failures, until: performance.now() + delay });
         incident('backend_cleanup_failed', backend.nodeId);
       })
       .finally(() => {
         cleanupTasks.delete(task);
         cleaning.delete(backendKey);
-        if (cleared) wake();
+        if (cleared) {
+          cleanupBackoff.delete(backend.nodeId);
+          wake();
+        } else {
+          const failures = (cleanupBackoff.get(backend.nodeId)?.failures ?? 0) + 1;
+          const delay = Math.min(2000, 100 * 2 ** Math.min(4, failures - 1));
+          cleanupBackoff.set(backend.nodeId, { failures, until: performance.now() + delay });
+          retryCleanup(backend.nodeId);
+        }
       });
     cleanupTasks.add(task);
   }
@@ -938,6 +961,8 @@ export function createConnections(
 
   async function close(options: OperationOptions) {
     closing = true;
+    for (const timer of cleanupRetries.values()) clearTimeout(timer);
+    cleanupRetries.clear();
     discoveryController?.abort();
     for (const client of connecting) void client.end().catch(() => undefined);
     wake();

@@ -1165,6 +1165,74 @@ describe('PostgreSQL storage public contract', () => {
     }
   });
 
+  it('an idle store reclaims a timed-out SyncRep backend after the cleanup login recovers', async () => {
+    const original = (await admin.query('SHOW synchronous_standby_names')).rows[0]
+      .synchronous_standby_names;
+    const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
+    const collectorRole = 'test_writer_' + suffix;
+    const cleanupRole = 'test_cleanup_' + suffix;
+    const dataUrl = new URL(connectionString!);
+    dataUrl.username = collectorRole;
+    dataUrl.password = randomUUID();
+    const cleanupUrl = new URL(connectionString!);
+    cleanupUrl.username = cleanupRole;
+    cleanupUrl.password = randomUUID();
+    const incidents: string[] = [];
+    const writer = createPostgresStore({
+      connectionString: dataUrl.toString(),
+      cleanupConnectionString: cleanupUrl.toString(),
+      profile: 'development',
+      role: 'collector',
+      instanceId: 'idle-cleanup',
+      nodeId: 'local',
+      maxConnections: 1,
+      maxCleanupConnections: 1,
+      commitTimeoutMs: 100,
+      onIncident: ({ code }) => incidents.push(code),
+    });
+    const data = batch();
+    try {
+      await admin.query(`CREATE ROLE ${collectorRole} LOGIN PASSWORD ${admin.escapeLiteral(dataUrl.password)};
+        CREATE ROLE ${cleanupRole} LOGIN PASSWORD ${admin.escapeLiteral(cleanupUrl.password)};
+        GRANT telemetry_collector TO ${collectorRole};
+        GRANT telemetry_cleanup TO ${cleanupRole}`);
+      await readyPool(writer);
+      await admin.query(`ALTER ROLE ${cleanupRole} NOLOGIN`);
+      await admin.query('SET synchronous_commit=off');
+      await synchronousStandbys('telemetry_missing_replica');
+      await expect(writer.writer.appendBatch(data, operation())).rejects.toMatchObject({
+        code: 'confirmation_unknown',
+        outcome: 'unknown',
+      });
+      await vi.waitFor(() => expect(incidents).toContain('backend_cleanup_failed'));
+      const blocked = await admin.query(
+        "SELECT pid FROM pg_stat_activity WHERE usename=$1 AND wait_event='SyncRep'",
+        [collectorRole],
+      );
+      expect(blocked.rows).toHaveLength(1);
+      await admin.query(`ALTER ROLE ${cleanupRole} LOGIN`);
+      await vi.waitFor(
+        async () => {
+          const remaining = await admin.query(
+            'SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND usename=$2',
+            [blocked.rows[0].pid, collectorRole],
+          );
+          expect(remaining.rowCount).toBe(0);
+        },
+        { timeout: 2000 },
+      );
+      await synchronousStandbys(original);
+      await expect(writer.writer.appendBatch(data, operation())).resolves.toMatchObject({
+        acknowledged: [{ id: data.events[0]!.payload.id, status: 'already_present' }],
+      });
+    } finally {
+      await synchronousStandbys(original);
+      await writer.close(operation());
+      await admin.query(`DROP ROLE IF EXISTS ${collectorRole},${cleanupRole}`);
+      await admin.query('SET synchronous_commit=on');
+    }
+  });
+
   it('maintenance preserves a live predecessor and repeated restarts cannot bypass failed cleanup of its expired SyncRep backend', async () => {
     const original = (await admin.query('SHOW synchronous_standby_names')).rows[0]
       .synchronous_standby_names;

@@ -198,8 +198,17 @@ export async function runTlsClusterProbe(
       })),
     };
   }
-  function driver(role: 'collector' | 'query', instanceId: string, commitTimeoutMs?: number) {
-    const value = createPostgresStore({ ...config(role, instanceId), commitTimeoutMs });
+  function driver(
+    role: 'collector' | 'query',
+    instanceId: string,
+    commitTimeoutMs?: number,
+    incidents?: string[],
+  ) {
+    const value = createPostgresStore({
+      ...config(role, instanceId),
+      commitTimeoutMs,
+      onIncident: ({ code, nodeId, pending }) => incidents?.push([code, nodeId, pending].join('/')),
+    });
     stores.add(value);
     return value;
   }
@@ -671,13 +680,22 @@ export async function runTlsClusterProbe(
           gate.port,
           'probe_cleanup',
         ).replace('localhost', '127.0.0.1');
-        const interrupted = createPostgresStore({ ...options, poolWaitMs: 1000 });
+        const incidents: string[] = [];
+        const interrupted = createPostgresStore({
+          ...options,
+          poolWaitMs: 1000,
+          onIncident: ({ code, nodeId, pending }) =>
+            incidents.push([code, nodeId, pending].join('/')),
+        });
         stores.add(interrupted);
         gate.hold();
         const ready = interrupted.readiness(operation());
         await waitFor(async () => gate.held() > 0, 'startup after predecessor discovery');
+        const closingAt = performance.now();
         await interrupted.close(operation(3000));
-        assert.equal((await ready).ready, false);
+        const elapsed = Math.ceil(performance.now() - closingAt);
+        const status = await ready;
+        assert.equal(status.ready, false);
         assert.equal(
           (
             await sql(
@@ -686,6 +704,7 @@ export async function runTlsClusterProbe(
             )
           ).rows[0].count,
           0,
+          `Predecessor must exit on close. ${JSON.stringify({ elapsed_ms: elapsed, status, incidents })}`,
         );
         assert.equal(gate.active(), 0);
         stores.delete(interrupted);
@@ -780,8 +799,14 @@ export async function runTlsClusterProbe(
       async () => {
         const writeInstance = 'tls-deadline-w';
         const readInstance = 'tls-deadline-r';
-        const deadlineWriter = driver('collector', writeInstance, scenario.commitTimeoutMs);
-        const deadlineReader = driver('query', readInstance, scenario.commitTimeoutMs);
+        const incidents: string[] = [];
+        const deadlineWriter = driver(
+          'collector',
+          writeInstance,
+          scenario.commitTimeoutMs,
+          incidents,
+        );
+        const deadlineReader = driver('query', readInstance, scenario.commitTimeoutMs, incidents);
         assert.deepEqual(await deadlineWriter.readiness(operation()), { ready: true });
         assert.deepEqual(await deadlineReader.readiness(operation()), { ready: true });
         for (const index of [scenario.promote, otherStandby]) {
@@ -803,6 +828,7 @@ export async function runTlsClusterProbe(
           }
         }
         const observer = await database(ports[0]);
+        const observedCommits = new Set<string>();
         async function expectUnknownCommit(instance: string, work: () => Promise<unknown>) {
           const started = performance.now();
           let completed = false;
@@ -819,24 +845,41 @@ export async function runTlsClusterProbe(
           let sawSyncRep = false;
           while (!completed) {
             const watching = await observer.query(
-              `SELECT 1 FROM pg_stat_activity WHERE starts_with(application_name,$1)
-               AND wait_event='SyncRep' AND query='COMMIT'`,
+              `SELECT concat(pid,'/',backend_start,'/',query_start) AS identity FROM pg_stat_activity
+               WHERE starts_with(application_name,$1) AND wait_event='SyncRep' AND query='COMMIT'`,
               [`telemetry:${instance}:`],
             );
-            if (watching.rowCount) {
+            const current = watching.rows.find((row) => !observedCommits.has(row.identity));
+            if (current) {
+              observedCommits.add(current.identity);
               sawSyncRep = true;
               break;
             }
             await new Promise<void>((resolve) => setTimeout(resolve, 10));
           }
           const result = await pending;
-          assert.ok(sawSyncRep, `${instance} must reach the real synchronous COMMIT barrier`);
+          const context = JSON.stringify({
+            instance,
+            observed: observedCommits.size,
+            elapsed_ms: Math.ceil(performance.now() - started),
+            code:
+              result && typeof result === 'object' && 'code' in result ? result.code : undefined,
+            outcome:
+              result && typeof result === 'object' && 'outcome' in result
+                ? result.outcome
+                : undefined,
+            incidents,
+          });
+          assert.ok(
+            sawSyncRep,
+            `Each operation must reach its own synchronous COMMIT barrier. ${context}`,
+          );
           assert.ok(
             result &&
               typeof result === 'object' &&
               'outcome' in result &&
               result.outcome === 'unknown',
-            `${instance} must return unknown while replication is paused`,
+            `Expected unknown while replication is paused. ${context}`,
           );
           assert.ok(
             performance.now() - started < 1000,

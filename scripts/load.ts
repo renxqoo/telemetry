@@ -11,12 +11,10 @@ import {
   createQueryApi,
 } from '../packages/application/src/index.js';
 import { createPostgresStore, migrate } from '../packages/storage-postgres/src/index.js';
-import type {
-  Envelope,
-  IngestResponse,
-  EventPage,
-  TelemetryEvent,
-} from '../packages/protocol/src/types.js';
+import type { Envelope, EventPage, TelemetryEvent } from '../packages/protocol/src/types.js';
+import { parseIngestAcknowledgement } from '../packages/protocol/src/ingest-response.js';
+import { decodeTraceJsonResponse } from '../packages/protocol/src/traces/otlp-json.js';
+import { createLoadSchedule } from './load-schedule.js';
 import { startPostgres } from '../tests/support/postgres.js';
 import { createTestConfiguration } from '../tests/support/config.js';
 const args = new Map<string, string>();
@@ -25,7 +23,7 @@ for (let index = 2; index < process.argv.length; index += 2) {
     value = process.argv[index + 1];
   if (!key?.startsWith('--') || !value || args.has(key))
     throw new Error(
-      'Use --duration-ms NUMBER --rate NUMBER --query-rate NUMBER [--log-rate NUMBER] [--trace-rate NUMBER] [--trace-query-rate NUMBER] [--queue-capacity NUMBER --queue-wait-ms NUMBER] --out PATH',
+      'Use --duration-ms NUMBER --rate NUMBER --query-rate NUMBER [--log-rate NUMBER] [--trace-rate NUMBER] [--trace-query-rate NUMBER] [--queue-capacity NUMBER --queue-wait-ms NUMBER] [--pool-wait-ms NUMBER] [--lock-timeout-ms NUMBER] [--statement-timeout-ms NUMBER] --out PATH',
     );
   args.set(key, value);
 }
@@ -40,6 +38,9 @@ for (const key of args.keys())
       '--trace-query-rate',
       '--queue-capacity',
       '--queue-wait-ms',
+      '--pool-wait-ms',
+      '--lock-timeout-ms',
+      '--statement-timeout-ms',
       '--out',
     ].includes(key)
   )
@@ -55,6 +56,15 @@ const duration = integer('--duration-ms', 600000, 3600000),
   logRate = integer('--log-rate', 0, 5000, 0),
   traceRate = integer('--trace-rate', 0, 5000, 0),
   traceQueryRate = integer('--trace-query-rate', 0, 100, 0);
+const collectorStoreOverrides = {
+  ...(args.has('--pool-wait-ms') ? { poolWaitMs: integer('--pool-wait-ms', 0, 10000) } : {}),
+  ...(args.has('--lock-timeout-ms')
+    ? { lockTimeoutMs: integer('--lock-timeout-ms', 0, 10000) }
+    : {}),
+  ...(args.has('--statement-timeout-ms')
+    ? { statementTimeoutMs: integer('--statement-timeout-ms', 0, 30000) }
+    : {}),
+};
 const output = resolve(args.get('--out') ?? 'artifacts/load.json');
 await using resources = new AsyncDisposableStack();
 const databaseUrl =
@@ -110,6 +120,7 @@ const collectorStore = createPostgresStore({
   instanceId: 'load-collector',
   nodeId: 'local',
   maxConnections: 10,
+  ...collectorStoreOverrides,
 });
 const queryStore = createPostgresStore({
   connectionString: databaseUrl,
@@ -127,19 +138,24 @@ const query = createQueryApi({
 });
 const admin = new Client({ connectionString: databaseUrl });
 const runId = randomUUID();
-function writeStream(rate: number, logs: boolean) {
+const plans = {
+  load_generator: createLoadSchedule(duration, rate, 20),
+  log_load_generator: createLoadSchedule(duration, logRate, 20),
+  trace_generator: createLoadSchedule(duration, traceRate, 20),
+  query_generator: createLoadSchedule(duration, queryRate),
+  trace_query_generator: createLoadSchedule(duration, traceQueryRate),
+};
+function writeStream(logs: boolean) {
   return {
-    rate,
     logs,
-    next: Infinity,
-    scheduled: 0,
+    generator: logs ? ('log_load_generator' as const) : ('load_generator' as const),
     written: 0,
     bytes: 0,
     latencies: [] as number[],
   };
 }
-const events = writeStream(rate, false);
-const logs = writeStream(logRate, true);
+const events = writeStream(false);
+const logs = writeStream(true);
 const streams = [events, logs];
 const queryLatencies: number[] = [],
   traceWriteLatencies: number[] = [],
@@ -149,7 +165,6 @@ const failureSamples: { at_ms: number; reason: string; count: number }[] = [];
 let measuredAt = 0;
 const loopDelay = monitorEventLoopDelay({ resolution: 10 });
 let queried = 0,
-  scheduledSpans = 0,
   writtenSpans = 0,
   queriedSpans = 0,
   maxRss = process.memoryUsage().rss;
@@ -158,6 +173,15 @@ function failed(reason: string, count = 1) {
   failures[reason] = (failures[reason] ?? 0) + count;
   if (failureSamples.length < 20)
     failureSamples.push({ at_ms: performance.now() - measuredAt, reason, count });
+}
+function due(name: keyof typeof plans) {
+  const available = pending.size < 40;
+  const count = plans[name].take(performance.now() - measuredAt, available);
+  if (!available && count) {
+    failed(name + '_concurrency', count);
+    return 0;
+  }
+  return count;
 }
 function launch(work: () => Promise<void>) {
   const task = work().finally(() => pending.delete(task));
@@ -183,254 +207,235 @@ try {
     throw new Error('Load services must pass normal startup readiness before measurement');
   const collectorUrl = await collector.listen({ host: '127.0.0.1', port: 0 });
   const queryUrl = await query.listen({ host: '127.0.0.1', port: 0 });
-  const started = performance.now();
-  measuredAt = started;
+  measuredAt = performance.now();
   loopDelay.enable();
-  for (const stream of streams) if (stream.rate > 0) stream.next = started;
-  let nextQuery = started,
-    nextTraceWrite = traceRate > 0 ? started : Infinity,
-    nextTraceQuery = traceQueryRate > 0 ? started : Infinity;
-  while (!abort.signal.aborted && performance.now() < started + duration) {
-    const now = performance.now();
+  while (!abort.signal.aborted) {
+    if (performance.now() - measuredAt >= duration) break;
     for (const stream of streams) {
-      if (now < stream.next) continue;
-      const count = Math.min(20, stream.rate);
-      stream.scheduled += count;
-      stream.next += (count / stream.rate) * 1000;
+      const count = due(stream.generator);
+      if (!count) continue;
       const prefix = stream.logs ? 'log_' : '';
-      if (pending.size >= 40) {
-        failed(prefix + 'load_generator_concurrency', count);
-      } else {
-        const envelope: Envelope = {
-          schema_version: '1',
-          environment: 'test',
-          service: 'api',
-          release: 'load-v1',
-          build_id: 'load-build',
-          events: Array.from({ length: count }, (_, index): TelemetryEvent => ({
-            id: randomUUID(),
-            occurred_at: new Date().toISOString(),
-            kind: stream.logs ? 'log' : index === 0 ? 'error' : 'event',
-            name: stream.logs ? 'load_log' : index === 0 ? 'runtime.error' : 'load_event',
-            properties:
-              !stream.logs && index === 0
-                ? { operation: 'load' }
-                : {
-                    p0: 'a'.repeat(200),
-                    p1: 'b'.repeat(200),
-                    p2: 'c'.repeat(200),
-                    p3: 'd'.repeat(200),
-                  },
-            context: { request_id: runId },
-            ...(stream.logs
-              ? { level: index === 0 ? ('ERROR' as const) : ('INFO' as const) }
-              : index === 0
-                ? {
-                    error: {
-                      type: 'Error',
-                      mechanism: 'manual' as const,
-                      handled: true,
-                      frames: [],
-                    },
-                  }
-                : {}),
-          })),
-        };
-        const body = JSON.stringify(envelope);
-        stream.bytes += Buffer.byteLength(body);
-        launch(async () => {
-          const start = performance.now();
-          try {
-            const response = await fetch(`${collectorUrl}/v1/ingest/server`, {
-              method: 'POST',
-              headers: {
-                authorization: `Bearer ${fixture.writeToken}`,
-                'content-type': 'application/json',
-              },
-              body,
-              signal: AbortSignal.timeout(5000),
-            });
-            const receipt = (await response.json()) as IngestResponse;
-            if (response.status !== 200) {
-              const code = (receipt as unknown as { error?: { code?: unknown } }).error?.code;
-              failed(
-                `${prefix}http_${response.status}_${typeof code === 'string' && /^[a-z_]{1,40}$/.test(code) ? code : 'unknown'}`,
-                count,
-              );
-              return;
-            }
-            const ids = new Set(receipt.acknowledged?.map((item) => item.id));
-            if (
-              receipt.project_id !== fixture.projectId ||
-              receipt.source !== 'server' ||
-              ids.size !== count ||
-              !envelope.events.every((event) => ids.has(event.id))
-            ) {
-              failed(prefix + 'invalid_ack', count);
-              return;
-            }
-            stream.written += count;
-            stream.latencies.push(performance.now() - start);
-          } catch {
-            failed(prefix + 'write_connection', count);
-          }
-        });
-      }
-    }
-    if (now >= nextQuery) {
-      nextQuery += 1000 / queryRate;
-      if (pending.size >= 40) failed('query_generator_concurrency');
-      else
-        launch(async () => {
-          const start = performance.now();
-          try {
-            const response = await fetch(`${queryUrl}/v1/events?environment=test&limit=100`, {
-              headers: { authorization: `Bearer ${fixture.readToken}` },
-              signal: AbortSignal.timeout(5000),
-            });
-            const page = (await response.json()) as EventPage;
-            if (response.status !== 200 || page.consistency !== 'primary_committed') {
-              failed(`query_http_${response.status}`);
-              return;
-            }
-            queried++;
-            queryLatencies.push(performance.now() - start);
-          } catch {
-            failed('query_connection');
-          }
-        });
-    }
-    if (traceRate > 0 && now >= nextTraceWrite) {
-      const count = Math.min(20, traceRate);
-      scheduledSpans += count;
-      nextTraceWrite += (count / traceRate) * 1000;
-      if (pending.size >= 40) {
-        failed('trace_generator_concurrency', count);
-      } else {
-        const nowNs = BigInt(Date.now()) * 1000000n;
-        const traceId = nonZeroHex(16);
-        const body = JSON.stringify({
-          resourceSpans: [
-            {
-              resource: {
-                attributes: [
-                  { key: 'service.name', value: { stringValue: 'api' } },
-                  { key: 'deployment.environment.name', value: { stringValue: 'test' } },
-                ],
-              },
-              scopeSpans: [
-                {
-                  scope: { name: 'oneaster.load', version: '1', attributes: [] },
-                  spans: Array.from({ length: count }, () => ({
-                    traceId,
-                    spanId: nonZeroHex(8),
-                    parentSpanId: '',
-                    traceState: '',
-                    name: 'load.span',
-                    kind: 1,
-                    flags: 1,
-                    startTimeUnixNano: (nowNs - 5000n).toString(),
-                    endTimeUnixNano: nowNs.toString(),
-                    status: { code: 1, message: '' },
-                    attributes: [{ key: 'load.run_id', value: { stringValue: runId } }],
-                    events: [],
-                    links: [],
-                    droppedAttributesCount: 0,
-                    droppedEventsCount: 0,
-                    droppedLinksCount: 0,
-                  })),
+      const envelope: Envelope = {
+        schema_version: '1',
+        environment: 'test',
+        service: 'api',
+        release: 'load-v1',
+        build_id: 'load-build',
+        events: Array.from({ length: count }, (_, index): TelemetryEvent => ({
+          id: randomUUID(),
+          occurred_at: new Date().toISOString(),
+          kind: stream.logs ? 'log' : index === 0 ? 'error' : 'event',
+          name: stream.logs ? 'load_log' : index === 0 ? 'runtime.error' : 'load_event',
+          properties:
+            !stream.logs && index === 0
+              ? { operation: 'load' }
+              : {
+                  p0: 'a'.repeat(200),
+                  p1: 'b'.repeat(200),
+                  p2: 'c'.repeat(200),
+                  p3: 'd'.repeat(200),
                 },
+          context: { request_id: runId },
+          ...(stream.logs
+            ? { level: index === 0 ? ('ERROR' as const) : ('INFO' as const) }
+            : index === 0
+              ? {
+                  error: {
+                    type: 'Error',
+                    mechanism: 'manual' as const,
+                    handled: true,
+                    frames: [],
+                  },
+                }
+              : {}),
+        })),
+      };
+      const body = JSON.stringify(envelope);
+      stream.bytes += Buffer.byteLength(body);
+      launch(async () => {
+        const start = performance.now();
+        try {
+          const response = await fetch(`${collectorUrl}/v1/ingest/server`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${fixture.writeToken}`,
+              'content-type': 'application/json',
+            },
+            body,
+            signal: AbortSignal.timeout(5000),
+          });
+          const receipt: unknown = await response.json().catch(() => undefined);
+          if (response.status !== 200) {
+            const code = (receipt as { error?: { code?: unknown } } | undefined)?.error?.code;
+            failed(
+              `${prefix}http_${response.status}_${typeof code === 'string' && /^[a-z_]{1,40}$/.test(code) ? code : 'unknown'}`,
+              count,
+            );
+            return;
+          }
+          if (!parseIngestAcknowledgement(receipt, envelope, 'server', fixture.projectId)) {
+            failed(prefix + 'invalid_ack', count);
+            return;
+          }
+          stream.written += count;
+          stream.latencies.push(performance.now() - start);
+        } catch {
+          failed(prefix + 'write_connection', count);
+        }
+      });
+    }
+    if (due('query_generator')) {
+      launch(async () => {
+        const start = performance.now();
+        try {
+          const response = await fetch(`${queryUrl}/v1/events?environment=test&limit=100`, {
+            headers: { authorization: `Bearer ${fixture.readToken}` },
+            signal: AbortSignal.timeout(5000),
+          });
+          const page = (await response.json()) as EventPage;
+          if (response.status !== 200 || page.consistency !== 'primary_committed') {
+            failed(`query_http_${response.status}`);
+            return;
+          }
+          queried++;
+          queryLatencies.push(performance.now() - start);
+        } catch {
+          failed('query_connection');
+        }
+      });
+    }
+    const count = due('trace_generator');
+    if (count) {
+      const nowNs = BigInt(Date.now()) * 1000000n;
+      const traceId = nonZeroHex(16);
+      const body = JSON.stringify({
+        resourceSpans: [
+          {
+            resource: {
+              attributes: [
+                { key: 'service.name', value: { stringValue: 'api' } },
+                { key: 'deployment.environment.name', value: { stringValue: 'test' } },
               ],
             },
-          ],
-        });
-        launch(async () => {
-          const start = performance.now();
-          try {
-            const response = await fetch(`${collectorUrl}/v1/traces`, {
-              method: 'POST',
-              headers: {
-                authorization: `Bearer ${fixture.writeToken}`,
-                'x-oneaster-environment': 'test',
-                'content-type': 'application/json',
+            scopeSpans: [
+              {
+                scope: { name: 'oneaster.load', version: '1', attributes: [] },
+                spans: Array.from({ length: count }, () => ({
+                  traceId,
+                  spanId: nonZeroHex(8),
+                  parentSpanId: '',
+                  traceState: '',
+                  name: 'load.span',
+                  kind: 1,
+                  flags: 1,
+                  startTimeUnixNano: (nowNs - 5000n).toString(),
+                  endTimeUnixNano: nowNs.toString(),
+                  status: { code: 1, message: '' },
+                  attributes: [{ key: 'load.run_id', value: { stringValue: runId } }],
+                  events: [],
+                  links: [],
+                  droppedAttributesCount: 0,
+                  droppedEventsCount: 0,
+                  droppedLinksCount: 0,
+                })),
               },
-              body,
-              signal: AbortSignal.timeout(5000),
-            });
-            const payload = (await response.json()) as {
-              partialSuccess?: { rejectedSpans?: string | number };
-            };
-            if (
-              response.status !== 200 ||
-              Number(payload.partialSuccess?.rejectedSpans ?? 0) !== 0
-            ) {
-              failed(`trace_http_${response.status}`, count);
-              return;
-            }
-            writtenSpans += count;
-            traceWriteLatencies.push(performance.now() - start);
-          } catch {
-            failed('trace_write_connection', count);
+            ],
+          },
+        ],
+      });
+      launch(async () => {
+        const start = performance.now();
+        try {
+          const response = await fetch(`${collectorUrl}/v1/traces`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${fixture.writeToken}`,
+              'x-oneaster-environment': 'test',
+              'content-type': 'application/json',
+            },
+            body,
+            signal: AbortSignal.timeout(5000),
+          });
+          const payload = new Uint8Array(await response.arrayBuffer());
+          if (response.status !== 200) {
+            failed(`trace_http_${response.status}`, count);
+            return;
           }
-        });
-      }
-    }
-    if (traceQueryRate > 0 && now >= nextTraceQuery) {
-      nextTraceQuery += 1000 / traceQueryRate;
-      if (pending.size >= 40) failed('trace_query_generator_concurrency');
-      else
-        launch(async () => {
-          const start = performance.now();
           try {
-            const response = await fetch(`${queryUrl}/v1/spans?environment=test&limit=100`, {
-              headers: { authorization: `Bearer ${fixture.readToken}` },
-              signal: AbortSignal.timeout(5000),
-            });
-            const page = (await response.json()) as { consistency?: string };
-            if (response.status !== 200 || page.consistency !== 'primary_committed') {
-              failed(`trace_query_http_${response.status}`);
+            if (decodeTraceJsonResponse(payload, count) !== 0) {
+              failed('trace_http_200', count);
               return;
             }
-            queriedSpans++;
-            traceQueryLatencies.push(performance.now() - start);
           } catch {
-            failed('trace_query_connection');
+            failed('trace_invalid_ack', count);
+            return;
           }
-        });
+          writtenSpans += count;
+          traceWriteLatencies.push(performance.now() - start);
+        } catch {
+          failed('trace_write_connection', count);
+        }
+      });
+    }
+    if (due('trace_query_generator')) {
+      launch(async () => {
+        const start = performance.now();
+        try {
+          const response = await fetch(`${queryUrl}/v1/spans?environment=test&limit=100`, {
+            headers: { authorization: `Bearer ${fixture.readToken}` },
+            signal: AbortSignal.timeout(5000),
+          });
+          const page = (await response.json()) as { consistency?: string };
+          if (response.status !== 200 || page.consistency !== 'primary_committed') {
+            failed(`trace_query_http_${response.status}`);
+            return;
+          }
+          queriedSpans++;
+          traceQueryLatencies.push(performance.now() - start);
+        } catch {
+          failed('trace_query_connection');
+        }
+      });
     }
     maxRss = Math.max(maxRss, process.memoryUsage().rss);
-    await delay(
-      Math.max(
-        1,
-        Math.min(
-          events.next,
-          logs.next,
-          nextQuery,
-          nextTraceWrite,
-          nextTraceQuery,
-          started + duration,
-        ) - performance.now(),
-      ),
+    const nextMs = Math.min(
+      plans.load_generator.nextMs(),
+      plans.log_load_generator.nextMs(),
+      plans.trace_generator.nextMs(),
+      plans.query_generator.nextMs(),
+      plans.trace_query_generator.nextMs(),
+      duration,
     );
+    await delay(Math.max(1, measuredAt + nextMs - performance.now()));
+  }
+  for (const [name, plan] of Object.entries(plans)) {
+    const missed = plan.expected - plan.scheduled;
+    if (missed) failed(name + '_lag', missed);
   }
   await Promise.all(pending);
+  const elapsedMs = performance.now() - measuredAt;
   const observed = await admin.query(
     `SELECT count(*) FILTER (WHERE kind <> 'log')::integer AS count,
        count(DISTINCT event_id) FILTER (WHERE kind <> 'log')::integer AS unique_count,
        count(*) FILTER (WHERE kind = 'log')::integer AS log_count,
        count(DISTINCT event_id) FILTER (WHERE kind = 'log')::integer AS unique_logs
-     FROM telemetry.telemetry_events WHERE project_id=$1 AND context->>'request_id'=$2`,
+     FROM telemetry.telemetry_events WHERE project_id=$1 AND environment='test' AND service='api' AND source='server' AND context->>'request_id'=$2`,
     [fixture.projectId, runId],
   );
   const observedSpans =
     traceRate > 0
       ? (
           await admin.query(
-            "SELECT count(*)::integer AS count FROM telemetry.trace_spans WHERE project_id=$1 AND safe_payload->'attributes' @> jsonb_build_array(jsonb_build_object('key','load.run_id','value',jsonb_build_object('type','string','value',$2::text)))",
+            `SELECT count(*)::integer AS count,
+               count(DISTINCT (trace_id,span_id))::integer AS unique_count
+             FROM telemetry.trace_spans
+             WHERE project_id=$1 AND environment='test' AND service='api'
+               AND safe_payload->'attributes' @> jsonb_build_array(jsonb_build_object(
+                 'key','load.run_id','value',jsonb_build_object('type','string','value',$2::text)))`,
             [fixture.projectId, runId],
           )
-        ).rows[0].count
-      : 0;
+        ).rows[0]
+      : { count: 0, unique_count: 0 };
   const percentile = (values: number[], fraction: number) =>
     values.length
       ? [...values].sort((a, b) => a - b)[
@@ -443,34 +448,41 @@ try {
     p95_ms: percentile(values, 0.95),
     p99_ms: percentile(values, 0.99),
   });
-  const queueMetrics = (await (await fetch(collectorUrl + '/metrics')).text())
-    .split('\n')
-    .filter((line) => line.startsWith('telemetry_ingest_'));
+  const metrics = (await (await fetch(collectorUrl + '/metrics')).text()).split('\n');
   const result = {
     profile: 'development',
+    collector_store_overrides: collectorStoreOverrides,
     ingest_queue: limits.ingest_queue ?? null,
-    queue_metrics: queueMetrics,
+    queue_metrics: metrics.filter((line) => line.startsWith('telemetry_ingest_')),
+    collector_rejections: metrics.filter((line) => line.startsWith('telemetry_rejections_total{')),
     fault_domains: 1,
     bun: process.versions.bun ?? process.version,
     postgres: (await admin.query('SHOW server_version')).rows[0].server_version,
     cpu: cpus()[0]?.model,
     logical_cpus: cpus().length,
     host_memory_bytes: totalmem(),
-    duration_ms: performance.now() - started,
+    duration_ms: performance.now() - measuredAt,
     target_duration_ms: duration,
+    load_elapsed_ms: elapsedMs,
     target_events_per_second: rate,
     target_query_requests_per_second: queryRate,
     target_spans_per_second: traceRate,
     target_trace_query_requests_per_second: traceQueryRate,
     event_mix: '95% event / 5% error for batches of 20',
-    mean_request_event_bytes: events.bytes / Math.max(1, events.scheduled),
-    scheduled_events: events.scheduled,
+    mean_request_event_bytes: events.bytes / Math.max(1, plans.load_generator.sent),
+    expected_events: plans.load_generator.expected,
+    scheduled_events: plans.load_generator.scheduled,
+    sent_events: plans.load_generator.sent,
+    unsent_events: plans.load_generator.unsent,
     acknowledged_events: events.written,
     ...(logRate > 0
       ? {
           target_logs_per_second: logRate,
-          mean_request_log_bytes: logs.bytes / Math.max(1, logs.scheduled),
-          scheduled_logs: logs.scheduled,
+          mean_request_log_bytes: logs.bytes / Math.max(1, plans.log_load_generator.sent),
+          expected_logs: plans.log_load_generator.expected,
+          scheduled_logs: plans.log_load_generator.scheduled,
+          sent_logs: plans.log_load_generator.sent,
+          unsent_logs: plans.log_load_generator.unsent,
           acknowledged_logs: logs.written,
           stored_logs: observed.rows[0].log_count,
           unique_logs: observed.rows[0].unique_logs,
@@ -479,10 +491,22 @@ try {
       : {}),
     stored_events: observed.rows[0].count,
     unique_events: observed.rows[0].unique_count,
+    expected_query_requests: plans.query_generator.expected,
+    scheduled_query_requests: plans.query_generator.scheduled,
+    sent_query_requests: plans.query_generator.sent,
+    unsent_query_requests: plans.query_generator.unsent,
     query_requests: queried,
-    scheduled_spans: scheduledSpans,
+    expected_spans: plans.trace_generator.expected,
+    scheduled_spans: plans.trace_generator.scheduled,
+    sent_spans: plans.trace_generator.sent,
+    unsent_spans: plans.trace_generator.unsent,
     acknowledged_spans: writtenSpans,
-    stored_spans: observedSpans,
+    stored_spans: observedSpans.count,
+    unique_spans: observedSpans.unique_count,
+    expected_trace_query_requests: plans.trace_query_generator.expected,
+    scheduled_trace_query_requests: plans.trace_query_generator.scheduled,
+    sent_trace_query_requests: plans.trace_query_generator.sent,
+    unsent_trace_query_requests: plans.trace_query_generator.unsent,
     trace_query_requests: queriedSpans,
     failures,
     failure_samples: failureSamples,
@@ -502,12 +526,18 @@ try {
   if (
     abort.signal.aborted ||
     Object.keys(failures).length ||
+    events.written !== result.expected_events ||
+    logs.written !== plans.log_load_generator.expected ||
+    writtenSpans !== result.expected_spans ||
+    queried !== result.expected_query_requests ||
+    queriedSpans !== result.expected_trace_query_requests ||
     events.written !== observed.rows[0].unique_count ||
     events.written !== observed.rows[0].count ||
     logs.written !== observed.rows[0].unique_logs ||
     logs.written !== observed.rows[0].log_count ||
     (logRate > 0 && (result.log_ingest?.p99_ms ?? Infinity) > 1000) ||
-    (traceRate > 0 && writtenSpans !== observedSpans) ||
+    writtenSpans !== observedSpans.count ||
+    writtenSpans !== observedSpans.unique_count ||
     (result.ingest.p99_ms ?? Infinity) > 1000 ||
     (result.query.p99_ms ?? Infinity) > 2000 ||
     (traceRate > 0 && (result.trace_ingest?.p99_ms ?? Infinity) > 1000) ||
