@@ -27,8 +27,11 @@ await build({
   sourcemap: false,
 });
 const browser = await build({
-  entryPoints: ['packages/sdk/src/browser.ts'],
-  outfile: 'dist/telemetry-sdk/browser.js',
+  entryPoints: {
+    browser: 'packages/sdk/src/browser.ts',
+    'browser/replay': 'packages/sdk/src/browser/replay.ts',
+  },
+  outdir: 'dist/telemetry-sdk',
   bundle: true,
   platform: 'browser',
   target: 'es2022',
@@ -126,6 +129,7 @@ const exports = Object.fromEntries(
   [
     'browser',
     'browser/plugins',
+    'browser/replay',
     'server',
     'react',
     'next/client',
@@ -158,10 +162,8 @@ await writeFile(
   JSON.stringify(
     {
       bun: process.versions.bun ?? process.version,
-      browserBytes: Object.values(browser.metafile?.outputs ?? {}).reduce(
-        (sum, item) => sum + item.bytes,
-        0,
-      ),
+      browserBytes: browser.metafile.outputs['dist/telemetry-sdk/browser.js']!.bytes,
+      replayBytes: browser.metafile.outputs['dist/telemetry-sdk/browser/replay.js']!.bytes,
     },
     null,
     2,

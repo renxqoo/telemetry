@@ -1,0 +1,552 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { replayEnvelopeSchema, type ReplayEnvelope } from '../../../../protocol/src/replay.js';
+import {
+  createBrowserTelemetry,
+  telemetry,
+  type BrowserClient,
+  type BrowserOptions,
+} from '../../browser.js';
+import { startSessionReplay } from '../replay.js';
+
+class Box {
+  parentElement: Box | null = null;
+  firstElementChild: Box | null = null;
+  nextElementSibling: Box | null = null;
+  reads = 0;
+  constructor(
+    readonly tagName: string,
+    readonly mark?: string,
+  ) {}
+  append(...children: Box[]) {
+    this.firstElementChild = children[0] ?? null;
+    children.forEach((child, index) => {
+      child.parentElement = this;
+      child.nextElementSibling = children[index + 1] ?? null;
+    });
+  }
+  matches(selector: string) {
+    return (
+      selector.split(',').includes(this.tagName.toLowerCase()) ||
+      Boolean(this.mark && selector.includes(this.mark))
+    );
+  }
+  closest(selector: string): Box | null {
+    return this.matches(selector) ? this : (this.parentElement?.closest(selector) ?? null);
+  }
+  getBoundingClientRect() {
+    this.reads++;
+    return { left: -10.2, top: 5.8, right: 22, bottom: 500 };
+  }
+  get textContent(): never {
+    throw new Error('text read');
+  }
+  get value(): never {
+    throw new Error('value read');
+  }
+  get id(): never {
+    throw new Error('id read');
+  }
+  get href(): never {
+    throw new Error('url read');
+  }
+  getAttribute(): never {
+    throw new Error('attribute read');
+  }
+}
+
+function dom() {
+  const documentElement = new Box('HTML');
+  const body = new Box('BODY');
+  documentElement.append(body);
+  const button = new Box('BUTTON');
+  const ignored = new Box('DIV', '[data-telemetry-ignore]');
+  const secret = new Box('A');
+  ignored.append(secret);
+  const form = new Box('FORM');
+  const input = new Box('INPUT');
+  form.append(input);
+  body.append(button, ignored, form);
+  const location = { href: 'https://app.example.org/' };
+  function changeRoute(_data: unknown, _unused: string, url?: string | URL | null) {
+    if (url != null) location.href = new URL(url, location.href).href;
+  }
+  const history = { pushState: vi.fn(changeRoute), replaceState: vi.fn(changeRoute) };
+  const original = history.pushState;
+  const win = Object.assign(new EventTarget(), {
+    location,
+    innerWidth: 260,
+    innerHeight: 100,
+    scrollX: 0,
+    scrollY: 0,
+    history,
+  });
+  const doc = Object.assign(new EventTarget(), {
+    documentElement,
+    body,
+    visibilityState: 'visible',
+  });
+  const disconnect = vi.fn();
+  let mutation: () => void = () => undefined;
+  vi.stubGlobal('window', win);
+  vi.stubGlobal('document', doc);
+  vi.stubGlobal('Element', Box);
+  vi.stubGlobal(
+    'MutationObserver',
+    class {
+      constructor(fn: () => void) {
+        mutation = fn;
+      }
+      observe() {}
+      disconnect = disconnect;
+    },
+  );
+  function pointer(type: string, target: Box = button, x = 10) {
+    const event = Object.assign(new Event(type), { clientX: x, clientY: 7 });
+    Object.defineProperty(event, 'target', { value: target });
+    doc.dispatchEvent(event);
+  }
+  return {
+    win,
+    doc,
+    body,
+    secret,
+    button,
+    input,
+    history,
+    original,
+    pointer,
+    disconnect,
+    mutate: () => mutation(),
+  };
+}
+
+const clients: BrowserClient[] = [];
+const options = {
+  endpoint: 'https://collector.example.org/prefix/v1/ingest/browser',
+  projectKey: 'pub_demo',
+  environment: 'production',
+  service: 'web',
+  autoContext: false,
+  persistence: 'memory',
+  limits: { retryBaseMs: 1, retryMaxMs: 1 },
+} as const;
+function bodyOf(request?: RequestInit) {
+  if (typeof request?.body !== 'string') throw new Error('Expected a JSON string');
+  return request.body;
+}
+
+function setup(
+  answer?: (payload: ReplayEnvelope, attempt: number) => Response | Promise<Response>,
+  extra: Partial<BrowserOptions> = {},
+) {
+  const page = dom();
+  const requests: { url: string; init: RequestInit; payload: ReplayEnvelope }[] = [];
+  const transport = (async (url: string, init: RequestInit) => {
+    const payload = replayEnvelopeSchema.parse(JSON.parse(bodyOf(init)));
+    requests.push({ url, init, payload });
+    return answer ? answer(payload, requests.length) : ack(payload);
+  }) as typeof fetch;
+  const client = createBrowserTelemetry({ ...options, transport, ...extra });
+  clients.push(client);
+  return { client, requests, ...page };
+}
+function ack({ chunk }: ReplayEnvelope, status = 'stored') {
+  return Response.json({ replay_id: chunk.replay_id, seq: chunk.seq, status });
+}
+afterEach(async () => {
+  await Promise.all(clients.splice(0).map((client) => client.close()));
+  await telemetry.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe('optional session replay', () => {
+  it('requires consent and a live browser client, rejects unsafe accounts, and leaves the default SDK inactive', async () => {
+    const { client, requests, history, original } = setup();
+    expect(() => startSessionReplay(client, { consent: false as true })).toThrow(/consent/i);
+    for (const user of [
+      'alice@example.org',
+      'sk-1234567890abcdef',
+      '13800138000',
+      'secret_token',
+    ]) {
+      client.identify(user);
+      expect(() => startSessionReplay(client, { consent: true })).toThrow(/identity/i);
+    }
+    client.identify(null);
+    client.setEnabled(false);
+    expect(() => startSessionReplay(client, { consent: true })).toThrow();
+    expect(history.pushState).toBe(original);
+    expect(requests).toHaveLength(0);
+    await client.close();
+    const dry = createBrowserTelemetry({ ...options, debug: 'dry_run' });
+    clients.push(dry);
+    expect(() => startSessionReplay(dry, { consent: true })).toThrow();
+    const proxy = createBrowserTelemetry({
+      ...options,
+      endpoint: 'https://collector.example.org/unknown',
+    });
+    clients.push(proxy);
+    expect(() => startSessionReplay(proxy, { consent: true })).toThrow(/endpoint/i);
+    vi.stubGlobal('window', undefined);
+    expect(() => startSessionReplay(proxy, { consent: true })).toThrow();
+  });
+
+  it('sends clipped viewport geometry and interactions only, coalesces layouts and restores navigation on stop', async () => {
+    vi.useFakeTimers();
+    const {
+      client,
+      requests,
+      secret,
+      input,
+      win,
+      doc,
+      pointer,
+      history,
+      original,
+      mutate,
+      disconnect,
+    } = setup();
+    client.identify('user_123');
+    const { sessionId, deviceId } = client.getIdentity();
+    const replay = startSessionReplay(client, { consent: true });
+    expect(() => startSessionReplay(client, { consent: true })).toThrow();
+    pointer('click', secret, 77);
+    pointer('click', input, 78);
+    pointer('pointermove');
+    pointer('pointermove', undefined, 30);
+    pointer('click');
+    history.pushState({}, '', '/private?email=secret');
+    win.scrollY = 140;
+    win.dispatchEvent(new Event('scroll'));
+    win.innerHeight = 300;
+    win.dispatchEvent(new Event('resize'));
+    mutate();
+    await vi.advanceTimersByTimeAsync(260);
+    doc.visibilityState = 'hidden';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.url).toBe('https://collector.example.org/prefix/v1/ingest/replay');
+    expect(requests[0]!.init).toMatchObject({
+      credentials: 'omit',
+      referrerPolicy: 'no-referrer',
+      redirect: 'error',
+      keepalive: true,
+      method: 'POST',
+    });
+    const { chunk } = requests[0]!.payload;
+    expect(chunk).toMatchObject({
+      seq: 0,
+      replay_id: replay.replayId,
+      user_id: 'user_123',
+      session_id: sessionId,
+      device_id: deviceId,
+    });
+    expect(chunk.frames[0]).toEqual({
+      type: 'layout',
+      t: 0,
+      width: 260,
+      height: 100,
+      scroll_x: 0,
+      scroll_y: 0,
+      boxes: [{ kind: 'button', x: 0, y: 6, w: 22, h: 94 }],
+    });
+    expect(chunk.frames.map((f) => f.type)).toEqual([
+      'layout',
+      'move',
+      'click',
+      'navigate',
+      'scroll',
+      'layout',
+      'hidden',
+    ]);
+    expect(chunk.frames[4]).toMatchObject({ x: 0, y: 140 });
+    expect(chunk.frames[5]).toMatchObject({ height: 300, scroll_y: 140 });
+    expect(secret.reads + input.reads).toBe(0);
+    expect(bodyOf(requests[0]!.init)).not.toContain('private');
+    pointer('click', undefined, 99);
+    doc.visibilityState = 'visible';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    expect(await replay.stop()).toMatchObject({
+      state: 'stopped',
+      acknowledgedChunks: 2,
+      pendingChunks: 0,
+      droppedFrames: 0,
+    });
+    expect(requests[1]!.payload.chunk.frames.map((f) => f.type)).toEqual(['visible', 'end']);
+    expect(history.pushState).toBe(original);
+    expect(disconnect).toHaveBeenCalledOnce();
+    pointer('click');
+    await vi.advanceTimersByTimeAsync(6000);
+    await replay.stop();
+    expect(requests).toHaveLength(2);
+    const next = startSessionReplay(client, { consent: true });
+    expect(next.replayId).not.toBe(replay.replayId);
+    next.revoke();
+  });
+
+  it('retries unchanged bytes across endpoints, requires a matching acknowledgement and sends end in order', async () => {
+    const { client, requests } = setup(
+      (p, i) => {
+        if (i === 1)
+          return Response.json({ replay_id: p.chunk.replay_id, seq: 9, status: 'stored' });
+        if (i === 2) return new Response(null, { status: 503 });
+        return ack(p, 'already_present');
+      },
+      { endpoints: ['https://one.example.org', 'https://two.example.org'] },
+    );
+    const recording = startSessionReplay(client, { consent: true });
+    const waiting = recording.flush();
+    const stopping = recording.stop();
+    await waiting;
+    expect(await stopping).toMatchObject({ state: 'stopped', acknowledgedChunks: 2 });
+    expect(requests.map((r) => r.payload.chunk.seq)).toEqual([0, 0, 0, 1]);
+    expect(new Set(requests.slice(0, 3).map((r) => r.init.body)).size).toBe(1);
+    expect(requests[1]!.url).toBe('https://two.example.org/v1/ingest/replay');
+    expect(requests[3]!.payload.chunk.frames.at(-1)?.type).toBe('end');
+  });
+
+  it.each(['revoke', 'reset', 'identify', 'disable', 'close', 'session'])(
+    'aborts in-flight and pending chunks and disconnects immediately on %s',
+    async (action) => {
+      const { client, requests, pointer, disconnect } = setup(
+        () => new Promise<Response>(() => {}),
+        { sessionTimeoutMs: 1 },
+      );
+      const replay = startSessionReplay(client, { consent: true });
+      const sending = replay.flush();
+      await Promise.resolve();
+      pointer('click');
+      if (action === 'revoke') replay.revoke();
+      if (action === 'reset') client.reset();
+      if (action === 'identify') client.identify('account-2');
+      if (action === 'disable') client.setEnabled(false);
+      if (action === 'close') await client.close();
+      if (action === 'session') {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        client.track('ignored');
+      }
+      expect(requests[0]!.init.signal?.aborted).toBe(true);
+      expect(disconnect).toHaveBeenCalledOnce();
+      expect(await sending).toMatchObject({
+        state: 'revoked',
+        acknowledgedChunks: 0,
+        pendingChunks: 0,
+        droppedFrames: 2,
+      });
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  it('keeps initially hidden documents empty until the user returns', async () => {
+    vi.useFakeTimers();
+    const { client, requests, doc, button } = setup();
+    doc.visibilityState = 'hidden';
+    const recording = startSessionReplay(client, { consent: true });
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(button.reads).toBe(0);
+    doc.visibilityState = 'visible';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await recording.stop();
+    expect(requests[0]!.payload.chunk.frames).toMatchObject([
+      { type: 'layout', t: 0, boxes: [] },
+      { type: 'hidden', t: 0 },
+      { type: 'visible', t: 1200 },
+      { type: 'layout', boxes: [{ kind: 'button' }] },
+      { type: 'end' },
+    ]);
+  });
+
+  it('keeps history state-only updates and duplicate signals on the same page', async () => {
+    vi.useFakeTimers();
+    const { client, requests, history, win } = setup();
+    const recording = startSessionReplay(client, { consent: true });
+    history.replaceState({ step: 2 }, '');
+    await vi.advanceTimersByTimeAsync(300);
+    history.pushState({}, '', '/');
+    await vi.advanceTimersByTimeAsync(300);
+    history.pushState({}, '', '/second');
+    await vi.advanceTimersByTimeAsync(300);
+    win.dispatchEvent(new Event('popstate'));
+    await recording.stop();
+    expect(requests[0]!.payload.chunk.frames.map((f) => f.type)).toEqual([
+      'layout',
+      'navigate',
+      'layout',
+      'end',
+    ]);
+  });
+
+  it.each([true, false])(
+    'does not strand a rapid navigation behind the player overlay (click %s)',
+    async (click) => {
+      vi.useFakeTimers();
+      const { client, requests, history, pointer, body } = setup();
+      const recording = startSessionReplay(client, { consent: true });
+      history.pushState({}, '', '/page-2');
+      const link = new Box('A');
+      body.append(link);
+      if (click) pointer('click', link);
+      await recording.stop();
+      expect(requests[0]!.payload.chunk.frames).toMatchObject([
+        { type: 'layout' },
+        { type: 'navigate' },
+        { type: 'layout', boxes: [{ kind: 'link' }] },
+        ...(click ? [{ type: 'click' }] : []),
+        { type: 'end' },
+      ]);
+    },
+  );
+
+  it('does not upload unchanged layouts when only ignored content mutates', async () => {
+    vi.useFakeTimers();
+    const { client, requests, secret, mutate } = setup();
+    const recording = startSessionReplay(client, { consent: true });
+    secret.append(new Box('SPAN'));
+    mutate();
+    await vi.advanceTimersByTimeAsync(300);
+    await recording.stop();
+    expect(requests[0]!.payload.chunk.frames.map((f) => f.type)).toEqual(['layout', 'end']);
+  });
+
+  it('bounds retries even when a transport ignores cancellation and reports rejection without a fake success', async () => {
+    const { client, requests } = setup(() => new Promise<Response>(() => {}), {
+      limits: { maxAttempts: 2, retryBaseMs: 1, requestTimeoutMs: 10 },
+    });
+    const recording = startSessionReplay(client, { consent: true });
+    expect(await recording.stop()).toMatchObject({
+      state: 'failed',
+      acknowledgedChunks: 0,
+      pendingChunks: 0,
+      droppedFrames: 2,
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests.every((r) => r.init.signal?.aborted)).toBe(true);
+    const rejected = setup(() => new Response(null, { status: 403 }));
+    expect(await startSessionReplay(rejected.client, { consent: true }).stop()).toMatchObject({
+      state: 'failed',
+      reason: 'rejected',
+    });
+    expect(rejected.requests).toHaveLength(1);
+  });
+
+  it('keeps chunks within the byte budget on large layouts and bounds buffered work while offline', async () => {
+    vi.useFakeTimers();
+    const { body, client, requests, mutate, win } = setup(() => new Promise<Response>(() => {}));
+    body.append(...Array.from({ length: 1000 }, () => new Box('BUTTON')));
+    const replay = startSessionReplay(client, {
+      consent: true,
+      layoutIntervalMs: 100,
+      flushIntervalMs: 60000,
+    });
+    for (let i = 0; i < 50; i++) {
+      win.scrollY = i + 1;
+      mutate();
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(replay.getDiagnostics()).toMatchObject({
+      state: 'stopping',
+      pendingChunks: 8,
+      reason: 'queue_limit',
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.payload.chunk.frames[0]).toMatchObject({ boxes: expect.any(Array) });
+    expect(new TextEncoder().encode(bodyOf(requests[0]!.init)).length).toBeLessThanOrEqual(32768);
+    replay.revoke();
+    expect((await replay.stop()).pendingChunks).toBe(0);
+  });
+
+  it('supports the default singleton, periodic delivery and pagehide cleanup', async () => {
+    vi.useFakeTimers();
+    const { win, disconnect } = dom();
+    const transport = vi.fn(async (_url: unknown, init?: RequestInit) =>
+      ack(replayEnvelopeSchema.parse(JSON.parse(bodyOf(init)))),
+    );
+    telemetry.init({ ...options, transport: transport as unknown as typeof fetch });
+    const replay = startSessionReplay(telemetry, { consent: true, flushIntervalMs: 1000 });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(replay.getDiagnostics().acknowledgedChunks).toBe(1);
+    win.dispatchEvent(new Event('pagehide'));
+    expect(await replay.stop()).toMatchObject({ state: 'stopped', acknowledgedChunks: 2 });
+    expect(disconnect).toHaveBeenCalledOnce();
+    expect(transport.mock.calls[1]![1]?.keepalive).toBe(true);
+  });
+  it('delivers a just-filled hidden chunk with keepalive and keeps the end marker last', async () => {
+    vi.useFakeTimers();
+    const { pointer, doc, client, requests } = setup();
+    const replay = startSessionReplay(client, { consent: true });
+    for (let i = 0; i < 61; i++) {
+      pointer('click');
+      await vi.advanceTimersByTimeAsync(25);
+    }
+    doc.visibilityState = 'hidden';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await replay.stop();
+    expect(requests[0]!.payload.chunk.frames).toHaveLength(63);
+    expect(requests[0]!.payload.chunk.frames.at(-1)?.type).toBe('hidden');
+    expect(requests[0]!.init.keepalive).toBe(true);
+    expect(requests.at(-1)!.payload.chunk.frames.at(-1)?.type).toBe('end');
+  });
+
+  it('restores history and disconnects observers after a partially blocked registration', async () => {
+    const { history, original, client, disconnect } = setup();
+    Object.defineProperty(history, 'replaceState', { writable: false, configurable: true });
+    expect(() => startSessionReplay(client, { consent: true })).toThrow();
+    expect(history.pushState).toBe(original);
+    expect(disconnect).toHaveBeenCalledOnce();
+    Object.defineProperty(history, 'replaceState', { writable: true });
+    const next = startSessionReplay(client, { consent: true });
+    expect(await next.stop()).toMatchObject({ state: 'stopped', acknowledgedChunks: 1 });
+  });
+
+  it('drops pre-flush data on revocation and restarts with only the fresh account and fresh session', async () => {
+    vi.useFakeTimers();
+    const { client, requests, mutate, pointer } = setup();
+    client.identify('user_1');
+    const previousSession = client.getIdentity().sessionId;
+    const first = startSessionReplay(client, { consent: true });
+    mutate();
+    pointer('click');
+    first.revoke();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(first.getDiagnostics()).toMatchObject({
+      state: 'revoked',
+      droppedFrames: 2,
+      reason: 'consent_revoked',
+    });
+    expect(requests).toHaveLength(0);
+    client.reset();
+    client.identify('user_2');
+    const next = startSessionReplay(client, { consent: true });
+    await next.stop();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.payload.chunk.user_id).toBe('user_2');
+    expect(requests[0]!.payload.chunk.session_id).not.toBe(previousSession);
+    expect(requests[0]!.payload.chunk.frames.map((f) => f.type)).toEqual(['layout', 'end']);
+  });
+
+  it('terminates on the final allowed chunk and duration without leaking timers', async () => {
+    vi.useFakeTimers();
+    const { client, requests, pointer } = setup();
+    const recording = startSessionReplay(client, { consent: true });
+    for (let seq = 0; seq < 512; seq++) {
+      pointer('click');
+      await recording.flush();
+      await vi.advanceTimersByTimeAsync(25);
+    }
+    expect(recording.getDiagnostics()).toMatchObject({
+      state: 'stopped',
+      reason: 'chunk_limit',
+      acknowledgedChunks: 512,
+    });
+    expect(requests.at(-1)!.payload.chunk).toMatchObject({ seq: 511 });
+    expect(requests.at(-1)!.payload.chunk.frames.at(-1)?.type).toBe('end');
+    const next = startSessionReplay(client, { consent: true, flushIntervalMs: 60000 });
+    await vi.advanceTimersByTimeAsync(1800000);
+    expect(next.getDiagnostics()).toMatchObject({ state: 'stopped', reason: 'duration_limit' });
+    expect(requests.at(-1)!.payload.chunk.frames.at(-1)).toEqual({ t: 1800000, type: 'end' });
+    await client.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

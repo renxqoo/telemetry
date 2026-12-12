@@ -1,6 +1,6 @@
 # @oneaster/telemetry
 
-浏览器、服务端与框架分别从 `@oneaster/telemetry/browser`、`/browser/plugins`、`/server`、`/react`、`/next/client`、`/next/server` 导入。通用入口不加载 React、Next、Node 或数据库运行时。
+浏览器、服务端与框架分别从 `@oneaster/telemetry/browser`、`/browser/plugins`、`/browser/replay`、`/server`、`/react`、`/next/client`、`/next/server` 导入。通用入口不加载 React、Next、Node 或数据库运行时。
 
 绝对 endpoints 只允许 HTTPS 或 loopback HTTP（127.0.0.1、localhost、[::1]）；浏览器还支持同源相对路径。相对端点在创建时按实际页面的 location.origin 固定为绝对地址，不受 document.baseURI 或后续 base 标签变化影响，并沿用页面协议；没有可用页面 origin 时须配置绝对端点。端点不得携带凭证、查询、片段、反斜杠或控制字符。
 
@@ -77,6 +77,26 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
 自动全局监听在同一页面仅注册一组；同项目、环境与服务范围由最近创建、未关闭且启用自动错误捕获的实例接收异常。离页补发交给最近创建且未关闭的实例，`captureGlobalErrors:false` 保留手工事件的页面生命周期补发；关闭后恢复此前实例。React 边界和全局监听观察同一个 Error 时，在默认 1 秒窗口内复用事件 ID；独立 Error 对象不会按文案合并。调度、重试预算、去重窗口及 flush/close 截止使用单调时钟，不受墙钟调整影响。
 
 服务端链路追踪从独立 `@oneaster/telemetry/tracing/server` 入口导入，使用手工 span、异步上下文和显式 W3C 传播；详见 [tracing 接入](TRACING.md)。
+
+## 用户行为回放
+
+回放默认关闭。仅在浏览器中取得明确授权后，从独立入口启动。每个客户端同时只能有一段回放，普通事件的 `flush` 不负责回放。
+
+```ts
+import { startSessionReplay } from '@oneaster/telemetry/browser/replay';
+
+const recording = startSessionReplay(client, { consent: true });
+const replayId = recording.replayId;
+await recording.flush();
+const result = await recording.stop();
+```
+
+- 撤回授权时立即调用 `recording.revoke()`，中止在途请求、丢弃待发数据并解除监听。已送达的数据不会被撤回。`reset()`、身份或会话改变、停用或关闭客户端也会撤销录制。正常结束请先等待 `recording.stop()` 再关闭客户端。再次开始会生成新的回放 ID。
+- 仅记录可见区域内的元素类别与几何框、指针移动和点击坐标、滚动位置、页面显隐、导航和结束标记。不会采集文字、输入值、键盘、链接、DOM 标识、图片内容或业务请求。表单、可编辑区域、内嵌文档和含 `data-telemetry-ignore`、`data-telemetry-mask` 或 `data-telemetry-sensitive` 的子树会被跳过。请用这些标记排除其他敏感区域。会话和可选设备 ID 沿用客户端，已登录时需使用不透明用户 ID（如 `user_123`），邮箱、疑似电话或敏感凭据等不安全的 ID 会导致启动失败。
+- 使用客户端的项目、环境、服务、端点和传输选项。支持根地址或带可选路径前缀的 `/v1/ingest/browser`，向同前缀的 `/v1/ingest/replay` 发送不带凭据的 JSON。没有明确同意、客户端不可用、干跑模式或端点不兼容时启动会抛错。
+- `moveIntervalMs` 默认 50 毫秒，最小 16 毫秒。`layoutIntervalMs` 默认 250 毫秒，最小 100 毫秒。窗口大小、DOM 或滚动变化会触发合并采样。每次最多遍历 800 个元素，保留 160 个框。`flushIntervalMs` 默认 5 秒，最小 250 毫秒。三个间隔均接收不超过 60000 的整数毫秒数。页面隐藏时尽力发送，离页时尝试结束，浏览器关闭可能导致分片丢失。
+- 仅在内存中缓存，最多 8 个分片，每片不超过 32 KiB 和 64 帧。达到 30 分钟、512 片或队列上限时自动结束。按序重试同一分片，只有匹配回放 ID 和序号的 `stored` 或 `already_present` 响应才算成功。
+- `getDiagnostics()`、`await flush()` 与 `await stop()` 返回状态 `state`、已确认分片数 `acknowledgedChunks`、待发分片数 `pendingChunks`、丢弃帧数 `droppedFrames` 和可选原因 `reason`。上线前先小范围观察失败和丢弃情况。如需停用，撤销正在录制的实例并停止调用启动入口。
 
 ## 统一安全开箱模式（推荐）
 

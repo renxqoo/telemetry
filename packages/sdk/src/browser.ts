@@ -157,6 +157,9 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
       )
     : undefined;
   const internal = createClient(config, queuePersistence);
+  const session: NonNullable<InternalClient['browserSession']> = { config };
+  internal.browserSession = session;
+  internal.onClose(() => session.notify?.('closed'));
   const enableDeviceId = config.mode === 'standard' || options.persistence !== undefined;
   const autoContext = options.autoContext ?? config.mode === 'standard';
   const identityManager = createBrowserIdentityManager({
@@ -170,6 +173,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
   function syncIdentity(touch = false): void {
     const sid = touch ? identityManager.touchSession() : identityManager.getSessionId();
     internal.setBrowserContext(userId, sid, identityManager.getDeviceId());
+    session.notify?.();
   }
 
   syncIdentity(false);
@@ -208,6 +212,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     setEnabled(enabled) {
       const before = internal.isEnabled();
       internal.setEnabled(enabled);
+      if (!enabled) session.notify?.('disabled');
       if (before !== internal.isEnabled()) refreshPageTracking();
     },
     isEnabled: internal.isEnabled,

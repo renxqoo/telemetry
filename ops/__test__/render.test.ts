@@ -271,7 +271,23 @@ test('regression: rendered production manifests include pgBackRest config, local
   expect(probeSh).toContain('/usr/local/bin/bun');
 
   const alerts = await readFile(resolve('ops/production/alerts.yml'), 'utf8');
-  expect(alerts).toContain('ingest/(browser|server)');
+  const ingest = ['/v1/ingest/browser', '/v1/ingest/server', '/v1/ingest/replay'];
+  const queries = ['/v1/replays', '/v1/replays/:id'];
+  for (const [rule, routes] of Object.entries({
+    TelemetryIngestLatency: ingest,
+    TelemetryQueryLatency: queries,
+    TelemetryErrorBudgetBurn: [...ingest, ...queries],
+    TelemetryLongErrorBudgetBurn: [...ingest, ...queries],
+  })) {
+    const block = alerts.split('- alert: ').find((section) => section.startsWith(rule + '\n'));
+    const filters = Array.from((block ?? '').matchAll(/route=~"([^"]+)"/g));
+    expect(filters.length, rule).toBe(rule.endsWith('BudgetBurn') ? 2 : 1);
+    for (const [, pattern] of filters) {
+      const routePattern = new RegExp('^(?:' + pattern + ')$');
+      for (const route of routes) expect(route, rule).toMatch(routePattern);
+      expect('/v1/ingest/unknown', rule).not.toMatch(routePattern);
+    }
+  }
   expect(alerts).toContain('TelemetryQueryLatency');
   expect(alerts).toContain('TelemetryStorageIntegrityError');
   expect(alerts).toContain('TelemetryConfirmationUnknown');

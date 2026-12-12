@@ -37,6 +37,7 @@ export interface MaintenanceResult {
   partitionsDropped: number;
   eventsDeleted: number;
   spansDeleted: number;
+  replaysDeleted?: number;
   spanReceiptsDeleted: number;
   receiptsDeleted: number;
   auditsDeleted: number;

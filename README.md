@@ -11,6 +11,7 @@
 - **服务端强幂等与业务时间戳**：TS（`deterministicEventId`）与 Go（`DeterministicEventID`）SDK 均支持在 `CaptureContext` 中显式传入确定性 UUID v4 `eventId` 与业务发生时间 `occurredAt`，供 Outbox 重试或异步抄送直接命中 Collector 幂等收据。
 - **错误 Issue 聚合与 SourceMap 闭环**：基于 16 分片防热锁计数与受影响用户去重实时聚合 Issue，支持 `open`/`resolved`/`ignored` 状态流转与已解决回归自动检测；支持服务端 SourceMap 上传（`POST /v1/sourcemaps`）在线按需还原（`?symbolicate=true`）与 CLI 本地离线还原。
 - **实时多通道告警引擎**：事务型 Outbox + 多副本 HA Worker（`apps/worker`）。Worker 使用 `SKIP LOCKED` 领取待处理记录，并在数据库租约期内评估阈值规则。进程退出后的未完成记录可重新领取，Webhook 可能重复投递。支持新错误、回归、错误数阈值、Trace P95 延迟以及业务事件峰值和骤降告警，内置冷却去重和 Webhook（HMAC 签名）、飞书、钉钉及 Slack 通道。
+- **[用户行为回放](docs/REPLAY.md)** 经用户同意后采集浏览器页面轮廓、指针、点击、滚动和页面切换。按会话或用户查找，用 CLI 导出可离线播放的 HTML。默认关闭，读取和删除分别授权并审计。
 - **[事件目录与采集规则](docs/EVENT-CATALOG.md)** 支持为事件登记业务名称、负责人、触发条件和版本。可按来源及已上报属性将点击、曝光等动作归入业务事件，用 `dry_run` 预览匹配结果。
 - **[事件治理和可视化采集规则](docs/EVENT-GOVERNANCE.md)** 提供规则版本、灰度发布、属性变换、虚拟事件、历史回算与数据质量巡检。网页监听由接入方负责。
 - **[账号与画像](docs/ACCOUNTS.md)** 支持关联多套标识、合并和撤销、组织成员、画像批量更新、自动规则、历史版本与遗忘任务。

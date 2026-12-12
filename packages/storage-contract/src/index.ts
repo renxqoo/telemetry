@@ -1,3 +1,4 @@
+import type { ReplayChunk, ReplayPage, ReplayList } from '../../protocol/src/replay.js';
 import type {
   Acknowledgement,
   AlertChannel,
@@ -182,6 +183,7 @@ export interface TelemetryStore {
   control?: ControlStore;
   profiles?: ProfileStore;
   accounts?: import('./accounts.js').AccountStore;
+  replays?: ReplayStore;
   diagnostics?: DiagnosticsStore;
   readiness(options: OperationOptions): Promise<StoreReadiness>;
   close(options: OperationOptions): Promise<void>;
@@ -264,6 +266,34 @@ export interface TraceStore {
   ): Promise<SerializedSpanPage>;
 }
 
+export interface ReplayStore {
+  append(
+    scope: { projectId: string; environment: string; service: string; retentionDays: number },
+    chunk: ReplayChunk,
+    op: OperationOptions,
+  ): Promise<{ replay_id: string; seq: number; status: 'stored' | 'already_present' }>;
+  list(
+    input: {
+      service: string;
+      session_id?: string;
+      user_id?: string;
+      after?: string;
+      limit: number;
+    },
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<ReplayList>;
+  read(
+    input: { service: string; replay_id: string; after_seq?: number },
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<ReplayPage>;
+  remove(
+    input: { service: string; replay_id: string },
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<void>;
+}
 export interface ProductAccess {
   jobScope?: string;
   audienceKinds?: ('error' | 'span')[];

@@ -1,6 +1,7 @@
 import { open, readdir, unlink } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
+import { runReplayCommand } from './replay-commands.js';
 import { projectIdSchema, uuidSchema } from '../../protocol/src/index.js';
 
 export interface ProductCliAuth {
@@ -40,8 +41,13 @@ const projectJsonFields = [
 ];
 const projectJsonOptions = projectJsonFields.flatMap((field) => [field, field + '_file']);
 
+const replayOptions = ['environment', 'service', 'credentials'];
 const taskOptions = ['async', 'save_as', 'interval_seconds'];
 export const productCommandOptions: Record<string, string[]> = {
+  'replays list': [...replayOptions, 'session_id', 'user_id', 'after', 'limit'],
+  'replays get': [...replayOptions, 'id', 'after_seq'],
+  'replays play': [...replayOptions, 'id', 'out'],
+  'replays delete': [...replayOptions, 'id'],
   'issues list': [
     'environment',
     'service',
@@ -307,7 +313,15 @@ export const productCommandOptions: Record<string, string[]> = {
     'credentials',
   ],
   'projects delete': ['id', 'credentials'],
-  'keys create-browser': ['project', 'environment', 'service', 'origins', 'key', 'credentials'],
+  'keys create-browser': [
+    'project',
+    'environment',
+    'service',
+    'origins',
+    'key',
+    'allow_replay',
+    'credentials',
+  ],
   'keys revoke-browser': ['project', 'key', 'credentials'],
   'keys create-account': [
     'project',
@@ -401,6 +415,7 @@ export async function runProductCommand(
   auth: ProductCliAuth,
   helpers: ProductCliHelpers,
 ): Promise<number> {
+  if (command.startsWith('replays ')) return runReplayCommand(command, options, auth, helpers);
   if (command === 'issues list') {
     helpers.ensure(options, ['environment']);
     const params = buildParams(options, [
@@ -1171,10 +1186,15 @@ export async function runProductCommand(
   if (command === 'keys create-browser') {
     helpers.ensure(options, ['project', 'environment', 'service', 'origins']);
     if (!projectIdSchema.safeParse(options.project).success) helpers.fail('Invalid project ID.', 2);
+    if (options.allow_replay !== undefined && !['true', 'false'].includes(options.allow_replay))
+      helpers.fail('Invalid --allow_replay (true or false).', 2);
     const body: Record<string, unknown> = {
       environment: options.environment,
       service: options.service,
       origins: splitCsv(options.origins!),
+      ...(options.allow_replay !== undefined
+        ? { allow_replay: options.allow_replay === 'true' }
+        : {}),
       ...(options.key ? { key: options.key } : {}),
     };
     await helpers.writeJson(

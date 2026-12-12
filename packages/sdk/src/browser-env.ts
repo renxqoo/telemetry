@@ -444,9 +444,7 @@ export function watchPageLeave(
   };
 }
 
-export function watchBrowserRoutes(
-  onChange: (toRoute: string, fromRoute: string | undefined) => void,
-): () => void {
+export function watchBrowserNavigation(listener: () => void): () => void {
   if (
     typeof window === 'undefined' ||
     typeof window.history?.pushState !== 'function' ||
@@ -478,9 +476,6 @@ export function watchBrowserRoutes(
       Reflect.apply(originalReplaceState, window.history, [data, unused, url]);
       notify();
     };
-    window.history.pushState = wrappedPushState;
-    window.history.replaceState = wrappedReplaceState;
-    window.addEventListener('popstate', notify);
     registry = {
       watchers,
       restore() {
@@ -494,19 +489,32 @@ export function watchBrowserRoutes(
         delete target[historyRegistryKey];
       },
     };
-    target[historyRegistryKey] = registry;
+    try {
+      window.history.pushState = wrappedPushState;
+      window.history.replaceState = wrappedReplaceState;
+      window.addEventListener('popstate', notify);
+      target[historyRegistryKey] = registry;
+    } catch (error) {
+      registry.restore();
+      throw error;
+    }
   }
-  let lastRoute = currentBrowserRoute();
-  const listener = () => {
-    const nextRoute = currentBrowserRoute();
-    if (!nextRoute || nextRoute === lastRoute) return;
-    const previous = lastRoute;
-    lastRoute = nextRoute;
-    onChange(nextRoute, previous);
-  };
   registry.watchers.add(listener);
   return () => {
     registry?.watchers.delete(listener);
     if (registry && registry.watchers.size === 0) registry.restore();
   };
+}
+
+export function watchBrowserRoutes(
+  onChange: (toRoute: string, fromRoute: string | undefined) => void,
+): () => void {
+  let lastRoute = currentBrowserRoute();
+  return watchBrowserNavigation(() => {
+    const nextRoute = currentBrowserRoute();
+    if (!nextRoute || nextRoute === lastRoute) return;
+    const previous = lastRoute;
+    lastRoute = nextRoute;
+    onChange(nextRoute, previous);
+  });
 }

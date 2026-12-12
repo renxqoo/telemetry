@@ -1,3 +1,4 @@
+import { clearReplayFields, replayCleanupBatch } from './replay-schema.js';
 export const accountSchema = `
 CREATE TABLE IF NOT EXISTS telemetry.account_aliases(
  project_id text NOT NULL,environment text NOT NULL,namespace text NOT NULL,external_id text NOT NULL,
@@ -97,6 +98,24 @@ BEGIN
   RETURN expired+1;
  END IF;
  IF pg_snapshot_xmin(pg_current_snapshot())<job.drain_before THEN RETURN expired; END IF;
+ ${replayCleanupBatch(
+   `r.project_id=job.project_id AND r.environment=job.environment AND r.session_id IS NOT NULL
+   AND (r.user_id=ANY(job.users) OR (r.user_id IS NULL AND r.device_id IS NOT NULL AND EXISTS(
+    SELECT 1 FROM (SELECT device_id,identity_epoch FROM telemetry.identity_links WHERE project_id=job.project_id AND environment=job.environment AND user_id=ANY(job.users)
+     UNION ALL SELECT device_id,identity_epoch FROM telemetry.identity_history WHERE project_id=job.project_id AND environment=job.environment AND user_id=ANY(job.users)) links
+    WHERE links.device_id=r.device_id AND links.identity_epoch=r.identity_epoch)))
+  `,
+   'batch_size',
+   false,
+ )}, erased AS (
+  UPDATE telemetry.replay_recordings r SET ${clearReplayFields} FROM affected a WHERE r.ctid=a.ctid
+  RETURNING r.project_id,r.environment,r.service,r.replay_id
+ ), removed AS (
+  DELETE FROM telemetry.replay_chunks c USING erased r WHERE c.project_id=r.project_id AND c.environment=r.environment
+  AND c.service=r.service AND c.replay_id=r.replay_id
+ )
+ SELECT count(*) INTO n FROM erased;
+ IF n>0 THEN RETURN expired+n; END IF;
  WITH targets AS (
  SELECT e.tableoid,e.ctid FROM telemetry.telemetry_events e
  WHERE e.project_id=job.project_id AND e.environment=job.environment AND

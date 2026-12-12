@@ -1,3 +1,4 @@
+import { replaySchema, replayCleanupBatch } from './replay-schema.js';
 import { accountSchema, accountMaintenance, accountViews } from './accounts-schema.js';
 import { Client } from 'pg';
 import { jobsSchema } from './jobs-schema.js';
@@ -179,11 +180,13 @@ DO $$ BEGIN
     (kind='log' AND level IS NOT NULL AND level IN ('TRACE','DEBUG','INFO','WARN','ERROR','FATAL')
      AND error IS NULL AND fingerprint IS NULL));
  END IF;
- IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.query_audit'::regclass AND conname='query_audit_signal_check') THEN
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.query_audit'::regclass AND conname='query_audit_signal_check' AND pg_get_constraintdef(oid) LIKE '%replay%') THEN
   ALTER TABLE telemetry.query_audit
    DROP CONSTRAINT IF EXISTS query_audit_query_kind_check,
+   DROP CONSTRAINT IF EXISTS query_audit_signal_check,
    ADD CONSTRAINT query_audit_signal_check CHECK (
-    (query_kind IN ('events','errors','event','error') AND NOT allowed_kinds && ARRAY['log']) OR
+    (query_kind IN ('events','errors','event','error') AND NOT allowed_kinds && ARRAY['log','replay']) OR
+    (query_kind IN ('replay_list','replay','replay_delete') AND allowed_kinds=ARRAY['replay']) OR
     (query_kind IN ('logs','log') AND allowed_kinds=ARRAY['log']));
  END IF;
 END $$;
@@ -760,6 +763,7 @@ ${jobsSchema}
 ${accountSchema}
 ${productSchema}
 ${accountViews}
+${replaySchema}
 ${accountMaintenance}
 RESET ROLE;
 GRANT telemetry_sql_reader TO telemetry_query WITH INHERIT FALSE, SET TRUE;
@@ -1031,12 +1035,16 @@ export async function maintain(
  ORDER BY h.recheck_at LIMIT $2
 ), expiry AS MATERIALIZED (
  SELECT c.ctid, c.barrier, c.barrier>c.oldest AS pending,
-  CASE WHEN c.barrier<=c.oldest THEN (
+  CASE WHEN c.barrier<=c.oldest THEN greatest((
    SELECT max(e.retain_until) FROM telemetry.telemetry_events e
    WHERE e.project_id=c.project_id AND e.environment=c.environment AND e.ctx_device_id=c.device_id
      AND NULLIF(e.ctx_user_id,'') IS NULL AND e.kind <> 'log'
      AND COALESCE(e.identity_epoch,0)=c.identity_epoch AND e.retain_until > $1
-  ) END AS until
+  ),(
+   SELECT max(r.expires_at) FROM telemetry.replay_recordings r
+   WHERE r.project_id=c.project_id AND r.environment=c.environment AND r.device_id=c.device_id
+     AND r.user_id IS NULL AND r.identity_epoch=c.identity_epoch AND r.expires_at>$1
+  )) END AS until
  FROM candidates c
 ), scheduled AS (
  UPDATE telemetry.identity_history h SET drain_before=x.barrier, recheck_at=COALESCE(x.until,h.recheck_at)
@@ -1051,6 +1059,12 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
         );
         const historyCount = Number(history.rows[0].deleted);
         result.identityHistoryDeleted = (result.identityHistoryDeleted ?? 0) + historyCount;
+        const replays = await client.query(
+          `${replayCleanupBatch('r.expires_at<=$1', '$2', true)}
+           DELETE FROM telemetry.replay_recordings r USING affected e WHERE r.ctid=e.ctid`,
+          [now, batchSize],
+        );
+        result.replaysDeleted = (result.replaysDeleted ?? 0) + (replays.rowCount ?? 0);
         const accounts = await client.query(
           'SELECT telemetry.process_account_erasure($1) AS changed',
           [batchSize],
@@ -1136,6 +1150,7 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
         result.alertDeliveriesDeleted = (result.alertDeliveriesDeleted ?? 0) + deliveriesCount;
         deletedInPass =
           Number(accounts.rows[0].changed) +
+          (replays.rowCount ?? 0) +
           spansCount +
           spanReceiptsCount +
           eventsCount +

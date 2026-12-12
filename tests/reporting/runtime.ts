@@ -19,15 +19,22 @@ export function serverSdk(): Promise<typeof import('../../packages/sdk/src/serve
   return import(pathToFileURL(resolve('dist/telemetry-sdk/server.js')).href);
 }
 
-async function launch(cleanup: AsyncDisposableStack, limitedBrowser: boolean) {
+async function launch(
+  cleanup: AsyncDisposableStack,
+  limitedBrowser: boolean,
+  replayEnabled: boolean,
+) {
   const postgres = await startPostgres();
   cleanup.defer(postgres.stop);
   const directory = postgres.directory;
   const sdk = await readFile('dist/telemetry-sdk/browser.js');
+  const replay = await readFile('dist/telemetry-sdk/browser/replay.js');
   const hooks: unknown[] = [];
   const site = createServer((request, response) => {
     if (request.url === '/browser.js') {
       response.writeHead(200, { 'content-type': 'text/javascript' }).end(sdk);
+    } else if (request.url === '/replay.js') {
+      response.writeHead(200, { 'content-type': 'text/javascript' }).end(replay);
     } else if (request.url === '/') {
       response
         .writeHead(200, { 'content-type': 'text/html' })
@@ -61,6 +68,10 @@ async function launch(cleanup: AsyncDisposableStack, limitedBrowser: boolean) {
   const fixture = createCheckoutFixture(origin);
   const project = fixture.configuration.projects[0]!;
   project.service_accounts[1]!.permissions.push('manage:issues', 'manage:alerts');
+  if (replayEnabled) {
+    project.browser_keys[0]!.allow_replay = true;
+    project.service_accounts[1]!.permissions.push('read:replays', 'delete:replays');
+  }
   if (limitedBrowser) project.browser_ip_quota = { events_per_second: 1, burst: 1 };
   project.events.order_paid = {
     cents: { type: 'number', nullable: false, required: true, min: 0 },
@@ -183,10 +194,11 @@ async function launch(cleanup: AsyncDisposableStack, limitedBrowser: boolean) {
 }
 
 export type Stack = Awaited<ReturnType<typeof launch>>;
-export const test = base.extend<{ stack: Stack; limitedBrowser: boolean }>({
+export const test = base.extend<{ stack: Stack; limitedBrowser: boolean; replayEnabled: boolean }>({
   limitedBrowser: [false, { option: true }],
-  stack: async ({ limitedBrowser }, use) => {
+  replayEnabled: [false, { option: true }],
+  stack: async ({ limitedBrowser, replayEnabled }, use) => {
     await using cleanup = new AsyncDisposableStack();
-    await use(await launch(cleanup, limitedBrowser));
+    await use(await launch(cleanup, limitedBrowser, replayEnabled));
   },
 });

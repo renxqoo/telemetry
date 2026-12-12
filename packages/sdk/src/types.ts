@@ -203,6 +203,13 @@ export interface DefaultTelemetry extends BrowserClient {
   getClient(this: void): BrowserClient | null;
 }
 export interface InternalClient extends TelemetryClient {
+  browserSession?: {
+    config: Pick<
+      import('./config.js').Configuration,
+      'limits' | 'debug' | 'endpoints' | 'transport' | 'envelope'
+    >;
+    notify?: (reason?: 'closed' | 'disabled') => void;
+  };
   captureWithMechanism(
     this: void,
     error: unknown,

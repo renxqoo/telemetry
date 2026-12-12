@@ -28,7 +28,26 @@ Trace commands require `read:traces`:
 
 Trace default range is the last 24 hours, maximum 7 days, filtered by received time with an exclusive upper bound. Supply explicit bounds for older traces or a recently committed span at the current millisecond. Responses are bounded to 8 MiB; invalid pages or non-advancing pagination fail. Trace credentials use the same protected inputs as event commands. Event list additionally accepts `span_id` with a valid `trace_id`.
 
-Product management, issue triage, alerting, analytics, and source map commands:
+## Offline session replay
+
+The commands use the same protected credentials as other telemetry queries. Scope every request to one environment and service. Use `read:replays` for list, get and play. Deletion requires `delete:replays`. To allow browser recording, include `--allow_replay true` when creating the browser key. The flag also accepts `false`. Omitting the flag leaves that field out of the request.
+
+```sh
+bun packages/cli/src/main.ts keys create-browser --project <project-uuid> --environment production --service web --origins https://app.example.com --allow_replay true
+bun packages/cli/src/main.ts replays list --environment production --service web --limit 20
+bun packages/cli/src/main.ts replays get --environment production --service web --id <replay-uuid>
+bun packages/cli/src/main.ts replays play --environment production --service web --id <replay-uuid> --out /absolute/replay.html
+```
+
+`list` returns one JSON page. Optional filters are `--session_id <uuid>` and `--user_id <id>`. Set `--limit` from 1 to 100 and pass a non-null `next_after` to `--after` for the next page. `get` returns one JSON page of up to 16 chunks. Pass a non-null `next_after_seq` to `--after_seq`, including zero. These JSON responses can contain identifiers.
+
+`play` follows pages automatically. It checks the initial summary against every page, validates chunk and frame order and confirms that the final counts, duration and end state match. A changing recording or a gap stops the export before any file is created. Retry once recording is stable. A stable recording without an end marker produces a snapshot marked 未结束. A recording is limited to 512 chunks and 30 minutes.
+
+Open the new HTML file in a browser. It runs offline with Simplified Chinese controls for playback, speed, seeking and jumping to individual events. It renders geometry, pointer movement, clicks, scrolling, navigation and page visibility. It contains no page text, URLs, credentials, user, device, session or replay identifiers. Layout and timing can still be sensitive. Choose an absolute `.html` path in a private directory. The CLI creates it exclusively with mode 0600 and refuses to overwrite existing files.
+
+To delete a server recording, run `replays delete --environment production --service web --id <replay-uuid>`. Delete downloaded files separately.
+
+## Product management, issue triage, alerting, analytics, and source maps
 
 - `issues list --environment production [--service web] [--status open|resolved|ignored] [--release v1] [--code err] [--sort last_seen|count|first_seen] [--limit 50] [--cursor ...]`
 - `issues get --environment production --fingerprint <fp> [--symbolicate true]`

@@ -1,6 +1,7 @@
 import { isAnalysisKind } from '../../protocol/src/analysis-alert.js';
 import { governanceQuery, candidateProject, governanceReport } from './event-governance.js';
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
+import { registerReplayRoutes } from './replay-routes.js';
 import { registerAccountRoutes } from './account-routes.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { analysisOwner, enqueueAnalysis, registerJobRoutes } from './analytics-jobs.js';
@@ -562,6 +563,7 @@ const browserKeyCreateSchema = z.strictObject({
   service: z.string().min(1).max(64),
   origins: z.array(z.string().min(1)).min(1),
   allow_logs: z.boolean().optional(),
+  allow_replay: z.boolean().optional(),
 });
 
 const serviceAccountCreateSchema = z.strictObject({
@@ -778,6 +780,10 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   }
 
   registerAccountRoutes(runtime, authorizeAdmin, authorizeAny, buildProductAccess);
+  registerReplayRoutes(runtime, (request, environment, service, permission) => {
+    const { configuration, identity } = authorizeAny(request, [permission]);
+    return buildProductAccess(request, configuration, identity, environment, service, []);
+  });
 
   app.get('/v1/issues', async (c) => {
     const request = c.req.raw;
@@ -2166,6 +2172,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       service: body.service,
       origins: body.origins,
       ...(body.allow_logs !== undefined ? { allow_logs: body.allow_logs } : {}),
+      ...(body.allow_replay !== undefined ? { allow_replay: body.allow_replay } : {}),
     });
     const updated = await commitControlChange(
       request,
@@ -2185,6 +2192,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         service: body.service,
         origins: body.origins,
         ...(body.allow_logs !== undefined ? { allow_logs: body.allow_logs } : {}),
+        ...(body.allow_replay !== undefined ? { allow_replay: body.allow_replay } : {}),
         dsn,
       },
       201,

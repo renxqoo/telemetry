@@ -1,3 +1,4 @@
+import { replayEnvelopeSchema, replayLimits } from '../../protocol/src/replay.js';
 import { typeMap } from './event-quality.js';
 import { visualRequest, visualRelease } from './visual-rules.js';
 import { Hono } from 'hono';
@@ -161,6 +162,7 @@ interface Runtime {
   now(): number;
 }
 
+const browserPaths = ['/v1/ingest/browser', '/v1/browser/rules', '/v1/ingest/replay'];
 const ingestBodyLimitBytes = 32 * 1024;
 const maxServerBodyBytes = 32 * 1024 * 1024;
 const knownHttpMethods = new Set(['GET', 'POST', 'OPTIONS', 'HEAD']);
@@ -440,11 +442,7 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     }
 
     let corsOrigin: string | undefined;
-    if (
-      role === 'collector' &&
-      (route === '/v1/ingest/browser' || route === '/v1/browser/rules') &&
-      request.method === 'POST'
-    ) {
+    if (role === 'collector' && browserPaths.includes(route) && request.method === 'POST') {
       const origin = request.headers.get('origin') ?? undefined;
       if (
         request.headers.get('authorization') ||
@@ -463,7 +461,10 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     const ingest =
       role === 'collector' &&
       request.method === 'POST' &&
-      (trace || route === '/v1/ingest/server' || route === '/v1/ingest/browser');
+      (trace ||
+        route === '/v1/ingest/server' ||
+        route === '/v1/ingest/browser' ||
+        route === '/v1/ingest/replay');
     const ticket =
       draining && ingest
         ? false
@@ -793,7 +794,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
   const consumeBrowserRequestQuota = createTokenBucket(undefined, browserIpBucketCapacity);
   const consumeBrowserIpQuota = createTokenBucket(undefined, browserIpBucketCapacity);
 
-  for (const route of ['/v1/ingest/browser', '/v1/browser/rules'])
+  for (const route of browserPaths)
     app.options(route, (c) => {
       const request = c.req.raw;
       const origin = request.headers.get('origin') ?? undefined;
@@ -812,8 +813,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
       });
     });
 
-  app.post('/v1/browser/rules', async (c) => {
-    const request = c.req.raw;
+  function browserRequest(request: Request) {
     const context = instance.context(request);
     const { configuration, corsOrigin } = context;
     const compiled = compileConfig(configuration);
@@ -832,6 +832,64 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         quota.burst,
       );
     }
+    return { context, compiled, configuration, clientIp, corsOrigin };
+  }
+
+  app.post('/v1/ingest/replay', async (c) => {
+    const request = c.req.raw;
+    const { context, compiled, configuration, clientIp, corsOrigin } = browserRequest(request);
+    if (new URL(request.url).search) throw new HttpError('invalid_request');
+    const parsed = replayEnvelopeSchema.safeParse(
+      await decodeIngestJsonBody(instance, request, replayLimits.chunkBytes),
+    );
+    if (!parsed.success) throw new HttpError('invalid_request');
+    const { project_key, environment, service, chunk } = parsed.data;
+    const entry = compiled.browserKeysByKey.get(project_key);
+    if (!entry || !entry.origins.has(corsOrigin)) {
+      context.corsOrigin = undefined;
+      throw new HttpError(entry ? 'forbidden' : 'unauthenticated');
+    }
+    if (
+      !entry.key.allow_replay ||
+      entry.key.environment !== environment ||
+      entry.key.service !== service
+    )
+      throw new HttpError('forbidden');
+    const { project } = entry;
+    if (clientIp)
+      consumeBrowserIpQuota(
+        configuration,
+        project.id + ':replay:' + clientIp,
+        1,
+        project.browser_ip_quota.events_per_second,
+        project.browser_ip_quota.burst,
+      );
+    consumeQuota(
+      configuration,
+      project.id + ':replay',
+      1,
+      project.quota.events_per_second,
+      project.quota.burst,
+    );
+    const replays = options.store.replays;
+    if (!replays) throw new HttpError('storage_unavailable');
+    const scope = {
+      projectId: project.id,
+      environment,
+      service,
+      retentionDays: Math.min(configuration.retention.event_days, replayLimits.retentionDays),
+    };
+    const receipt = await instance.operation(
+      request,
+      (op) => replays.append(scope, chunk, op),
+      true,
+    );
+    return jsonResponse(receipt);
+  });
+
+  app.post('/v1/browser/rules', async (c) => {
+    const request = c.req.raw;
+    const { compiled, context, corsOrigin } = browserRequest(request);
     const input = visualRequest.safeParse(await instance.readJson(request, 1024));
     if (!input.success) throw new HttpError('invalid_request');
     const entry = compiled.browserKeysByKey.get(input.data.project_key);
