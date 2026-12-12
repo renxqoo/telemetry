@@ -2439,6 +2439,388 @@ describe('PostgreSQL product storage capabilities', () => {
     ).rejects.toMatchObject({ code: 'forbidden' });
   });
 
+  it.each([
+    [30000, 1, 100, false],
+    [30000, 15001, 50, false],
+    [3, 2, 33.331, true],
+    [100, 71, 29, true],
+  ] as const)(
+    'property: drop from %i to %i must compare with %f percent before rounding',
+    async (previous, current, threshold, expected) => {
+      const account = access(randomUUID());
+      const query = makeStore('query');
+      const worker = makeStore('worker');
+      const admin = new Client({ connectionString });
+      await admin.connect();
+      try {
+        await admin.query(
+          `INSERT INTO telemetry.event_rollups_hourly
+          (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
+         SELECT $1,'production',date_trunc('hour',statement_timestamp(),'UTC') - hours * interval '1 hour',
+         'api','server','event','orders',0,volume,statement_timestamp() + interval '1 day'
+         FROM (VALUES (2,$2::bigint),(1,$3::bigint)) AS t(hours,volume)`,
+          [account.projectId, previous, current],
+        );
+        const rule = await query.alerts!.createRule(
+          {
+            name: 'Orders',
+            enabled: true,
+            kind: 'event_drop',
+            service: 'api',
+            event_name: 'orders',
+            threshold_value: threshold,
+            window_seconds: 3600,
+            cooldown_seconds: 300,
+            channels: [{ type: 'webhook', url: 'https://hooks.example.com/orders' }],
+          },
+          account,
+          operation(),
+        );
+        const result = await worker.alerts!.evaluateThresholdRule(rule, operation());
+        expect(result.breached).toBe(expected);
+        expect(result.observed_value).toBeCloseTo((100 * (previous - current)) / previous, 9);
+      } finally {
+        await admin.end();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'property: expired deliveries disappear before maintenance even when filtering by rule (%s)',
+    async (filter) => {
+      const account = access(randomUUID());
+      const query = makeStore('query');
+      const worker = makeStore('worker');
+      const rule = await query.alerts!.createRule(
+        {
+          name: 'Orders',
+          enabled: true,
+          kind: 'event_threshold',
+          service: 'api',
+          event_name: 'orders',
+          threshold_value: 1,
+          window_seconds: 60,
+          cooldown_seconds: 300,
+          channels: [{ type: 'webhook', url: 'https://hooks.example.com/orders' }],
+        },
+        account,
+        operation(),
+      );
+      const admin = new Client({ connectionString });
+      await admin.connect();
+      try {
+        const { rows } = await admin.query(
+          `INSERT INTO telemetry.alert_deliveries
+         (id,project_id,environment,rule_id,dedupe_key,channel_type,status,attempts,payload,created_at,cooldown_until,retain_until)
+         VALUES (gen_random_uuid(),$1,'production',$2,'expired','webhook','sent',1,'{}',
+         statement_timestamp()-interval '1 day',statement_timestamp()-interval '23 hours',statement_timestamp())
+         RETURNING id`,
+          [account.projectId, rule.id],
+        );
+        const options = { limit: 10, ...(filter ? { rule_id: rule.id } : {}) };
+        const list = () => query.alerts!.listDeliveries(account, options, operation());
+        expect.soft(await list()).toEqual([]);
+        const live = await worker.alerts!.recordDelivery(
+          {
+            project_id: account.projectId,
+            environment: 'production',
+            rule_id: rule.id,
+            dedupe_key: 'live',
+            channel_type: 'webhook',
+            status: 'sent',
+            attempts: 1,
+            payload: {},
+            cooldown_seconds: 300,
+            retention_days: 1,
+          },
+          operation(),
+        );
+        expect((await list()).map((delivery) => delivery.id)).toEqual([live.id]);
+        expect(
+          (await admin.query('SELECT id FROM telemetry.alert_deliveries WHERE id=$1', [rows[0].id]))
+            .rowCount,
+        ).toBe(1);
+      } finally {
+        await admin.end();
+      }
+    },
+  );
+
+  it.each(['1.0', '1.1', '1.2'])(
+    'property: a burst of releases keeps the latest Issue event and a late %s cannot reopen it',
+    async (lagging) => {
+      const account = access(randomUUID());
+      const query = makeStore('query');
+      const collector = makeStore('collector');
+      const fingerprint = 'v2:' + randomUUID();
+      async function submit(release: string) {
+        const id = randomUUID();
+        await collector.writer.appendBatch(
+          {
+            scope: {
+              projectId: account.projectId,
+              environment: 'production',
+              service: 'api',
+              source: 'server',
+              release,
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 7,
+              receiptDays: 7,
+            },
+            events: [
+              {
+                fingerprint,
+                digest: createHash('sha256').update(id).digest('hex'),
+                payload: {
+                  id,
+                  occurred_at: new Date().toISOString(),
+                  kind: 'error',
+                  name: 'runtime.error',
+                  properties: {},
+                  error: { type: 'Failure', mechanism: 'manual', handled: false, frames: [] },
+                },
+              },
+            ],
+          },
+          operation(),
+        );
+        return id;
+      }
+      const read = async () =>
+        (await query.issues!.getIssue(fingerprint, account, operation()))!.issue;
+      await submit('1.0');
+      await submit('1.1');
+      const latest = await submit('1.2');
+      expect
+        .soft(await read())
+        .toMatchObject({ last_release: '1.2', last_event_id: latest, event_count: 3 });
+      await query.issues!.updateIssue(
+        fingerprint,
+        { status: 'resolved', resolved_in_release: '2.0' },
+        account,
+        operation(),
+      );
+      await submit(lagging);
+      expect
+        .soft(await read())
+        .toMatchObject({ status: 'resolved', regression_count: 0, event_count: 4 });
+      const again = await submit('2.0');
+      expect(await read()).toMatchObject({
+        status: 'open',
+        regression_count: 1,
+        last_event_id: again,
+        last_release: '2.0',
+      });
+      const admin = new Client({ connectionString });
+      await admin.connect();
+      try {
+        const { rows } = await admin.query(
+          "SELECT payload->>'event_id' AS id FROM telemetry.alert_outbox WHERE project_id=$1 AND kind='issue_regression'",
+          [account.projectId],
+        );
+        expect(rows).toEqual([{ id: again }]);
+      } finally {
+        await admin.end();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'property: linking or rebinding an anonymous device cannot change UV when only the window padding changes (rebind=%s)',
+    async (rebind) => {
+      const account = access(randomUUID());
+      const collector = makeStore('collector');
+      const query = makeStore('query');
+      const link = (userId: string) =>
+        collector.profiles!.mutate(
+          {
+            projectId: account.projectId,
+            environment: 'production',
+            userId,
+            deviceId: 'd',
+          },
+          operation(),
+        );
+      if (rebind) await link('former');
+      const batch: CanonicalBatch = {
+        scope: {
+          projectId: account.projectId,
+          environment: 'production',
+          service: 'api',
+          source: 'browser',
+          release: '1',
+          buildId: '1',
+          policyVersion: '1',
+          retentionDays: 30,
+          receiptDays: 7,
+        },
+        events: [{ device_id: 'd' }, { user_id: 'current' }, { user_id: 'current' }].map(
+          (context, i) => ({
+            digest: String(i + 1).repeat(64),
+            payload: {
+              id: randomUUID(),
+              occurred_at: new Date().toISOString(),
+              kind: 'event',
+              name: i === 2 ? 'returned' : 'cohort',
+              properties: {},
+              context,
+            },
+          }),
+        ),
+      };
+      const receipt = await collector.writer.appendBatch(batch, operation());
+      const at = Date.parse(receipt.acknowledged[0]!.received_at);
+      const hour = Math.floor(at / 3600000) * 3600000;
+      await link('current');
+      for (const [a, b] of [
+        [at, at + 1],
+        [hour, hour + 3600000],
+        [hour - 1, hour + 3600001],
+      ] as const) {
+        const range = { from: new Date(a).toISOString(), to: new Date(b).toISOString() };
+        for (const granularity of ['hour', 'day'] as const) {
+          const { points } = await query.analytics!.timeseries(
+            { ...range, granularity, event_name: 'cohort' },
+            account,
+            operation(),
+          );
+          expect.soft(points).toMatchObject([{ unique_users: 1, event_count: 2 }]);
+        }
+        const { cohorts } = await query.analytics!.retention(
+          { ...range, cohort_event: 'cohort', return_event: 'returned', periods: 1 },
+          account,
+          operation(),
+        );
+        expect.soft(cohorts).toMatchObject([{ cohort_size: 1, retained: [1, 0] }]);
+      }
+    },
+  );
+
+  it.each(['event', 'span'] as const)(
+    'property: partially expired %s rollups exclude stale rows before and after compaction',
+    async (signal) => {
+      const account = access(randomUUID());
+      const query = makeStore('query');
+      const worker = makeStore('worker');
+      const admin = new Client({ connectionString });
+      await admin.connect();
+      try {
+        const oldest = Math.floor(Date.now() / 3600000) * 3600000 - 24 * 3600000;
+        const time = (offset: number) => new Date(oldest + offset).toISOString();
+        for (const days of [1, 7]) {
+          const received = time(days === 1 ? 0 : 1);
+          const expires = new Date(Date.parse(received) + days * 86400000).toISOString();
+          if (signal === 'event') {
+            await admin.query(
+              `WITH inserted AS (
+              INSERT INTO telemetry.telemetry_events
+              (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,policy_version,retain_until)
+              VALUES ($1,'production','api','server',$2,gen_random_uuid()::text,'event',$2,'r','b','order','{}',jsonb_build_object('user_id',$4::text),'1',$3)
+              RETURNING *
+            )
+            SELECT telemetry.record_event_aggregates(project_id,environment,service,source,release,received_at,retain_until,
+              ARRAY[event_id],ARRAY[kind],ARRAY[name],ARRAY[context],ARRAY[error],ARRAY[fingerprint])
+            FROM inserted`,
+              [account.projectId, received, expires, String(days)],
+            );
+          } else {
+            await admin.query(
+              `WITH inserted AS (
+              INSERT INTO telemetry.trace_spans
+              (project_id,environment,service,received_at,retain_until,trace_id,span_id,policy_version,name,kind,flags,status_message,start_ns,end_ns,duration_ns,status_code,safe_payload,safe_payload_bytes)
+              VALUES ($1,'production','api',$2,$3,repeat('a',32),$4,'1','order',2,1,'',1,1+$5::numeric,$5,2,'{}',2)
+              RETURNING *
+            )
+            SELECT telemetry.record_trace_rollups(project_id,environment,received_at,retain_until,
+              ARRAY[span_id],ARRAY[service],ARRAY[name],ARRAY[status_code],ARRAY[duration_ns])
+            FROM inserted`,
+              [
+                account.projectId,
+                received,
+                expires,
+                String(days).repeat(16),
+                days === 1 ? 999000000 : 3000000,
+              ],
+            );
+          }
+        }
+        const drop =
+          signal === 'event'
+            ? await query.alerts!.createRule(
+                {
+                  name: 'Volume',
+                  kind: 'event_drop',
+                  enabled: true,
+                  service: 'api',
+                  event_name: 'order',
+                  window_seconds: 43200,
+                  threshold_value: 25,
+                  cooldown_seconds: 300,
+                  channels: [{ type: 'webhook', url: 'https://hooks.example.com/orders' }],
+                },
+                account,
+                operation(),
+              )
+            : undefined;
+        if (drop) {
+          await admin.query(
+            `INSERT INTO telemetry.event_rollups_hourly
+           (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
+           VALUES ($1,'production',$2,'api','server','event','order',0,1,statement_timestamp()+interval '7 days')`,
+            [account.projectId, time(18 * 3600000)],
+          );
+        }
+        async function verify() {
+          for (const [lo, hi] of [
+            [0, 2],
+            [0, 3600000],
+            [-1, 3600001],
+          ] as const) {
+            const range = { from: time(lo), to: time(hi) };
+            const { points } = await query.analytics!.timeseries(
+              { ...range, granularity: 'hour' },
+              account,
+              operation(),
+            );
+            const top = await query.analytics!.top(
+              { ...range, kind: signal === 'event' ? 'events' : 'spans', limit: 10 },
+              account,
+              operation(),
+            );
+            expect
+              .soft(points)
+              .toMatchObject([
+                signal === 'event'
+                  ? { event_count: 1, unique_users: 1 }
+                  : { span_count: 1, span_error_count: 1, p50_ms: 3, p95_ms: 3, p99_ms: 3 },
+              ]);
+            expect
+              .soft(top)
+              .toMatchObject([signal === 'event' ? { count: 1 } : { count: 1, p95_ms: 3 }]);
+          }
+          if (drop) {
+            expect
+              .soft(await worker.alerts!.evaluateThresholdRule(drop, operation()))
+              .toMatchObject({ observed_value: 0, breached: false });
+          }
+        }
+        await verify();
+        await maintain(connectionString!);
+        await verify();
+        const table = signal === 'event' ? 'event_rollups_hourly' : 'trace_rollups_hourly';
+        const snapshot = await admin.query(
+          `UPDATE telemetry.${table} SET first_expiry=NULL WHERE project_id=$1 AND bucket_hour=$2 RETURNING shard_id`,
+          [account.projectId, time(0)],
+        );
+        expect(snapshot.rows).toEqual([{ shard_id: 0 }]);
+        await verify();
+      } finally {
+        await admin.end();
+      }
+    },
+  );
+
   it('property: concurrent new_issue ingest emits exactly one outbox entry and resolved_in_release blocks lagging pre-fix regressions', async () => {
     const query = makeStore('query');
     const worker = makeStore('worker');

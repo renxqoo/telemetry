@@ -342,6 +342,9 @@ function isStoredEvent(value: unknown): value is StoredEvent {
     Number.isFinite(event.clock_skew_ms)
   );
 }
+function validPageCursor(cursor: unknown): boolean {
+  return cursor === null || (typeof cursor === 'string' && cursor.trim().length > 0);
+}
 function eventPage(value: unknown): EventPage {
   const page = value as EventPage;
   if (
@@ -349,7 +352,7 @@ function eventPage(value: unknown): EventPage {
     !Array.isArray(page.items) ||
     page.items.length > 500 ||
     !page.items.every(isStoredEvent) ||
-    !(page.next_cursor === null || typeof page.next_cursor === 'string') ||
+    !validPageCursor(page.next_cursor) ||
     page.consistency !== 'primary_committed' ||
     page.pagination !== 'live-pagination' ||
     typeof page.query_id !== 'string' ||
@@ -467,7 +470,7 @@ async function exportEvents(
         );
         count += 1;
       }
-      if (!page.next_cursor) {
+      if (page.next_cursor === null) {
         complete = true;
         break;
       }
@@ -656,7 +659,7 @@ function tracePage(value: unknown): SpanPage {
     page.scope !== 'authorized_services' ||
     page.consistency !== 'primary_committed' ||
     page.pagination !== 'live-pagination' ||
-    !(page.next_cursor === null || typeof page.next_cursor === 'string') ||
+    !validPageCursor(page.next_cursor) ||
     !page.range ||
     typeof page.range.from !== 'string' ||
     typeof page.range.to !== 'string' ||
@@ -734,7 +737,7 @@ async function traceCommand(
         else await io.stdout(line);
         count++;
       }
-      if (!page.next_cursor) {
+      if (page.next_cursor === null) {
         complete = true;
         break;
       }

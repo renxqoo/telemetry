@@ -204,5 +204,5 @@ export interface InternalClient extends TelemetryClient {
   ): void;
   setContextProvider(this: void, provider: (() => Partial<CaptureContext>) | undefined): void;
   onClose(this: void, cleanup: () => void): void;
-  supplementWithBeacon(this: void, send: (endpoint: string, body: string) => boolean): void;
+  supplementWithKeepalive(this: void): void;
 }

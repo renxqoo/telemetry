@@ -343,7 +343,9 @@ async function ingest(): Promise<void> {
         writeToken,
         configuration.project_id,
         controller,
-        () => controller.abort(),
+        ({ status }) => {
+          if (status === 429) controller.abort();
+        },
       );
       if (result.status === 200 && result.acknowledgement) {
         acknowledged.add(id);

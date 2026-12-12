@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { rollupQuery } from './rollup-window.js';
+import { rollupQuery, retentionQuery } from './rollup-window.js';
 import { traceHistogramBoundsMs } from './product-schema.js';
 import type {
   AlertChannel,
@@ -756,7 +756,7 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
           `SELECT d.* FROM telemetry.alert_deliveries d
  LEFT JOIN telemetry.alert_rules r
    ON r.id=d.rule_id AND r.project_id=d.project_id AND r.environment=d.environment
- WHERE d.project_id=$1 AND d.environment=$2
+ WHERE d.project_id=$1 AND d.environment=$2 AND d.retain_until > statement_timestamp()
    AND (r.service=ANY($3::text[]) OR ($4::boolean AND (r.service IS NULL OR r.id IS NULL)))${extra}
  ORDER BY d.created_at DESC LIMIT $${params.length}`,
           params,
@@ -965,6 +965,7 @@ RETURNING o.*`,
           connection,
           `SELECT r.*,
  CASE WHEN r.kind IN ('error_threshold','event_threshold') THEN telemetry.count_alert_window(r.id,statement_timestamp()) END AS window_count,
+ CASE WHEN r.kind='event_drop' THEN (SELECT to_jsonb(d) FROM telemetry.event_drop_window(r.id,statement_timestamp()) d) END AS drop_window,
  CASE WHEN r.kind='trace_latency' THEN (SELECT to_jsonb(w) FROM telemetry.trace_alert_window(r.id,statement_timestamp()) w) END AS trace_window
  FROM telemetry.alert_rules r WHERE r.enabled AND r.id=$1`,
           [candidate.id],
@@ -990,52 +991,12 @@ RETURNING o.*`,
           };
         }
         if (rule.kind === 'event_drop') {
-          const hours = Math.max(1, Math.ceil(rule.window_seconds / 3600));
-          const res = await query(
-            connection,
-            `WITH cur AS (
- SELECT date_trunc('hour', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS cur_hour
-)
-SELECT
-  COALESCE(sum(r.event_count) FILTER (
-    WHERE r.bucket_hour >= cur.cur_hour - make_interval(hours => $3)
-      AND r.bucket_hour < cur.cur_hour
-  ), 0)::bigint AS curr_cnt,
-  COALESCE(sum(r.event_count) FILTER (
-    WHERE r.bucket_hour >= cur.cur_hour - make_interval(hours => $3 * 2)
-      AND r.bucket_hour < cur.cur_hour - make_interval(hours => $3)
-  ), 0)::bigint AS prev_cnt
- FROM telemetry.event_rollups_hourly r
- CROSS JOIN cur
- WHERE r.project_id=$1 AND r.environment=$2 AND r.kind='event'
-   AND r.retain_until > statement_timestamp()
-   AND r.bucket_hour >= cur.cur_hour - make_interval(hours => $3 * 2)
-   AND r.bucket_hour < cur.cur_hour
-   AND ($4::text IS NULL OR r.service=$4)
-   AND ($5::text IS NULL OR r.name=$5)
-   AND ($6::text='all' OR r.source=$6)`,
-            [
-              rule.project_id,
-              rule.environment,
-              hours,
-              rule.service ?? null,
-              rule.event_name ?? null,
-              rule.source,
-            ],
-            value,
-          );
-          const currCnt = Number(res.rows[0]?.curr_cnt ?? 0);
-          const prevCnt = Number(res.rows[0]?.prev_cnt ?? 0);
-          const dropPct =
-            prevCnt > 0 && currCnt < prevCnt
-              ? Math.round(((prevCnt - currCnt) / prevCnt) * 10000) / 100
-              : 0;
           return {
             verified: false,
             result: {
               rule,
-              observed_value: dropPct,
-              breached: prevCnt > 0 && dropPct >= threshold && threshold > 0,
+              observed_value: Number(row.drop_window.observed),
+              breached: row.drop_window.breached === true,
             },
           };
         }
@@ -1517,55 +1478,11 @@ ${perActorCte}${finalSql}`,
       if (runtime.role !== 'query') throw new StoreError('forbidden');
       const allowedKinds = resolveAllowedKinds(access, ['event']);
       const periods = Math.min(30, Math.max(1, input.periods));
-      return transaction(operation, null, async (connection, value) => {
+      return transaction(operation, 'telemetry_events', async (connection, value) => {
         const scope = setScopeSql(access, allowedKinds);
         await query(connection, scope.sql, scope.params, value);
-        const res = await query(
-          connection,
-          `WITH cohort AS (
- SELECT DISTINCT day AS cohort_day, user_hash
- FROM telemetry.daily_active_users
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
-   AND retain_until > statement_timestamp()
-   AND event_name=$4
-   AND day >= ($5::timestamptz AT TIME ZONE 'UTC')::date
-   AND day <= (($6::timestamptz - interval '1 microsecond') AT TIME ZONE 'UTC')::date
-   AND ($7::text IS NULL OR service=$7)
-),
-returns AS (
- SELECT DISTINCT day AS return_day, user_hash
- FROM telemetry.daily_active_users
- WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
-   AND retain_until > statement_timestamp()
-   AND event_name=$8
-   AND day >= ($5::timestamptz AT TIME ZONE 'UTC')::date
-   AND day <= ((($6::timestamptz - interval '1 microsecond') AT TIME ZONE 'UTC')::date + $9::integer)
-   AND ($7::text IS NULL OR service=$7)
-), totals AS (
- SELECT cohort_day, count(*)::bigint AS total FROM cohort GROUP BY cohort_day
-), retained AS (
- SELECT c.cohort_day, (r.return_day - c.cohort_day)::integer AS offset_day,
-        count(*)::bigint AS users
- FROM cohort c JOIN returns r ON r.user_hash = c.user_hash
-  AND r.return_day BETWEEN c.cohort_day AND c.cohort_day + $9::integer
- GROUP BY 1, 2
-)
-SELECT t.cohort_day::text AS cohort_day,t.total,r.offset_day,r.users
-FROM totals t LEFT JOIN retained r USING (cohort_day)
-ORDER BY t.cohort_day ASC,r.offset_day ASC`,
-          [
-            access.projectId,
-            access.environment,
-            access.allowedServices,
-            input.cohort_event,
-            input.from,
-            input.to,
-            input.service ?? null,
-            input.return_event,
-            periods,
-          ],
-          value,
-        );
+        const { sql, params } = retentionQuery(input, access, periods);
+        const res = await query(connection, sql, params, value);
         const map = new Map<string, { size: number; retained: number[] }>();
         for (const r of res.rows) {
           const day = String(r.cohort_day);

@@ -38,7 +38,7 @@ SDK 不从文本生成栈帧；Collector 的结构化 ErrorFrame 协议和 CLI �
 
 每次请求最多 20 事件、32 KiB，每事件最多 8 KiB。默认内存队列最多 200 事件/256 KiB，普通事件最多占 150 个位置，错误可淘汰未在途的普通事件。普通事件达到完整批次（`batchSize` 或 `batchBytes`）立即发出，余量按默认 1 秒间隔合并发送，错误立即调度；每实例同一时刻最多一个请求。`limits` 只允许在协议上界内调整队列、批次和重试预算。
 
-默认不采样；`sampleRate.event` 和 `sampleRate.error` 可显式设置 0 到 1（含端点）。0 关闭对应类别的采集并计入 `sampled`，另一类别独立生效；只有保留事件才携带大于 0 的采样比例。每事件最多尝试 5 次，自首次发送起最多 60 秒，429 在实例范围遵守 Retry-After 与退避且保持当前端点；冷却同时约束已排队事件、新事件、flush 和离页补发，仍受每事件重试总预算约束。来自反代或网关的非 JSON 401/403 仍锁定鉴权失败并丢弃队列，400/404/415 立即丢弃，413 触发分批/丢弃；其他未知结果轮换配置内端点，保留原 ID 与快照。
+默认不采样；`sampleRate.event` 和 `sampleRate.error` 可显式设置 0 到 1（含端点）。0 关闭对应类别的采集并计入 `sampled`，另一类别独立生效；只有保留事件才携带大于 0 的采样比例。每事件最多尝试 5 次，自首次发送起最多 60 秒，429 在实例范围遵守 Retry-After 与退避且保持当前端点；常规请求和离页补发在收到 429 响应头时登记冷却。冷却同时约束已排队事件、新事件、flush 和离页补发，仍受每事件重试总预算约束。来自反代或网关的非 JSON 401/403 仍锁定鉴权失败并丢弃队列，400/404/415 立即丢弃，413 触发分批/丢弃；其他未知结果轮换配置内端点，保留原 ID 与快照。
 
 429 响应体为空、不是 JSON、不满足错误结构或在请求截止前未结束时，仍按已收到的响应头 Retry-After 等待并保留当前端点；未经完整校验的错误索引不用于丢弃事件。合法错误结构中的 retry_after_ms 与响应头取更长等待时间。超长冷却采用有界的分段定时器等待，不提前发送。
 
@@ -70,7 +70,7 @@ Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry
 
 除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、忽略 `undefined` 可选属性、脱敏前端堆栈采集（`captureStackFrames: true`）、三层身份标识（`localStorage` 持久化 `device_id`、`sessionStorage` 30 分钟滚动 `session_id`、`identify(userId)` 设置事件的业务用户标识，可通过 `persistence: 'memory'` 关闭本地存储）、结构化低熵端环境与 UTM 白名单自动采集（`platform`、`device_type`、`os`、`browser`、`route`、`referrer_host`、`locale`、`viewport`、`utm_*`，可通过 `autoContext: false` 关闭；同时支持 `country`/`region`/`city` 粗粒度地域上下文透传，浏览器上报时由 Collector 边缘自动补齐且不保存 IP）、静态/动态公共属性（`registerProperties`）、单调事件计时器（`trackTimerStart`/`Pause`/`Resume`/`End` -> `event_duration_ms`）、服务端用户画像原子操作（`profileSet`/`profileSetOnce`/`profileIncrement`/`profileUnset`）、浏览器离线队列持久化（`offlineQueue: true`）、页面停留时长（`autoPageLeave` -> `page_leave`）、调试与干跑模式（`debug: true | 'dry_run'`）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）。
 
-停用采集会清空未发送的事件、计时器和错误去重记录，并取消正在准备或发送的画像请求。画像输入读取失败或校验期间停用采集时返回 false。重新开启后，页面停留时间从重新开启时计算。采集过程中执行的回调如果停用或关闭客户端，该次采集返回 null。离页补发和常规请求共用每个事件的尝试次数上限。启用链路的统一入口要求 flush 和 close 的 timeoutMs 为 1–30000 的整数，超出范围时两路均不启动该操作。
+停用采集会清空未发送的事件、计时器和错误去重记录，并取消在途的离页补发和正在准备或发送的画像请求。画像输入读取失败或校验期间停用采集时返回 false。重新开启后，页面停留时间从重新开启时计算。采集过程中执行的回调如果停用或关闭客户端，该次采集返回 null。离页补发和常规请求共用每个事件的尝试次数上限。启用链路的统一入口要求 flush 和 close 的 timeoutMs 为 1–30000 的整数，超出范围时两路均不启动该操作。
 
 离线队列绑定项目、环境、服务、release 和 build ID。干跑队列仅留在内存，离页补送沿用干跑地址。画像写入只有收到 Collector 可重试且明确未提交的错误时才自动换端点。响应丢失或提交结果未知时，调用方可先查画像确认结果。
 

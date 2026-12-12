@@ -204,6 +204,27 @@ it('records partial exports with exit 3 after a later-page failure', async () =>
     complete: false,
   });
 });
+it.each(['', ' ', '\t'])(
+  'property: a blank cursor %j cannot certify a complete event export',
+  async (cursor) => {
+    for (const pages of [0, 1, 3]) {
+      const output = join(await temp(), 'events.ndjson');
+      let calls = 0;
+      const io = ioFixture(async () => {
+        const index = calls++;
+        return Response.json(
+          page(index < pages ? `next-${index}` : index === pages ? cursor : null, [String(index)]),
+        );
+      });
+      expect(await runCli(['export', ...filters, '--out', output], io)).toBe(3);
+      expect(calls).toBe(pages + 1);
+      expect(JSON.parse(await readFile(`${output}.manifest.json`, 'utf8'))).toMatchObject({
+        count: pages,
+        complete: false,
+      });
+    }
+  },
+);
 it('rejects repeated pagination cursors and preserves partial output', async () => {
   const directory = await temp();
   const output = join(directory, 'cycle.ndjson');

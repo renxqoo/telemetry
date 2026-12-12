@@ -13,7 +13,7 @@ import type {
 } from '../../protocol/src/types.js';
 import { maximumTimerDelayMs, type Configuration } from './config.js';
 import { normalizeContext, normalizeError, read, safeProperties } from './normalize.js';
-import { ingestRequestEndpoint, sendAttempt, type AttemptResult } from './transport.js';
+import { sendKeepalive, sendAttempt, type AttemptResult } from './transport.js';
 import type {
   CaptureContext,
   FlushOptions,
@@ -121,6 +121,7 @@ export function createClient(
   let closePromise: Promise<FlushResult> | undefined;
   let endpoint = 0;
   let cooldownUntil = 0;
+  let readingRateLimit = false;
   let expectedProject = config.projectId;
   let userId: string | undefined;
   let sessionId: string | undefined;
@@ -130,6 +131,7 @@ export function createClient(
   let enabled = true;
   let generation = 0;
   let supplementing = false;
+  let keepalive: AbortController | undefined;
   let deduplication = new WeakMap<object, { id: string; time: number }>();
   let deduplicatedCount = 0;
   let filtering = false;
@@ -137,6 +139,13 @@ export function createClient(
 
   function closed(): boolean {
     return state === 'closed';
+  }
+
+  function cancelRequests(): void {
+    controller?.abort();
+    controller = undefined;
+    keepalive?.abort();
+    keepalive = undefined;
   }
 
   function notify(): void {
@@ -268,6 +277,10 @@ export function createClient(
     return selected;
   }
 
+  function noteRateLimit(delay: number) {
+    cooldownUntil = Math.max(cooldownUntil, performance.now() + delay);
+  }
+
   async function attempt(entries: Entry[]): Promise<AttemptResult> {
     const currentController = new AbortController();
     controller = currentController;
@@ -299,8 +312,13 @@ export function createClient(
           config.token,
           expectedProject,
           currentController,
-          (retryAfterMs) => {
-            abortResult = { status: 429, retryAfterMs };
+          (result) => {
+            if (currentController.signal.aborted) return;
+            abortResult = result;
+            if (result.status === 429) {
+              readingRateLimit = true;
+              noteRateLimit(result.retryAfterMs ?? 0);
+            }
           },
           dryRunMode,
           config.compression,
@@ -310,6 +328,7 @@ export function createClient(
     } finally {
       if (requestTimer !== undefined) clearTimeout(requestTimer);
       if (onAbort) currentController.signal.removeEventListener('abort', onAbort);
+      readingRateLimit = false;
       if (controller === currentController) controller = undefined;
       for (const entry of entries) {
         entry.inFlight = false;
@@ -902,8 +921,7 @@ export function createClient(
           clearTimeout(timer);
           timer = undefined;
         }
-        controller?.abort();
-        controller = undefined;
+        cancelRequests();
         for (const entry of queue.slice()) remove(entry, 'disabled');
         queuePersistence?.clear();
       }
@@ -933,8 +951,7 @@ export function createClient(
           clearTimeout(timer);
           timer = undefined;
         }
-        controller?.abort();
-        controller = undefined;
+        cancelRequests();
         deduplication = new WeakMap();
         userId = undefined;
         sessionId = undefined;
@@ -971,9 +988,10 @@ export function createClient(
     onClose(cleanup) {
       cleanups.add(cleanup);
     },
-    supplementWithBeacon(send) {
+    supplementWithKeepalive() {
       if (
         !enabled ||
+        readingRateLimit ||
         supplementing ||
         (state !== 'active' && state !== 'flushing') ||
         config.source !== 'browser'
@@ -984,14 +1002,23 @@ export function createClient(
         const now = performance.now();
         for (const entry of queue) if (entry.attempts === 0) entry.readyAt = now;
         const entries = select(true);
-        if (
-          entries.length === 0 ||
-          !send(
-            ingestRequestEndpoint(config.endpoints[endpoint], config.debug === 'dry_run'),
-            canonicalize(envelope(entries)),
-          )
-        )
-          return;
+        if (!entries.length) return;
+        keepalive ??= new AbortController();
+        const signal = AbortSignal.any([
+          keepalive.signal,
+          AbortSignal.timeout(config.limits.requestTimeoutMs),
+        ]);
+        sendKeepalive(
+          config.transport,
+          config.endpoints[endpoint],
+          envelope(entries),
+          dryRunMode,
+          signal,
+          (delay) => {
+            noteRateLimit(delay || config.limits.retryBaseMs);
+            schedule();
+          },
+        );
         for (const entry of entries) {
           entry.firstSent ??= now;
           entry.attempts += 1;

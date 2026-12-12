@@ -70,6 +70,38 @@ it('streams across short trace pages and sends the supplied exact filters withou
   expect((transport.mock.calls[0][0] as URL).href).not.toContain(env.TELEMETRY_TOKEN);
   expect(errors).toContain('"complete":true');
 });
+it.each(['', ' ', '\t'])(
+  'property: a blank cursor %j cannot certify a complete trace export',
+  async (cursor) => {
+    for (const pages of [0, 1, 3]) {
+      let calls = 0;
+      let errors = '';
+      const code = await runCli(['traces', 'list', '--environment', 'test', '--format', 'ndjson'], {
+        env,
+        fetch: async () => {
+          const index = calls++;
+          return Response.json(
+            page(
+              '1',
+              `2026-11-01T00:00:0${9 - index}.000Z`,
+              index < pages ? `next-${index}` : index === pages ? cursor : null,
+            ),
+          );
+        },
+        stdout: () => {},
+        stderr: (line) => {
+          errors += line;
+        },
+      });
+      expect(code).toBe(3);
+      expect(calls).toBe(pages + 1);
+      expect(JSON.parse(errors.trim().split('\n').at(-1)!)).toMatchObject({
+        count: pages,
+        complete: false,
+      });
+    }
+  },
+);
 it('returns nonzero after a later page failure and never reports a complete partial export', async () => {
   let output = '',
     errors = '';

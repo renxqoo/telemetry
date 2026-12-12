@@ -106,8 +106,35 @@ async function readBody(response: Response, signal: AbortSignal): Promise<unknow
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
-export function ingestRequestEndpoint(endpoint: string, dryRun: boolean): string {
+function ingestRequestEndpoint(endpoint: string, dryRun: boolean): string {
   return dryRun ? `${endpoint}?dry_run=true` : endpoint;
+}
+
+export function sendKeepalive(
+  transport: typeof fetch,
+  endpoint: string,
+  envelope: Envelope,
+  dryRun: boolean,
+  signal: AbortSignal,
+  onRateLimit: (delay: number) => void,
+): void {
+  const response = transport(ingestRequestEndpoint(endpoint, dryRun), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: canonicalize(envelope),
+    keepalive: true,
+    signal,
+    credentials: 'omit',
+    redirect: 'error',
+    cache: 'no-store',
+  });
+  void Promise.resolve(response)
+    .then((result) => {
+      if (!signal.aborted && result.status === 429)
+        onRateLimit(parseRetryAfterMs(result.headers.get('retry-after')));
+      return result.body?.cancel();
+    })
+    .catch(() => undefined);
 }
 
 export async function sendAttempt(
@@ -118,7 +145,7 @@ export async function sendAttempt(
   token: string | undefined,
   projectId: string | undefined,
   controller: AbortController,
-  onRateLimit: (retryAfterMs: number) => void,
+  onRejection: (result: AttemptResult) => void,
   dryRun = false,
   compression: Compression = 'gzip',
 ): Promise<AttemptResult> {
@@ -140,15 +167,18 @@ export async function sendAttempt(
     cache: 'no-store',
   });
   let retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'));
-  const quotaResult: AttemptResult = { status: 429, retryAfterMs };
-  if (response.status === 429) onRateLimit(retryAfterMs);
+  const status = response.status;
+  if ([400, 401, 403, 404, 415].includes(status)) {
+    void response.body?.cancel().catch(() => undefined);
+    return { status };
+  }
+  const fallback: AttemptResult = status === 429 ? { status, retryAfterMs } : { status };
+  if (status === 429 || status === 413) onRejection(fallback);
   let payload: unknown;
   try {
     payload = await readBody(response, controller.signal);
   } catch (error) {
-    if (response.status === 429) return quotaResult;
-    if ([400, 401, 403, 404, 413, 415].includes(response.status))
-      return { status: response.status };
+    if (status === 429 || status === 413) return fallback;
     throw error;
   }
   if (response.status === 200) {
@@ -171,17 +201,15 @@ export async function sendAttempt(
   }
   const result = errorSchema.safeParse(payload);
   if (!result.success) {
-    if (response.status === 429) return quotaResult;
-    if ([400, 401, 403, 404, 413, 415].includes(response.status))
-      return { status: response.status };
-    return { status: response.status >= 500 ? response.status : 0 };
+    if (status === 429 || status === 413 || status >= 500) return fallback;
+    return { status: 0 };
   }
   const data = result.data;
   const seen = new Set<number>();
   for (const item of data.error.items ?? []) {
     const event = envelope.events[item.index];
     if (!event || seen.has(item.index) || (item.id !== undefined && item.id !== event.id))
-      return response.status === 429 ? quotaResult : { status: 0 };
+      return status === 429 || status === 413 ? fallback : { status: 0 };
     seen.add(item.index);
   }
   retryAfterMs = Math.max(retryAfterMs, data.error.retry_after_ms ?? 0);

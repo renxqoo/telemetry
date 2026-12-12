@@ -1065,15 +1065,18 @@ removed AS (
  USING closed c
  WHERE r.project_id=c.project_id AND r.environment=c.environment AND r.bucket_hour=c.bucket_hour
    AND r.service=c.service AND r.source=c.source AND r.kind=c.kind AND r.name=c.name AND r.shard_id > 0
- RETURNING r.project_id,r.environment,r.bucket_hour,r.service,r.source,r.kind,r.name,r.event_count,r.retain_until
+ RETURNING r.project_id,r.environment,r.bucket_hour,r.service,r.source,r.kind,r.name,r.event_count,r.retain_until,r.first_expiry,r.has_anonymous_device
 )
 INSERT INTO telemetry.event_rollups_hourly
- (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
-SELECT project_id,environment,bucket_hour,service,source,kind,name,0,sum(event_count)::bigint,max(retain_until)
+ (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until,first_expiry,has_anonymous_device)
+SELECT project_id,environment,bucket_hour,service,source,kind,name,0,sum(event_count)::bigint,max(retain_until),
+       min(COALESCE(first_expiry,bucket_hour+interval '24 hours')),bool_or(has_anonymous_device)
 FROM removed
 GROUP BY 1,2,3,4,5,6,7
 ON CONFLICT (project_id,environment,bucket_hour,service,source,kind,name,shard_id)
 DO UPDATE SET event_count=telemetry.event_rollups_hourly.event_count + EXCLUDED.event_count,
+              first_expiry=LEAST(COALESCE(telemetry.event_rollups_hourly.first_expiry,EXCLUDED.bucket_hour+interval '24 hours'),EXCLUDED.first_expiry),
+              has_anonymous_device=telemetry.event_rollups_hourly.has_anonymous_device OR EXCLUDED.has_anonymous_device,
               retain_until=GREATEST(telemetry.event_rollups_hourly.retain_until, EXCLUDED.retain_until)`,
           [now],
         );
@@ -1091,10 +1094,10 @@ removed AS (
  WHERE r.project_id=c.project_id AND r.environment=c.environment AND r.bucket_hour=c.bucket_hour
    AND r.service=c.service AND r.name=c.name AND r.status_code=c.status_code AND r.shard_id > 0
  RETURNING r.project_id,r.environment,r.bucket_hour,r.service,r.name,r.status_code,
-           r.span_count,r.error_count,r.duration_sum_ns,r.duration_max_ns,r.hist_buckets,r.retain_until
+           r.span_count,r.error_count,r.duration_sum_ns,r.duration_max_ns,r.hist_buckets,r.retain_until,r.first_expiry
 )
 INSERT INTO telemetry.trace_rollups_hourly
- (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until)
+ (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until,first_expiry)
 SELECT project_id,environment,bucket_hour,service,name,status_code,0,
        sum(span_count)::bigint,sum(error_count)::bigint,sum(duration_sum_ns)::numeric(30,0),max(duration_max_ns)::numeric(20,0),
        ARRAY[
@@ -1103,7 +1106,7 @@ SELECT project_id,environment,bucket_hour,service,name,status_code,0,
         COALESCE(sum(hist_buckets[7]),0)::bigint,COALESCE(sum(hist_buckets[8]),0)::bigint,COALESCE(sum(hist_buckets[9]),0)::bigint,
         COALESCE(sum(hist_buckets[10]),0)::bigint,COALESCE(sum(hist_buckets[11]),0)::bigint,COALESCE(sum(hist_buckets[12]),0)::bigint
        ],
-       max(retain_until)
+       max(retain_until),min(COALESCE(first_expiry,bucket_hour+interval '24 hours'))
 FROM removed
 GROUP BY 1,2,3,4,5,6
 ON CONFLICT (project_id,environment,bucket_hour,service,name,status_code,shard_id)
@@ -1125,6 +1128,7 @@ DO UPDATE SET span_count=telemetry.trace_rollups_hourly.span_count + EXCLUDED.sp
                telemetry.trace_rollups_hourly.hist_buckets[11]+EXCLUDED.hist_buckets[11],
                telemetry.trace_rollups_hourly.hist_buckets[12]+EXCLUDED.hist_buckets[12]
               ],
+              first_expiry=LEAST(COALESCE(telemetry.trace_rollups_hourly.first_expiry,EXCLUDED.bucket_hour+interval '24 hours'),EXCLUDED.first_expiry),
               retain_until=GREATEST(telemetry.trace_rollups_hourly.retain_until, EXCLUDED.retain_until)`,
           [now],
         );

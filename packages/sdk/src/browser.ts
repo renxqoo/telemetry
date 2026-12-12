@@ -64,7 +64,6 @@ const registryKey = Symbol.for('oneaster.telemetry.browser.listeners.v1');
 function listen(
   client: BrowserClient,
   internal: InternalClient,
-  transport: typeof fetch,
   key: string,
   captureGlobalErrors: boolean,
   flushPageLeave: () => void,
@@ -121,22 +120,7 @@ function listen(
     },
     visibility: (pageHide) => {
       if (pageHide) flushPageLeave();
-      internal.supplementWithBeacon((endpoint, body) => {
-        void Promise.resolve(
-          transport(endpoint, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body,
-            keepalive: true,
-            credentials: 'omit',
-            redirect: 'error',
-            cache: 'no-store',
-          }),
-        )
-          .then((response) => response?.body?.cancel?.())
-          .catch(() => undefined);
-        return true;
-      });
+      internal.supplementWithKeepalive();
     },
   };
   const subscriptions = registry.groups.get(key) ?? [];
@@ -276,7 +260,6 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
     listen(
       client,
       internal,
-      config.transport,
       JSON.stringify([
         config.envelope.project_key,
         config.envelope.environment,

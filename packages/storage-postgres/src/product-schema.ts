@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS telemetry.trace_rollups_hourly (
  retain_until timestamptz NOT NULL,
  PRIMARY KEY (project_id, environment, bucket_hour, service, name, status_code, shard_id)
 );
+ALTER TABLE telemetry.event_rollups_hourly
+ ADD COLUMN IF NOT EXISTS first_expiry timestamptz,
+ ADD COLUMN IF NOT EXISTS has_anonymous_device boolean NOT NULL DEFAULT true;
+ALTER TABLE telemetry.trace_rollups_hourly ADD COLUMN IF NOT EXISTS first_expiry timestamptz;
 CREATE INDEX IF NOT EXISTS trace_rollups_bucket_idx ON telemetry.trace_rollups_hourly
  (project_id, environment, bucket_hour, service);
 CREATE INDEX IF NOT EXISTS trace_rollups_retain_idx ON telemetry.trace_rollups_hourly USING brin (retain_until);
@@ -531,16 +535,19 @@ BEGIN
  v_shard := (abs(pg_backend_pid()) & 15)::smallint;
 
  INSERT INTO telemetry.event_rollups_hourly
-  (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until)
- SELECT p_project_id,p_environment,v_bucket,p_service,p_source,g.kind,g.name,v_shard,g.cnt,p_retain
+  (project_id,environment,bucket_hour,service,source,kind,name,shard_id,event_count,retain_until,first_expiry,has_anonymous_device)
+ SELECT p_project_id,p_environment,v_bucket,p_service,p_source,g.kind,g.name,v_shard,g.cnt,p_retain,p_retain,g.anonymous_device
  FROM (
-  SELECT u.kind, u.name, count(*)::bigint AS cnt
-  FROM unnest(p_kinds,p_names) AS u(kind,name)
+  SELECT u.kind, u.name, count(*)::bigint AS cnt,
+         bool_or(NULLIF(u.ctx->>'user_id','') IS NULL AND NULLIF(u.ctx->>'device_id','') IS NOT NULL) AS anonymous_device
+  FROM unnest(p_kinds,p_names,p_contexts) AS u(kind,name,ctx)
   GROUP BY u.kind, u.name
   ORDER BY u.kind COLLATE "C", u.name COLLATE "C"
  ) g
  ON CONFLICT (project_id,environment,bucket_hour,service,source,kind,name,shard_id)
  DO UPDATE SET event_count = telemetry.event_rollups_hourly.event_count + EXCLUDED.event_count,
+               first_expiry = LEAST(COALESCE(telemetry.event_rollups_hourly.first_expiry, v_bucket + interval '24 hours'), p_retain),
+               has_anonymous_device = telemetry.event_rollups_hourly.has_anonymous_device OR EXCLUDED.has_anonymous_device,
                retain_until = GREATEST(telemetry.event_rollups_hourly.retain_until, EXCLUDED.retain_until);
 
  SELECT
@@ -707,7 +714,12 @@ BEGIN
      AND (
       i.resolved_in_release IS NULL
       OR p_release = i.resolved_in_release
-      OR p_release IS DISTINCT FROM i.last_release
+      OR (p_release IS DISTINCT FROM i.last_release AND NOT EXISTS (
+       SELECT 1 FROM telemetry.telemetry_events prior
+       WHERE prior.project_id=p_project_id AND prior.environment=p_environment AND prior.service=p_service
+        AND prior.kind='error' AND prior.fingerprint=d.fp AND prior.source=p_source AND prior.release=p_release
+        AND prior.received_at <= i.resolved_at AND prior.retain_until > p_now AND prior.event_id <> ALL(p_ids)
+      ))
      )
    RETURNING i.fingerprint, i.error_type, i.error_code, i.safe_message, i.last_event_id, i.last_release, i.regression_count
   ),
@@ -756,7 +768,7 @@ BEGIN
   WHERE i.project_id = p_project_id
     AND i.environment = p_environment
     AND i.fingerprint = d.fp
-    AND i.last_seen_at < p_now - interval '5 seconds';
+    AND i.last_seen_at <= p_now;
  END IF;
 END $$;
 
@@ -779,11 +791,11 @@ BEGIN
  v_bucket := date_trunc('hour', p_now AT TIME ZONE 'UTC') AT TIME ZONE 'UTC';
  v_shard := (abs(pg_backend_pid()) & 15)::smallint;
  INSERT INTO telemetry.trace_rollups_hourly
-  (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until)
+  (project_id,environment,bucket_hour,service,name,status_code,shard_id,span_count,error_count,duration_sum_ns,duration_max_ns,hist_buckets,retain_until,first_expiry)
  SELECT p_project_id,p_environment,v_bucket,g.service,g.name,g.status_code,v_shard,
         g.cnt,g.err_cnt,g.dur_sum,g.dur_max,
         g.hist_buckets,
-        p_retain
+        p_retain,p_retain
  FROM (
   SELECT
    u.service,
@@ -818,6 +830,7 @@ BEGIN
    telemetry.trace_rollups_hourly.hist_buckets[11] + EXCLUDED.hist_buckets[11],
    telemetry.trace_rollups_hourly.hist_buckets[12] + EXCLUDED.hist_buckets[12]
   ],
+  first_expiry = LEAST(COALESCE(telemetry.trace_rollups_hourly.first_expiry, v_bucket + interval '24 hours'), p_retain),
   retain_until = GREATEST(telemetry.trace_rollups_hourly.retain_until, EXCLUDED.retain_until);
 END $$;
 
@@ -1135,6 +1148,43 @@ CREATE OR REPLACE FUNCTION telemetry.count_alert_window(p_rule_id uuid, p_as_of 
  $$;
 REVOKE ALL ON FUNCTION telemetry.count_alert_window(uuid,timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.count_alert_window(uuid,timestamptz) TO telemetry_worker;
+CREATE OR REPLACE FUNCTION telemetry.event_drop_window(p_rule_id uuid, p_as_of timestamptz)
+ RETURNS TABLE(observed numeric,breached boolean)
+ LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$
+ WITH bounds AS (
+  SELECT project_id,environment,service,event_name,source,threshold_value::text::numeric AS threshold,
+         date_trunc('hour',p_as_of,'UTC') AS upper_bound,
+         make_interval(hours => (window_seconds + 3599) / 3600) AS width
+  FROM telemetry.alert_rules WHERE id=p_rule_id AND kind='event_drop' AND enabled
+ ), hourly AS (
+  SELECT r.bucket_hour,sum(r.event_count) AS total,
+         bool_or(COALESCE(r.first_expiry,r.bucket_hour+interval '24 hours') <= p_as_of) AS recheck
+  FROM bounds b JOIN telemetry.event_rollups_hourly r USING (project_id,environment)
+  WHERE r.kind='event' AND (b.service IS NULL OR b.service=r.service)
+    AND (b.event_name IS NULL OR b.event_name=r.name) AND (b.source='all' OR b.source=r.source)
+    AND r.retain_until > p_as_of AND r.bucket_hour >= b.upper_bound - 2*b.width AND r.bucket_hour < b.upper_bound
+  GROUP BY r.bucket_hour
+ ), samples AS (
+  SELECT h.bucket_hour >= b.upper_bound - b.width AS recent,
+         CASE WHEN h.recheck THEN (
+           SELECT count(*) FROM telemetry.telemetry_events e
+           WHERE e.project_id=b.project_id AND e.environment=b.environment AND e.kind='event'
+             AND (b.service IS NULL OR b.service=e.service) AND (b.event_name IS NULL OR b.event_name=e.name)
+             AND (b.source='all' OR b.source=e.source) AND e.retain_until > p_as_of
+             AND e.received_at >= h.bucket_hour AND e.received_at < h.bucket_hour + interval '1 hour'
+         ) ELSE h.total END AS n
+  FROM hourly h CROSS JOIN bounds b
+ ), totals AS (
+  SELECT COALESCE(sum(n) FILTER (WHERE recent),0) AS current_count,
+         COALESCE(sum(n) FILTER (WHERE NOT recent),0) AS previous_count
+  FROM samples
+ )
+ SELECT CASE WHEN previous_count > current_count THEN (previous_count-current_count)*100 / previous_count ELSE 0 END,
+        previous_count > current_count AND threshold > 0 AND (previous_count-current_count)*100 >= previous_count*threshold
+ FROM totals CROSS JOIN bounds
+ $$;
+REVOKE ALL ON FUNCTION telemetry.event_drop_window(uuid,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.event_drop_window(uuid,timestamptz) TO telemetry_worker;
 CREATE OR REPLACE FUNCTION telemetry.trace_alert_window(p_rule_id uuid, p_as_of timestamptz)
  RETURNS TABLE(hist_buckets bigint[],max_ns numeric)
  LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog AS $$

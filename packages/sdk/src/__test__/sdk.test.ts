@@ -908,6 +908,118 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
       expect(JSON.parse(result.stdout)).toEqual({ requests: 1, overflowWarnings: 0 });
     },
   );
+  it.each([400, 401, 403, 404, 413, 415])(
+    'property: a stalled HTTP %i body cannot cause blind replay or endpoint rotation',
+    async (status) => {
+      const cancel = vi.fn();
+      const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
+        transport.mock.calls.length === 1
+          ? new Response(new ReadableStream({ cancel }), { status })
+          : acknowledgement(payload(init)),
+      );
+      const client = browser({
+        transport,
+        limits: { requestTimeoutMs: 25, retryBaseMs: 1, retryMaxMs: 1 },
+      });
+      const ids = [client.track('model_viewed'), client.track('model_viewed')];
+      const pending = client.flush();
+      await settle(100);
+      const result = await pending;
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(transport.mock.calls.map((call) => payload(call[1]).events.length)).toEqual(
+        status === 413 ? [2, 1, 1] : [2],
+      );
+      expect(new Set(transport.mock.calls.map(([url]) => url)).size).toBe(1);
+      expect(result.acknowledgedIds).toEqual(status === 413 ? ids : []);
+      expect(result.droppedCount).toBe(status === 413 ? 0 : 2);
+    },
+  );
+
+  it.each(['pagehide', 'visibilitychange'])(
+    'property: %s cannot bypass a 429 while the ordinary response body is stalled',
+    async (event) => {
+      const target = new EventTarget();
+      vi.stubGlobal('window', target);
+      vi.stubGlobal('document', Object.assign(target, { visibilityState: 'hidden' }));
+      const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
+        transport.mock.calls.length === 1
+          ? new Response(new ReadableStream(), { status: 429, headers: { 'retry-after': '2' } })
+          : acknowledgement(payload(init)),
+      );
+      const client = browser({
+        transport,
+        limits: { requestTimeoutMs: 50, retryBaseMs: 10, retryMaxMs: 10 },
+      });
+      const id = client.track('model_viewed');
+      const pending = client.flush();
+      await settle(10);
+      target.dispatchEvent(new Event(event));
+      await settle(1980);
+      expect(transport).toHaveBeenCalledTimes(1);
+      await settle(100);
+      expect((await pending).acknowledgedIds).toEqual([id]);
+    },
+  );
+
+  it.each([1, 2, 3])(
+    'property: a keepalive Retry-After of %i seconds delays ordinary retries and later supplements',
+    async (seconds) => {
+      const target = new EventTarget();
+      vi.stubGlobal('window', target);
+      const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
+        transport.mock.calls.length === 1
+          ? new Response(null, { status: 429, headers: { 'retry-after': String(seconds) } })
+          : acknowledgement(payload(init)),
+      );
+      const client = browser({ transport, limits: { retryBaseMs: 10, retryMaxMs: 10 } });
+      const id = client.track('model_viewed');
+      target.dispatchEvent(new Event('pagehide'));
+      expect(transport.mock.calls[0]?.[1]?.keepalive).toBe(true);
+      await settle(20);
+      const pending = client.flush();
+      target.dispatchEvent(new Event('pagehide'));
+      await settle(seconds * 1000 - 21);
+      expect(transport).toHaveBeenCalledTimes(1);
+      await settle(10);
+      expect((await pending).acknowledgedIds).toEqual([id]);
+    },
+  );
+
+  it.each(['disable', 'close'])(
+    'property: %s cancels a pending keepalive and its late quota response cannot delay a fresh capture',
+    async (action) => {
+      const target = new EventTarget();
+      vi.stubGlobal('window', target);
+      let release!: (response: Response) => void;
+      const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
+        init?.keepalive
+          ? new Promise((resolve) => {
+              release = resolve;
+            })
+          : acknowledgement(payload(init)),
+      );
+      const client = browser({ transport });
+      client.track('model_viewed');
+      target.dispatchEvent(new Event('pagehide'));
+      const signal = transport.mock.calls[0]?.[1]?.signal;
+      if (action === 'disable') {
+        client.setEnabled(false);
+        client.setEnabled(true);
+      } else {
+        await client.close({ timeoutMs: 0 });
+      }
+      release(new Response(null, { status: 429, headers: { 'retry-after': '60' } }));
+      await settle(1);
+      expect(signal?.aborted).toBe(true);
+      if (action === 'disable') {
+        const next = client.track('model_viewed');
+        const pending = client.flush({ timeoutMs: 100 });
+        await settle(100);
+        expect((await pending).acknowledgedIds).toEqual([next]);
+      }
+    },
+  );
+
   it('does not bypass instance Retry-After with a new error, flush, or Beacon', async () => {
     const listeners = new Map<string, EventListener>();
     vi.stubGlobal('window', { addEventListener() {}, removeEventListener() {} });
