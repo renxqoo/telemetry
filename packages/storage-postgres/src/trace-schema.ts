@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS telemetry.span_receipts (
  CHECK(trace_id ~ '^[a-f0-9]{32}$' AND trace_id <> repeat('0',32)),CHECK(span_id ~ '^[a-f0-9]{16}$' AND span_id <> repeat('0',16)),
  CHECK(retain_until>first_received_at AND tombstone_until>retain_until)
 );
+ALTER TABLE telemetry.span_receipts ADD COLUMN IF NOT EXISTS credential_ref text;
+CREATE INDEX IF NOT EXISTS span_receipts_activity ON telemetry.span_receipts(project_id,environment,first_received_at DESC) WHERE credential_ref IS NOT NULL;
 CREATE TABLE IF NOT EXISTS telemetry.trace_spans (
  project_id text NOT NULL,environment text NOT NULL,trace_id text NOT NULL,span_id text NOT NULL,service text NOT NULL,
  received_at timestamptz NOT NULL,retain_until timestamptz NOT NULL,policy_version text NOT NULL,name text NOT NULL,
@@ -113,6 +115,7 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION telemetry.confirm_span_receipts(jsonb,uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.confirm_span_receipts(jsonb,uuid) TO telemetry_collector;
+DROP FUNCTION IF EXISTS telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean);
 CREATE OR REPLACE FUNCTION telemetry.append_spans_tx(
  p_project_id text,
  p_environment text,
@@ -136,7 +139,8 @@ CREATE OR REPLACE FUNCTION telemetry.append_spans_tx(
  p_status_codes integer[],
  p_duration_ns numeric[],
  p_payloads jsonb[],
- p_require_ha boolean
+ p_require_ha boolean,
+ p_credential_ref text
 ) RETURNS boolean
  LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
 DECLARE
@@ -165,8 +169,8 @@ BEGIN
  v_tombstone := v_now + ((p_retention_days + p_receipt_days) * interval '24 hours');
  WITH ins AS (
   INSERT INTO telemetry.span_receipts
-   (project_id,environment,trace_id,span_id,service,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version)
-  SELECT p_project_id,p_environment,u.trace_id,u.span_id,u.service,u.digest,v_now,v_retain,v_tombstone,p_operation_id,p_nonce,p_policy_version
+   (project_id,environment,trace_id,span_id,service,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version,credential_ref)
+  SELECT p_project_id,p_environment,u.trace_id,u.span_id,u.service,u.digest,v_now,v_retain,v_tombstone,p_operation_id,p_nonce,p_policy_version,p_credential_ref
   FROM unnest(p_trace_ids,p_span_ids,p_services,p_digests) AS u(trace_id,span_id,service,digest)
   ON CONFLICT DO NOTHING
   RETURNING 1
@@ -190,8 +194,8 @@ BEGIN
  END IF;
  RETURN false;
 END $$;
-REVOKE ALL ON FUNCTION telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean,text) TO telemetry_collector;
 REVOKE ALL ON telemetry.span_receipts,telemetry.trace_spans FROM PUBLIC;
 GRANT SELECT,INSERT ON telemetry.span_receipts,telemetry.trace_spans TO telemetry_collector;
 GRANT SELECT ON telemetry.span_receipts,telemetry.trace_spans TO telemetry_query;

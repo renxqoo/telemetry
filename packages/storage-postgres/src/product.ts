@@ -442,6 +442,79 @@ function mapStoredEventRow(r: Record<string, any>): StoredEvent {
   };
 }
 
+async function protectScopeRemoval(
+  runtime: ProductStoreRuntime,
+  c: Connection,
+  b: Budget,
+  project: string,
+  config: Record<string, unknown>,
+) {
+  type Scope = { id: string; services: string[]; environments: string[] };
+  const next = (config.projects as Scope[]).find((x) => x.id === project);
+  if (!next) return;
+  const exec = async (sql: string, args: unknown[]) => (await runtime.query(c, sql, args, b)).rows;
+  const current = (
+    await exec(
+      `SELECT p->'services' AS services,p->'environments' AS environments FROM telemetry.control_settings,jsonb_array_elements(config_json->'projects') p WHERE p->>'id'=$1 FOR UPDATE OF control_settings`,
+      [project],
+    )
+  )[0] as Scope | undefined;
+  if (!current) return;
+  const envs = current.environments.filter((x) => !next.environments.includes(x)),
+    services = current.services.filter((x) => !next.services.includes(x));
+  if (!envs.length && !services.length) return;
+  await exec(
+    "SELECT set_config('telemetry.console','true',true),set_config('telemetry.project_id',$1,true)",
+    [project],
+  );
+  if (
+    (
+      await exec(
+        `SELECT 1 FROM telemetry.console_members,jsonb_array_elements(grants) g
+WHERE g->>'project_id'=$1 AND (g->'environments' ?| $2::text[] OR g->'services' ?| $3::text[])
+UNION ALL SELECT 1 FROM telemetry.console_boards WHERE project_id=$1 AND (definition->>'environment'=ANY($2::text[]) OR definition->>'service'=ANY($3::text[])) LIMIT 1`,
+        [project, envs, services],
+      )
+    ).length
+  )
+    throw new StoreError('config_conflict');
+  for (const env of current.environments) {
+    const all = envs.includes(env),
+      affected = all ? current.services : services;
+    if (!affected.length) continue;
+    await exec(
+      `SELECT set_config('telemetry.environment',$1,true),set_config('telemetry.services',$2::text[]::text,true),set_config('telemetry.kinds','{event,log,error,span}',true)`,
+      [env, affected],
+    );
+    const used = await exec(
+      `SELECT 1 FROM telemetry.telemetry_events WHERE project_id=$1 AND environment=$2 AND service=ANY($3)
+UNION ALL SELECT 1 FROM telemetry.trace_spans WHERE project_id=$1 AND environment=$2 AND service=ANY($3)
+UNION ALL SELECT 1 FROM telemetry.ingest_rejections WHERE project_id=$1 AND environment=$2 AND service=ANY($3)
+UNION ALL SELECT 1 FROM telemetry.alert_rules WHERE project_id=$1 AND environment=$2 AND (service=ANY($3) OR $4)
+UNION ALL SELECT 1 FROM telemetry.source_maps WHERE project_id=$1 AND service=ANY($5)
+UNION ALL SELECT 1 FROM telemetry.identity_links WHERE project_id=$1 AND environment=$2 AND $4
+UNION ALL SELECT 1 FROM telemetry.profile_records WHERE project_id=$1 AND environment=$2 AND $4 LIMIT 1`,
+      [project, env, affected, all, services],
+    );
+    if (used.length) throw new StoreError('config_conflict');
+    for (const service of affected) {
+      await exec(
+        `SELECT set_config('telemetry.kinds','{replay}',true),set_config('telemetry.replay_service',$1,true)`,
+        [service],
+      );
+      if (
+        (
+          await exec(
+            'SELECT 1 FROM telemetry.replay_recordings WHERE project_id=$1 AND environment=$2 AND service=$3 LIMIT 1',
+            [project, env, service],
+          )
+        ).length
+      )
+        throw new StoreError('config_conflict');
+    }
+  }
+}
+
 export function createProductStores(runtime: ProductStoreRuntime): {
   jobs: ReturnType<typeof createAnalyticsJobs>;
   issues: IssueStore;
@@ -3183,6 +3256,8 @@ FROM summary s`,
           undefined,
           value,
         );
+        if (action === 'update_project')
+          await protectScopeRemoval(runtime, connection, value, target, config);
         const nextRev = expectedRevision + 1;
         const nowIso = new Date().toISOString();
         const normalized = {

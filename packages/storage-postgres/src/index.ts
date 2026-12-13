@@ -52,7 +52,7 @@ function hashAllowedServices(services: readonly string[]): string {
 }
 
 const appendEventsSql =
-  'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)';
+  'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)';
 const findEventsSql =
   'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)';
 const getEventSql =
@@ -319,6 +319,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             srArr,
             requireHa,
             levelArr,
+            current.credentialRef,
           ],
           value,
           'telemetry_append_events_tx',
@@ -666,6 +667,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
               arrays.srArr,
               requireHa,
               arrays.levelArr,
+              scope.credentialRef,
             ],
             value,
             'telemetry_append_events_tx',
@@ -752,6 +754,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
       current.policyVersion,
       current.retentionDays,
       current.receiptDays,
+      current.credentialRef,
       logs,
     ]);
     return eventDispatcher.enqueue(laneKey, batch, operation);
@@ -1026,7 +1029,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.trace_spans','INSERT')
    AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','INSERT')
    AND has_function_privilege(current_user,'telemetry.confirm_span_receipts(jsonb,uuid)','EXECUTE')
-   AND has_function_privilege(current_user,'telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.append_spans_tx(text,text,text[],text,integer,integer,uuid,uuid,text[],text[],text[],text[],text[],text[],integer[],bigint[],text[],numeric[],numeric[],integer[],numeric[],jsonb[],boolean,text)','EXECUTE')
    AND NOT has_column_privilege(current_user,'telemetry.span_receipts','payload_digest','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.span_receipts','DELETE')
  ELSE has_table_privilege(current_user,'telemetry.trace_spans','SELECT') AND has_table_privilege(current_user,'telemetry.span_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.trace_query_audit','INSERT')
    AND has_function_privilege(current_user,'telemetry.find_spans_tx(text,text,text[],timestamptz,timestamptz,integer,integer,text,text,text,text,integer,numeric,numeric,timestamptz,text,text,text,text,text,text,text,integer,boolean)','EXECUTE') END AS trace_ready,
@@ -1057,7 +1060,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_table_privilege(current_user,'telemetry.telemetry_events','SELECT') AND has_table_privilege(current_user,'telemetry.telemetry_events','INSERT')
    AND has_table_privilege(current_user,'telemetry.ingest_receipts','SELECT') AND has_table_privilege(current_user,'telemetry.ingest_receipts','INSERT')
    AND has_column_privilege(current_user,'telemetry.ingest_receipts','confirmation_nonce','UPDATE') AND NOT has_table_privilege(current_user,'telemetry.ingest_receipts','DELETE')
-   AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[])','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[],text)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[])','EXECUTE')
    AND has_table_privilege(current_user,'telemetry.identity_history','INSERT')
    AND has_column_privilege(current_user,'telemetry.telemetry_events','identity_epoch','INSERT')

@@ -62,6 +62,7 @@ export interface Edit {
   after?: (result: any, data: Row) => void;
   secret?: boolean;
   closeOnSave?: boolean;
+  result?: (response: Row, data: Row) => ReactNode;
   preview?: (data: Row) => ReactNode;
   confirm?: string;
   render?: (row: Row, set: (v: Row) => void) => ReactNode;
@@ -79,6 +80,11 @@ export function Editor({ edit, close }: { edit: Edit; close: () => void }) {
     [response, result] = useState<Row>();
   const [json, mode] = useState(false);
   const [conflict, diff] = useState<Row>();
+  function dismiss() {
+    if (done && edit.result && edit.path.startsWith('admin/'))
+      void profile().catch(() => notify('权限刷新失败，请重新加载页面'));
+    close();
+  }
   const dirty = !done && (invalid || JSON.stringify(data) !== JSON.stringify(edit.value ?? {}));
   useLayoutEffect(() => {
     if (!dirty && !busy) return;
@@ -122,7 +128,7 @@ export function Editor({ edit, close }: { edit: Edit; close: () => void }) {
       );
       finish(true);
       result(value);
-      if (edit.path.startsWith('admin/')) await profile();
+      if (edit.path.startsWith('admin/') && !edit.result) await profile();
       refresh();
       edit.after?.(value, data);
       if (edit.closeOnSave || (!edit.secret && !edit.after && value?.revision === undefined)) {
@@ -154,7 +160,7 @@ export function Editor({ edit, close }: { edit: Edit; close: () => void }) {
       close={() => {
         if (busy) return;
         if (dirty) confirmDiscard(true);
-        else close();
+        else dismiss();
       }}
       desc={edit.note && typeof edit.note === 'string' ? edit.note : '请核对作用范围与变更内容'}
     >
@@ -176,16 +182,19 @@ export function Editor({ edit, close }: { edit: Edit; close: () => void }) {
       )}
       {done ? (
         <>
-          <h3>操作已提交</h3>
+          <h3>{edit.result ? '凭证已创建' : '操作已提交'}</h3>
           {edit.secret && <p className="warn">一次性凭据仅在此显示，请立即安全保存。</p>}
-          {response && (
-            <Raw
-              value={response}
-              label={edit.secret || response.dsn ? '接入信息' : '提交结果'}
-              expanded={!!(edit.secret || response.dsn)}
-            />
-          )}
-          <Button onClick={close}>关闭</Button>
+          {response &&
+            (edit.result ? (
+              edit.result(response, data)
+            ) : (
+              <Raw
+                value={response}
+                label={edit.secret || response.dsn ? '接入信息' : '提交结果'}
+                expanded={!!(edit.secret || response.dsn)}
+              />
+            ))}
+          <Button onClick={dismiss}>关闭</Button>
         </>
       ) : (
         <form
@@ -198,9 +207,10 @@ export function Editor({ edit, close }: { edit: Edit; close: () => void }) {
         >
           <div className="steps">
             <span aria-current={!review ? 'step' : undefined}>
-              1　{edit.value ? '编辑内容' : '核对操作'}
+              1　{edit.result ? '配置接入' : edit.value ? '编辑内容' : '核对操作'}
             </span>
             <span aria-current={review ? 'step' : undefined}>2　确认提交</span>
+            {edit.result && <span>3　安装与验证</span>}
           </div>
           <Failure error={error} />
           {rev !== undefined && <small>基于版本 {rev}</small>}

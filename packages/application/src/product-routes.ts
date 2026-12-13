@@ -37,6 +37,8 @@ import type {
 } from '../../storage-contract/src/index.js';
 import {
   accountPermissions,
+  scopeSettings,
+  credentialName,
   eventQuotaSchema,
   resourceQuotas,
   logRules,
@@ -577,6 +579,8 @@ const projectCreateSchema = z.strictObject({
 });
 
 const projectPatchSchema = z.strictObject({
+  environment_settings: scopeSettings,
+  service_settings: scopeSettings,
   audiences: audienceDefinitionSchema.optional(),
   name: z.string().min(1).max(128).optional(),
   policy_mode: z.enum(['standard', 'strict']).optional(),
@@ -622,7 +626,47 @@ const projectPatchSchema = z.strictObject({
     .optional(),
 });
 
+const registration = z
+  .strictObject({
+    environment: z
+      .strictObject({
+        id: z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,31}$/),
+        name: z.string().trim().min(1).max(80),
+      })
+      .optional(),
+    service: z
+      .strictObject({
+        id: z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,63}$/),
+        name: z.string().trim().min(1).max(80),
+      })
+      .optional(),
+  })
+  .optional();
+function registerScopes(
+  target: Configuration['projects'][number],
+  input: z.infer<typeof registration>,
+  environments: string[],
+  services: string[],
+) {
+  for (const [field, ids, items] of [
+    ['environment', environments, target.environments],
+    ['service', services, target.services],
+  ] as const) {
+    const extra = input?.[field];
+    const key = field === 'environment' ? 'environment_settings' : 'service_settings';
+    if (extra) {
+      if (!ids.includes(extra.id) || items.includes(extra.id))
+        throw new HttpError('invalid_request');
+      items.push(extra.id);
+      (target[key] ??= []).push(extra);
+    }
+    if (target[key]?.some((s) => s.disabled && ids.includes(s.id)))
+      throw new HttpError('invalid_request');
+  }
+}
 const browserKeyCreateSchema = z.strictObject({
+  display_name: credentialName,
+  registration,
   key: z.string().min(1).max(128).optional(),
   environment: z.string().min(1).max(32),
   service: z.string().min(1).max(64),
@@ -632,6 +676,8 @@ const browserKeyCreateSchema = z.strictObject({
 });
 
 const serviceAccountCreateSchema = z.strictObject({
+  display_name: credentialName,
+  registration,
   key_id: z
     .string()
     .regex(/^[A-Za-z0-9_-]{1,64}$/)
@@ -2401,6 +2447,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!found) throw new HttpError('not_found');
     return jsonResponse({
       ...found,
+      ...(staffFor(c.req.raw)
+        ? { collector_origin: new URL(configuration.endpoints[0]!).origin }
+        : {}),
       service_accounts: found.service_accounts.map(({ secret_sha256: _hash, ...rest }) => rest),
     });
   });
@@ -2438,6 +2487,39 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return jsonResponse({ deleted: true, revision: updated.revision });
   });
 
+  for (const browser of [true, false]) {
+    const route = browser
+      ? '/v1/admin/projects/:id/browser-keys/:credential'
+      : '/v1/admin/projects/:id/service-accounts/:credential';
+    app.patch(route, async (c) => {
+      const request = c.req.raw;
+      const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
+      const id = c.req.param('id'),
+        key = c.req.param('credential');
+      assertProjectAdminScope(scopedProjectId, id);
+      const patch = parseBody(
+        z
+          .strictObject({ display_name: credentialName, disabled: z.boolean().optional() })
+          .refine((v) => Object.keys(v).length > 0),
+        await runtime.readJson(request),
+      );
+      const mutable = cloneConfigMutable(configuration);
+      const project = mutable.projects.find((p: { id: string }) => p.id === id);
+      const entry = browser
+        ? project?.browser_keys.find((v: { key: string }) => v.key === key)
+        : project?.service_accounts.find((v: { key_id: string }) => v.key_id === key);
+      if (!entry) throw new HttpError('not_found');
+      Object.assign(entry, patch);
+      const updated = await commitControlChange(
+        request,
+        mutable,
+        actorKeyId,
+        browser ? 'update_browser_key' : 'update_service_account',
+        key,
+      );
+      return jsonResponse({ revision: updated.revision, ...patch });
+    });
+  }
   app.post('/v1/admin/projects/:id/browser-keys', async (c) => {
     const request = c.req.raw;
     const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
@@ -2447,9 +2529,12 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
+    registerScopes(target, body.registration, [body.environment], [body.service]);
     const key = body.key ?? `pub_${randomBytes(16).toString('hex')}`;
     target.browser_keys.push({
       key,
+      display_name: body.display_name,
+      issued_at: new Date(runtime.now()).toISOString(),
       environment: body.environment,
       service: body.service,
       origins: body.origins,
@@ -2512,12 +2597,17 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
+    if (body.permissions.some((p) => p.startsWith('write:')))
+      registerScopes(target, body.registration, body.environments, body.services);
+    else if (body.registration) throw new HttpError('invalid_request');
     const keyId = body.key_id ?? `sa_${randomBytes(8).toString('hex')}`;
     const secret = randomBytes(32).toString('base64url');
     const token = `${keyId}.${secret}`;
     target.service_accounts.push({
       key_id: keyId,
       secret_sha256: sha256Hex(secret),
+      display_name: body.display_name,
+      issued_at: new Date(runtime.now()).toISOString(),
       environments: body.environments,
       services: body.services,
       permissions: body.permissions,

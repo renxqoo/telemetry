@@ -45,7 +45,7 @@ interface TraceRuntime {
 
 const maxCoalescedSpans = 400;
 const appendSpansSql =
-  'SELECT telemetry.append_spans_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23) AS fast';
+  'SELECT telemetry.append_spans_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) AS fast';
 const findSpansSql =
   'SELECT items_json,row_count,has_more,last_received_at,last_trace_id,last_span_id FROM telemetry.find_spans_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)';
 
@@ -259,6 +259,7 @@ export function createTraceStore(runtime: TraceRuntime): {
           durationNs,
           payloads,
           runtime.requireHa,
+          batch.credentialRef,
         ],
         value,
         'telemetry_append_spans_tx',
@@ -521,6 +522,7 @@ export function createTraceStore(runtime: TraceRuntime): {
               arrays.durationNs,
               arrays.payloads,
               runtime.requireHa,
+              first.credentialRef,
             ],
             value,
             'telemetry_append_spans_tx',
@@ -647,6 +649,7 @@ export function createTraceStore(runtime: TraceRuntime): {
         batch.policyVersion,
         batch.retentionDays,
         batch.receiptDays,
+        batch.credentialRef,
         ...[...new Set(batch.allowedServices)].sort(),
       ]);
       return spanDispatcher.enqueue(

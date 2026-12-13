@@ -71,7 +71,19 @@ export async function adminFixture(bundle?: string, port = 0) {
       op(),
     );
     await app.listen({ host: '127.0.0.1', port: serverPort });
-    return { origin, client, reader, config, close, member, login, password, projectId, fixture };
+    return {
+      origin,
+      client,
+      reader,
+      config,
+      close,
+      member,
+      login,
+      password,
+      projectId,
+      fixture,
+      databaseUrl: db.url,
+    };
   } catch (err) {
     await close();
     throw err;

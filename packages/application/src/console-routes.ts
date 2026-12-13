@@ -1,3 +1,4 @@
+import { credentialRef } from './config.js';
 import { reportRetentionDays } from '../../storage-contract/src/analytics-jobs.js';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
@@ -159,6 +160,13 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
             name: project.name ?? project.id,
             services: identity?.sortedServices ?? [],
             environments: identity ? [...identity.environments] : [],
+            ...(identity && project.environment_settings?.length
+              ? {
+                  environment_settings: project.environment_settings.filter((s) =>
+                    identity.environments.has(s.id),
+                  ),
+                }
+              : {}),
             permissions: identity ? [...identity.permissions] : [],
           },
         ];
@@ -201,6 +209,7 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
     const project = request.headers.get('x-project-id') ?? '';
     const staff = {
       actor: 'member:' + member.id,
+      scopeRevision: options.source === 'database' ? configuration.revision : undefined,
       days: configuration.retention.audit_days,
       csrf,
       member,
@@ -402,6 +411,66 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
         await runtime.operation(req, (op) => db.audit({ ...input, offset: page.offset }, op)),
       ),
     );
+  });
+  app.get('/v1/console/connections', async (c) => {
+    const req = c.req.raw,
+      staff = owner(req),
+      identity = staff.identity!;
+    const { environment } = parse(
+      z.strictObject({ environment: z.string().min(1).max(32) }),
+      c.req.query(),
+    );
+    if (
+      !identity.environments.has(environment) ||
+      (!staff.member.platform && !identity.permissions.has('admin:control'))
+    )
+      throw new HttpError('forbidden');
+    const kinds = (
+      [
+        ['event', 'read:events'],
+        ['error', 'read:errors'],
+        ['log', 'read:logs'],
+        ['span', 'read:traces'],
+      ] as const
+    )
+      .filter(([, p]) => identity.permissions.has(p))
+      .map(([k]) => k);
+    const data = await runtime.operation(req, (op) =>
+      db.connections(
+        {
+          project: staff.project,
+          environment,
+          services: identity.sortedServices,
+          kinds,
+          readers:
+            staff.member.platform && staff.member.can_audit
+              ? identity.project.service_accounts
+                  .filter(
+                    (a) =>
+                      a.environments.includes(environment) &&
+                      !a.permissions.some((p) => p.startsWith('write:')),
+                  )
+                  .map((a) => ({ id: a.key_id, since: a.issued_at }))
+              : [],
+        },
+        op,
+      ),
+    );
+    const byRef = new Map<string, string>();
+    for (const k of identity.project.browser_keys)
+      if (k.environment === environment)
+        byRef.set(credentialRef('browser', k.key, k.issued_at), k.key);
+    for (const a of identity.project.service_accounts)
+      if (a.environments.includes(environment))
+        byRef.set(credentialRef('server', a.key_id, a.issued_at), a.key_id);
+    return jsonResponse({
+      kinds,
+      services: data.services,
+      receipts: data.receipts.flatMap((r) =>
+        byRef.has(r.credential) ? [{ ...r, credential: byRef.get(r.credential) }] : [],
+      ),
+      queries: data.queries,
+    });
   });
   const boards = '/v1/boards';
   function owner(req: Request) {

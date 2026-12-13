@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS telemetry.ingest_receipts (
  PRIMARY KEY (project_id,environment,service,source,event_id),
  CHECK (retain_until > first_received_at AND tombstone_until > retain_until)
 );
+ALTER TABLE telemetry.ingest_receipts ADD COLUMN IF NOT EXISTS credential_ref text;
+CREATE INDEX IF NOT EXISTS ingest_receipts_activity ON telemetry.ingest_receipts(project_id,environment,first_received_at DESC) WHERE credential_ref IS NOT NULL;
 CREATE TABLE IF NOT EXISTS telemetry.telemetry_events (
  project_id text NOT NULL, environment text NOT NULL, service text NOT NULL,
  source text NOT NULL CHECK (source IN ('browser','server')), received_at timestamptz NOT NULL, event_id text NOT NULL,
@@ -292,6 +294,7 @@ DO $$ DECLARE relation text; BEGIN
  END IF;
 END $$;
 DROP FUNCTION IF EXISTS telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean);
+DROP FUNCTION IF EXISTS telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[]);
 CREATE OR REPLACE FUNCTION telemetry.append_events_tx(
  p_project_id text,
  p_environment text,
@@ -316,7 +319,8 @@ CREATE OR REPLACE FUNCTION telemetry.append_events_tx(
  p_truncateds boolean[],
  p_sample_rates double precision[],
  p_require_ha boolean,
- p_levels text[]
+ p_levels text[],
+ p_credential_ref text
 ) RETURNS TABLE(fast boolean, received_at timestamptz, retain_until timestamptz)
  LANGUAGE plpgsql SECURITY INVOKER ROWS 1 SET search_path=pg_catalog AS $$
 DECLARE
@@ -348,8 +352,8 @@ BEGIN
  v_tombstone := v_now + ((p_retention_days + p_receipt_days) * interval '24 hours');
  WITH ins AS (
   INSERT INTO telemetry.ingest_receipts
-   (project_id,environment,service,source,event_id,kind,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version)
-  SELECT p_project_id,p_environment,p_service,p_source,u.id,u.kind,u.digest,v_now,v_retain,v_tombstone,p_operation_id,p_nonce,p_policy_version
+   (project_id,environment,service,source,event_id,kind,payload_digest,first_received_at,retain_until,tombstone_until,first_operation_id,confirmation_nonce,policy_version,credential_ref)
+  SELECT p_project_id,p_environment,p_service,p_source,u.id,u.kind,u.digest,v_now,v_retain,v_tombstone,p_operation_id,p_nonce,p_policy_version,p_credential_ref
   FROM unnest(p_ids,p_kinds,p_digests) AS u(id,kind,digest)
   ON CONFLICT DO NOTHING
   RETURNING 1
@@ -376,8 +380,8 @@ BEGIN
  END IF;
  RETURN QUERY SELECT false,v_now,v_retain;
 END $$;
-REVOKE ALL ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[]) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[]) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[],text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[],text) TO telemetry_collector;
 DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text);
 CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
  p_project_id text,

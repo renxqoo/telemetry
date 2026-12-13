@@ -211,7 +211,10 @@ test('operators can inspect populated dashboards, open project policy settings a
   await expect(page.locator('.pager')).toContainText('第 2 页');
   await nav('监控总览');
   const destinations = await page.locator('nav button').allTextContents();
-  expect(destinations).toHaveLength(26);
+  expect(destinations).toHaveLength(30);
+  expect(destinations).toEqual(
+    expect.arrayContaining(['接入中心', '实时调试', '应用与服务', '环境管理']),
+  );
   await page.setViewportSize({ width: 390, height: 840 });
   const menu = page.getByLabel('菜单', { exact: true });
   await menu.click();
@@ -282,4 +285,67 @@ test('builds a private event board, exports full-window counts and enters presen
   await page.getByRole('button', { name: '继续分析' }).nth(1).click();
   await expect(page.getByLabel('分析指标')).toHaveValue('unique_users');
   await expect(page.getByLabel('事件名', { exact: true })).toHaveValue('smoke_event');
+});
+
+test('guides service onboarding, separates read access, and inspects the live event feed', async ({
+  adminPage: page,
+}) => {
+  const click = (name: string) => page.getByRole('button', { name, exact: true }).click();
+  const nav = (name: string) =>
+    page.getByRole('navigation').getByRole('button', { name, exact: true }).click();
+  await nav('接入中心');
+  await expect(page.getByRole('heading', { name: '接入概况' })).toBeVisible();
+  await page.getByRole('button', { name: /服务端接入.*开始接入/ }).click();
+  const dialog = page.getByRole('dialog');
+  await click('Go');
+  await expect(dialog.getByRole('checkbox', { name: '上报事件和异常' })).toBeChecked();
+  await page.getByLabel('凭证名称', { exact: true }).fill('报表上传');
+  await click('预览变更');
+  await click('确认提交');
+  await expect(dialog.getByText(/telemetry.New\(/)).toBeVisible();
+  await expect(dialog.locator('pre')).toContainText('smoke_event');
+  await expect(dialog.getByText(/暂未查到近 24 小时/)).toBeVisible();
+  await click('关闭');
+  await nav('接入凭证');
+  await page.getByRole('button', { name: /^服务端凭证/ }).click();
+  const row = page.getByRole('row').filter({ hasText: '报表上传' });
+  await row.getByRole('button', { name: '管理' }).click();
+  await click('停用');
+  await click('预览变更');
+  await click('确认提交');
+  await expect(row).toContainText('已停用');
+  await page.getByRole('button', { name: /^API 查询凭证/ }).click();
+  await expect(page.getByText('reader', { exact: true })).toBeVisible();
+  await expect(page.getByText('报表上传', { exact: true })).toHaveCount(0);
+  await nav('实时调试');
+  const sample = page.locator('.debug-stream button').filter({ hasText: 'smoke_event' }).first();
+  await expect(sample).toBeVisible();
+  await click('暂停监听');
+  await sample.click();
+  await expect(dialog.getByRole('heading', { name: '事件属性' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await click('清空视图');
+  await expect(sample).toHaveCount(0);
+  await nav('环境管理');
+  await click('新建环境');
+  await dialog.getByLabel('环境名称').fill('预发布');
+  await dialog.getByLabel('环境标识').fill('staging');
+  await click('预览变更');
+  await click('确认提交');
+  await expect(page.getByRole('row').filter({ hasText: 'staging' })).toContainText('待授权');
+  await nav('接入中心');
+  await page.getByRole('button', { name: /浏览器接入.*开始接入/ }).click();
+  await expect(
+    dialog.getByLabel('环境', { exact: true }).locator('option', { hasText: '预发布' }),
+  ).toHaveCount(1);
+  await click('+ 新建应用');
+  await dialog.getByLabel('应用名称').fill('商城');
+  await dialog.getByLabel('服务标识').fill('storefront');
+  await dialog.getByLabel('允许来源 1').fill('https://shop.example.com');
+  await click('预览变更');
+  await click('确认提交');
+  await expect(dialog.getByText(/当前成员尚未获得/)).toBeVisible();
+  await click('关闭');
+  await nav('应用与服务');
+  await expect(page.getByRole('row').filter({ hasText: 'storefront' })).toContainText('商城');
 });

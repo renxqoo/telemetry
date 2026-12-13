@@ -26,6 +26,7 @@ import {
 } from '../../storage-contract/src/index.js';
 import {
   compileConfig,
+  credentialRef,
   type CompiledAccount,
   type ConfigManager,
   type Configuration,
@@ -1136,6 +1137,13 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
                 environment: envelope.environment,
                 service: envelope.service,
                 source,
+                credentialRef: identity
+                  ? credentialRef('server', identity.account.key_id, identity.account.issued_at)
+                  : credentialRef(
+                      'browser',
+                      envelope.project_key!,
+                      compiled.browserKeysByKey.get(envelope.project_key!)!.key.issued_at,
+                    ),
                 release: envelope.release,
                 buildId: envelope.build_id,
                 policyVersion: String(configuration.revision),
@@ -1187,7 +1195,10 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
       const mutations = (batch && Array.isArray(raw) ? raw : [raw]).map(parseProfileMutation);
       if (
         mutations.some(
-          (m) => !environments.has(m.environment) || (m.service && !services.has(m.service)),
+          (m) =>
+            !environments.has(m.environment) ||
+            !services.size ||
+            (m.service && !services.has(m.service)),
         )
       )
         throw new HttpError('forbidden');

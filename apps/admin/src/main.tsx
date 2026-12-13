@@ -12,6 +12,8 @@ import { QueryClientProvider, useIsFetching } from '@tanstack/react-query';
 import {
   Activity,
   Link2,
+  Layers,
+  Radio,
   ArrowRightLeft,
   Bell,
   Boxes,
@@ -78,6 +80,9 @@ import './styles/experience.css';
 import './styles/bi.css';
 import './styles/reports.css';
 import './styles/review.css';
+import './styles/connections.css';
+const Connections = lazy(() => import('./connections').then((m) => ({ default: m.Connections })));
+const LiveDebug = lazy(() => import('./live-debug').then((m) => ({ default: m.LiveDebug })));
 const BusinessOverview = lazy(() =>
   import('./bi-workbench').then((m) => ({ default: m.BusinessOverview })),
 );
@@ -113,14 +118,13 @@ const groups: [string, Page[]][] = [
     ],
   ],
   [
-    '告警与接入',
+    '告警与发布',
     [
       ['alerts', '告警规则', Bell, Alerts, rules],
       ['deliveries', '投递分析', ArrowRightLeft, Deliveries, rules],
 
       ['replays', '会话回放', PlayCircle, Replays, 'read:replays'],
 
-      ['diagnostics', '接入诊断', RadioTower, Diagnostics, 'read:events read:errors admin:control'],
       [
         'releases',
         '版本与 SourceMap',
@@ -131,11 +135,22 @@ const groups: [string, Page[]][] = [
     ],
   ],
   [
-    '管理',
+    '数据接入',
+    [
+      ['connect', '接入中心', Link2, Connections, admin],
+      ['applications', '应用与服务', Boxes, Connections, admin],
+      ['environments', '环境管理', Layers, Connections, admin],
+      ['credentials', '接入凭证', KeyRound, Connections, admin],
+      ['debug', '实时调试', Radio, LiveDebug, 'read:events'],
+      ['diagnostics', '接入诊断', RadioTower, Diagnostics, 'read:events read:errors admin:control'],
+    ],
+  ],
+  [
+    '项目与管理',
     [
       ['projects', '项目管理', FolderKanban, ProjectAdmin, admin],
       ['policies', '项目策略', ShieldCheck, ProjectAdmin, admin],
-      ['credentials', '接入凭证', KeyRound, ProjectAdmin, admin],
+
       ['governance', '事件治理', Database, ProjectAdmin, admin],
       ['members', '成员授权', Users, Members, 'platform'],
       ['audit', '操作审计', ClipboardList, Members, 'audit'],
@@ -157,7 +172,11 @@ const hints: Record<string, string> = {
   me: '查看当前授权与会话，管理登录密码',
   projects: '维护项目、环境与服务范围',
   policies: '管理当前项目的采集规则与数据保留策略',
-  credentials: '为浏览器和服务端配置上报与读取权限',
+  credentials: '按接入用途管理凭证、查看授权与轮换密钥',
+  connect: '选择接入方式，复制 SDK 配置，验证首次上报',
+  applications: '管理项目内的应用标识与采集状态',
+  environments: '配置项目环境、默认选择和采集开关',
+  debug: '查看最近 15 分钟的事件与拒绝样本',
   governance: '登记事件、定义属性并管理事件映射',
   members: '管理成员身份与项目访问范围',
   health: '检查实例就绪状态与配置版本',
@@ -324,6 +343,12 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
     fail(undefined);
     if (name !== page) remember(undefined);
     if (Object.keys(values).length) pause();
+    if (name === 'debug') {
+      if (values.environment && project.environments.includes(values.environment))
+        switchEnv(values.environment);
+      if (values.service && project.services.includes(values.service))
+        switchService(values.service);
+    }
     setLocation({ page: name, filters: values });
     find(false);
     menu(false);
@@ -525,15 +550,26 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
               ))}
             </select>
             {environment && (
-              <Choice
-                label="环境"
-                options={project.environments}
+              <select
+                aria-label="环境"
+                className={/^(prod|production)$/i.test(environment) ? 'production-env' : ''}
                 value={environment}
-                onChange={(v) => {
-                  switchEnv(v);
+                onChange={(e) => {
+                  switchEnv(e.target.value);
                   go(page, page === 'boards' ? filters : {});
                 }}
-              />
+              >
+                {project.environments.map((id) => {
+                  const info = project.environment_settings?.find((s) => s.id === id);
+                  return (
+                    <option key={id} value={id}>
+                      {info?.name && info.name !== id ? info.name + ' · ' : ''}
+                      {id}
+                      {info?.disabled ? ' · 已停用' : ''}
+                    </option>
+                  );
+                })}
+              </select>
             )}
             <button
               className="search"
@@ -581,6 +617,9 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                   !(page === 'boards' && filters.id) &&
                   ![
                     'members',
+                    'environments',
+                    'applications',
+                    'credentials',
                     'projects',
                     'me',
                     'settings',

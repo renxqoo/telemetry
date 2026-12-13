@@ -452,7 +452,7 @@ function RecordValue({ value, field }: { value: unknown; field?: string }) {
     </>
   );
 }
-function CopyValue({ text, label }: { text: string; label: string }) {
+export function CopyValue({ text, label }: { text: string; label: string }) {
   const [copied, set] = useState<boolean>();
   return (
     <Button

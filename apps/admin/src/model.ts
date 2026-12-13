@@ -4,6 +4,7 @@ export interface Project {
   name: string;
   services: string[];
   environments: string[];
+  environment_settings?: { id: string; name: string; disabled?: boolean }[];
   permissions: string[];
 }
 export interface Session {

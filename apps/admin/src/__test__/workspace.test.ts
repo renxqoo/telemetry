@@ -162,8 +162,10 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await expect.element(button('复制接入 DSN')).toBeVisible();
   await button('关闭').click();
   await expect.element(byText('https://web.example.com')).toBeVisible();
-  await button('创建服务账号').click();
+  await page.getByRole('button', { name: /^服务端凭证/ }).click();
+  await button('创建服务端凭证').click();
   await button('服务端上报').click();
+  await byText('自定义账号标识 · 默认自动生成').click();
   await page.getByLabelText('账号标识').fill('server_upload');
   await button('预览变更').click();
   await button('确认提交').click();

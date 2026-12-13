@@ -468,7 +468,7 @@ it('maintenance must preserve an old binding for an anonymous insert started whi
  ARRAY[gen_random_uuid()::text],ARRAY['event'],ARRAY[repeat('a',64)],ARRAY[clock_timestamp()],
  ARRAY['inflight'],ARRAY['{}'::jsonb],ARRAY['{"device_id":"shared"}'::jsonb],
  ARRAY[NULL]::jsonb[],ARRAY[NULL]::text[],ARRAY[NULL]::boolean[],ARRAY[NULL]::double precision[],
- false,ARRAY[NULL]::text[])`,
+ false,ARRAY[NULL]::text[],NULL)`,
       [a.projectId],
     );
     expect(inserted.rows[0].fast).toBe(true);

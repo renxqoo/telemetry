@@ -83,6 +83,7 @@ export interface CanonicalBatch {
     policyVersion: string;
     retentionDays: number;
     receiptDays: number;
+    credentialRef?: string;
   };
   events: { payload: TelemetryEvent; digest: string; fingerprint?: string }[];
 }
@@ -244,6 +245,7 @@ export interface TraceQueryAccess extends Omit<QueryAccess, 'queryKind' | 'allow
   queryKind: 'spans' | 'trace';
 }
 export interface CanonicalSpans {
+  credentialRef?: string;
   projectId: string;
   environment: string;
   allowedServices: string[];

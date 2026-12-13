@@ -20,6 +20,7 @@ export interface Member extends MemberSettings {
   must_change: boolean;
 }
 export interface StaffRequest {
+  scopeRevision?: number;
   actor: string;
   days: number;
 }
@@ -96,7 +97,29 @@ export type Report =
   | 'dependencies'
   | 'facets'
   | 'deliveries';
+export interface ConnectionUsage {
+  services: { service: string; kind: string; count: number; last_at: string }[];
+  receipts: {
+    service: string;
+    source: string;
+    credential: string;
+    kind: string;
+    count: number;
+    last_at: string;
+  }[];
+  queries: { credential: string; count: number; last_at: string }[];
+}
 export interface ConsoleStore {
+  connections(
+    input: {
+      project: string;
+      environment: string;
+      services: string[];
+      kinds: string[];
+      readers: { id: string; since?: string }[];
+    },
+    op: OperationOptions,
+  ): Promise<ConnectionUsage>;
   credentials(
     login: string,
     op: OperationOptions,

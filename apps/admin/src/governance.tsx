@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CredentialForm, credentialPayload } from './credentials';
+
 import { EventCatalog, useCatalogView } from './event-catalog';
 import {
   useApp,
@@ -17,7 +17,7 @@ import {
 } from './common';
 import { Fields, useEditor } from './editor';
 import { encode, asRows, pick, display, type Row } from './model';
-import { Ranking } from './charts';
+import { Ranking, Trend } from './charts';
 import { Services, useOverview } from './dashboard';
 
 export function ProjectAdmin() {
@@ -27,11 +27,7 @@ export function ProjectAdmin() {
   const catalogView = useCatalogView();
   const writable = session.config_source === 'database';
   const admin =
-    page === 'policies' ||
-    page === 'settings' ||
-    page === 'projects' ||
-    page === 'credentials' ||
-    page === 'governance';
+    page === 'policies' || page === 'settings' || page === 'projects' || page === 'governance';
   const base =
     page === 'projects' ? 'admin/projects' : page === 'settings' ? 'admin/settings' : path;
   const data = useData(base, {}, admin);
@@ -113,89 +109,6 @@ export function ProjectAdmin() {
                 />
                 <small>在顶部切换当前项目。新项目需要在成员授权中分配数据访问权限。</small>
               </Panel>
-            ) : page === 'credentials' ? (
-              <>
-                {['browser_keys', 'service_accounts'].map((key, i) => {
-                  const endpoint = path + (i ? '/service-accounts' : '/browser-keys');
-                  const name = i ? '服务账号' : '浏览器 Key';
-                  const value = i
-                    ? {
-                        key_id: '',
-                        services: [service || d.services[0]],
-                        environments: [environment || d.environments[0]],
-                        permissions: ['read:events'],
-                      }
-                    : {
-                        key: '',
-                        environment: environment || d.environments[0],
-                        service: service || d.services[0],
-                        origins: [''],
-                        allow_logs: false,
-                        allow_replay: false,
-                      };
-                  return (
-                    <Panel
-                      key={key}
-                      name={name}
-                      note={
-                        i
-                          ? '可信服务端使用。替换时先切换新凭据，验证上报后再撤销旧账号。'
-                          : '绑定浏览器来源、环境与服务。仅限 SDK 使用。'
-                      }
-                      tools={
-                        writable && (
-                          <Button
-                            onClick={() =>
-                              edit({
-                                ...config(endpoint),
-                                name: '创建' + name,
-                                value,
-                                secret: !!i,
-                                render: (v, set) => (
-                                  <CredentialForm project={d} value={v} set={set} server={!!i} />
-                                ),
-                                transform: (v) => credentialPayload(v, !!i),
-                              })
-                            }
-                          >
-                            创建{name}
-                          </Button>
-                        )
-                      }
-                    >
-                      <DataTable
-                        rows={d[key]}
-                        cols={
-                          i
-                            ? 'key_id environments services permissions'
-                            : 'key environment service origins allow_logs allow_replay'
-                        }
-                        actions={
-                          writable
-                            ? (r) => (
-                                <Button
-                                  variant="destructive"
-                                  size="sm"
-                                  onClick={() =>
-                                    edit({
-                                      ...config(endpoint + '/' + encode(r.key_id ?? r.key)),
-                                      name: '撤销' + name,
-                                      before: r,
-                                      method: 'DELETE',
-                                      danger: true,
-                                    })
-                                  }
-                                >
-                                  撤销
-                                </Button>
-                              )
-                            : undefined
-                        }
-                      />
-                    </Panel>
-                  );
-                })}
-              </>
             ) : page === 'governance' ? (
               <>
                 <EventCatalog view={catalogView} project={d} path={path} writable={writable} />
@@ -251,9 +164,15 @@ export function ProjectAdmin() {
                     form(d, 'endpoints trusted_proxies retention', '修改平台配置')
                   ) : (
                     <>
+                      <Button variant="outline" onClick={() => go('environments')}>
+                        环境管理
+                      </Button>
+                      <Button variant="outline" onClick={() => go('applications')}>
+                        应用与服务
+                      </Button>
                       {form(
                         { name: '', policy_mode: 'strict', redact_keys: [], ...d },
-                        'name policy_mode environments services redact_keys',
+                        'name policy_mode redact_keys',
                         '基础设置',
                       )}
                       {form(
@@ -577,7 +496,24 @@ export function Diagnostics() {
         name="接入检查"
         note="核对 SDK 的服务、环境、事件登记和来源，确认服务最近接收时间。没有拒绝样本不能证明上报成功。"
       >
-        <Result value={data}>{(d) => <Services data={{ ...d, service }} />}</Result>
+        <Result value={data}>
+          {(d) => (
+            <>
+              <h3>{'error_count' in d.totals ? '应用异常趋势' : '采集趋势'}</h3>
+              <Trend
+                height={186}
+                rows={d.series}
+                previous={d.previous_series}
+                keys={
+                  'error_count' in d.totals
+                    ? 'error_count'
+                    : ['event_count', 'span_count'].filter((k) => k in d.totals).join(' ')
+                }
+              />
+              <Services data={{ ...d, service }} />
+            </>
+          )}
+        </Result>
       </Panel>
       <Filters fields="code" value={filters} apply={(v) => go('diagnostics', v)} />
       <Panel name="拒绝原因与样本">

@@ -135,7 +135,23 @@ export const retentionPatchSchema = retentionFields
   .partial()
   .refine((patch) => Object.keys(patch).length > 0);
 export const logRules = z.record(identifier, propertyMap).optional();
+export const scopeSettings = z
+  .array(
+    z.strictObject({
+      id: z.string().min(1).max(64),
+      name: z.string().trim().min(1).max(80),
+      disabled: z.boolean().optional(),
+    }),
+  )
+  .optional();
+export const credentialName = z.string().trim().min(1).max(80).optional();
+const credentialFields = {
+  display_name: credentialName,
+  disabled: z.boolean().optional(),
+  issued_at: instant.optional(),
+};
 const account = z.strictObject({
+  ...credentialFields,
   key_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
   secret_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   environments: strings,
@@ -148,6 +164,8 @@ const project = z.strictObject({
   policy_mode: z.enum(['standard', 'strict']).optional(),
   redact_keys: z.array(z.string().min(1).max(64)).max(64).optional(),
   environments: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 32)),
+  environment_settings: scopeSettings,
+  service_settings: scopeSettings,
   services: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 64)),
   events: z.record(identifier, propertyMap).default({}),
   ...eventCatalogFields,
@@ -163,6 +181,7 @@ const project = z.strictObject({
     .default({ properties: {}, codes: [], safe_messages: [] }),
   browser_keys: z.array(
     z.strictObject({
+      ...credentialFields,
       key: z
         .string()
         .min(1)
@@ -282,6 +301,17 @@ const schema = z
     for (const item of value.projects) {
       if (ids.has(item.id)) issue();
       ids.add(item.id);
+      for (const [ids, settings] of [
+        [item.environments, item.environment_settings],
+        [item.services, item.service_settings],
+      ] as const) {
+        if (
+          settings &&
+          (settings.some((s) => !ids.includes(s.id)) ||
+            new Set(settings.map((s) => s.id)).size !== settings.length)
+        )
+          issue();
+      }
       if (
         item.audiences?.tags.some(
           (tag) =>
@@ -356,6 +386,11 @@ export interface ConfigManager {
   update(input: unknown): ActiveConfig;
   status(): { active_revision: number; digest: string; expires_at: string; valid: boolean };
 }
+export function credentialRef(source: 'browser' | 'server', id: string, issued?: string) {
+  return createHash('sha256')
+    .update(JSON.stringify([source, id, issued]))
+    .digest('hex');
+}
 export interface CompiledAccount {
   project: ProjectConfiguration;
   account: Omit<ProjectConfiguration['service_accounts'][number], 'secret_sha256'>;
@@ -392,11 +427,16 @@ export function compileConfig(configuration: Configuration): CompiledConfig {
   const browserRequestQuotasByOrigin = new Map<string, ProjectConfiguration['browser_ip_quota']>();
   const projectsById = new Map<string, CompiledProject>();
   for (const item of configuration.projects) {
+    const enabledEnv = (id: string) =>
+      !item.environment_settings?.some((s) => s.id === id && s.disabled);
+    const enabledService = (id: string) =>
+      !item.service_settings?.some((s) => s.id === id && s.disabled);
     projectsById.set(item.id, {
       environments: new Set(item.environments),
       services: new Set(item.services),
     });
     for (const key of item.browser_keys) {
+      if (key.disabled || !enabledEnv(key.environment) || !enabledService(key.service)) continue;
       const origins = new Set(key.origins);
       browserKeysByKey.set(key.key, { project: item, key, origins });
       for (const origin of origins) {
@@ -416,13 +456,16 @@ export function compileConfig(configuration: Configuration): CompiledConfig {
       }
     }
     for (const acc of item.service_accounts) {
+      if (acc.disabled) continue;
+      const write = acc.permissions.some((v) => v.startsWith('write:'));
+      const services = write ? acc.services.filter(enabledService) : acc.services;
       serviceAccountsByKeyId.set(acc.key_id, {
         project: item,
         account: acc,
         secretDigest: Buffer.from(acc.secret_sha256, 'hex'),
-        environments: new Set(acc.environments),
-        services: new Set(acc.services),
-        sortedServices: [...acc.services].sort(),
+        environments: new Set(write ? acc.environments.filter(enabledEnv) : acc.environments),
+        services: new Set(services),
+        sortedServices: [...services].sort(),
         permissions: new Set(acc.permissions),
       });
     }

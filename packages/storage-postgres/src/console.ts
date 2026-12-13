@@ -34,6 +34,16 @@ const visibleBoards = `b.project_id=$1 AND (b.owner=$2 OR b.definition->>'visibi
 function boardArgs(a: BoardAccess, id?: string) {
   return [a.project, a.actor, id, a.services, a.environments];
 }
+async function lockGrants(exec: Execute, staff: StaffRequest | null) {
+  await exec("SELECT pg_advisory_xact_lock(hashtextextended('telemetry:members',0))");
+  if (staff?.scopeRevision === undefined) return;
+  await exec("SELECT set_config('telemetry.admin','true',true)");
+  const rows = await exec(
+    'SELECT revision FROM telemetry.control_settings WHERE singleton AND revision=$1 FOR SHARE',
+    [staff.scopeRevision],
+  );
+  if (!rows.length) throw new StoreError('config_conflict');
+}
 export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
   function run<T>(
     op: OperationOptions,
@@ -47,6 +57,46 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
     });
   }
   return {
+    connections(input, op) {
+      return run(op, async (exec) => {
+        const { project, environment, services, kinds, readers } = input;
+        const audit = readers.length > 0;
+        await exec(
+          "SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',$3::text[]::text,true),set_config('telemetry.kinds',$4::text[]::text,true)",
+          [project, environment, services, kinds],
+        );
+        const filter = `project_id=$1 AND environment=$2 AND service=ANY($3::text[]) AND retain_until>statement_timestamp()`;
+        const args = [project, environment, services, kinds];
+        const since = `statement_timestamp()-interval '24 hours'`;
+        const signals = await exec(
+          `SELECT service,kind,count(*)::float8 AS count,max(received_at) AS last_at FROM telemetry.telemetry_events WHERE ${filter} AND kind=ANY($4::text[]) AND received_at>=${since} GROUP BY service,kind
+ UNION ALL SELECT service,'span',count(*)::float8,max(received_at) FROM telemetry.trace_spans WHERE ${filter} AND 'span'=ANY($4::text[]) AND received_at>=${since} GROUP BY service`,
+          args,
+        );
+        const receipts = await exec(
+          `SELECT service,source,credential_ref AS credential,kind,count(*)::float8 AS count,max(first_received_at) AS last_at FROM telemetry.ingest_receipts WHERE ${filter} AND kind=ANY($4::text[]) AND credential_ref IS NOT NULL AND first_received_at>=${since} GROUP BY service,source,credential_ref,kind
+ UNION ALL SELECT service,'server',credential_ref,'span',count(*)::float8,max(first_received_at) FROM telemetry.span_receipts WHERE ${filter} AND 'span'=ANY($4::text[]) AND credential_ref IS NOT NULL AND first_received_at>=${since} GROUP BY service,credential_ref`,
+          args,
+        );
+        if (audit) await exec("SELECT set_config('telemetry.audit_reader','true',true)");
+        const queries = audit
+          ? await exec(
+              `SELECT actor_key_id AS credential,count(*)::float8 AS count,max(created_at) AS last_at FROM (
+ SELECT actor_key_id,created_at FROM telemetry.query_audit WHERE project_id=$1 AND environment=$2 AND created_at>=${since} AND retain_until>statement_timestamp()
+ UNION ALL SELECT actor_key_id,created_at FROM telemetry.trace_query_audit WHERE project_id=$1 AND environment=$2 AND created_at>=${since} AND retain_until>statement_timestamp()
+ ) q JOIN jsonb_to_recordset($3::jsonb) AS reader(id text,since timestamptz)
+ ON reader.id=actor_key_id AND (reader.since IS NULL OR q.created_at>=reader.since)
+ GROUP BY actor_key_id`,
+              [project, environment, JSON.stringify(readers)],
+            )
+          : [];
+        return {
+          services: signals,
+          receipts,
+          queries,
+        } as import('../../storage-contract/src/console.js').ConnectionUsage;
+      });
+    },
     credentials(login, op) {
       return run(op, async (exec) => {
         const row = (
@@ -122,7 +172,7 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
     },
     create(input, staff, op) {
       return run(op, async (exec) => {
-        await exec("SELECT pg_advisory_xact_lock(hashtextextended('telemetry:members',0))");
+        await lockGrants(exec, staff);
         if (!staff && (await exec('SELECT 1 FROM telemetry.console_members LIMIT 1')).length)
           throw new StoreError('config_conflict');
         const rows = await exec(
@@ -146,7 +196,7 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
     },
     update(id, version, patch, staff, op) {
       return run(op, async (exec) => {
-        await exec("SELECT pg_advisory_xact_lock(hashtextextended('telemetry:members',0))");
+        await lockGrants(exec, 'digest' in patch ? null : staff);
         const rows =
           'digest' in patch
             ? await exec(

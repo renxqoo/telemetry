@@ -1,0 +1,309 @@
+.connect-tiles,
+.connect-figures,
+.scope-pair {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.connect-tile {
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: linear-gradient(
+    118deg,
+    var(--card) 53%,
+    color-mix(in srgb, var(--tone) 60%, var(--card))
+  );
+  text-align: left;
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  padding: 22px;
+  transition:
+    border-color 0.16s,
+    box-shadow 0.16s;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.connect-tile:hover,
+.connect-tile:focus-visible {
+  border-color: var(--blue);
+  box-shadow: 0 6px 20px #1a50ab0e;
+}
+.connect-tile strong {
+  font-size: 18px;
+}
+.connect-tile > span:not(.connect-icon) {
+  font-size: 13px;
+  margin-top: 9px;
+  color: var(--ink-muted);
+}
+.connect-tile b,
+.status-line,
+.connect-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.connect-tile b {
+  font-size: 13px;
+  color: var(--blue);
+  margin-top: 13px;
+}
+.connect-icon {
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  width: 42px;
+  height: 42px;
+  background: var(--tone);
+  color: var(--blue);
+  margin-bottom: 8px;
+}
+.connect-tile:nth-child(2) .connect-icon {
+  background: #08a48518;
+  color: #079979;
+}
+.connect-tile:nth-child(3) .connect-icon {
+  background: #8a61de18;
+  color: #8764d7;
+}
+.connect-figures {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  padding: 16px 0 19px;
+  gap: 0;
+}
+.connect-figures div {
+  padding-left: 22px;
+  border-left: 1px solid var(--line);
+}
+.connect-figures div:first-child {
+  padding-left: 0;
+  border: none;
+}
+.connect-figures strong {
+  display: block;
+  font-size: 24px;
+  margin-top: 4px;
+}
+.connect-bar {
+  isolation: isolate;
+  position: relative;
+  min-width: 100px;
+  width: 100%;
+  padding: 4px 6px;
+}
+.connect-bar i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: color-mix(in srgb, var(--blue) 12%, transparent);
+  z-index: -1;
+  border-radius: 3px;
+}
+.connect-state {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+.connect-state[data-ok='true'] {
+  color: #07866a;
+}
+.dark .connect-state[data-ok='true'] {
+  color: #59dac1;
+}
+.connect-state:before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  background: currentColor;
+  border-radius: 100%;
+}
+.connect-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.connect-tabs button,
+.setup-option,
+.scope-default {
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-size: 13px;
+  padding: 7px 12px;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+.connect-tabs button[aria-pressed='true'],
+.setup-option[aria-pressed='true'],
+.scope-default {
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 22%, transparent);
+  background: var(--tone);
+  font-weight: 600;
+}
+.scope-default {
+  font-size: 11px;
+  padding: 2px 6px;
+  cursor: default;
+}
+.connect-tabs button:hover,
+.setup-option:hover,
+.debug-stream > button:hover {
+  background: var(--tone);
+}
+.scope-pair {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.scope-field,
+.scope-preview,
+.connect-code,
+.verify-scope {
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.scope-field {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+.scope-field:has(.fieldgrid) {
+  grid-column: 1/-1;
+}
+.scope-field select {
+  width: 100%;
+  max-width: 100%;
+}
+.scope-preview,
+.scope-preview > div:not(.between) {
+  display: grid;
+  gap: 10px;
+}
+.scope-preview > div:not(.between) {
+  gap: 3px;
+}
+.scope-preview,
+.verify-scope {
+  background: var(--tone);
+}
+.scope-preview code {
+  word-break: break-all;
+}
+.setup-form > details > summary,
+.guide summary {
+  cursor: pointer;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+.guide > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.connect-code {
+  padding: 10px 14px;
+}
+.connect-code pre {
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 12px;
+  color: var(--foreground);
+  background: var(--canvas);
+  border-radius: 6px;
+}
+.debug-stream {
+  max-height: 58vh;
+  overflow: auto;
+  min-width: 0;
+}
+.debug-stream > button {
+  padding: 13px 10px;
+  display: grid;
+  grid-template-columns: 80px 80px minmax(140px, 2fr) 1fr 2fr;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  font-size: 13px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.debug-stream time {
+  color: var(--ink-muted);
+}
+.debug-stream .connect-state[data-ok='false'] {
+  color: var(--destructive);
+}
+article[data-page='debug'] .between > input {
+  max-width: min(100%, 320px);
+}
+header select.production-env {
+  background: #fa9c191c;
+  color: #be6412;
+}
+.dark header select.production-env {
+  color: #ffbc65;
+}
+@media (max-width: 1000px) {
+  .connect-tile {
+    padding: 16px;
+  }
+  .connect-figures strong {
+    font-size: 20px;
+  }
+}
+@media (max-width: 760px) {
+  .connect-tiles,
+  .scope-pair {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .connect-tile {
+    grid-template-columns: auto 1fr auto;
+    column-gap: 11px;
+    align-items: center;
+  }
+  .connect-icon {
+    grid-row: 1/3;
+    margin: 0;
+  }
+  .connect-tile b {
+    grid-row: 1/3;
+    grid-column: 3;
+    margin: 0;
+  }
+  .connect-tile strong {
+    font-size: 15px;
+  }
+  .connect-tile > span:not(.connect-icon) {
+    grid-column: 1/-1;
+    margin-top: 3px;
+  }
+  .connect-figures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    row-gap: 14px;
+  }
+  .connect-figures div:nth-child(odd) {
+    border: 0;
+    padding-left: 0;
+  }
+  .debug-stream > button {
+    grid-template-columns: 62px 60px minmax(0, 1fr);
+    padding: 10px 0;
+    gap: 5px;
+  }
+  .debug-stream small {
+    grid-column: 2/-1;
+  }
+  .connect-tabs button {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+  .connect-tabs {
+    gap: 2px;
+  }
+}

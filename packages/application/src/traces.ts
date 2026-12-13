@@ -19,7 +19,7 @@ import type {
   TraceQueryAccess,
   CanonicalSpans,
 } from '../../storage-contract/src/index.js';
-import { compileConfig, type Configuration } from './config.js';
+import { compileConfig, credentialRef, type Configuration } from './config.js';
 import {
   authenticateAccount,
   compiledProjectPolicy,
@@ -265,7 +265,8 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
             {
               projectId: project.id,
               environment,
-              allowedServices: account.services,
+              allowedServices: identity.sortedServices,
+              credentialRef: credentialRef('server', account.key_id, account.issued_at),
               policyVersion: String(configuration.revision),
               retentionDays: configuration.retention.trace_days,
               receiptDays: configuration.retention.receipt_days,
