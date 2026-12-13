@@ -8,6 +8,7 @@ import { arb, forAllAsync } from '../../tests/support/property.js';
 
 const checker = fileURLToPath(new URL('../check-architecture.ts', import.meta.url));
 const names = {
+  admin: '@oneaster/telemetry-admin',
   protocol: '@oneaster/telemetry-protocol',
   sdk: '@oneaster/telemetry',
   application: '@oneaster/telemetry-application',
@@ -20,7 +21,7 @@ beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'telemetry-architecture-'));
   await Promise.all(
     Object.entries(names).map(async ([module, name]) => {
-      const root = join(directory, 'packages', module);
+      const root = join(directory, module === 'admin' ? 'apps' : 'packages', module);
       await mkdir(join(root, 'src'), { recursive: true });
       await writeFile(join(root, 'package.json'), JSON.stringify({ name }));
     }),
@@ -30,11 +31,17 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 async function check(module: string, source: string, file = 'probe.ts') {
-  const fullPath = join(directory, 'packages', module, 'src', file);
+  const fullPath = join(directory, module === 'admin' ? 'apps' : 'packages', module, 'src', file);
   await mkdir(join(fullPath, '..'), { recursive: true });
   await writeFile(fullPath, source);
   return spawnSync('bun', ['run', checker], { cwd: directory, encoding: 'utf8', timeout: 3000 });
 }
+
+it('rejects backend dependencies in admin components', async () => {
+  const result = await check('admin', "import { readFile } from 'node:fs';", 'view.tsx');
+  expect(result.status).not.toBe(0);
+  expect(result.stderr).toContain('admin browser code imports node:fs');
+});
 
 it.each([
   ['named', "import { createCollector } from '@oneaster/telemetry-application';"],

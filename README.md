@@ -1,8 +1,10 @@
 # OneAster Telemetry
 
-独立、无头、高性能且高可用的数据埋点、错误追踪、分布式链路追踪、告警与产品分析平台。通过统一极简 SDK 接入业务代码，集中保存于 PostgreSQL，通过受审计 API 与 CLI 检索、管理与运维。
+独立部署的数据埋点、错误追踪、分布式链路追踪、告警与产品分析平台。通过统一 SDK 接入业务代码，集中保存于 PostgreSQL，支持无界面运行，也可通过受审计的 API、CLI 和可选管理台检索与运维。
 
 ## 核心能力
+
+- **[监控管理台](docs/design/ADMIN.md)** 通过 Query API 同源提供 `/admin/`，支持信号趋势、错误与链路下钻、共享看板、告警处置、产品分析、回放、项目配置、具名成员与操作审计。使用 `TELEMETRY_CONSOLE_ORIGIN` 或单机配置 `server.console_origin` 启用。
 
 - **[结构化日志](docs/LOGS.md)** 支持六级日志、独立读写权限、查询审计、采样、配额与保留期。使用请求 ID 和链路标识关联日志、事件和异常。服务端 [withStreamSpan](packages/sdk/TRACING.md) 记录首个非空响应块与流结束原因。
 

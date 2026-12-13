@@ -19,11 +19,13 @@ export const serverEntries = [
   'scripts/maintain.ts',
   'ops/probe.ts',
   'ops/bootstrap.ts',
+  'ops/console.ts',
 ];
 export const nativeEntries = [...serverEntries, 'ops/standalone/main.ts'];
 export const nativeFiles = [
   'telemetry',
   'bin/bun',
+  'dist/apps/admin/bundle.json',
   ...nativeEntries.map((entry) => 'dist/' + entry.replace(/\.ts$/, '.js')),
 ];
 

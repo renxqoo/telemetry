@@ -199,6 +199,9 @@ export interface AlertRule extends AlertOptions {
   updated_at: string;
 }
 export interface AlertDelivery {
+  is_test?: boolean | null;
+  outbox_id?: string;
+  service?: string;
   id: string;
   rule_id: string;
   project_id: string;

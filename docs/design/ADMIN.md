@@ -1,0 +1,100 @@
+# Telemetry 监控管理台
+
+管理台由 Hono 5.0.0 的 Query API 在同源 `/admin/` 提供。未设置 `TELEMETRY_CONSOLE_ORIGIN` 时保留无界面部署。采集端、SDK 和 CLI 不依赖前端。页面以 [renxqoo/shadcn-admin](https://github.com/renxqoo/shadcn-admin/tree/de00d9a) 为基线，使用 React、Vite、Tailwind、TanStack Query、TanStack Table 和 Recharts。模板许可见 [MIT](../../apps/admin/LICENSE)。
+
+## 启用和首次登录
+
+### 单机包
+
+1. 按[单机部署手册](../DEPLOY-SINGLE-HOST.md)校验交付包并准备数据库。将 `console_origin: https://monitor.example.org` 加入 `telemetry.yaml` 的 `server` 节点，替换为实际管理域名。`browser_origin` 管理 SDK 的上报来源，两者用途不同。单机包自动登记本机 Collector、Query API 和 Worker 探针。
+2. 首次安装执行 `sudo ./telemetry install`。已安装的环境先备份，再修改 `/opt/oneaster-telemetry/telemetry.yaml` 并执行新包的 `sudo ./telemetry upgrade`。`restart` 不加载配置文件变更。使用 `sudo ./telemetry doctor` 和 `sudo ./telemetry status` 检查结果。
+3. 在受限 HTTPS 入口将 `/admin`、`/admin/` 下的静态资源和 `/v1/` 请求转发至 Query API，单机默认 `127.0.0.1:4321`。保留原始 Origin、Cookie 和条件请求头，关闭 API 响应缓存。Collector 使用独立入口。探针只在内部网络提供。
+4. 在受保护的运维终端，进入 `status` 首行输出的活动版本目录。将首位管理员的随机密码放在只有操作者可读的单行文件中，长度 12 至 256 个字符。以下命令二选一，在具备访问权限的终端执行，示例使用 `operator` 作为登录名。
+
+原生安装使用本版本附带的 Bun 和 Query 运行环境。
+
+```sh
+TELEMETRY_CONFIG_SOURCE=database ./bin/bun --no-install --env-file=env/query-api.env dist/ops/console.js operator < /run/telemetry-admin-password
+```
+
+Docker 单机安装在运行中的 Query 容器中创建账号。
+
+```sh
+docker compose --env-file env/release.env -f compose.yml exec -T query-api bun --no-install --no-env-file dist/ops/console.js operator < /run/telemetry-admin-password
+```
+
+创建工具只输出登录名和 ID，重复登录名会失败。初始账号拥有平台管理、审计和初始化时所有项目的全量授权。首次登录后在「成员授权」中建立个人账号并按需分权。妥善移除密码输入文件。创建或重置成员只返回一次临时密码，成员首次登录必须修改并重新登录。新增项目需检查相应成员授权。
+
+### 独立服务和多实例
+
+- 在仓库根目录执行 `bun install --frozen-lockfile` 和 `bun run build:runtime`，保留 `dist/apps/admin/bundle.json` 与同版 Query 程序。用迁移角色向 `TELEMETRY_MIGRATION_DATABASE_URL` 提供目标数据库地址，执行 `bun run db:migrate`。各实例使用同一份配置和游标密钥，保持独立实例 ID。
+- 已有 Query 服务沿用 `DATABASE_URL`、`TELEMETRY_CLEANUP_DATABASE_URL`、`TELEMETRY_STORE_OPTIONS_JSON`、`TELEMETRY_CURSOR_KEYS_JSON` 或 `TELEMETRY_SECRETS_FILE`。HA 环境保持 `TELEMETRY_PROFILE=ha` 和对应 TLS 设置。首次创建管理员时，在相同 Query 环境下执行 `bun --no-env-file dist/ops/console.js operator < /run/telemetry-admin-password`。
+- 选择 `TELEMETRY_CONFIG_SOURCE=database` 时先初始化控制面配置。文件源使用 `TELEMETRY_CONFIG_SOURCE=file` 和 `TELEMETRY_CONFIG`，管理台只能读取项目配置。项目配置写入要求数据库源。
+- 仅在 Query 环境配置以下变量。Origin 只含协议、主机和可选端口，末尾不加斜杠。HTTP 仅用于本机回环调试。探针数组可省略，最多 24 个，探测超时 1.8 秒。浏览器不能指定探测地址。
+
+```sh
+export TELEMETRY_CONSOLE_ORIGIN=https://monitor.example.org
+export TELEMETRY_CONSOLE_PROBES='[{"name":"Query","role":"query","url":"http://127.0.0.1:4321"},{"name":"Collector","role":"collector","url":"http://127.0.0.1:4320"},{"name":"Worker","role":"worker","url":"http://127.0.0.1:4322"}]'
+```
+
+## 页面与数据口径
+
+| 导航                                   | 使用方式                                                                                                                    |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 监控总览、服务监控                     | 按项目、环境、服务和时间看普通事件、错误、受影响用户、Span 耗时与前一等长窗口。点击服务进入操作排行，图表可切换为表格。     |
+| 错误中心、异常样本、版本与 SourceMap   | 将窗口影响与 Issue 累计状态分开查看。按指纹定位样本、版本与堆栈，处理解决、忽略、重开和映射文件。                           |
+| 链路性能、服务依赖                     | 按操作查耗时分布、失败 Span、慢样本和链路瀑布。依赖边来自可见父子 Span，缺父计数单列。                                      |
+| 日志检索、事件检索、接入诊断           | 按日志等级、请求和链路标识检索，核对事件排行、服务接收时间与采集拒绝。                                                      |
+| 自定义看板                             | 私有或项目共享，支持时间窗、服务、指标、图表类型和宽度。保存 1 至 24 个面板定义，打开时按读者权限重新查询，仅所有者可改删。 |
+| 告警规则、投递分析                     | 创建与编辑规则、启停、测试，查看通道、状态和投递明细。测试按 outbox_id 跟踪，直到出现结果或等待结束。                       |
+| 事件分析、任务中心                     | 自助查询、分布、转化、留存、路径、会话、热图、行为模型、人群、质量巡检、受控 SQL 与个人异步任务。复杂条件支持结构化 JSON。  |
+| 会话回放、用户与账号                   | 按会话或账号查看录制和关联行为，授权后删除回放、管理别名与组织关系。                                                        |
+| 项目管理、项目策略、接入凭证、事件治理 | 项目、服务、来源、采样和链路策略、浏览器 Key、服务账号、事件目录、规则及分群配置。                                          |
+| 成员授权、操作审计、平台状态、平台设置 | 管理员工权限、核对操作、就绪状态、版本与实例即时指标。未接入历史指标存储，平台状态只显示本次探测。                          |
+
+监控时间使用接收时间的左闭右开区间，投递按创建时间。界面标注本地时区。监控窗口最长 7 天，粒度 `1m`、`5m`、`1h` 的范围上限依次为 6 小时、24 小时、7 天。预设窗口可暂停或每 15、30、60 秒刷新。查询有保留期限制，`partial` 提醒窗口超出数据可用范围。
+
+普通事件不含错误和日志。错误记录占比为错误数除以普通事件与错误数之和。影响用户按可识别用户去重，匿名错误单列。Span 表示一次操作，失败状态为 `status_code=2`。P50、P95、P99 由耗时直方图估算，单位为毫秒。投递成功率为已发送数除以已发送与失败之和，排队和抑制不计入分母。无分母时不显示百分比。
+
+## 会话与接口
+
+服务以 PostgreSQL 保存具名成员、会话摘要、审计与看板。员工登录和产品中的业务账号分开。员工会话有效期 8 小时，使用 HttpOnly、SameSite=Strict Cookie，HTTPS 下增加 Secure。登录后由会话响应提供 `csrf`，变更请求带同源 Origin 和 `X-CSRF-Token`，项目请求带 `X-Project-Id`。机器账号继续使用 Bearer，不能和人员身份混用。权限变更、禁用或改密会撤销该成员的会话。平台至少保留一个可正常登录的管理员。
+
+平台管理权负责成员、平台配置和健康检查，读取审计另需 `can_audit`。项目授权按项目、环境、服务和动作求有效范围。`admin:control` 要求完整的项目服务和环境范围。事件、异常、日志、链路和回放各自独立授权。回放删除、Issue 处置、告警、映射文件、SQL 和 CSV 导出单独控制。分析任务在执行时复查权限。
+
+下表路径统一以 `/v1` 开头。监控请求带 `environment`、`from`、`to`，可选 `service`、`step`。支持分页的列表接受 `limit` 和 `cursor`，后续请求保持原筛选，使用响应中的 `next_cursor`，缺失或为空表示到达末页。接口定义见[会话与看板](../../packages/application/src/console-routes.ts)、[监控与分析](../../packages/application/src/monitoring-routes.ts)。
+
+| 编号    | 方法和路径                                 | 参数与结果                                                                                      |
+| ------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| C01–C03 | `POST GET DELETE /console/session`         | 登录提交 login 和 password，读取有效项目及权限，退出撤销会话。                                  |
+| C04     | `POST /console/password`                   | current 和 password，修改后重新登录。                                                           |
+| C05     | `GET /monitoring/facets`                   | field 和可选 prefix，按授权范围聚合候选值。                                                     |
+| C06     | `GET /monitoring/overview`                 | signals 从 event、error、span 选择，逗号分隔。可用 compare=previous_period 返回前期总量和序列。 |
+| C07     | `GET /monitoring/issues`                   | 按来源、版本、错误码、指纹、状态筛选，返回窗口影响、排行和分布。                                |
+| C08     | `GET /monitoring/logs`                     | 六级计数、名称和关联标识筛选，指定 span_id 要同时提供 trace_id。                                |
+| C09     | `GET /monitoring/operations`               | name、status_code 和排序选项，返回操作分位数、趋势和分桶。                                      |
+| C10     | `GET /console/health`                      | 平台管理员读取登记实例的 live、ready、revision、指标和检查时间。                                |
+| C11–C12 | `GET POST /console/members`                | query、state 查成员。创建返回成员和临时密码。                                                   |
+| C13     | `PATCH /console/members/:id`               | 提交 version、显示名、状态与完整授权。                                                          |
+| C14     | `POST /console/members/:id/reset-password` | 按 version 重置，返回一次临时密码。                                                             |
+| C15     | `GET /console/audit`                       | 时间窗最多 90 天，可按来源、操作者、动作、项目和结果筛选。requested 仅表示已发起。              |
+| C16     | `GET /analytics/jobs`                      | 在指定环境按 state 和 kind 查看当前身份范围内的任务。                                           |
+| C17     | `GET /analytics/catalog`                   | 环境及可选服务，按权限返回事件、日志、错误和分析模型目录。                                      |
+| C18     | `GET /monitoring/deliveries`               | 按规则、通道、状态、测试标志和 outbox_id 汇总。                                                 |
+| C19–C20 | `GET POST /boards`                         | 获取本人及项目共享看板，或创建看板。                                                            |
+| C21–C23 | `GET PATCH DELETE /boards/:id`             | 查看、更新或删除。写入带 If-Match 版本，删除不影响遥测数据。                                    |
+| C24     | `GET /monitoring/dependencies`             | 返回跨服务边、失败数、样例链路、缺父数与截断标记。                                              |
+
+现有查询和管理 API 有以下扩展。
+
+- `GET /v1/events` 支持 `kind=event`，在服务端按普通事件分页。
+- `GET /v1/alerts/deliveries` 增加时间、服务、通道、状态、测试、outbox_id 和游标筛选。没有更多结果时省略 `next_cursor`。
+- 人员会话访问 `/v1/admin/` 下的控制接口时，成功响应带 ETag。写请求必须提交打开表单时的 `If-Match`，配置版本冲突时重新读取并核对差异，避免盲目重试。
+- `POST /v1/admin/projects` 和 `PATCH /v1/admin/projects/:id` 支持 `trace_policy`。保留独立 CLI 和服务端调用方式。
+
+## 验收与回退
+
+1. 先备份并执行增量迁移，滚动更换服务和同版本页面。全部实例就绪且配置版本一致后开放管理域名。兼容窗口只覆盖滚动部署，不双写配置。
+2. 核对登录、权限、跨项目隔离、审计记录、图表与明细对账、操作冲突和任务执行。使用独立测试通道核对告警最终回执。观察登录失败、限流、查询延迟、存储异常和版本偏差。目标容量、HA 切换、证书与外部通道需在实际环境验证。
+3. 关闭入口时先撤回代理路由并按需禁用成员以撤销会话，再移除 `TELEMETRY_CONSOLE_ORIGIN` 或单机 `server.console_origin` 并更新服务。回退版本按[单机手册](../DEPLOY-SINGLE-HOST.md)的数据库兼容性检查执行，保留审计、删除与遗忘结果。
+4. 仓库验证使用 `bun run lint`、`bun run typecheck`、`bun run build`、`bun run test`。`bun run test:admin` 独立统计管理端覆盖率，`bun run test:e2e e2e/admin.spec.ts` 覆盖开发与生产构建的核心浏览器流程。

@@ -1,0 +1,395 @@
+import { randomBytes } from 'node:crypto';
+import { z } from 'zod';
+import { isValidInstant } from '../../protocol/src/index.js';
+import { jsonResponse, getRequestRemoteAddress } from './http.js';
+import { HttpError } from './errors.js';
+import { createTokenBucket, sha256Hex } from './security.js';
+import type { ProductRoutesRuntime } from './product-routes.js';
+import {
+  attachStaff,
+  staffAccount,
+  requireStaff,
+  loginName,
+  password,
+  matches,
+  hashPassword,
+  settings,
+  validateGrants,
+  staffPermissions,
+  type Staff,
+} from './staff.js';
+import { parse, search, pageFields, pageFor } from './console-page.js';
+import { health, registerAssets, type ConsoleOptions } from './console-runtime.js';
+export type { ConsoleOptions };
+
+const memberForm = settings.extend({ login: loginName });
+const version = z.number().int().positive();
+const instant = z.string().refine(isValidInstant);
+const filter = z.string().min(1).max(160).optional();
+const boardSchema = z.strictObject({
+  name: z.string().trim().min(1).max(100),
+  visibility: z.enum(['private', 'project']),
+  minutes: z.number().int().min(1).max(10080),
+  service: z.string().min(1).max(64).optional(),
+  panels: z
+    .array(
+      z.strictObject({
+        metric: z.enum([
+          'event_count',
+          'error_count',
+          'affected_users',
+          'span_count',
+          'span_error_count',
+          'p95_ms',
+          'p50_ms',
+          'p99_ms',
+          'error_rate',
+        ]),
+        style: z.enum(['bar', 'line']),
+        width: z.union([z.literal(1), z.literal(2)]),
+      }),
+    )
+    .min(1)
+    .max(24),
+});
+export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleOptions) {
+  const { app, store } = runtime;
+  const db = store.console;
+  if (!db) throw new Error('Console storage required');
+  registerAssets(app, options);
+  const secure = options.origin.startsWith('https://');
+  const name = secure ? '__Host-telemetry' : 'telemetry_local';
+  const cookie = (token: string) =>
+    name +
+    '=' +
+    token +
+    '; Path=/; HttpOnly; SameSite=Strict' +
+    (secure ? '; Secure' : '') +
+    (token ? '' : '; Max-Age=0');
+  const throttle = createTokenBucket(undefined, 4096);
+  let deriving = 0;
+  async function passwordWork<T>(fn: () => Promise<T>) {
+    if (deriving >= 2) throw new HttpError('overloaded');
+    deriving++;
+    try {
+      return await fn();
+    } finally {
+      deriving--;
+    }
+  }
+  function profile(request: Request, staff: Staff) {
+    const configuration = runtime.context(request).configuration;
+    const { member, csrf, expires } = staff;
+    const basic = {
+      login: member.login,
+      id: member.id,
+      display_name: member.display_name,
+      must_change: member.must_change,
+      expires_at: expires,
+      csrf,
+    };
+    if (member.must_change) return { ...basic, projects: [], platform: false };
+    return {
+      ...basic,
+      platform: member.platform,
+      can_audit: member.can_audit,
+      config_source: options.source,
+      revision: configuration.revision,
+      permissions: staffPermissions,
+      projects: configuration.projects.flatMap((project) => {
+        const identity = staffAccount(configuration, member, project.id);
+        if (!identity && !member.platform) return [];
+        return [
+          {
+            id: project.id,
+            name: project.name ?? project.id,
+            services: identity?.sortedServices ?? [],
+            environments: identity ? [...identity.environments] : [],
+            permissions: identity ? [...identity.permissions] : [],
+          },
+        ];
+      }),
+    };
+  }
+  const session = '/v1/console/session';
+  app.use('/v1/*', async (c, next) => {
+    const request = c.req.raw;
+    const { route, configuration } = runtime.context(request);
+    const raw = request.headers
+      .get('cookie')
+      ?.split(';')
+      .map((v) => v.trim())
+      .find((v) => v.startsWith(name + '='))
+      ?.slice(name.length + 1);
+    const signing = route === session && request.method === 'POST';
+    const leaving = route === session && request.method === 'DELETE';
+    if (!raw && !signing && !leaving) return next();
+    if (request.headers.has('authorization')) throw new HttpError('forbidden');
+    const change = request.method !== 'GET' && request.method !== 'HEAD';
+    const origin = request.headers.get('origin');
+    if ((change || origin) && origin !== options.origin) throw new HttpError('forbidden');
+    if (signing) return next();
+    if (!raw || !/^[a-f0-9]{64}$/.test(raw)) {
+      if (leaving) return next();
+      throw new HttpError('unauthenticated');
+    }
+    const digest = sha256Hex(raw);
+    const found = await runtime.operation(request, (op) => db.session(digest, op));
+    if (!found) {
+      if (leaving) return next();
+      throw new HttpError('unauthenticated');
+    }
+    const csrf = sha256Hex('csrf/' + raw);
+    if (change && request.headers.get('x-csrf-token') !== csrf) throw new HttpError('forbidden');
+    const { member } = found;
+    if (member.must_change && route !== session && route !== '/v1/console/password')
+      throw new HttpError('forbidden');
+    const project = request.headers.get('x-project-id') ?? '';
+    const staff = {
+      actor: 'member:' + member.id,
+      days: configuration.retention.audit_days,
+      csrf,
+      member,
+      project,
+      identity: staffAccount(configuration, member, project),
+      expires: found.expires_at,
+    };
+    attachStaff(request, staff);
+    const admin = route.startsWith('/v1/admin/');
+    if (admin && route.includes(':id') && new URL(request.url).pathname.split('/')[4] !== project)
+      throw new HttpError('forbidden');
+    if (admin && change) {
+      if (options.source !== 'database') throw new HttpError('forbidden');
+      if (request.headers.get('if-match') !== '"' + configuration.revision + '"')
+        throw new HttpError('config_conflict');
+    }
+    if (
+      !route.startsWith('/v1/console/') &&
+      !route.startsWith('/v1/monitoring/') &&
+      !route.startsWith('/v1/boards') &&
+      !admin &&
+      change
+    )
+      await runtime.operation(
+        request,
+        (op) =>
+          db.record(
+            staff,
+            request.method + ' ' + route,
+            staff.identity?.project.id ?? null,
+            'requested',
+            op,
+          ),
+        true,
+      );
+    await next();
+    if (admin && c.res.ok)
+      c.res.headers.set(
+        'etag',
+        '"' + (change ? configuration.revision + 1 : configuration.revision) + '"',
+      );
+  });
+  app.post(session, async (c) => {
+    const req = c.req.raw;
+    const { configuration } = runtime.context(req);
+    const body = parse(
+      z.strictObject({ login: loginName, password: z.string().min(1).max(256) }),
+      await runtime.readJson(req, 4096),
+    );
+    throttle(configuration, 'login:' + body.login, 1, 1 / 10, 6);
+    throttle(configuration, 'remote:' + (getRequestRemoteAddress(req) ?? 'local'), 1, 2, 30);
+    const found = await runtime.operation(req, (op) => db.credentials(body.login, op));
+    const good = await passwordWork(() => matches(body.password, found?.digest));
+    const days = configuration.retention.audit_days;
+    if (!good || !found) {
+      await runtime.operation(
+        req,
+        (op) => db.record({ days, actor: 'guest' }, 'login', null, 'denied', op),
+        true,
+      );
+      throw new HttpError('unauthenticated');
+    }
+    const raw = randomBytes(32).toString('hex');
+    const expires = new Date(runtime.now() + 8 * 3600000).toISOString();
+    const { member } = found;
+    await runtime.operation(req, (op) => db.login(member, sha256Hex(raw), expires, days, op), true);
+    return jsonResponse(
+      profile(req, {
+        member,
+        actor: 'member:' + member.id,
+        project: '',
+        days,
+        expires,
+        csrf: sha256Hex('csrf/' + raw),
+      }),
+      200,
+      { 'set-cookie': cookie(raw) },
+    );
+  });
+  app.get(session, (c) => jsonResponse(profile(c.req.raw, requireStaff(c.req.raw))));
+  app.delete(session, async (c) => {
+    const req = c.req.raw;
+    const token = req.headers
+      .get('cookie')
+      ?.split(';')
+      .map((k) => k.trim())
+      .find((k) => k.startsWith(name + '='))
+      ?.slice(name.length + 1);
+    if (token) await runtime.operation(req, (op) => db.logout(sha256Hex(token), op), true);
+    return new Response(null, { status: 204, headers: { 'set-cookie': cookie('') } });
+  });
+  app.post('/v1/console/password', async (c) => {
+    const req = c.req.raw,
+      staff = requireStaff(req);
+    const body = parse(
+      z.strictObject({ current: z.string().max(256), password }),
+      await runtime.readJson(req, 4096),
+    );
+    throttle(runtime.context(req).configuration, staff.actor, 1, 1 / 10, 5);
+    const found = await runtime.operation(req, (op) => db.credentials(staff.member.login, op));
+    const digest = await passwordWork(async () => {
+      if (!(await matches(body.current, found?.digest)) || body.current === body.password)
+        throw new HttpError('invalid_request');
+      return hashPassword(body.password);
+    });
+    await runtime.operation(
+      req,
+      (op) => db.update(staff.member.id, staff.member.version, { digest, reset: false }, staff, op),
+      true,
+    );
+    return new Response(null, { status: 204, headers: { 'set-cookie': cookie('') } });
+  });
+  app.get('/v1/console/health', async (c) => {
+    requireStaff(c.req.raw, true);
+    return jsonResponse(await runtime.operation(c.req.raw, (op) => health(options, op.signal)));
+  });
+  const members = '/v1/console/members';
+  app.get(members, async (c) => {
+    const req = c.req.raw,
+      staff = requireStaff(req, true);
+    const input = parse(
+      z.strictObject({
+        ...pageFields,
+        query: filter,
+        state: z.enum(['active', 'disabled']).optional(),
+      }),
+      search(req),
+    );
+    const page = pageFor(runtime.cursorKeys, runtime.now, [members, staff.actor], input);
+    return jsonResponse(
+      page.wrap(
+        await runtime.operation(req, (op) => db.members({ ...input, offset: page.offset }, op)),
+      ),
+    );
+  });
+  app.post(members, async (c) => {
+    const req = c.req.raw,
+      staff = requireStaff(req, true);
+    const input = parse(memberForm, await runtime.readJson(req));
+    validateGrants(input, runtime.context(req).configuration);
+    const temporary_password = randomBytes(20).toString('base64url');
+    const digest = await passwordWork(() => hashPassword(temporary_password));
+    const member = await runtime.operation(
+      req,
+      (op) => db.create({ ...input, digest }, staff, op),
+      true,
+    );
+    return jsonResponse({ member, temporary_password }, 201);
+  });
+  app.patch(members + '/:id', async (c) => {
+    const req = c.req.raw,
+      staff = requireStaff(req, true);
+    const { version: v, ...input } = parse(
+      settings.extend({ version }),
+      await runtime.readJson(req),
+    );
+    const id = parse(z.uuid(), c.req.param('id'));
+    validateGrants(input, runtime.context(req).configuration);
+    return jsonResponse(
+      await runtime.operation(req, (op) => db.update(id, v, input, staff, op), true),
+    );
+  });
+  app.post(members + '/:id/reset-password', async (c) => {
+    const req = c.req.raw,
+      staff = requireStaff(req, true);
+    const { version: v } = parse(z.strictObject({ version }), await runtime.readJson(req));
+    const id = parse(z.uuid(), c.req.param('id'));
+    const temporary_password = randomBytes(20).toString('base64url');
+    const digest = await passwordWork(() => hashPassword(temporary_password));
+    const member = await runtime.operation(
+      req,
+      (op) => db.update(id, v, { digest, reset: true }, staff, op),
+      true,
+    );
+    return jsonResponse({ member, temporary_password });
+  });
+  app.get('/v1/console/audit', async (c) => {
+    const req = c.req.raw,
+      staff = requireStaff(req, true);
+    if (!staff.member.can_audit) throw new HttpError('forbidden');
+    const input = parse(
+      z.strictObject({
+        ...pageFields,
+        from: instant,
+        to: instant,
+        source: filter,
+        actor: filter,
+        action: filter,
+        project: filter,
+        result: filter,
+      }),
+      search(req),
+    );
+    const diff = Date.parse(input.to) - Date.parse(input.from);
+    if (diff <= 0 || diff > 90 * 86400000) throw new HttpError('invalid_request');
+    const page = pageFor(runtime.cursorKeys, runtime.now, ['audit', staff.actor], input);
+    return jsonResponse(
+      page.wrap(
+        await runtime.operation(req, (op) => db.audit({ ...input, offset: page.offset }, op)),
+      ),
+    );
+  });
+  const boards = '/v1/boards';
+  function owner(req: Request) {
+    const staff = requireStaff(req);
+    if (!staff.identity) throw new HttpError('forbidden');
+    return staff;
+  }
+  for (const detail of [false, true]) {
+    const path = detail ? boards + '/:id' : boards;
+    app.get(path, async (c) => {
+      const req = c.req.raw,
+        s = owner(req);
+      const id = detail ? parse(z.uuid(), c.req.param('id')) : undefined;
+      const input = parse(z.strictObject(pageFields), search(req));
+      const page = pageFor(runtime.cursorKeys, runtime.now, [path, s.actor, s.project], input);
+      const rows = await runtime.operation(req, (op) =>
+        db.boards(s.project, s.actor, id, page, op),
+      );
+      if (id && !rows.length) throw new HttpError('not_found');
+      return jsonResponse(id ? rows[0] : page.wrap(rows));
+    });
+  }
+  async function save(req: Request, key?: string) {
+    const staff = owner(req);
+    const id = key ? parse(z.uuid(), key) : undefined;
+    const rev = id
+      ? parse(
+          z.coerce.number().int().positive(),
+          req.headers.get('if-match')?.replace(/^"(\d+)"$/, '$1'),
+        )
+      : undefined;
+    const body = req.method === 'DELETE' ? null : parse(boardSchema, await runtime.readJson(req));
+    if (body?.service && !staff.identity!.services.has(body.service))
+      throw new HttpError('forbidden');
+    const item = await runtime.operation(
+      req,
+      (op) => db!.saveBoard(staff.project, staff, id, rev, body, op),
+      true,
+    );
+    return body ? jsonResponse(item, id ? 200 : 201) : new Response(null, { status: 204 });
+  }
+  app.post(boards, (c) => save(c.req.raw));
+  app.patch(boards + '/:id', (c) => save(c.req.raw, c.req.param('id')));
+  app.delete(boards + '/:id', (c) => save(c.req.raw, c.req.param('id')));
+}

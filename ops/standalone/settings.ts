@@ -22,6 +22,13 @@ const settings = z
       browser_origin: origin.default('http://127.0.0.1:3000'),
       public_endpoint: origin.optional(),
       query_endpoint: origin.optional(),
+      console_origin: origin
+        .refine(
+          (v) =>
+            v.startsWith('https://') ||
+            ['localhost', '127.0.0.1', '[::1]'].includes(new URL(v).hostname),
+        )
+        .optional(),
     }),
     database: z.strictObject({
       host: z.literal('127.0.0.1'),

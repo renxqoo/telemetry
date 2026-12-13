@@ -220,7 +220,7 @@ function buildFunnelStepResults(
   });
 }
 
-function estimateQuantileMs(
+export function estimateQuantileMs(
   buckets: number[],
   quantile: number,
   maxDurationMs: number,
@@ -245,7 +245,7 @@ function estimateQuantileMs(
   return maxDurationMs;
 }
 
-function setScopeSql(access: ProductAccess, kinds: string[]) {
+export function setScopeSql(access: ProductAccess, kinds: string[]) {
   return {
     sql: `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',$3::text[]::text,true),set_config('telemetry.kinds',$4::text[]::text,true),set_config('telemetry.analytics_scope',$5,true)`,
     params: [
@@ -345,6 +345,35 @@ function mapSessionSummaryRow(row: Record<string, any> | undefined): AnalyticsSe
   };
 }
 
+import type { DeliveryFilter } from '../../storage-contract/src/index.js';
+export function deliveryFilter(filter: DeliveryFilter, access: ProductAccess) {
+  const values: unknown[] = [
+    access.projectId,
+    access.environment,
+    access.allowedServices,
+    !!access.allowWildcardService,
+  ];
+  const kind = "COALESCE(r.kind,d.payload->>'kind',split_part(d.dedupe_key,':',1))";
+  let sql = `FROM telemetry.alert_deliveries d LEFT JOIN telemetry.alert_rules r ON r.id=d.rule_id AND r.project_id=d.project_id AND r.environment=d.environment
+ WHERE d.project_id=$1 AND d.environment=$2 AND d.retain_until>transaction_timestamp() AND ${alertKindPredicate(kind, access)}
+ AND (d.service=ANY($3::text[]) OR ($4::boolean AND d.service IS NULL))`;
+  if (access.analysisAlerts === false)
+    sql += ` AND ${kind} NOT IN ('audience_change','data_quality') AND split_part(d.dedupe_key,':',1) NOT IN ('audience_change','data_quality')`;
+  for (const key of [
+    'rule_id',
+    'status',
+    'channel_type',
+    'is_test',
+    'outbox_id',
+    'service',
+  ] as const) {
+    if (filter[key] !== undefined) sql += ' AND d.' + key + '=$' + values.push(filter[key]);
+  }
+  const from = filter.from ? '$' + values.push(filter.from) : '';
+  if (from) sql += ' AND d.created_at>=' + from;
+  if (filter.to) sql += ' AND d.created_at<$' + values.push(filter.to);
+  return { values, sql, from };
+}
 function mapDeliveryRow(row: Record<string, any>): AlertDelivery {
   return {
     id: String(row.id),
@@ -352,6 +381,9 @@ function mapDeliveryRow(row: Record<string, any>): AlertDelivery {
     project_id: String(row.project_id),
     environment: String(row.environment),
     dedupe_key: String(row.dedupe_key),
+    is_test: row.is_test ?? null,
+    outbox_id: row.outbox_id ?? undefined,
+    service: row.service ?? undefined,
     channel_type: row.channel_type as AlertChannel['type'],
     status: row.status as AlertDelivery['status'],
     attempts: Number(row.attempts ?? 0),
@@ -793,36 +825,19 @@ SELECT * FROM joined WHERE true${cursorPredicate} ORDER BY ${orderExpr} LIMIT $$
 
     async listDeliveries(
       access: ProductAccess,
-      filter: { rule_id?: string; limit: number },
+      filter: DeliveryFilter,
       operation: OperationOptions,
     ): Promise<AlertDelivery[]> {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
-      const limit = Math.min(200, Math.max(1, filter.limit));
       return transaction(operation, null, async (connection, value) => {
         const scope = setScopeSql(access, ['event', 'error']);
         await query(connection, scope.sql, scope.params, value);
-        const params: unknown[] = [
-          access.projectId,
-          access.environment,
-          access.allowedServices,
-          Boolean(access.allowWildcardService),
-        ];
-        let extra = '';
-        if (filter.rule_id) {
-          params.push(filter.rule_id);
-          extra = ` AND d.rule_id=$${params.length}::uuid`;
-        }
-        params.push(limit);
+        const { sql, values } = deliveryFilter(filter, access);
+        const take = Math.max(1, Math.min(201, filter.limit));
         const res = await query(
           connection,
-          `SELECT d.* FROM telemetry.alert_deliveries d
- LEFT JOIN telemetry.alert_rules r
-   ON r.id=d.rule_id AND r.project_id=d.project_id AND r.environment=d.environment
- WHERE d.project_id=$1 AND d.environment=$2 AND d.retain_until > statement_timestamp()
-   AND ${alertKindPredicate("COALESCE(r.kind,d.payload->>'kind',split_part(d.dedupe_key,':',1))", access)}
-   AND (d.service=ANY($3::text[]) OR ($4::boolean AND d.service IS NULL))${extra}
- ORDER BY d.created_at DESC LIMIT $${params.length}`,
-          params,
+          `SELECT d.* ${sql} ORDER BY d.created_at DESC,d.id DESC LIMIT $${values.push(take)} OFFSET $${values.push(filter.offset ?? 0)}`,
+          values,
           value,
         );
         return { verified: false, result: res.rows.map(mapDeliveryRow) };
@@ -1139,13 +1154,13 @@ RETURNING o.*`,
           connection,
           `WITH now_ts AS (SELECT clock_timestamp() AS ts)
  INSERT INTO telemetry.alert_deliveries
- (id,rule_id,project_id,environment,dedupe_key,channel_type,status,attempts,last_http_status,last_error,payload,cooldown_until,created_at,sent_at,retain_until,outbox_id,outbox_channel,correlation_digest,service)
+ (id,rule_id,project_id,environment,dedupe_key,channel_type,status,attempts,last_http_status,last_error,payload,cooldown_until,created_at,sent_at,retain_until,outbox_id,outbox_channel,correlation_digest,service,is_test)
  SELECT
   $1::uuid,$2::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,
   now_ts.ts + make_interval(secs => $12),
   now_ts.ts,
   CASE WHEN $7='sent' THEN now_ts.ts ELSE NULL END,
-  now_ts.ts + ($13::integer * interval '24 hours'), $14::uuid, $15,$17,$18
+  now_ts.ts + ($13::integer * interval '24 hours'), $14::uuid, $15,$17,$18,$5 LIKE 'test:%'
  FROM now_ts
  WHERE $14::uuid IS NULL OR EXISTS (
   SELECT 1 FROM telemetry.alert_outbox

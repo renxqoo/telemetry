@@ -3,6 +3,7 @@ import { replaySchema, replayCleanupBatch } from './replay-schema.js';
 import { accountSchema, accountMaintenance, accountViews } from './accounts-schema.js';
 import { Client } from 'pg';
 import { tierPlan, movePartition, validateTiers } from './tiers.js';
+import { consoleSchema } from './console-schema.js';
 import { jobsSchema } from './jobs-schema.js';
 import { traceSchema } from './trace-schema.js';
 import { identityEpochSql, productSchema } from './product-schema.js';
@@ -768,6 +769,7 @@ ${productSchema}
 ${accountViews}
 ${replaySchema}
 ${accountMaintenance}
+${consoleSchema}
 RESET ROLE;
 GRANT telemetry_sql_reader TO telemetry_query WITH INHERIT FALSE, SET TRUE;
 GRANT telemetry_owner, telemetry_cleanup TO telemetry_maintainer;
@@ -1158,7 +1160,17 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
         );
         const deliveriesCount = (removedDeliveries.rowCount ?? 0) + (removedOutbox.rowCount ?? 0);
         result.alertDeliveriesDeleted = (result.alertDeliveriesDeleted ?? 0) + deliveriesCount;
+        const expiredSessions = await client.query(
+          'DELETE FROM telemetry.console_sessions WHERE digest IN (SELECT digest FROM telemetry.console_sessions WHERE expires_at<=$1 LIMIT $2)',
+          [now, batchSize],
+        );
+        const expiredConsole = await client.query(
+          'DELETE FROM telemetry.console_audit WHERE id IN (SELECT id FROM telemetry.console_audit WHERE retain_until<=$1 LIMIT $2)',
+          [now, batchSize],
+        );
         deletedInPass =
+          (expiredSessions.rowCount ?? 0) +
+          (expiredConsole.rowCount ?? 0) +
           Number(accounts.rows[0].changed) +
           (replays.rowCount ?? 0) +
           spansCount +

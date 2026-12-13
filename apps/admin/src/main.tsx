@@ -1,0 +1,639 @@
+import { createRoot } from 'react-dom/client';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  useRef,
+  type ComponentType,
+} from 'react';
+import { QueryClientProvider } from '@tanstack/react-query';
+import {
+  Activity,
+  Link2,
+  ArrowRightLeft,
+  Bell,
+  Boxes,
+  Bug,
+  ChartNoAxesCombined,
+  ChevronDown,
+  ClipboardList,
+  Clock,
+  Database,
+  FileText,
+  FolderKanban,
+  KeyRound,
+  LayoutDashboard,
+  LayoutGrid,
+  ListChecks,
+  LogOut,
+  Menu,
+  Moon,
+  Network,
+  PanelLeft,
+  PlayCircle,
+  RadioTower,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  Sun,
+  Users,
+  UserRound,
+  Workflow,
+  type LucideIcon,
+} from 'lucide-react';
+import {
+  CommandDialog,
+  CommandEmpty,
+  CommandGroup,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from './components/ui/command';
+import { Button, Choice, Context, client, requester, Failure, Input, Drawer } from './common';
+import { sharedView, params, display, period, type Range, type Row, type Session } from './model';
+import { SignIn, Logo, Account } from './auth';
+import { Overview, Dependencies } from './dashboard';
+import { Explore, Issues, Traces } from './explore';
+import { Members, ProjectAdmin, Diagnostics, Health } from './governance';
+import { Alerts, Boards, Deliveries, Jobs, People } from './operations';
+import './styles/index.css';
+import './styles/app.css';
+const Analytics = lazy(() => import('./analytics').then((m) => ({ default: m.Analytics })));
+const Replays = lazy(() => import('./replay').then((m) => ({ default: m.Replays })));
+type Page = [string, string, LucideIcon, ComponentType, string];
+const monitored = 'read:events read:errors read:traces';
+const rules = 'read:errors manage:alerts admin:control';
+const admin = 'admin:control platform';
+const groups: [string, Page[]][] = [
+  [
+    '监控',
+    [
+      ['overview', '监控总览', LayoutDashboard, Overview, monitored],
+      ['services', '服务监控', Boxes, Traces, monitored],
+      ['issues', '错误中心', Bug, Issues, 'read:errors manage:issues'],
+      ['traces', '链路性能', Workflow, Traces, 'read:traces'],
+      ['dependencies', '服务依赖', Network, Dependencies, 'read:traces'],
+      ['logs', '日志检索', FileText, Explore, 'read:logs'],
+      ['events', '事件检索', Activity, Explore, 'read:events'],
+      ['errors', '异常样本', ClipboardList, Explore, 'read:errors'],
+      ['boards', '自定义看板', LayoutGrid, Boards, monitored],
+    ],
+  ],
+  [
+    '告警与分析',
+    [
+      ['alerts', '告警规则', Bell, Alerts, rules],
+      ['deliveries', '投递分析', ArrowRightLeft, Deliveries, rules],
+      ['analytics', '事件分析', ChartNoAxesCombined, Analytics, 'read:events read:errors'],
+      ['jobs', '任务中心', ListChecks, Jobs, 'read:events'],
+      ['replays', '会话回放', PlayCircle, Replays, 'read:replays'],
+      ['people', '用户与账号', UserRound, People, 'read:events read:errors'],
+      ['diagnostics', '接入诊断', RadioTower, Diagnostics, 'read:events read:errors admin:control'],
+      [
+        'releases',
+        '版本与 SourceMap',
+        FolderKanban,
+        ProjectAdmin,
+        'read:errors manage:sourcemaps admin:control',
+      ],
+    ],
+  ],
+  [
+    '管理',
+    [
+      ['projects', '项目管理', FolderKanban, ProjectAdmin, admin],
+      ['policies', '项目策略', ShieldCheck, ProjectAdmin, admin],
+      ['credentials', '接入凭证', KeyRound, ProjectAdmin, admin],
+      ['governance', '事件治理', Database, ProjectAdmin, admin],
+      ['members', '成员授权', Users, Members, 'platform'],
+      ['audit', '操作审计', ClipboardList, Members, 'audit'],
+      ['health', '平台状态', RadioTower, Health, 'platform'],
+      ['settings', '平台设置', Settings, ProjectAdmin, 'platform'],
+    ],
+  ],
+];
+const presets: Record<string, number> = {
+  '近 15 分钟': 15,
+  '近 1 小时': 60,
+  '近 3 小时': 180,
+  '近 6 小时': 360,
+  '近 24 小时': 1440,
+  '近 7 天': 10080,
+};
+function Workspace({ session, accept }: { session: Session; accept: (s?: Session) => void }) {
+  const entry = sharedView(session, window.location.hash);
+  const [projectId, switchProject] = useState(entry.project ?? ''),
+    [env, switchEnv] = useState(entry.valid ? entry.environment : ''),
+    [svc, switchService] = useState(entry.valid ? entry.service : '');
+  const [location, setLocation] = useState({ page: entry.page, filters: {} as Row });
+  const memory = useRef(new Map<string, () => void>());
+  const [copied, mark] = useState(false);
+  const [blocked, block] = useState(entry.requested && !entry.valid);
+  const [collapsed, collapse] = useState(false),
+    [mobile, menu] = useState(false),
+    [dark, theme] = useState(localStorage.getItem('theme') === 'dark');
+  const [search, find] = useState(false),
+    [term, type] = useState(''),
+    [custom, open] = useState(false);
+  const [preset, presetChange] = useState(entry.valid ? '自定义' : '近 1 小时'),
+    [range, setRange] = useState(entry.valid ? entry.range : period(60)),
+    [auto, tick] = useState('暂停刷新'),
+    [error, fail] = useState<unknown>();
+  const project = session.projects.find((p) => p.id === projectId) ??
+    session.projects[0] ?? {
+      id: '',
+      name: '无项目',
+      permissions: [],
+      services: [],
+      environments: [],
+    };
+  const environment = project.environments.includes(env) ? env : (project.environments[0] ?? '');
+  const service = project.services.includes(svc) ? svc : '';
+  const can = (...keys: string[]) =>
+    keys.some((k) =>
+      k === 'platform'
+        ? session.platform
+        : k === 'audit'
+          ? session.platform && session.can_audit
+          : project.permissions.includes(k),
+    );
+  const visible = groups.map(
+    ([label, items]) =>
+      [
+        label,
+        items.filter(
+          ([key, , , , perm]) =>
+            can(...perm.split(' ')) &&
+            (!!project.id || ['projects', 'members', 'settings', 'audit', 'health'].includes(key)),
+        ),
+      ] as const,
+  );
+  const pages = visible.flatMap(([, items]) => items);
+  const me = ['me', '个人安全', UserRound, () => <Account accept={() => accept()} />, ''] as Page;
+  const [page, label, , View] =
+    location.page === 'me' ? me : (pages.find(([key]) => key === location.page) ?? pages[0] ?? me);
+  const filters = page === location.page ? location.filters : {};
+  const scope = { environment, service: service || undefined };
+  const request = requester(session, project.id, () => accept());
+  const pause = () => tick('暂停刷新');
+  const focus = useCallback((target: Range) => {
+    tick('暂停刷新');
+    presetChange('自定义');
+    setRange(target);
+  }, []);
+  function go(name: string, values: Row = {}) {
+    const key = crypto.randomUUID();
+    const scroll = window.scrollY;
+    const restore = () => {
+      switchProject(project.id);
+      switchEnv(environment);
+      switchService(service);
+      setLocation(location);
+      focus(range);
+      requestAnimationFrame(() => window.scrollTo(0, scroll));
+    };
+    if (memory.current.size >= 80) memory.current.delete(memory.current.keys().next().value!);
+    memory.current.set(key, restore);
+    history.replaceState({ key }, '');
+    history.pushState(null, '', '#' + name);
+    block(false);
+    mark(false);
+    if (Object.keys(values).length) pause();
+    setLocation({ page: name, filters: values });
+    find(false);
+    menu(false);
+    type('');
+    window.scrollTo(0, 0);
+  }
+  function refresh() {
+    if (presets[preset]) setRange(period(presets[preset]));
+    void client.invalidateQueries();
+  }
+  async function profile() {
+    accept(await request('console/session'));
+  }
+  async function logout() {
+    try {
+      await request('console/session', {}, 'DELETE');
+      accept();
+    } catch (e) {
+      fail(e);
+    }
+  }
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', dark);
+    localStorage.setItem('theme', dark ? 'dark' : 'light');
+  }, [dark]);
+  useEffect(() => {
+    const pop = () => {
+      const restore = memory.current.get(history.state?.key);
+      if (restore) {
+        restore();
+        return;
+      }
+      const view = sharedView(session, window.location.hash);
+      block(view.requested && !view.valid);
+      if (view.valid) {
+        switchProject(view.project!);
+        switchService(view.service);
+        switchEnv(view.environment);
+        focus(view.range);
+      }
+      setLocation({ page: view.page, filters: {} });
+    };
+    const shortcut = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        find((v) => !v);
+      }
+    };
+    window.addEventListener('popstate', pop);
+    window.addEventListener('keydown', shortcut);
+    return () => {
+      window.removeEventListener('popstate', pop);
+      window.removeEventListener('keydown', shortcut);
+    };
+  }, [session, focus]);
+  useEffect(() => {
+    if (auto === '暂停刷新' || !presets[preset]) return;
+    const timer = setInterval(
+      () => {
+        if (!document.hidden) setRange(period(presets[preset]));
+      },
+      parseInt(auto) * 1000,
+    );
+    return () => clearInterval(timer);
+  }, [auto, preset]);
+  const timed = ![
+    'me',
+    'projects',
+    'policies',
+    'credentials',
+    'governance',
+    'members',
+    'health',
+    'settings',
+    'jobs',
+    'alerts',
+    'replays',
+  ].includes(page);
+  const nav = (
+    <>
+      <Logo />
+      <nav>
+        {visible.map(
+          ([group, items]) =>
+            items.length > 0 && (
+              <section key={group}>
+                <small>{group}</small>
+                {items.map(([key, name, Icon]) => (
+                  <button key={key} title={name} data-active={key === page} onClick={() => go(key)}>
+                    <Icon size={17} />
+                    <span>{name}</span>
+                  </button>
+                ))}
+              </section>
+            ),
+        )}
+      </nav>
+      <button className="profile" title="个人安全" onClick={() => go('me')}>
+        <b>{session.display_name[0]}</b>
+        <span>
+          {session.display_name}
+          <small>{session.platform ? '平台管理员' : '项目成员'}</small>
+        </span>
+        <ChevronDown size={15} />
+      </button>
+    </>
+  );
+  return (
+    <Context.Provider
+      value={{
+        session,
+        project,
+        scope,
+        range,
+        environment,
+        service,
+        can,
+        go,
+        request,
+        focus,
+        page,
+        filters,
+        select: switchService,
+        refresh,
+        pause,
+        profile,
+        logout,
+      }}
+    >
+      <div className={'shell ' + (collapsed ? 'compact ' : '') + (mobile ? 'mobile' : '')}>
+        {mobile && <button aria-label="关闭菜单" className="cover" onClick={() => menu(false)} />}
+        <aside>{nav}</aside>
+        <main>
+          <header>
+            <Button
+              className="desktop"
+              variant="ghost"
+              size="icon"
+              aria-label="折叠侧栏"
+              onClick={() => collapse(!collapsed)}
+            >
+              <PanelLeft />
+            </Button>
+            <Button
+              className="mobileOnly"
+              variant="ghost"
+              size="icon"
+              aria-label="菜单"
+              onClick={() => menu(!mobile)}
+            >
+              <Menu />
+            </Button>
+            <div className="divide" />
+            <select
+              aria-label="项目"
+              value={project.id}
+              onChange={(e) => {
+                client.clear();
+                switchProject(e.target.value);
+                switchEnv('');
+                switchService('');
+                go('overview');
+              }}
+            >
+              {session.projects.map((p) => (
+                <option value={p.id} key={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            {environment && (
+              <Choice
+                label="环境"
+                options={project.environments}
+                value={environment}
+                onChange={(v) => {
+                  switchEnv(v);
+                  go(page);
+                }}
+              />
+            )}
+            <button className="search" onClick={() => find(true)}>
+              <Search size={15} />
+              <span>搜索页面或定位记录</span>
+              <kbd>⌘ K</kbd>
+            </button>
+            <Button variant="ghost" aria-label="切换主题" size="icon" onClick={() => theme(!dark)}>
+              {dark ? <Sun /> : <Moon />}
+            </Button>
+            <Button variant="ghost" aria-label="退出" size="icon" onClick={() => void logout()}>
+              <LogOut />
+            </Button>
+          </header>
+          <article>
+            <div className="pagehead">
+              <div>
+                <h1>{label}</h1>
+                {timed && (
+                  <small>
+                    {display(range.from)} — {display(range.to)} ·{' '}
+                    {Intl.DateTimeFormat().resolvedOptions().timeZone}
+                  </small>
+                )}
+              </div>
+              <div className="row">
+                {environment &&
+                  ![
+                    'members',
+                    'projects',
+                    'me',
+                    'settings',
+                    'health',
+                    'audit',
+                    'alerts',
+                    'jobs',
+                  ].includes(page) && (
+                    <Choice
+                      label="服务"
+                      options={project.services}
+                      value={service}
+                      empty="全部服务"
+                      onChange={(v) => {
+                        switchService(v);
+                        go(page);
+                      }}
+                    />
+                  )}
+                {timed && (
+                  <>
+                    <Choice
+                      label="时间范围"
+                      options={[...Object.keys(presets), '自定义']}
+                      value={preset}
+                      onChange={(v) => {
+                        if (v === '自定义') open(true);
+                        else {
+                          presetChange(v);
+                          setRange(period(presets[v]));
+                        }
+                      }}
+                    />
+                    <Button
+                      variant="outline"
+                      aria-label="自定义时间"
+                      size="icon"
+                      onClick={() => open(true)}
+                    >
+                      <Clock />
+                    </Button>
+                    {environment && (
+                      <Button
+                        variant="outline"
+                        size="icon"
+                        aria-label="复制脱敏链接"
+                        title="只包含页面、项目、服务、环境和时间"
+                        onClick={() => {
+                          focus(range);
+                          void navigator.clipboard
+                            .writeText(
+                              window.location.origin +
+                                window.location.pathname +
+                                '#' +
+                                page +
+                                params({ ...scope, project: project.id, ...range }),
+                            )
+                            .then(() => mark(true))
+                            .catch(fail);
+                        }}
+                      >
+                        {copied ? '✓' : <Link2 />}
+                      </Button>
+                    )}
+                    {preset !== '自定义' && page !== 'analytics' && (
+                      <Choice
+                        label="自动刷新"
+                        value={auto}
+                        onChange={tick}
+                        options={['暂停刷新', '15 秒', '30 秒', '60 秒']}
+                      />
+                    )}
+                  </>
+                )}
+                <Button
+                  variant="outline"
+                  aria-label="刷新数据"
+                  size="icon"
+                  onClick={() => {
+                    refresh();
+                    void profile().catch(fail);
+                  }}
+                >
+                  <RefreshCw />
+                </Button>
+              </div>
+            </div>
+            <Failure error={error} />
+            {blocked ? (
+              <p className="warn">链接的服务、权限或时间范围无效，请从侧栏选择可访问页面。</p>
+            ) : (
+              <Suspense fallback={<p>正在加载页面…</p>}>
+                <View key={JSON.stringify([project.id, environment, service, page, filters])} />
+              </Suspense>
+            )}
+          </article>
+        </main>
+      </div>
+      {custom && (
+        <Drawer name="自定义时间" desc="使用本地时区，时间窗最多 7 天。" close={() => open(false)}>
+          <form
+            className="stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const data = new FormData(e.currentTarget);
+              const a = new Date(data.get('from') as string),
+                b = new Date(data.get('to') as string);
+              if (!(b > a) || b.getTime() - a.getTime() > 604800000) {
+                e.currentTarget.querySelector('input')!.setCustomValidity('时间范围无效');
+                e.currentTarget.reportValidity();
+                return;
+              }
+              focus({ from: a.toISOString(), to: b.toISOString() });
+              open(false);
+            }}
+            onInput={(e) => e.currentTarget.querySelector('input')!.setCustomValidity('')}
+          >
+            {(['from', 'to'] as const).map((k) => (
+              <label key={k}>
+                {k === 'from' ? '开始' : '结束'}
+                <Input
+                  type="datetime-local"
+                  required
+                  name={k}
+                  defaultValue={new Date(
+                    Date.parse(range[k]) - new Date(range[k]).getTimezoneOffset() * 60000,
+                  )
+                    .toISOString()
+                    .slice(0, 16)}
+                />
+              </label>
+            ))}
+            <Button>应用时间</Button>
+          </form>
+        </Drawer>
+      )}
+      <CommandDialog
+        open={search}
+        onOpenChange={find}
+        title="快速定位"
+        description="按页面或标识定位"
+      >
+        <CommandInput
+          value={term}
+          onValueChange={type}
+          placeholder="输入页面、Trace ID、请求或用户 ID"
+        />
+        <CommandList>
+          <CommandEmpty>未找到匹配项</CommandEmpty>
+          {term && (
+            <CommandGroup heading="精确定位">
+              {pages
+                .filter(([key]) => ['traces', 'logs', 'events', 'errors', 'people'].includes(key))
+                .map(([key, name]) => (
+                  <CommandItem
+                    key={key}
+                    value={key + term}
+                    onSelect={() =>
+                      go(key, {
+                        [key === 'traces'
+                          ? 'trace_id'
+                          : key === 'people'
+                            ? 'user_id'
+                            : 'request_id']: term,
+                      })
+                    }
+                  >
+                    {name} · {term}
+                  </CommandItem>
+                ))}
+            </CommandGroup>
+          )}
+          <CommandGroup heading="页面">
+            {pages.map(([key, name, Icon]) => (
+              <CommandItem key={key} onSelect={() => go(key)}>
+                <Icon />
+                {name}
+              </CommandItem>
+            ))}
+          </CommandGroup>
+        </CommandList>
+      </CommandDialog>
+    </Context.Provider>
+  );
+}
+function App() {
+  const [session, set] = useState<Session>(),
+    [ready, done] = useState(false);
+  function accept(next?: Session) {
+    if (!next || session?.id !== next.id || session?.revision !== next.revision) client.clear();
+    set(next);
+  }
+  useEffect(() => {
+    void requester()('console/session')
+      .then(set)
+      .catch(() => set(undefined))
+      .finally(() => done(true));
+  }, []);
+  useEffect(() => {
+    if (!session) return;
+    const timer = setTimeout(
+      () => {
+        client.clear();
+        set(undefined);
+      },
+      Math.max(0, Date.parse(session.expires_at) - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [session]);
+  if (!ready) return null;
+  if (session && !session.must_change) return <Workspace session={session} accept={accept} />;
+  return (
+    <div className="signin">
+      <div>
+        <Logo />
+        <h1>{session ? '设置新密码' : '登录'}</h1>
+        <small>{session ? '首次登录需要修改临时密码。' : '使用管理员分配的成员账号登录。'}</small>
+        <SignIn session={session} accept={accept} />
+      </div>
+    </div>
+  );
+}
+createRoot(document.getElementById('root')!).render(
+  <QueryClientProvider client={client}>
+    <App />
+  </QueryClientProvider>,
+);

@@ -60,6 +60,8 @@ import {
   type HttpApplication,
   type ListenOptions,
 } from './http.js';
+import { queryAccount } from './staff.js';
+import { registerConsole, type ConsoleOptions } from './console-routes.js';
 import { registerProductRoutes } from './product-routes.js';
 import {
   authenticateAccount,
@@ -121,6 +123,7 @@ export interface ApplicationOptions {
   geoResolver?: GeoResolver;
 }
 export interface QueryApiOptions extends ApplicationOptions {
+  console?: ConsoleOptions;
   cursorKeys: CursorKey[];
   adminTokenSha256?: string;
   allowPrivateWebhooks?: boolean;
@@ -189,9 +192,10 @@ const sharedFilters = [
   'city',
 ];
 const countryFilterPattern = /^[A-Za-z]{2}$/;
-const eventsFilterSet = new Set([...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id']);
+const basicEventFilters = [...sharedFilters, 'name', 'trace_id', 'span_id', 'user_id'];
+const eventsFilterSet = new Set([...basicEventFilters, 'kind']);
 const errorsFilterSet = new Set([...sharedFilters, 'code', 'fingerprint', 'trace_id', 'span_id']);
-const logsFilterSet = new Set([...eventsFilterSet, 'level']);
+const logsFilterSet = new Set([...basicEventFilters, 'level']);
 const detailFilterSet = new Set(['environment', 'service', 'symbolicate']);
 const metaFilterKeys = new Set(['environment', 'cursor', 'from', 'to', 'limit']);
 
@@ -1276,6 +1280,17 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
   const instance = runtime(options, 'query');
   const { app } = instance;
   const consumeQueryQuota = createTokenBucket();
+  if (options.console)
+    registerConsole(
+      {
+        ...instance,
+        store: options.store,
+        config: options.config,
+        cursorKeys: options.cursorKeys,
+        consumeQueryQuota,
+      },
+      options.console,
+    );
   registerTraceQueries(instance, options.store, options.cursorKeys, consumeQueryQuota);
   registerProductRoutes({
     app,
@@ -1295,10 +1310,7 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
   app.get('/v1/doctor', (c) => {
     const request = c.req.raw;
     const { configuration } = instance.context(request);
-    const { project, account } = authenticateAccount(
-      configuration,
-      request.headers.get('authorization') ?? undefined,
-    );
+    const { project, account } = queryAccount(configuration, request);
     consumeQueryQuota(
       configuration,
       project.id,
@@ -1318,10 +1330,7 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
 
   function authorizeQueryIdentity(request: Request, kind: QueryAccess['queryKind']) {
     const { configuration } = instance.context(request);
-    const identity = authenticateAccount(
-      configuration,
-      request.headers.get('authorization') ?? undefined,
-    );
+    const identity = queryAccount(configuration, request);
     const permission = kind.startsWith('log')
       ? 'read:logs'
       : kind.startsWith('error')
@@ -1386,6 +1395,11 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
         }
       }
       const access = buildAccess(request, configuration, identity, parameters, kind);
+      if (parameters.kind !== undefined) {
+        if (parameters.kind !== 'event') throw new HttpError('invalid_request');
+        access.allowedKinds = ['event'];
+        delete parameters.kind;
+      }
       const cursor = parameters.cursor ? codec.decode(parameters.cursor) : undefined;
       const nowMs = instance.now();
       const from =

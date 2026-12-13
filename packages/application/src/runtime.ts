@@ -62,16 +62,8 @@ export type ServiceStoreOptions = z.infer<typeof secretSchema>['store_options'] 
   role: 'collector' | 'query' | 'worker';
   onIncident?: (incident: StorageIncidentRecord) => void;
 };
-export async function startService(
-  role: 'collector' | 'query' | 'worker',
-  createStore: (options: ServiceStoreOptions) => TelemetryStore,
-  env: Record<string, string | undefined> = process.env,
-) {
-  const configPath = env.TELEMETRY_CONFIG;
-  const configSource = env.TELEMETRY_CONFIG_SOURCE ?? 'file';
-  if (configSource !== 'file' && configSource !== 'database')
-    throw new Error('Invalid TELEMETRY_CONFIG_SOURCE');
-  if (configSource === 'file' && !configPath) throw new Error('TELEMETRY_CONFIG required');
+import { consoleOptions } from './console-runtime.js';
+export async function serviceSettings(env: Record<string, string | undefined>) {
   let secrets: unknown;
   if (env.TELEMETRY_SECRETS_FILE) {
     const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
@@ -101,7 +93,19 @@ export async function startService(
         : undefined,
     };
   }
-  const settings = secretSchema.parse(secrets);
+  return secretSchema.parse(secrets);
+}
+export async function startService(
+  role: 'collector' | 'query' | 'worker',
+  createStore: (options: ServiceStoreOptions) => TelemetryStore,
+  env: Record<string, string | undefined> = process.env,
+) {
+  const configPath = env.TELEMETRY_CONFIG;
+  const configSource = env.TELEMETRY_CONFIG_SOURCE ?? 'file';
+  if (configSource !== 'file' && configSource !== 'database')
+    throw new Error('Invalid TELEMETRY_CONFIG_SOURCE');
+  if (configSource === 'file' && !configPath) throw new Error('TELEMETRY_CONFIG required');
+  const settings = await serviceSettings(env);
   const defaultPort = role === 'collector' ? 4320 : role === 'query' ? 4321 : 4322;
   const port = Number(env.PORT ?? defaultPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
@@ -317,6 +321,7 @@ export async function startService(
       app = createCollector({ store, config, onMetricsSink, geoResolver });
     } else if (role === 'query') {
       app = createQueryApi({
+        console: consoleOptions(env, configSource),
         store,
         config,
         cursorKeys: settings.cursor_keys!,

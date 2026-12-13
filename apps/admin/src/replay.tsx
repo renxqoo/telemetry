@@ -1,0 +1,205 @@
+import { useEffect, useState } from 'react';
+import {
+  useApp,
+  useData,
+  Result,
+  Panel,
+  DataTable,
+  Filters,
+  Button,
+  Empty,
+  Choice,
+} from './common';
+import { useEditor } from './editor';
+import { encode, pick, type Row } from './model';
+import { useQuery } from '@tanstack/react-query';
+
+export function Replays() {
+  const { scope, filters, service, go, can } = useApp();
+  const { error_id, id } = filters;
+  const locate = useData('replays/locate', { ...scope, error_id }, !!error_id && !!service);
+  const items = useData(
+    'replays',
+    { ...scope, ...pick(filters, 'user_id session_id account_id after') },
+    !!service && !error_id && !id,
+  );
+  if (!service) return <Empty text="请在顶部指定回放服务" />;
+  if (id) return <Player id={id} offset={Number(filters.offset ?? 0)} />;
+  return (
+    <>
+      <Filters
+        value={filters}
+        fields="user_id account_id session_id error_id"
+        apply={(v) => go('replays', v)}
+      />
+      <Panel name="会话回放" note="指定服务内的有效录制 · 按会话或用户定位">
+        {error_id ? (
+          <Result value={locate}>
+            {(r) =>
+              r.status === 'matched' ? (
+                <Button onClick={() => go('replays', { id: r.replay_id, offset: r.offset_ms })}>
+                  定位到异常前后 · {r.offset_ms} ms
+                </Button>
+              ) : (
+                <Empty text={'无法定位 · ' + r.reason} />
+              )
+            }
+          </Result>
+        ) : (
+          <Result value={items}>
+            {(d) => (
+              <>
+                <DataTable
+                  rows={d.items}
+                  cols="started_at replay_id user_id duration_ms frame_count ended"
+                  open={(r) => go('replays', { id: r.replay_id })}
+                />
+                {d.next_after && (
+                  <Button onClick={() => go('replays', { ...filters, after: d.next_after })}>
+                    下一页
+                  </Button>
+                )}
+              </>
+            )}
+          </Result>
+        )}
+      </Panel>
+      {can('delete:replays') && <small>打开具体录制可按权限删除。</small>}
+    </>
+  );
+}
+function Player({ id, offset }: { id: string; offset: number }) {
+  const { scope, project, session, request, go, can } = useApp();
+  const { editor, edit } = useEditor();
+  const [speed, set] = useState('1'),
+    [position, seek] = useState(offset),
+    [playing, play] = useState(false);
+  const path = 'replays/' + encode(id);
+  const data = useQuery({
+    queryKey: [session.id, project.id, path, scope],
+    queryFn: async ({ signal }) => {
+      const frames: Row[] = [];
+      let cursor: number | null | undefined;
+      let expected = 0,
+        missing = false;
+      do {
+        const page = await request(
+          path,
+          { ...scope, after_seq: cursor },
+          'GET',
+          undefined,
+          undefined,
+          signal,
+        );
+        for (const chunk of page.chunks) {
+          if (chunk.seq !== expected) missing = true;
+          expected = chunk.seq + 1;
+          frames.push(...chunk.frames);
+        }
+        if (page.next_after_seq != null && page.next_after_seq <= (cursor ?? -1))
+          throw new Error('回放分片顺序异常');
+        cursor = page.next_after_seq;
+      } while (cursor != null);
+      return { frames, missing };
+    },
+  });
+  const frames = data.data?.frames ?? [];
+  const end = frames.at(-1)?.t ?? 0;
+  useEffect(() => {
+    if (!playing) return;
+    const timer = setInterval(() => seek((t) => Math.min(end, t + 50 * Number(speed))), 50);
+    return () => clearInterval(timer);
+  }, [playing, end, speed]);
+  useEffect(() => {
+    if (position >= end) play(false);
+  }, [position, end]);
+  const frame = frames.findLast((f) => f.type === 'layout' && f.t <= position);
+  const pointer = frames.findLast(
+    (f) => (f.type === 'move' || f.type === 'click') && f.t <= position && f.t >= frame?.t,
+  );
+  const scroll = frames.findLast((f) => f.type === 'scroll' && f.t <= position && f.t >= frame?.t);
+  return (
+    <Panel
+      name="脱敏布局回放"
+      tools={
+        <Button variant="outline" onClick={() => go('replays')}>
+          返回
+        </Button>
+      }
+    >
+      <Result value={data}>
+        {(d) => (
+          <>
+            {d.missing && <p className="warn">缺少分片，时间线可能不完整</p>}
+            {frame ? (
+              <svg viewBox={'0 0 ' + frame.width + ' ' + frame.height} className="replay">
+                {frame.boxes.map((b: Row, i: number) => (
+                  <rect
+                    key={i}
+                    x={b.x + (scroll ? frame.scroll_x - scroll.x : 0)}
+                    y={b.y + (scroll ? frame.scroll_y - scroll.y : 0)}
+                    width={b.w}
+                    height={b.h}
+                    rx="3"
+                    fill={
+                      b.kind === 'masked' ? '#374152' : b.kind === 'button' ? '#5397ee' : '#c9d6e6'
+                    }
+                    stroke="#fff"
+                  />
+                ))}
+                {pointer && (
+                  <circle
+                    cx={pointer.x}
+                    cy={pointer.y}
+                    r={pointer.type === 'click' ? 13 : 7}
+                    fill="#ef5455"
+                  />
+                )}
+              </svg>
+            ) : (
+              <Empty text="当前位置没有可用布局" />
+            )}
+            <input
+              aria-label="时间轴"
+              type="range"
+              min={0}
+              max={end}
+              value={position}
+              onChange={(e) => seek(Number(e.target.value))}
+            />
+            <div className="row">
+              <Button
+                onClick={() => {
+                  if (position >= end) seek(0);
+                  play(!playing);
+                }}
+              >
+                {playing ? '暂停' : '播放'}
+              </Button>
+              <Choice value={speed} options={['0.5', '1', '2', '4']} label="倍速" onChange={set} />
+              {position} / {end} ms
+              {can('delete:replays') && (
+                <Button
+                  variant="destructive"
+                  onClick={() =>
+                    edit({
+                      name: '删除回放',
+                      path,
+                      query: scope,
+                      method: 'DELETE',
+                      danger: true,
+                      after: () => go('replays'),
+                    })
+                  }
+                >
+                  删除回放
+                </Button>
+              )}
+            </div>
+          </>
+        )}
+      </Result>
+      {editor}
+    </Panel>
+  );
+}

@@ -54,6 +54,7 @@ function dependencies(source: ts.SourceFile): Set<string> {
   return imports;
 }
 const restrictions: Record<string, string[]> = {
+  admin: ['application', 'storage-contract', 'storage-postgres', 'cli', 'sdk'],
   protocol: ['sdk', 'application', 'storage-contract', 'storage-postgres', 'cli'],
   sdk: ['application', 'storage-contract', 'storage-postgres', 'cli'],
   'storage-contract': ['sdk', 'application', 'storage-postgres', 'cli'],
@@ -64,7 +65,7 @@ const restrictions: Record<string, string[]> = {
 const workspaces = new Map(
   await Promise.all(
     Object.keys(restrictions).map(async (module) => {
-      const root = path.resolve('packages', module);
+      const root = path.resolve(module === 'admin' ? 'apps' : 'packages', module);
       const manifest = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8')) as {
         name?: string;
       };
@@ -126,6 +127,12 @@ try {
           }
           const serverRuntime =
             isBuiltin(imported) || /^(?:node:|bun:|(?:bun|pg|hono)(?:\/|$))/.test(imported);
+          if (
+            module === 'admin' &&
+            file.startsWith(path.join(workspaceInfo.root, 'src') + path.sep) &&
+            serverRuntime
+          )
+            failures.push(`${file}: admin browser code imports ${imported}`);
           const forbiddenSdkRuntime = /^(?:pg|hono)(?:\/|$)/.test(imported);
           if (module === 'protocol' && (serverRuntime || imported.startsWith('react')))
             failures.push(`${file}: protocol must be runtime independent`);

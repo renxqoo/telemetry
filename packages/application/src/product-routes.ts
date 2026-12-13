@@ -45,7 +45,9 @@ import { audienceDefinitionSchema, audienceQuerySchema, audienceFields } from '.
 import { cursorCodec, type CursorKey } from './cursor.js';
 import { HttpError } from './errors.js';
 import { getRequestId, jsonResponse, queryParam, requestPathWithQuery } from './http.js';
-import { authenticateAccount, compiledProjectPolicy, hash, sha256Hex } from './security.js';
+import { queryAccount, staffFor } from './staff.js';
+import { tracePolicySchema } from './trace-config.js';
+import { compiledProjectPolicy, hash, sha256Hex } from './security.js';
 import { symbolicateStoredEvents } from './symbolicate.js';
 import { validateAlertChannelUrl } from './worker.js';
 
@@ -56,7 +58,7 @@ export interface ProductRoutesRuntime {
   cursorKeys: CursorKey[];
   adminTokenSha256?: string;
   allowPrivateWebhooks?: boolean;
-  now(): number;
+  now(this: void): number;
   context(request: Request): { configuration: Configuration; route: string };
   readJson(request: Request, maxBytes?: number): Promise<unknown>;
   operation<T>(
@@ -534,6 +536,7 @@ const projectCreateSchema = z.strictObject({
     })
     .default({ events_per_second: 60, burst: 120 }),
   ...eventCatalogFields,
+  trace_policy: tracePolicySchema.optional(),
   logs: logRules,
   log_quota: eventQuotaSchema.optional(),
   resource_quotas: resourceQuotas,
@@ -579,6 +582,7 @@ const projectPatchSchema = z.strictObject({
     })
     .optional(),
   ...eventCatalogFields,
+  trace_policy: tracePolicySchema.optional(),
   logs: logRules,
   log_quota: eventQuotaSchema.optional(),
   resource_quotas: resourceQuotas,
@@ -645,6 +649,8 @@ function cloneConfigMutable(configuration: Configuration): Record<string, any> {
   return JSON.parse(JSON.stringify(configuration)) as Record<string, any>;
 }
 
+import { registerMonitoring, deliveryList } from './monitoring-routes.js';
+import { parse as consoleParse, search, pageFor } from './console-page.js';
 export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   const { app, store, config } = runtime;
   const activityCursor = cursorCodec<ActivityCursor>(runtime.cursorKeys, () => runtime.now());
@@ -676,10 +682,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     requiredAny: readonly string[],
   ): { configuration: Configuration; identity: CompiledAccount } {
     const { configuration } = runtime.context(request);
-    const identity = authenticateAccount(
-      configuration,
-      request.headers.get('authorization') ?? undefined,
-    );
+    const identity = queryAccount(configuration, request);
     if (!requiredAny.some((perm) => identity.permissions.has(perm)))
       throw new HttpError('forbidden');
     runtime.consumeQueryQuota(
@@ -690,11 +693,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       identity.project.query_quota.burst,
     );
     const { route } = runtime.context(request);
-    const bucket = route.startsWith('/v1/analytics/')
-      ? 'analytics'
-      : (route === '/v1/replays' || route.startsWith('/v1/replays/')) && request.method !== 'DELETE'
-        ? 'replay_reads'
-        : undefined;
+    const bucket =
+      route.startsWith('/v1/analytics/') || route.startsWith('/v1/monitoring/')
+        ? 'analytics'
+        : (route === '/v1/replays' || route.startsWith('/v1/replays/')) &&
+            request.method !== 'DELETE'
+          ? 'replay_reads'
+          : undefined;
     const budget = bucket && identity.project.resource_quotas?.[bucket];
     if (budget)
       runtime.consumeQueryQuota(
@@ -735,7 +740,10 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         }
       }
     }
-    const identity = authenticateAccount(configuration, authHeader);
+    const staff = staffFor(request);
+    if (staff?.member.platform && runtime.context(request).route.startsWith('/v1/admin/'))
+      return { configuration, actorKeyId: staff.actor };
+    const identity = queryAccount(configuration, request);
     if (!identity.permissions.has('admin:control')) throw new HttpError('forbidden');
     if (requireGlobal) throw new HttpError('forbidden');
     return {
@@ -837,6 +845,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return {
       projectId: identity.project.id,
       jobScope: analysisOwner(identity, environment),
+      memberVersion: identity.memberVersion,
       environment,
       allowedServices: identity.sortedServices,
       allowedKinds: overrideKinds ? [...overrideKinds] : derivedKinds,
@@ -848,6 +857,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     };
   }
 
+  registerMonitoring(runtime, authorizeAny, buildAlertAccess, runHeavyAnalytics);
   registerAccountRoutes(runtime, authorizeAdmin, authorizeAny, buildProductAccess);
   registerReplayRoutes(runtime, (request, environment, service, permission, additional) => {
     const { configuration, identity } = authorizeAny(request, [permission]);
@@ -1735,6 +1745,12 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, identity } = authorizeAny(request, ['read:events']);
     const body = parseBody(analyticsSqlSchema, await runtime.readJson(request));
     const access = buildProductAccess(request, configuration, identity, body.environment);
+    if (
+      staffFor(request) &&
+      (!identity.permissions.has('run:sql') ||
+        (body.format === 'csv' && !identity.permissions.has('export:csv')))
+    )
+      throw new HttpError('forbidden');
     const allowTraces = identity.permissions.has('read:traces');
     const allowErrors = identity.permissions.has('read:errors');
     const result = await runHeavyAnalytics(request, configuration, (op) =>
@@ -1966,6 +1982,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       ...buildProductAccess(request, configuration, identity, environment, service),
       allowWildcardService: identity.project.services.every((s) => identity.services.has(s)),
       readLogs: identity.permissions.has('read:logs'),
+      analysisAlerts: canManageAnalysisAlerts(identity),
     };
   }
   app.get('/v1/alerts/rules', async (c) => {
@@ -2171,15 +2188,21 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       'admin:control',
     ]);
     const environment = queryParam(request.url, 'environment') ?? '';
-    const rule_id = queryParam(request.url, 'rule_id');
-    if (rule_id && !uuidSchema.safeParse(rule_id).success) throw new HttpError('invalid_request');
-    const limit = parseStrictPositiveInt(queryParam(request.url, 'limit'), 50, 1, 200);
-    const access = buildAlertAccess(request, configuration, identity, environment);
-    const items = await runtime.operation(request, (op) =>
-      store.alerts!.listDeliveries(access, { rule_id, limit }, op),
+    const input = consoleParse(deliveryList, search(request));
+    const access = buildAlertAccess(request, configuration, identity, environment, input.service);
+    const page = pageFor(runtime.cursorKeys, runtime.now, ['deliveries', access.jobScope], input);
+    const result = page.wrap(
+      await runtime.operation(request, (op) =>
+        store.alerts!.listDeliveries(
+          access,
+          { ...input, offset: page.offset, limit: page.limit + 1 },
+          op,
+        ),
+      ),
     );
     return jsonResponse({
-      items: items
+      ...(result.next_cursor && { next_cursor: result.next_cursor }),
+      items: result.items
         .filter(
           (item) =>
             canManageAnalysisAlerts(identity) ||
@@ -2328,7 +2351,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       error_policy: body.error_policy,
       browser_keys: [],
       service_accounts: [],
-      trace_policy: emptyTracePolicy,
+      trace_policy: body.trace_policy ?? emptyTracePolicy,
       ...(body.audiences ? { audiences: body.audiences } : {}),
       quota: body.quota,
       trace_quota: body.trace_quota,

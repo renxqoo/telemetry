@@ -78,6 +78,18 @@ export function writeEnvironments(
       }),
       ...(role === 'query'
         ? {
+            ...(s.console_origin && {
+              TELEMETRY_CONSOLE_ORIGIN: s.console_origin,
+              TELEMETRY_CONSOLE_PROBES: JSON.stringify(
+                (['collector', 'query', 'worker'] as const).map((role) => ({
+                  name: role,
+                  role,
+                  url:
+                    'http://127.0.0.1:' +
+                    s[(role + '_port') as 'collector_port' | 'query_port' | 'worker_port'],
+                })),
+              ),
+            }),
             TELEMETRY_CURSOR_KEYS_JSON: JSON.stringify([{ id: 'k1', secret: keys.cursor }]),
             TELEMETRY_ADMIN_TOKEN_SHA256: createHash('sha256')
               .update(keys.seed.adminSecret)

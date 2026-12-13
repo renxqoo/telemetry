@@ -3,6 +3,7 @@ WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 COPY package.json bun.lock ./
 COPY packages ./packages
+COPY apps/admin/package.json ./apps/admin/package.json
 RUN bun install --frozen-lockfile
 COPY . .
 RUN bun run build:runtime

@@ -2,7 +2,9 @@ import './trace-proto.js';
 import { build } from 'esbuild';
 import { nativeEntries, serverEntries } from '../ops/standalone/bundle.js';
 
-export function buildServer(outdir: string, target: 'runtime' | 'native') {
+import { buildAdmin } from '../apps/admin/build.js';
+export async function buildServer(outdir: string, target: 'runtime' | 'native') {
+  await buildAdmin(outdir);
   const native = target === 'native';
   return build({
     entryPoints: native

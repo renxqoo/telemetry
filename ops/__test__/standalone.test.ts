@@ -125,3 +125,21 @@ test('rerendering keeps private credentials and separates roles without forwardi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+test('console access and local instance probes are confined to an enabled query service', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'telemetry-admin-env-'));
+  try {
+    const keys = credentials(join(dir, 'keys'), true);
+    const enabled = parseSettings(
+      source.replace('server:', 'server:\n  console_origin: https://ops.example.com'),
+    );
+    writeEnvironments(dir, enabled, 'small', keys);
+    const value = (name: string) => readFileSync(join(dir, name + '.env'), 'utf8');
+    expect(value('query-api')).toContain('TELEMETRY_CONSOLE_ORIGIN=https://ops.example.com');
+    expect(value('query-api')).toContain('http://127.0.0.1:4322');
+    expect(value('collector') + value('worker')).not.toContain('TELEMETRY_CONSOLE');
+    writeEnvironments(dir, config, 'small', keys);
+    expect(value('query-api')).not.toContain('TELEMETRY_CONSOLE');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

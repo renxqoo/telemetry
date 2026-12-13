@@ -1,3 +1,4 @@
+import { queryAccount } from './staff.js';
 import type { Hono } from 'hono';
 import { canonicalTrace, canonicalTraceSpan } from '../../protocol/src/traces/canonical.js';
 import { isValidInstant, utf8Bytes } from '../../protocol/src/index.js';
@@ -313,10 +314,7 @@ export function registerTraceQueries(
     runtime.app.get(detail ? '/v1/traces/:trace_id' : '/v1/spans', async (c) => {
       const request = c.req.raw;
       const configuration = runtime.context(request).configuration;
-      const identity = authenticateAccount(
-        configuration,
-        request.headers.get('authorization') ?? undefined,
-      );
+      const identity = queryAccount(configuration, request);
       if (!identity.permissions.has('read:traces')) throw new HttpError('forbidden');
       const { project, account } = identity;
       consumeQueryQuota?.(

@@ -8,6 +8,7 @@ import { identityEpochSql } from './product-schema.js';
 import { applyAutoProfiles } from './auto-profiles.js';
 import { createReplayStore } from './replays.js';
 import { createAccountStore } from './accounts.js';
+import { createConsoleStore } from './console.js';
 import { createProductStores } from './product.js';
 import type {
   CanonicalBatch,
@@ -932,6 +933,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
   const productStores = createProductStores(productRuntime);
 
   return {
+    console: options.role === 'query' ? createConsoleStore(productRuntime) : undefined,
     accounts: createAccountStore(productRuntime),
     replays: createReplayStore(productRuntime),
     writeConcurrency: settings.maxConnections,
@@ -986,6 +988,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
  AND has_function_privilege(current_user,'telemetry.adaptive_alert_window(uuid)','EXECUTE')
  AND has_column_privilege(current_user,'telemetry.alert_deliveries','service','INSERT')
  AND has_column_privilege(current_user,'telemetry.alert_deliveries','correlation_digest','INSERT')
+ AND has_column_privilege(current_user,'telemetry.alert_deliveries','is_test','INSERT')
  AND has_table_privilege(current_user,'telemetry.alert_outbox','UPDATE')
  AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_token','UPDATE')
  AND has_column_privilege(current_user,'telemetry.alert_outbox','claim_until','UPDATE')
@@ -1073,6 +1076,11 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.alert_rules','source','UPDATE')
    AND has_column_privilege(current_user,'telemetry.alert_rules','baseline','UPDATE')
    AND has_column_privilege(current_user,'telemetry.alert_deliveries','service','SELECT')
+   AND has_column_privilege(current_user,'telemetry.alert_deliveries','is_test','SELECT')
+   AND has_table_privilege(current_user,'telemetry.console_members','UPDATE')
+   AND has_table_privilege(current_user,'telemetry.console_sessions','DELETE')
+   AND has_table_privilege(current_user,'telemetry.console_boards','UPDATE')
+   AND has_table_privilege(current_user,'telemetry.console_audit','INSERT')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','first_expiry','SELECT')
    AND has_column_privilege(current_user,'telemetry.event_rollups_hourly','has_anonymous_device','SELECT')
    AND has_column_privilege(current_user,'telemetry.trace_rollups_hourly','first_expiry','SELECT')

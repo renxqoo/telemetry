@@ -1,0 +1,144 @@
+import type { OperationOptions, ProductAccess } from './index.js';
+
+export interface Grant {
+  project_id: string;
+  services: string[];
+  environments: string[];
+  permissions: string[];
+}
+export interface MemberSettings {
+  display_name: string;
+  platform: boolean;
+  can_audit: boolean;
+  grants: Grant[];
+  disabled: boolean;
+}
+export interface Member extends MemberSettings {
+  id: string;
+  login: string;
+  version: number;
+  must_change: boolean;
+}
+export interface StaffRequest {
+  actor: string;
+  days: number;
+}
+export interface Listing {
+  limit: number;
+  offset: number;
+  query?: string;
+  state?: string;
+  kind?: string;
+  from?: string;
+  to?: string;
+  actor?: string;
+  action?: string;
+  source?: string;
+  project?: string;
+  result?: string;
+}
+export interface Board {
+  name: string;
+  visibility: 'private' | 'project';
+  panels: { metric: string; style: 'line' | 'bar'; width: 1 | 2 }[];
+  minutes: number;
+  service?: string;
+}
+export interface MonitorQuery extends Listing {
+  from: string;
+  to: string;
+  step: '1m' | '5m' | '1h';
+  previous: boolean;
+  service?: string;
+  signals: string[];
+  field?: string;
+  prefix?: string;
+  status?: string;
+  name?: string;
+  release?: string;
+  code?: string;
+  fingerprint?: string;
+  level?: string;
+  request_id?: string;
+  trace_id?: string;
+  span_id?: string;
+  status_code?: number;
+  sort?: string;
+  rule_id?: string;
+  channel_type?: string;
+  is_test?: boolean;
+}
+export type Report =
+  | 'overview'
+  | 'issues'
+  | 'operations'
+  | 'logs'
+  | 'dependencies'
+  | 'facets'
+  | 'deliveries';
+export interface ConsoleStore {
+  credentials(
+    login: string,
+    op: OperationOptions,
+  ): Promise<{ member: Member; digest: string } | null>;
+  login(
+    member: Member,
+    digest: string,
+    expires: string,
+    days: number,
+    op: OperationOptions,
+  ): Promise<void>;
+  logout(digest: string, op: OperationOptions): Promise<void>;
+  session(
+    digest: string,
+    op: OperationOptions,
+  ): Promise<{ member: Member; expires_at: string } | null>;
+  member(id: string, op: OperationOptions): Promise<Member | null>;
+  members(input: Listing, op: OperationOptions): Promise<Member[]>;
+  create(
+    input: MemberSettings & { login: string; digest: string },
+    staff: StaffRequest | null,
+    op: OperationOptions,
+  ): Promise<Member>;
+  update(
+    id: string,
+    version: number,
+    patch: MemberSettings | { digest: string; reset: boolean },
+    staff: StaffRequest,
+    op: OperationOptions,
+  ): Promise<Member>;
+  audit(input: Listing, op: OperationOptions): Promise<Record<string, unknown>[]>;
+  record(
+    staff: StaffRequest,
+    action: string,
+    project: string | null,
+    result: string,
+    op: OperationOptions,
+  ): Promise<void>;
+  boards(
+    project: string,
+    actor: string,
+    id: string | undefined,
+    page: Listing,
+    op: OperationOptions,
+  ): Promise<Record<string, unknown>[]>;
+  saveBoard(
+    project: string,
+    staff: StaffRequest,
+    id: string | undefined,
+    version: number | undefined,
+    board: Board | null,
+    op: OperationOptions,
+  ): Promise<Record<string, unknown>>;
+  jobs(
+    access: ProductAccess,
+    page: Listing,
+    op: OperationOptions,
+  ): Promise<Record<string, unknown>[]>;
+  report(
+    report: Report,
+    input: MonitorQuery,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<Record<string, unknown>>;
+}

@@ -161,6 +161,7 @@ export interface StoreReadiness {
   reason?: string;
 }
 export interface TelemetryStore {
+  console?: import('./console.js').ConsoleStore;
   jobs?: import('./analytics-jobs.js').AnalyticsJobs;
   capabilities: StoreCapabilities;
   readonly writeConcurrency?: number;
@@ -308,7 +309,21 @@ export interface ReplayStore {
     op: OperationOptions,
   ): Promise<void>;
 }
+export interface DeliveryFilter {
+  rule_id?: string;
+  limit: number;
+  offset?: number;
+  outbox_id?: string;
+  service?: string;
+  status?: string;
+  is_test?: boolean;
+  channel_type?: string;
+  from?: string;
+  to?: string;
+}
 export interface ProductAccess {
+  analysisAlerts?: boolean;
+  memberVersion?: number;
   readReplays?: boolean;
   readLogs?: boolean;
   jobScope?: string;
@@ -461,7 +476,7 @@ export interface AlertStore {
   deleteRule(ruleId: string, access: ProductAccess, options: OperationOptions): Promise<boolean>;
   listDeliveries(
     access: ProductAccess,
-    filter: { rule_id?: string; limit: number },
+    filter: DeliveryFilter,
     options: OperationOptions,
   ): Promise<AlertDelivery[]>;
   enqueueTest(

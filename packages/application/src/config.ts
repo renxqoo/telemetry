@@ -358,8 +358,8 @@ export interface ConfigManager {
 }
 export interface CompiledAccount {
   project: ProjectConfiguration;
-  account: ProjectConfiguration['service_accounts'][number];
-  secretDigest: Buffer;
+  account: Omit<ProjectConfiguration['service_accounts'][number], 'secret_sha256'>;
+  memberVersion?: number;
   environments: Set<string>;
   services: Set<string>;
   sortedServices: string[];
@@ -375,7 +375,7 @@ export interface CompiledProject {
   services: Set<string>;
 }
 export interface CompiledConfig {
-  serviceAccountsByKeyId: Map<string, CompiledAccount>;
+  serviceAccountsByKeyId: Map<string, CompiledAccount & { secretDigest: Buffer }>;
   browserKeysByKey: Map<string, CompiledBrowserKey>;
   browserRequestQuotasByOrigin: Map<string, ProjectConfiguration['browser_ip_quota']>;
   projectsById: Map<string, CompiledProject>;
@@ -387,7 +387,7 @@ export function compileConfig(configuration: Configuration): CompiledConfig {
     const cached = compiledCache.get(configuration);
     if (cached) return cached;
   }
-  const serviceAccountsByKeyId = new Map<string, CompiledAccount>();
+  const serviceAccountsByKeyId = new Map<string, CompiledAccount & { secretDigest: Buffer }>();
   const browserKeysByKey = new Map<string, CompiledBrowserKey>();
   const browserRequestQuotasByOrigin = new Map<string, ProjectConfiguration['browser_ip_quota']>();
   const projectsById = new Map<string, CompiledProject>();

@@ -9,6 +9,7 @@ import {
 } from '../../storage-contract/src/index.js';
 import type { AnalyticsTask, AnalysisJob } from '../../storage-contract/src/analytics-jobs.js';
 import { compileConfig, type ConfigManager, type CompiledAccount } from './config.js';
+import { staffAccount } from './staff.js';
 import { hash } from './security.js';
 import { HttpError } from './errors.js';
 import { queryParam, jsonResponse } from './http.js';
@@ -19,6 +20,7 @@ export function analysisOwner(identity: CompiledAccount, environment: string) {
     project: identity.project.id,
     environment,
     account: identity.account,
+    ...(identity.memberVersion ? { memberVersion: identity.memberVersion } : {}),
     services: identity.project.services,
   });
 }
@@ -167,7 +169,13 @@ export async function runAnalysisJob(
   try {
     const active = config.current().value;
     const compiled = compileConfig(active);
-    const owner = compiled.serviceAccountsByKeyId.get(job.access.actorKeyId);
+    const { actorKeyId, projectId } = job.access;
+    const person = actorKeyId.startsWith('member:')
+      ? await store.console?.member(actorKeyId.slice(7), next())
+      : undefined;
+    const owner = person
+      ? staffAccount(active, person, projectId)
+      : compiled.serviceAccountsByKeyId.get(actorKeyId);
     if (!owner || analysisOwner(owner, job.access.environment) !== job.access.jobScope)
       throw new StoreError('forbidden');
     const output = await compute(store, job, next(), owner, active.revision);

@@ -57,6 +57,7 @@ vi.mock('../standalone/timers.js', async (get) => ({
 const members = [
   'telemetry',
   'bin/bun',
+  'dist/apps/admin/bundle.json',
   'dist/apps/collector/src/main.js',
   'dist/apps/query-api/src/main.js',
   'dist/apps/worker/src/main.js',
@@ -64,6 +65,7 @@ const members = [
   'dist/scripts/maintain.js',
   'dist/ops/probe.js',
   'dist/ops/bootstrap.js',
+  'dist/ops/console.js',
   'dist/ops/standalone/main.js',
 ];
 const config = readFileSync('ops/production/telemetry.yaml', 'utf8');

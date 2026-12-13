@@ -24,7 +24,7 @@ interface Payload<T> {
   to: string;
 }
 export function cursorCodec<
-  T extends PageKey | SpanPageKey | IssuePageKey | ActivityCursor = PageKey,
+  T extends PageKey | SpanPageKey | IssuePageKey | ActivityCursor | { offset: number } = PageKey,
 >(keys: CursorKey[], now: () => number) {
   if (
     !keys.length ||
@@ -85,6 +85,15 @@ export function cursorCodec<
             typeof payload.after.activity_key !== 'string' ||
             !payload.after.activity_key ||
             !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(payload.after.received_at)
+          )
+            throw new Error();
+          return payload;
+        }
+        if (typeof payload.after === 'object' && 'offset' in payload.after) {
+          if (
+            !Number.isSafeInteger(payload.after.offset) ||
+            payload.after.offset < 0 ||
+            payload.after.offset > 1000000
           )
             throw new Error();
           return payload;

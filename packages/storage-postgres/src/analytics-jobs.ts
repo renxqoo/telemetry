@@ -157,6 +157,14 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
           keys,
         );
         if (!lock.rowCount) return;
+        if (!output.error && job.access.memberVersion !== undefined) {
+          await execute("SELECT set_config('telemetry.console','true',true)");
+          const auth = await execute(
+            'SELECT id FROM telemetry.console_members WHERE id=$1 AND NOT disabled AND version=$2 FOR SHARE',
+            [job.access.actorKeyId.slice(7), job.access.memberVersion],
+          );
+          if (!auth.rowCount) output = { error: 'forbidden' };
+        }
         if (output.error) {
           await execute(
             `UPDATE telemetry.analytics_jobs SET error=$3,ticket=NULL,state=CASE WHEN attempts>=3 OR $3 IN ('forbidden','invalid_request','payload_too_large') THEN 'failed' ELSE 'queued' END,

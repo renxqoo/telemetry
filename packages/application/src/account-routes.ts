@@ -10,7 +10,8 @@ import type { ProductAccess } from '../../storage-contract/src/index.js';
 import type { ProductRoutesRuntime } from './product-routes.js';
 import { HttpError } from './errors.js';
 import { jsonResponse } from './http.js';
-import { authenticateAccount, compiledProjectPolicy } from './security.js';
+import { queryAccount } from './staff.js';
+import { compiledProjectPolicy } from './security.js';
 
 const id = z
   .string()
@@ -107,10 +108,7 @@ export function registerAccountRoutes(
     )
       throw new HttpError('invalid_request');
     if (admin.scopedProjectId) {
-      const who = authenticateAccount(
-        admin.configuration,
-        request.headers.get('authorization') ?? '',
-      );
+      const who = queryAccount(admin.configuration, request);
       if (
         projects.length !== 1 ||
         projects[0] !== admin.scopedProjectId ||
