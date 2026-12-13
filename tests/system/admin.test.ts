@@ -104,6 +104,61 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
     expect(await runAnalysisJob(reader, config, new AbortController().signal)).toBe(true);
     expect((await call('analytics/jobs/' + job.id + '?environment=test')).state).toBe('completed');
     expect((await call('analytics/jobs?environment=test')).items[0].id).toBe(job.id);
+    const qualityWindow = {
+      environment: 'test',
+      from: new Date(Date.now() - 7200000).toISOString(),
+      to: new Date().toISOString(),
+    };
+    const clean = await call('analytics/governance', 'POST', qualityWindow);
+    expect(clean.compliance).toEqual({ inspected: 16, conforming: 16, score: 100 });
+    await call(
+      'analytics/query?async=true&interval_seconds=2592000',
+      'POST',
+      { environment: 'test', kind: 'event', metric: 'count' },
+      400,
+    );
+    const retired = await call('analytics/governance', 'POST', {
+      ...qualityWindow,
+      candidate: { event_metadata: { smoke_event: { display_name: '接入验证', retired: true } } },
+    });
+    expect(retired.compliance).toEqual({ inspected: 16, conforming: 0, score: 0 });
+    expect(retired.metrics.deprecated_events).toBe(16);
+    const check = await call('analytics/governance', 'POST', {
+      ...qualityWindow,
+      candidate: {
+        events: {
+          smoke_event: {
+            amount: { type: 'number', required: true, nullable: false },
+            category: { type: 'string', required: true, nullable: false },
+          },
+        },
+      },
+    });
+    expect(check.compliance).toEqual({ inspected: 16, conforming: 0, score: 0 });
+    const delivery = await call(
+      'analytics/query?async=true&interval_seconds=3600&save_as=hourly',
+      'POST',
+      { environment: 'test', kind: 'event', metric: 'count' },
+      202,
+    );
+    const inbox = async () => (await call('analytics/jobs?environment=test&inbox=unread')).items;
+    expect(await inbox()).toEqual([]);
+    await runAnalysisJob(reader, config, new AbortController().signal);
+    expect(await inbox()).toMatchObject([
+      { id: delivery.id, version: 1, unread: true, name: 'hourly' },
+    ]);
+    await call(
+      'analytics/jobs/' + delivery.id + '/read?environment=test',
+      'POST',
+      { version: 2 },
+      409,
+    );
+    await call('analytics/jobs/' + delivery.id + '/read?environment=test', 'POST', { version: 1 });
+    expect(await inbox()).toEqual([]);
+    await call('analytics/jobs/' + delivery.id + '/refresh?environment=test', 'POST', {}, 200);
+    await runAnalysisJob(reader, config, new AbortController().signal);
+    await call('analytics/jobs/' + delivery.id + '/read?environment=test', 'POST', { version: 1 });
+    expect(await inbox()).toMatchObject([{ id: delivery.id, version: 2, unread: true }]);
     expect((await call('console/health')).instances[0]).toMatchObject({
       live: true,
       ready: true,
@@ -236,6 +291,67 @@ it('requires a password change, rechecks grants, rejects stale config writes and
     expect((await get(analystSession, 'events?environment=test&service=web')).status).toBe(403);
     expect((await get(analystSession, 'console/members')).status).toBe(403);
     expect((await get(analystSession, 'admin/projects')).status).toBe(403);
+    const makeReport = async (visibility: string, service: string) => {
+      const res = await fetch(origin + '/v1/boards', {
+        method: 'POST',
+        headers: admin.headers,
+        body: JSON.stringify({
+          name: '小时成交',
+          visibility,
+          service,
+          minutes: 60,
+          environment: 'test',
+          panels: [
+            {
+              metric: 'analysis',
+              title: '订单',
+              style: 'line',
+              width: 2,
+              height: 320,
+              query: { metric: 'count', kind: 'event', event_name: 'smoke_event' },
+            },
+            {
+              metric: 'formula',
+              title: '次均',
+              style: 'bar',
+              width: 1,
+              description: '次数除人数',
+              unit: '次',
+              formula: {
+                operation: 'divide',
+                terms: [
+                  { events: ['smoke_event'], metric: 'count' },
+                  { events: ['smoke_event'], metric: 'unique_users' },
+                ],
+              },
+            },
+          ],
+        }),
+      });
+      expect(res.status).toBe(201);
+      return (await res.json()).id;
+    };
+    const shared = await makeReport('project', 'api'),
+      restricted = await makeReport('project', 'web'),
+      privateId = await makeReport('private', 'api');
+    const star = (id: string, favorite: boolean) =>
+      fetch(origin + '/v1/boards/' + id + '/favorite', {
+        method: 'POST',
+        headers: analystSession.headers,
+        body: JSON.stringify({ favorite }),
+      });
+    expect((await get(analystSession, 'boards/' + restricted)).status).toBe(404);
+    expect((await star(privateId, true)).status).toBe(404);
+    expect((await star(restricted, true)).status).toBe(404);
+    expect((await star(shared, true)).status).toBe(200);
+    expect((await star(shared, true)).status).toBe(200);
+    const saved = async (user: typeof admin) =>
+      (await (await get(user, 'boards?favorite=true&q=' + encodeURIComponent('成交'))).json())
+        .items;
+    expect(await saved(admin)).toEqual([]);
+    expect(await saved(analystSession)).toMatchObject([{ id: shared, version: 1, favorite: true }]);
+    expect((await star(shared, false)).status).toBe(200);
+    expect(await saved(analystSession)).toEqual([]);
     const t =
       '?environment=test&from=' +
       new Date(Date.now() - 60000).toISOString() +

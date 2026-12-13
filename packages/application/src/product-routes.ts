@@ -171,6 +171,24 @@ const modelFields = {
   filters: z.array(analyticsFilterSchema).max(16).optional(),
 };
 const fieldName = z.string().min(1).max(128);
+export const metricExpression = z.strictObject({
+  operation: z.enum(['add', 'subtract', 'multiply', 'divide']).default('add'),
+  terms: z
+    .array(
+      z
+        .strictObject({
+          events: eventList,
+          metric: z.enum(['count', 'unique_users', 'sum', 'avg', 'min', 'max']),
+          property: fieldName.optional(),
+          filters: modelFields.filters,
+        })
+        .refine(
+          (term) => Boolean(term.property) === !['count', 'unique_users'].includes(term.metric),
+        ),
+    )
+    .min(1)
+    .max(8),
+});
 const modelSchema = z.discriminatedUnion('model', [
   z.strictObject({
     ...modelFields,
@@ -212,22 +230,7 @@ const modelSchema = z.discriminatedUnion('model', [
   z.strictObject({
     ...modelFields,
     model: z.literal('metric'),
-    operation: z.enum(['add', 'subtract', 'multiply', 'divide']).default('add'),
-    terms: z
-      .array(
-        z
-          .strictObject({
-            events: eventList,
-            metric: z.enum(['count', 'unique_users', 'sum', 'avg', 'min', 'max']),
-            property: fieldName.optional(),
-            filters: modelFields.filters,
-          })
-          .refine(
-            (term) => Boolean(term.property) === !['count', 'unique_users'].includes(term.metric),
-          ),
-      )
-      .min(1)
-      .max(8),
+    ...metricExpression.shape,
   }),
 ]);
 const retentionOptions = z.strictObject({
@@ -236,7 +239,7 @@ const retentionOptions = z.strictObject({
   granularity: z.enum(['day', 'week', 'month']).optional(),
 });
 
-const analyticsQuerySchema = z.strictObject({
+export const analyticsQuerySchema = z.strictObject({
   ...audienceFields,
   compare: z
     .enum(['previous_period', 'previous_week', 'previous_month', 'previous_year', 'custom'])

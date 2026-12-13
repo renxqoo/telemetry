@@ -80,12 +80,12 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('Operations').click();
   await expect.element(button('编辑布局')).toBeVisible();
   await button('表格').first().click();
-  const bucket = page.getByRole('table').nth(1).getByRole('row').nth(1);
+  const bucket = page.getByRole('table').first().getByRole('row').nth(1);
   await bucket.getByRole('button').first().click();
   await expect.element(button('恢复时间范围')).toBeVisible();
   await expect.element(button('表格').first(), { timeout: 1200 }).toBeVisible();
   await button('表格').first().click();
-  expect(page.getByRole('table').nth(1).getByRole('row').elements()).toHaveLength(2);
+  expect(page.getByRole('table').first().getByRole('row').elements()).toHaveLength(2);
   await button('恢复时间范围').click();
   await open('告警规则', '新建规则');
   await button('新建规则').click();
@@ -96,7 +96,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await expect.element(button('Checkout alert'), { timeout: 4000 }).toBeVisible();
   await button('Checkout alert').click();
   await expect.element(byText('规则与通道预览')).toBeVisible();
-  await page.getByRole('dialog').getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '关闭侧窗' }).click();
   await button('删除').click();
   await button('预览变更').click();
   await button('确认提交').click();
@@ -116,7 +116,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
     '会话',
     '质量巡检',
   ]) {
-    if (['趋势', '排行', '维度分解', '质量巡检'].includes(tab))
+    if (['趋势', '排行', '维度分解'].includes(tab))
       await page
         .getByLabelText('更多分析')
         .selectOptions(page.getByRole('option', { name: tab, exact: true }));
@@ -128,6 +128,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
     }
     await button('执行查询').click();
     await expect.element(byText('查询结果'), { timeout: 4500 }).toBeVisible();
+    if (tab === '质量巡检') await expect.element(byText('埋点质量分')).toBeVisible();
     if (tab === '转化漏斗') {
       await expect.element(page.getByText(/整体转化率/)).toBeVisible();
       await expect.element(page.getByTitle('查看到达名单').first()).toBeVisible();
@@ -218,10 +219,10 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('配置页面事件').click();
   await expect.element(field('访问 1')).toHaveValue('page_view');
   await field('访问 1').fill('checkout_view');
-  await dialog.getByRole('button', { name: 'Close' }).click();
+  await dialog.getByRole('button', { name: '关闭侧窗' }).click();
   await button('继续编辑').click();
   await expect.element(field('访问 1')).toHaveValue('checkout_view');
-  await dialog.getByRole('button', { name: 'Close' }).click();
+  await dialog.getByRole('button', { name: '关闭侧窗' }).click();
   await button('放弃更改').click();
   await button('smoke_event').click();
   await button('分析此事件').click();

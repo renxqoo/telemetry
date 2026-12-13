@@ -14,6 +14,9 @@ import {
 import { Fields, JsonInput, compact } from './editor';
 import { Trend } from './charts';
 import { FunnelSteps, FunnelChart } from './bi-funnel';
+import { FormulaFields, FormulaResult } from './report-formula';
+import { QualityReport } from './quality-report';
+import { SavePanel, Subscription } from './report-tools';
 import { EventReport } from './bi-workbench';
 import { display, type Row } from './model';
 
@@ -90,8 +93,12 @@ function definitions(event: string, second: string, service: string) {
       channel: 'ctx.utm_source',
       ...time,
     },
-    metric: { operation: 'add', terms: [{ events: [event], metric: 'count' }], ...time },
-    governance: { include_events: true },
+    metric: {
+      operation: 'add',
+      terms: [{ events: [event], metric: 'count' }],
+      time_field: 'received_at',
+    },
+    governance: { include_events: false },
     sql: { sql: '', limit: 200 },
   };
   return configs;
@@ -105,9 +112,16 @@ export function Analytics() {
       : ['timeseries', 'top', 'breakdown', 'query', 'distribution'].includes(k),
   );
   const tab = tabs.includes(filters.tab) ? filters.tab : 'query';
-  const common = ['query', 'funnel', 'retention', 'path', 'sessions', 'distribution'].filter((k) =>
-    tabs.includes(k),
-  );
+  const common = [
+    'query',
+    'funnel',
+    'retention',
+    'path',
+    'sessions',
+    'distribution',
+    'metric',
+    'governance',
+  ].filter((k) => tabs.includes(k));
   const other = tabs.filter((k) => !common.includes(k));
   return (
     <>
@@ -145,7 +159,9 @@ export function Analytics() {
   );
 }
 function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
-  const { project, range, environment, scope, request, can, go } = useApp();
+  const { project, range, environment, scope, request, can, go, filters } = useApp();
+  const [subscribe, open] = useState(false);
+  const [unit, selectUnit] = useState<string>(filters.unit ?? '');
   const names = Object.keys(catalog.events ?? {});
   const endpoint = models.includes(tab) ? 'model' : tab;
   const sql = tab === 'sql';
@@ -156,7 +172,9 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     initial.kind = tab === 'top' ? 'errors' : 'error';
     initial.event_name = '';
   }
-  const [value, set] = useState<Row>(initial),
+  const [value, set] = useState<Row>(
+      tab === 'metric' && filters.formula ? filters.formula : initial,
+    ),
     [response, show] = useState<Row>(),
     [error, fail] = useState<unknown>(),
     [busy, wait] = useState(false),
@@ -164,6 +182,11 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
   const [invalid, markInvalid] = useState(false);
   const [job, save] = useState({ save_as: '', interval_seconds: '' });
   const [executed, remember] = useState<Row>();
+  const customMetric = tab === 'metric';
+  const inspection = tab === 'governance';
+  const reusable =
+    customMetric &&
+    Object.keys(value).every((k) => ['operation', 'terms', 'time_field'].includes(k));
   const asyncCapable = ['funnel', 'path', 'model', 'audience', 'governance'].includes(endpoint);
   const choices = {
     event_name: ['', ...names],
@@ -254,7 +277,11 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         note={
           sql
             ? '仅执行授权数据的只读查询。导出将重新执行当前语句。'
-            : '选择事件和指标，可直接添加筛选条件与分组。'
+            : inspection
+              ? '检查当前与上一时段的合规率和异常变化。每期最多 5,000 条，超限请缩短时间范围或选择服务。'
+              : customMetric
+                ? '拖入指标、选择事件，计算自定义指标并保存统计口径。'
+                : '选择事件和指标，可直接添加筛选条件与分组。'
         }
         tools={
           !sql && (
@@ -273,6 +300,19 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           />
         ) : json ? (
           <JsonInput value={value} set={set} onInvalid={markInvalid} />
+        ) : customMetric ? (
+          <>
+            <FormulaFields value={value} set={set} catalog={catalog} />
+            <label>
+              展示单位
+              <Input
+                value={unit}
+                maxLength={20}
+                onChange={(e) => selectUnit(e.target.value)}
+                placeholder="例如 元 / 人，保留原始数值"
+              />
+            </label>
+          </>
         ) : tab === 'funnel' ? (
           (() => {
             const { steps, ...settings } = value;
@@ -307,7 +347,32 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
               导出 CSV
             </Button>
           )}
-          {asyncCapable && (
+          {reusable && (
+            <SavePanel
+              disabled={busy || invalid}
+              panel={{
+                metric: 'formula',
+                title: filters.title ?? '组合指标',
+                description: filters.description,
+                unit,
+                formula: value,
+                width: 1,
+              }}
+            />
+          )}
+          {(reusable || (inspection && !value.candidate && !value.include_events)) && (
+            <Button variant="outline" disabled={busy || invalid} onClick={() => open(true)}>
+              订阅报告
+            </Button>
+          )}
+          {subscribe && (
+            <Subscription
+              formula={customMetric ? value : undefined}
+              quality={inspection}
+              close={() => open(false)}
+            />
+          )}
+          {asyncCapable && !reusable && (!inspection || value.include_events) && (
             <>
               <Input
                 aria-label="任务名"
@@ -331,45 +396,60 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         <Failure error={error} />
         <Raw value={catalog} label="已登记事件、字段与人群" />
       </Panel>
-      {response && (
-        <Panel
-          name="查询结果"
-          note={
-            response.truncated
-              ? '结果已截断'
-              : executed?.from
-                ? display(executed.from) + ' — ' + display(executed.to)
-                : ''
-          }
-        >
-          <Visual
-            data={response}
-            labels={catalog.event_labels ?? {}}
-            tab={tab}
-            drill={(v) => void run('now', v)}
-          />
-          {response.members?.next_after_user_id && (
-            <Button
-              onClick={() =>
-                void run('now', {
-                  drilldown: {
-                    ...executed?.drilldown,
-                    after_user_id: response.members.next_after_user_id,
-                  },
-                })
-              }
-            >
-              下一页成员
-            </Button>
-          )}
-          {response.next_after_user_id && (
-            <Button onClick={() => void run('now', { after_user_id: response.next_after_user_id })}>
-              下一页
-            </Button>
-          )}
-          <Raw value={response} label="完整结果" />
-        </Panel>
-      )}
+      {response &&
+        (!(customMetric || inspection) ||
+          (!invalid && JSON.stringify(executed) === JSON.stringify(input()))) && (
+          <Panel
+            name="查询结果"
+            note={
+              response.truncated
+                ? '结果已截断'
+                : executed?.from
+                  ? display(executed.from) + ' — ' + display(executed.to)
+                  : ''
+            }
+          >
+            {customMetric ? (
+              <FormulaResult
+                formula={executed}
+                unit={unit}
+                labels={catalog.event_labels ?? {}}
+                result={response}
+              />
+            ) : inspection ? (
+              <QualityReport data={response} labels={catalog.event_labels ?? {}} />
+            ) : (
+              <Visual
+                data={response}
+                labels={catalog.event_labels ?? {}}
+                tab={tab}
+                drill={(v) => void run('now', v)}
+              />
+            )}
+            {response.members?.next_after_user_id && (
+              <Button
+                onClick={() =>
+                  void run('now', {
+                    drilldown: {
+                      ...executed?.drilldown,
+                      after_user_id: response.members.next_after_user_id,
+                    },
+                  })
+                }
+              >
+                下一页成员
+              </Button>
+            )}
+            {response.next_after_user_id && (
+              <Button
+                onClick={() => void run('now', { after_user_id: response.next_after_user_id })}
+              >
+                下一页
+              </Button>
+            )}
+            <Raw value={response} label="完整结果" />
+          </Panel>
+        )}
     </>
   );
 }
@@ -384,6 +464,7 @@ function Visual({
   tab: string;
   drill: (v: Row) => void;
 }) {
+  const { go } = useApp();
   const rows: Row[] =
     d.points ??
     (Array.isArray(d.rows) ? d.rows : undefined) ??
@@ -406,7 +487,20 @@ function Visual({
     <>
       {d.members && (
         <Panel name={'匹配成员 · ' + d.members.total}>
-          <DataTable rows={d.members.items} />
+          <DataTable
+            rows={d.members.items}
+            actions={(r) =>
+              r.user_id && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => go('people', { user_id: r.user_id })}
+                >
+                  行为轨迹
+                </Button>
+              )
+            }
+          />
         </Panel>
       )}
       {tab === 'retention' ? (

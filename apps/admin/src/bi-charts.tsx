@@ -341,7 +341,19 @@ function Groups({
                   </Button>
                 </>
               )
-            : undefined
+            : dims.includes('ctx.user_id') && can('read:events')
+              ? (r) =>
+                  r.group['ctx.user_id'] &&
+                  r.group['ctx.user_id'] !== 'unknown' && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => go('people', { user_id: r.group['ctx.user_id'] })}
+                    >
+                      行为轨迹
+                    </Button>
+                  )
+              : undefined
         }
       />
     </Panel>

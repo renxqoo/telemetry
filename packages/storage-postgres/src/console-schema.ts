@@ -22,8 +22,12 @@ CREATE TABLE IF NOT EXISTS telemetry.console_boards(
  version int NOT NULL DEFAULT 1, definition jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS console_board_project ON telemetry.console_boards(project_id,updated_at DESC);
+CREATE TABLE IF NOT EXISTS telemetry.console_board_favorites(
+ board_id uuid NOT NULL REFERENCES telemetry.console_boards(id) ON DELETE CASCADE,
+ actor text NOT NULL, PRIMARY KEY(board_id,actor)
+);
 DO $$ DECLARE tbl text; BEGIN
- FOREACH tbl IN ARRAY ARRAY['console_members','console_sessions','console_audit','console_boards'] LOOP
+ FOREACH tbl IN ARRAY ARRAY['console_members','console_sessions','console_audit','console_boards','console_board_favorites'] LOOP
   EXECUTE format('ALTER TABLE telemetry.%I ENABLE ROW LEVEL SECURITY',tbl);
   EXECUTE format('ALTER TABLE telemetry.%I FORCE ROW LEVEL SECURITY',tbl);
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',tbl)::regclass AND polname='console_owner') THEN
@@ -43,6 +47,7 @@ GRANT SELECT,INSERT,UPDATE ON telemetry.console_members TO telemetry_query;
 GRANT SELECT,INSERT,DELETE ON telemetry.console_sessions TO telemetry_query;
 GRANT SELECT,INSERT ON telemetry.console_audit TO telemetry_query;
 GRANT SELECT,INSERT,UPDATE,DELETE ON telemetry.console_boards TO telemetry_query;
+GRANT SELECT,INSERT,DELETE ON telemetry.console_board_favorites TO telemetry_query;
 ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS is_test boolean;
 CREATE INDEX IF NOT EXISTS delivery_inspect ON telemetry.alert_deliveries(project_id,environment,created_at DESC,id DESC);
 `;

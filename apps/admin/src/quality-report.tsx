@@ -1,0 +1,179 @@
+import { useState } from 'react';
+import { AlertTriangle, ShieldCheck, ArrowUpRight } from 'lucide-react';
+import { DataTable, Button, Panel, useApp, Empty } from './common';
+import { display, type Row } from './model';
+import { eventLabel } from './bi-data';
+
+const issues: Record<string, string> = {
+  unknown_events: '未登记事件',
+  unknown_properties: '未登记字段',
+  type_errors: '字段类型异常',
+  deprecated_events: '弃用或停用事件',
+  silent_rules: '无触发规则',
+  invalid_rules: '异常规则',
+  rejected_events: '拒收事件',
+  missing_rate: '字段缺失率',
+  drift_rate: '变化幅度',
+};
+export function QualityReport({
+  data,
+  labels = {},
+}: {
+  data: Row;
+  labels?: Record<string, string>;
+}) {
+  const { go, can, focus, select } = useApp();
+  const [name, show] = useState('');
+  const alertRows = data.alerts.map((a: Row) => ({
+    ...a,
+    event: a.event ? eventLabel(a.event, labels) : '全局',
+    metric: issues[a.metric] ?? a.metric,
+    value: display(a.value, a.metric),
+    threshold: display(a.threshold, a.metric),
+  }));
+  const quality: Row[] = data.quality.map((r: Row) => ({
+    ...r,
+    business: eventLabel(r.name, labels),
+    compliance_rate: r.count && r.conforming != null ? r.conforming / r.count : null,
+    abnormal: r.conforming == null ? null : r.count - r.conforming,
+  }));
+  const active = quality.find((r) => r.name === name);
+  const c = data.compliance;
+  return (
+    <>
+      <div className="health-row">
+        <div className="quality-score">
+          <ShieldCheck size={22} />
+          <div>
+            <small>埋点质量分</small>
+            <strong>
+              {display(c?.score)} <small>/ 100</small>
+            </strong>
+          </div>
+        </div>
+        <div>
+          <small>合规记录 / 已检查</small>
+          <strong>
+            {display(c?.conforming)} / {display(c?.inspected)}
+          </strong>
+        </div>
+        <div>
+          <small>超出阈值</small>
+          <strong>{display(data.alerts.length)}</strong>
+        </div>
+        <div>
+          <small>拒收样本</small>
+          <strong>
+            {display(data.metrics.rejected_events)}
+            {data.rejection_samples_limited ? ' +' : ''}
+          </strong>
+        </div>
+      </div>
+      <small>
+        质量分按已采集业务事件的合规占比计算。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本单列。
+      </small>
+      <div className="metric-shelf">
+        {Object.entries(issues)
+          .filter(([k]) => k in data.metrics)
+          .map(([k, v]) => (
+            <span key={k} data-warn={data.metrics[k] > 0}>
+              {v} <b>{data.metrics[k]}</b>
+            </span>
+          ))}
+      </div>
+      <div className="between">
+        <h3>异常提醒 · {data.alerts.length}</h3>
+        {can('manage:alerts', 'admin:control') && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => go('alerts', { kind: 'data_quality' })}
+          >
+            设置质量告警
+            <ArrowUpRight />
+          </Button>
+        )}
+      </div>
+      {alertRows.length ? (
+        <>
+          <p className="warn">
+            <AlertTriangle size={16} /> 以下数据已达到项目设置的阈值
+          </p>
+          <DataTable
+            rows={alertRows}
+            cols="event metric property value threshold"
+            headers={{
+              event: '事件',
+              metric: '异常项',
+              property: '字段',
+              value: '本期',
+              threshold: '告警阈值',
+            }}
+          />
+        </>
+      ) : (
+        <small>本次没有命中的告警阈值。未配置的阈值不触发提醒。</small>
+      )}
+      <h3>事件变化与合规率</h3>
+      <DataTable
+        rows={quality}
+        cols="business count previous_count volume_change abnormal compliance_rate"
+        headers={{
+          business: '事件',
+          count: '本期',
+          previous_count: '上期',
+          volume_change: '变化率',
+          abnormal: '不合规',
+          compliance_rate: '合规率',
+        }}
+        open={(r) => show(r.name)}
+        format={(k, r) => (k === 'volume_change' ? display(r[k], 'change_rate') : undefined)}
+        actions={(r) => (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              select(data.range.service ?? '');
+              go('analytics', { event_name: r.name });
+              focus({ from: data.range.from, to: data.range.to });
+            }}
+          >
+            查看趋势
+          </Button>
+        )}
+      />
+      {active && (
+        <Panel name={active.business + ' · 字段质量'}>
+          {active.fields.length ? (
+            <DataTable
+              rows={active.fields}
+              cols="key registered missing_rate type_errors drift"
+              headers={{
+                key: '字段',
+                registered: '已登记',
+                missing_rate: '缺失率',
+                type_errors: '类型异常',
+                drift: '偏移量',
+              }}
+              format={(k, r) => (k === 'drift' ? display(r[k], 'change_rate') : undefined)}
+            />
+          ) : (
+            <Empty text="没有可见字段" />
+          )}
+        </Panel>
+      )}
+      {!!data.rejection_samples.length && (
+        <details>
+          <summary>拒收原因与样本</summary>
+          <DataTable rows={data.rejection_samples} />
+        </details>
+      )}
+      {!!data.rules.length && (
+        <details>
+          <summary>可视化规则健康度</summary>
+          <DataTable rows={data.rules} />
+        </details>
+      )}
+    </>
+  );
+}

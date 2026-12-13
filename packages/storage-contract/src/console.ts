@@ -26,6 +26,9 @@ export interface StaffRequest {
 export interface Listing {
   limit: number;
   offset: number;
+  inbox?: 'all' | 'unread';
+  visibility?: 'project' | 'private';
+  favorite?: string;
   query?: string;
   state?: string;
   kind?: string;
@@ -37,10 +40,27 @@ export interface Listing {
   project?: string;
   result?: string;
 }
+export interface BoardAccess {
+  project: string;
+  actor: string;
+  services: string[];
+  environments: string[];
+}
 export interface Board {
   name: string;
   visibility: 'private' | 'project';
-  panels: { metric: string; style: 'line' | 'bar'; width: 1 | 2 }[];
+  panels: {
+    metric: string;
+    style: 'line' | 'bar';
+    width: 1 | 2;
+    height?: number;
+    title?: string;
+    description?: string;
+    unit?: string;
+    query?: Record<string, unknown>;
+    formula?: Record<string, unknown>;
+  }[];
+  environment?: string;
   minutes: number;
   service?: string;
 }
@@ -115,9 +135,14 @@ export interface ConsoleStore {
     result: string,
     op: OperationOptions,
   ): Promise<void>;
+  favoriteBoard(
+    access: BoardAccess,
+    id: string,
+    favorite: boolean,
+    op: OperationOptions,
+  ): Promise<void>;
   boards(
-    project: string,
-    actor: string,
+    access: BoardAccess,
     id: string | undefined,
     page: Listing,
     op: OperationOptions,

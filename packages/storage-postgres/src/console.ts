@@ -1,5 +1,10 @@
 import { StoreError, type OperationOptions } from '../../storage-contract/src/index.js';
-import type { ConsoleStore, Member, StaffRequest } from '../../storage-contract/src/console.js';
+import type {
+  ConsoleStore,
+  Member,
+  StaffRequest,
+  BoardAccess,
+} from '../../storage-contract/src/console.js';
 import { setScopeSql, type ProductStoreRuntime } from './product.js';
 import { monitorReport } from './monitoring.js';
 
@@ -21,6 +26,13 @@ async function record(
 function member(row: Record<string, any> | undefined) {
   if (!row) throw new StoreError('config_conflict');
   return row as Member;
+}
+const visibleBoards = `b.project_id=$1 AND (b.owner=$2 OR b.definition->>'visibility'='project')
+ AND ($3::uuid IS NULL OR b.id=$3)
+ AND (b.definition->>'service' IS NULL OR b.definition->>'service'=ANY($4::text[]))
+ AND (b.definition->>'environment' IS NULL OR b.definition->>'environment'=ANY($5::text[]))`;
+function boardArgs(a: BoardAccess, id?: string) {
+  return [a.project, a.actor, id, a.services, a.environments];
 }
 export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
   function run<T>(
@@ -194,12 +206,30 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
         );
       });
     },
-    boards(project, actor, id, q, op) {
+    favoriteBoard(access, id, favorite, op) {
+      return run(op, async (exec) => {
+        const rows = await exec(
+          `SELECT b.id FROM telemetry.console_boards b WHERE ${visibleBoards} FOR SHARE`,
+          boardArgs(access, id),
+        );
+        if (!rows.length) throw new StoreError('not_found');
+        await exec(
+          favorite
+            ? 'INSERT INTO telemetry.console_board_favorites(board_id,actor) VALUES ($1,$2) ON CONFLICT DO NOTHING'
+            : 'DELETE FROM telemetry.console_board_favorites WHERE board_id=$1 AND actor=$2',
+          [id, access.actor],
+        );
+      });
+    },
+    boards(access, id, q, op) {
       return run(op, (exec) =>
         exec(
-          `SELECT * FROM telemetry.console_boards WHERE project_id=$1 AND (owner=$2 OR definition->>'visibility'='project')
- AND ($3::uuid IS NULL OR id=$3) ORDER BY updated_at DESC,id LIMIT $4 OFFSET $5`,
-          [project, actor, id, q.limit + 1, q.offset],
+          `SELECT b.*,f.board_id IS NOT NULL AS favorite FROM telemetry.console_boards b LEFT JOIN telemetry.console_board_favorites f ON b.id=f.board_id AND f.actor=$2
+ WHERE ${visibleBoards} AND ($6::text IS NULL OR b.definition->>'visibility'=$6)
+ AND ($7::text IS NULL OR strpos(lower(b.definition->>'name'),lower($7))>0)
+ AND ($8::text IS NULL OR f.board_id IS NOT NULL)
+ ORDER BY b.updated_at DESC,b.id LIMIT $9 OFFSET $10`,
+          [...boardArgs(access, id), q.visibility, q.query, q.favorite, q.limit + 1, q.offset],
         ),
       );
     },
@@ -235,11 +265,13 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
         const scope = setScopeSql(access, ['event']);
         await exec(scope.sql, scope.params);
         return exec(
-          `SELECT id,name,kind,state,version,attempts,error,created_at,expires_at,interval_seconds,
+          `SELECT id,name,kind,state,version,attempts,error,created_at,expires_at,interval_seconds,delivered_at,delivered_at IS NOT NULL AND read_version<version AS unread,
+  CASE WHEN kind='governance' THEN jsonb_array_length(result->'alerts') END AS quality_alerts,
   CASE WHEN state IN ('queued','scheduled') THEN next_run END AS next_run FROM telemetry.analytics_jobs
   WHERE scope=$1 AND expires_at>statement_timestamp() AND ($2::text IS NULL OR state=$2) AND ($3::text IS NULL OR kind=$3)
-  ORDER BY created_at DESC,id LIMIT $4 OFFSET $5`,
-          [access.jobScope, q.state, q.kind, q.limit + 1, q.offset],
+  AND ($6::text IS NULL OR (delivered_at IS NOT NULL AND ($6='all' OR read_version<version)))
+  ORDER BY CASE WHEN $6::text IS NOT NULL THEN delivered_at END DESC,created_at DESC,id LIMIT $4 OFFSET $5`,
+          [access.jobScope, q.state, q.kind, q.limit + 1, q.offset, q.inbox],
         );
       });
     },

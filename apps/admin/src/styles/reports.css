@@ -1,0 +1,359 @@
+.report-actions {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.presets,
+.formula-list,
+.formula-result,
+.journey,
+.board-groups {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.presets button,
+.inbox-row {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  gap: 13px;
+  border: 1px solid var(--line);
+  padding: 14px;
+  border-radius: 12px;
+  color: var(--blue);
+  background: var(--card);
+}
+.presets button:hover,
+.inbox-row:hover,
+.board-groups button:hover,
+.metric-shelf button:hover {
+  background: var(--tone);
+  border-color: var(--blue);
+}
+.presets button span,
+.inbox-row span,
+.journey li div:not(.row) {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.inbox-row i {
+  width: 8px;
+  aspect-ratio: 1;
+  background: var(--blue);
+  border-radius: 100%;
+}
+.inbox-row[data-new='true'] {
+  background: var(--tone);
+}
+.report-bell {
+  position: relative;
+}
+.report-bell > span {
+  position: absolute;
+  top: 0;
+  right: -2px;
+  border-radius: 12px;
+  background: #d94161;
+  color: white;
+  font-size: 10px;
+  min-width: 16px;
+  padding: 1px 4px;
+}
+.metric-config {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px;
+  gap: 12px;
+}
+.metric-shelf,
+.report-tip,
+.formula-result .row > span {
+  display: flex;
+  gap: 7px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.report-tip {
+  background: var(--tone);
+  padding: 12px 15px;
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+  color: var(--blue);
+  font-size: 13px;
+}
+.metric-shelf button,
+.metric-shelf > span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.metric-shelf button[draggable],
+.layout-preview > div {
+  cursor: grab;
+}
+.metric-shelf button[aria-pressed='true'] {
+  background: var(--tone);
+  color: var(--blue);
+  border-color: color-mix(in srgb, var(--blue) 38%, transparent);
+}
+.metric-shelf > span[data-warn='true'] {
+  color: var(--destructive);
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.drop-metric {
+  border: 1px dashed var(--blue);
+  border-radius: 11px;
+  background: var(--tone);
+  color: var(--blue);
+  padding: 12px;
+  text-align: center;
+  display: grid;
+  align-content: center;
+  gap: 5px;
+}
+.formula-list {
+  border: 1px dashed var(--border);
+  background: var(--background);
+  border-radius: 12px;
+  padding: 12px;
+}
+.formula-term {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 12px;
+  min-width: 0;
+}
+.formula-term details {
+  margin: 9px 0 0 40px;
+}
+.formula-term .row {
+  min-width: 0;
+}
+.formula-term .row input {
+  max-width: 180px;
+}
+.formula-term select {
+  min-width: 0;
+  max-width: min(100%, 250px);
+}
+.term-index {
+  color: var(--blue);
+  min-width: 32px;
+  text-align: center;
+  font-size: 15px;
+}
+.term-actions {
+  margin-left: auto;
+}
+.formula-result > strong,
+.plot-total {
+  font-size: 28px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.formula-result .row > span > span {
+  display: grid;
+  gap: 5px;
+  background: var(--tone);
+  border-radius: 9px;
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+}
+.formula-result .row > span {
+  min-width: 0;
+}
+.formula-result b {
+  font-size: 17px;
+  color: var(--blue);
+}
+.health-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+.health-row > div {
+  padding: 15px;
+  border-radius: 12px;
+  background: var(--muted);
+  display: grid;
+  align-content: center;
+  gap: 6px;
+}
+.health-row strong {
+  font-size: 22px;
+  display: block;
+}
+.health-row .quality-score {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--blue);
+  background: var(--tone);
+}
+.board-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.board-grid .panel > .panelhead {
+  flex-wrap: wrap;
+}
+.board-grid .panelhead > div:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.board-grid > .panel {
+  height: 100%;
+  align-content: start;
+}
+.layout-preview {
+  gap: 8px;
+}
+.layout-preview > div {
+  min-width: 0;
+  border: 1px dashed var(--blue);
+  background: var(--tone);
+  color: var(--blue);
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 8px;
+  overflow-wrap: anywhere;
+}
+.layout-preview svg {
+  flex-shrink: 0;
+}
+.board-groups {
+  gap: 6px;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+}
+.board-groups button {
+  text-align: left;
+  display: grid;
+  gap: 4px;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.board-groups span {
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--ink-muted);
+}
+.journey {
+  padding-block: 4px;
+  gap: 0;
+}
+.journey li {
+  display: grid;
+  grid-template-columns: 160px 18px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 0;
+}
+.journey time {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.journey li i {
+  width: 11px;
+  height: 11px;
+  background: var(--blue);
+  border-radius: 100%;
+  outline: 4px solid var(--tone);
+  position: relative;
+}
+.journey li:not(:last-child) i:after {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 18px;
+  width: 1px;
+  height: 40px;
+  background: var(--line);
+}
+.journey [data-kind='error'] i {
+  background: var(--destructive);
+}
+.journey [data-kind='trace'] i {
+  background: #05a688;
+}
+@media (max-width: 1050px) {
+  .board-grid:not(.layout-preview) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .health-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 700px) {
+  .metric-config {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .journey li {
+    grid-template-columns: 16px minmax(0, 1fr);
+    gap: 5px 8px;
+  }
+  .journey li i {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .journey li > div,
+  .journey time {
+    grid-column: 2;
+  }
+  .journey li:not(:last-child) i:after {
+    height: 66px;
+  }
+  .health-row > div {
+    padding: 12px;
+  }
+  .health-row strong {
+    font-size: 17px;
+  }
+  .formula-term details {
+    margin-left: 0;
+  }
+  .formula-term select {
+    max-width: 100%;
+    flex: 1;
+  }
+  header:has(.report-bell) {
+    gap: 4px;
+  }
+  header:has(.report-bell) button {
+    width: 30px;
+  }
+  header:has(.report-bell) select {
+    padding-inline: 4px;
+    min-width: 0;
+  }
+  .report-actions > .row {
+    flex-wrap: wrap;
+  }
+  .bi-controls .report-actions button {
+    font-size: 12px;
+    padding-inline: 10px;
+  }
+  .bi-controls .report-actions {
+    gap: 6px;
+  }
+}

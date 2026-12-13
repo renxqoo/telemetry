@@ -69,10 +69,14 @@ import { SignIn, Logo, Account } from './auth';
 import { Overview, Dependencies } from './dashboard';
 import { Explore, Issues, Traces } from './explore';
 import { Members, ProjectAdmin, Diagnostics, Health } from './governance';
-import { Alerts, Boards, Deliveries, Jobs, People } from './operations';
+import { Inbox } from './report-inbox';
+import { Boards } from './boards';
+import { Alerts, Deliveries, Jobs, People } from './operations';
 import './styles/index.css';
 import './styles/app.css';
 import './styles/experience.css';
+import './styles/bi.css';
+import './styles/reports.css';
 const BusinessOverview = lazy(() =>
   import('./bi-workbench').then((m) => ({ default: m.BusinessOverview })),
 );
@@ -186,7 +190,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   const [projectId, switchProject] = useState(entry.project ?? ''),
     [env, switchEnv] = useState(entry.valid ? entry.environment : ''),
     [svc, switchService] = useState(entry.valid ? entry.service : '');
-  const [location, setLocation] = useState({ page: entry.page, filters: {} as Row });
+  const [location, setLocation] = useState({ page: entry.page, filters: entry.filters as Row });
   const memory = useRef(new Map<string, () => void>());
   const [mobile, menu] = useState(false);
   const [notice, notify] = useState('');
@@ -282,7 +286,8 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   const range = shortened ? period(maxDays * 1440, Date.parse(selectedRange.to)) : selectedRange;
   const preset = shortened ? '自定义' : selectedPreset;
   const keepAnalysis =
-    page === 'insights' || (page === 'analytics' && (!filters.tab || filters.tab === 'query'));
+    page === 'insights' ||
+    (page === 'analytics' && (!filters.tab || filters.tab === 'query' || filters.tab === 'metric'));
   const scope = { environment, service: service || undefined };
   const request = requester(session, project.id, () => accept());
   const pause = () => tick('暂停刷新');
@@ -359,7 +364,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
         switchEnv(view.environment);
         focus(view.range);
       }
-      setLocation({ page: view.page, filters: {} });
+      setLocation({ page: view.page, filters: view.filters });
     };
     const shortcut = (e: KeyboardEvent) => {
       if (document.querySelector('.drawer, .expanded-chart')) return;
@@ -525,7 +530,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 value={environment}
                 onChange={(v) => {
                   switchEnv(v);
-                  go(page);
+                  go(page, page === 'boards' ? filters : {});
                 }}
               />
             )}
@@ -539,6 +544,9 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
               <span>搜索页面或定位记录</span>
               <kbd>⌘ K</kbd>
             </button>
+            {environment && can('read:events') && (
+              <Inbox key={JSON.stringify([session.id, project.id, environment])} />
+            )}
             <Button
               variant="ghost"
               aria-label="切换主题"
@@ -641,7 +649,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                         variant="outline"
                         size="icon"
                         aria-label="复制脱敏链接"
-                        title="只包含页面、项目、服务、环境和时间"
+                        title="仅包含页面或看板、项目、服务、环境和时间"
                         onClick={() => {
                           if (!navigator.clipboard) {
                             fail('当前浏览器无法访问剪贴板');
@@ -653,7 +661,13 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                                 window.location.pathname +
                                 '#' +
                                 page +
-                                params({ ...scope, project: project.id, ...range }),
+                                params({
+                                  ...(page === 'boards' && filters.id
+                                    ? { environment, id: filters.id }
+                                    : scope),
+                                  project: project.id,
+                                  ...range,
+                                }),
                             )
                             .then(() => notify('已复制当前时间范围的脱敏链接'))
                             .catch(fail);

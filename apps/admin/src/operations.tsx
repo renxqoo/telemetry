@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { AlertForm, alertPayload } from './alert-form';
 import {
   Panel,
+  Empty,
   Button,
   Raw,
   Result,
@@ -13,10 +14,11 @@ import {
   useApp,
   useData,
   usePage,
-  Empty,
 } from './common';
 import { useEditor, Fields } from './editor';
-import { encode, pick, period, interval, signals, display, title, type Row } from './model';
+import { encode, pick, period, interval, display, title, type Row } from './model';
+import { Journey } from './user-journey';
+import { JobReport } from './report-inbox';
 import { Trend } from './charts';
 
 const kinds = [
@@ -32,7 +34,7 @@ const kinds = [
   'data_quality',
 ];
 export function Alerts() {
-  const { can, scope, environment, project, go, service } = useApp();
+  const { can, scope, environment, project, go, service, filters } = useApp();
   const writable = can('manage:alerts', 'admin:control');
   const data = useData('alerts/rules', { environment });
   const { edit, editor } = useEditor();
@@ -52,7 +54,7 @@ export function Alerts() {
         }
       : {
           name: '',
-          kind: kinds[0],
+          kind: filters.kind === 'data_quality' ? 'data_quality' : kinds[0],
           enabled: false,
           source: 'all',
           service: service || '',
@@ -121,7 +123,11 @@ export function Alerts() {
     <>
       <Panel
         name="告警规则"
-        note={'当前环境 · ' + environment}
+        note={
+          '当前环境 · ' +
+          environment +
+          (filters.kind === 'data_quality' ? ' · 新建规则已预选数据质量提醒' : '')
+        }
         tools={writable && <Button onClick={() => rule()}>新建规则</Button>}
       >
         <Result value={data}>
@@ -301,6 +307,7 @@ export function Deliveries() {
 export function People() {
   const { environment, range, scope, can, filters, go, request, project } = useApp();
   const { user_id: id } = filters;
+  const catalog = useData('analytics/catalog', { environment }, !!id && can('read:events'));
   const profile = useData('users/' + encode(id) + '/profile', { environment }, !!id);
   const available = ['event', 'error', 'log', 'trace', 'replay'].filter((k) =>
     can('read:' + k + 's'),
@@ -337,14 +344,23 @@ export function People() {
       {id && (
         <>
           <Panel name="用户画像">
-            <Result value={profile}>{(d) => <Raw value={d} expanded />}</Result>
+            {profile.error?.cause === 'not_found' ? (
+              <Empty text="该用户尚无画像" />
+            ) : (
+              <Result value={profile}>{(d) => <Raw value={d} expanded />}</Result>
+            )}
           </Panel>
           {can('read:events') && (
             <Panel name="活动时间线">
               <Result value={timeline}>
                 {(d) => (
                   <>
-                    <DataTable rows={d.items} open={show} />
+                    <Journey
+                      key={d.items[0]?.id}
+                      items={d.items}
+                      labels={catalog.data?.event_labels ?? {}}
+                      open={show}
+                    />
                     {timeline.pager}
                   </>
                 )}
@@ -421,6 +437,18 @@ export function Jobs() {
     { environment, ...pick(filters, 'version after_user_id changes') },
     !!id,
   );
+  const { refetch } = job;
+  useEffect(() => {
+    if (!id || !['running', 'queued', 'scheduled'].includes(job.data?.state)) return;
+    const delay =
+      job.data?.state === 'scheduled'
+        ? Math.min(60000, Math.max(5000, Date.parse(job.data.next_run) - Date.now() + 1000))
+        : 2500;
+    const timer = setTimeout(() => {
+      void refetch();
+    }, delay);
+    return () => clearTimeout(timer);
+  }, [id, job.data?.state, job.data?.next_run, job.dataUpdatedAt, refetch]);
   return (
     <>
       <Filters fields="state kind" value={filters} apply={(v) => go('jobs', v)} />
@@ -467,6 +495,7 @@ export function Jobs() {
           <Result value={job}>
             {(d) => (
               <>
+                <JobReport job={d} />
                 {d.trend && (
                   <>
                     <Trend
@@ -489,230 +518,11 @@ export function Jobs() {
                     下一页成员
                   </Button>
                 )}
-                <Raw expanded value={d} label="任务与执行结果" />
+                <Raw value={d} label="任务与执行结果" />
               </>
             )}
           </Result>
         </Panel>
-      )}
-      {editor}
-    </>
-  );
-}
-function BoardView({ board }: { board: Row }) {
-  const { project, range, scope } = useApp();
-  const d = board.definition;
-  const minutes = (Date.parse(range.to) - Date.parse(range.from)) / 60000;
-  const allowed = signals(project);
-  const data = useData(
-    'monitoring/overview',
-    { ...scope, service: d.service, ...range, step: interval(range), signals: allowed },
-    !!allowed && (!d.service || project.services.includes(d.service)),
-  );
-  if (!allowed || (d.service && !project.services.includes(d.service)))
-    return <Empty text="无权查看此看板的信号或服务" />;
-  return (
-    <Result value={data}>
-      {(r) => (
-        <div className="duo">
-          {d.panels.map((panel: Row, i: number) => (
-            <Panel
-              key={i}
-              name={title(panel.metric)}
-              className={panel.width === 2 ? 'wide' : ''}
-              note={
-                display(r.totals[panel.metric], panel.metric) +
-                ' · ' +
-                display(minutes) +
-                ' 分钟 · ' +
-                (d.service ?? '全部服务')
-              }
-            >
-              {panel.metric in r.totals ? (
-                <Trend keys={panel.metric} rows={r.series} style={panel.style} />
-              ) : (
-                <Empty text="缺少此信号的读取权限" />
-              )}
-            </Panel>
-          ))}
-        </div>
-      )}
-    </Result>
-  );
-}
-export function Boards() {
-  const { filters, session, go, service, project, range, zoom } = useApp();
-  function boardWindow(minutes: number) {
-    const target = period(minutes, Date.parse(range.to));
-    if (target.from !== range.from) zoom(target);
-  }
-  const { editor, edit } = useEditor();
-  const data = usePage('boards', {});
-  const { id } = filters;
-  const board = useData('boards/' + id, {}, !!id);
-  function form(b?: Row) {
-    const panel = { metric: 'event_count', style: 'line', width: 1 };
-    edit({
-      name: '看板布局',
-      path: b ? 'boards/' + b.id : 'boards',
-      method: b ? 'PATCH' : 'POST',
-      revision: b?.version,
-      before: b?.definition,
-      ...(b && {
-        closeOnSave: true,
-        after: (_result: unknown, saved: Row) => boardWindow(saved.minutes),
-      }),
-      value: b?.definition ?? {
-        name: '',
-        service,
-        visibility: 'private',
-        minutes: Math.round((Date.parse(range.to) - Date.parse(range.from)) / 60000) || 1,
-        panels: [panel],
-      },
-      render: (v, set) => {
-        const { panels, ...info } = v;
-        return (
-          <>
-            <Fields
-              value={info}
-              choices={{ service: ['', ...project.services], visibility: ['private', 'project'] }}
-              set={(q) => set({ ...q, panels })}
-            />
-            {panels.map((p: Row, i: number) => (
-              <div className="row" key={i}>
-                <Choice
-                  translate
-                  label="指标"
-                  options={[
-                    'event_count',
-                    'error_count',
-                    'affected_users',
-                    'error_rate',
-                    'span_count',
-                    'span_error_count',
-                    'p50_ms',
-                    'p95_ms',
-                    'p99_ms',
-                  ]}
-                  value={p.metric}
-                  onChange={(metric) =>
-                    set({
-                      ...v,
-                      panels: panels.map((x: Row, j: number) => (i === j ? { ...p, metric } : x)),
-                    })
-                  }
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() =>
-                    set({
-                      ...v,
-                      panels: panels.map((x: Row, j: number) =>
-                        i === j ? { ...p, style: p.style === 'bar' ? 'line' : 'bar' } : x,
-                      ),
-                    })
-                  }
-                >
-                  {p.style === 'bar' ? '柱状' : '折线'}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() =>
-                    set({
-                      ...v,
-                      panels: panels.map((x: Row, j: number) =>
-                        i === j ? { ...p, width: 3 - p.width } : x,
-                      ),
-                    })
-                  }
-                >
-                  {p.width === 2 ? '整行' : '半行'}
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  onClick={() =>
-                    set({ ...v, panels: panels.filter((_: Row, j: number) => i !== j) })
-                  }
-                >
-                  移除
-                </Button>
-              </div>
-            ))}
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => set({ ...v, panels: [...panels, panel] })}
-            >
-              添加面板
-            </Button>
-          </>
-        );
-      },
-    });
-  }
-  return (
-    <>
-      <Panel name="已保存看板" tools={<Button onClick={() => form()}>新建看板</Button>}>
-        <Result value={data}>
-          {(d) => (
-            <>
-              <DataTable
-                rows={d.items.map((b: Row) => ({ ...b, ...b.definition }))}
-                cols="name visibility minutes version updated_at"
-                open={(r) => {
-                  go('boards', { id: r.id });
-                  boardWindow(r.minutes);
-                }}
-              />
-              {data.pager}
-            </>
-          )}
-        </Result>
-      </Panel>
-      {id && (
-        <Result value={board}>
-          {(d) => (
-            <>
-              <div className="between">
-                <h2>{d.definition.name}</h2>
-                <div className="row">
-                  <Button variant="outline" onClick={() => boardWindow(d.definition.minutes)}>
-                    看板默认时长 · {d.definition.minutes} 分钟
-                  </Button>
-                  <Button variant="ghost" onClick={() => go('boards')}>
-                    返回看板列表
-                  </Button>
-                </div>
-              </div>
-              {d.owner === 'member:' + session.id && (
-                <div className="row">
-                  <Button variant="outline" onClick={() => form(d)}>
-                    编辑布局
-                  </Button>
-                  <Button
-                    variant="destructive"
-                    onClick={() =>
-                      edit({
-                        name: '删除看板',
-                        path: 'boards/' + id,
-                        method: 'DELETE',
-                        revision: d.version,
-                        danger: true,
-                        after: () => go('boards'),
-                      })
-                    }
-                  >
-                    删除
-                  </Button>
-                </div>
-              )}
-              <BoardView board={d} />
-            </>
-          )}
-        </Result>
       )}
       {editor}
     </>

@@ -5,9 +5,9 @@ import type { ProjectConfiguration } from './config.js';
 
 type Metrics = keyof NonNullable<NonNullable<ProjectConfiguration['event_governance']>['quality']>;
 type Counter = { present: number; type_errors: number; types: Map<string, number> };
-type Stats = { count: number; fields: Map<string, Counter> };
+type Stats = { count: number; conforming: number; fields: Map<string, Counter> };
 function stats() {
-  return { count: 0, fields: new Map<string, Counter>() };
+  return { count: 0, conforming: 0, fields: new Map<string, Counter>() };
 }
 function counter() {
   return { present: 0, type_errors: 0, types: new Map<string, number>() };
@@ -29,9 +29,14 @@ function visibleKey(key: string, redacted: Set<string>) {
     !redactText(key).redacted
   );
 }
+function deprecatedEvent(project: ProjectConfiguration, name: string) {
+  const metadata = project.event_metadata?.[name];
+  return !!(metadata?.deprecated || metadata?.retired);
+}
 function observed(project: ProjectConfiguration, rows: StoredEvent[], redacted: Set<string>) {
   const events = new Map<string, Stats>();
   let observedFields = 0;
+  const requiredCounts = new Map<string, number>();
   const visible = (key: string) => visibleKey(key, redacted);
   for (const row of rows) {
     if (row.name === 'visual_signal' && project.visual_rules) continue;
@@ -39,6 +44,13 @@ function observed(project: ProjectConfiguration, rows: StoredEvent[], redacted: 
     entry.count++;
     events.set(row.name, entry);
     const schema = Object.hasOwn(project.events, row.name) ? project.events[row.name] : undefined;
+    let valid = !!schema && !deprecatedEvent(project, row.name);
+    if (!requiredCounts.has(row.name))
+      requiredCounts.set(
+        row.name,
+        Object.entries(schema ?? {}).filter(([k, r]) => r.required && visible(k)).length,
+      );
+    let missing = requiredCounts.get(row.name)!;
     for (const [key, type] of Object.entries(typeMap(row.properties))) {
       if (!visible(key)) continue;
       if (!entry.fields.has(key) && ++observedFields > 10000)
@@ -47,9 +59,16 @@ function observed(project: ProjectConfiguration, rows: StoredEvent[], redacted: 
       field.present++;
       field.types.set(type, (field.types.get(type) ?? 0) + 1);
       const rule = schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
-      if (rule && type !== rule.type && !(type === 'null' && rule.nullable)) field.type_errors++;
+      if (rule?.required) missing--;
+      if (!rule && !Object.hasOwn(project.event_governance?.common_properties ?? {}, key))
+        valid = false;
+      if (rule && type !== rule.type && !(type === 'null' && rule.nullable)) {
+        field.type_errors++;
+        valid = false;
+      }
       entry.fields.set(key, field);
     }
+    if (valid && missing === 0) entry.conforming++;
   }
   return { events, visible };
 }
@@ -122,7 +141,7 @@ export function qualityReport(
     const now = events.get(name) ?? stats();
     const before = prior.get(name) ?? stats();
     const schema = Object.hasOwn(project.events, name) ? project.events[name] : undefined;
-    const deprecated = !!project.event_metadata?.[name]?.deprecated;
+    const deprecated = deprecatedEvent(project, name);
     if (!schema) metrics.unknown_events += now.count;
     if (deprecated) metrics.deprecated_events += now.count;
     const volumeChange = before.count ? (now.count - before.count) / before.count : null;
@@ -173,6 +192,7 @@ export function qualityReport(
       registered: !!schema,
       deprecated,
       count: now.count,
+      conforming: now.conforming,
       previous_count: before.count,
       volume_change: volumeChange,
       fields,
@@ -204,7 +224,14 @@ export function qualityReport(
   metrics.silent_rules = rules.filter((rule) => rule.status === 'no_hits').length;
   metrics.invalid_rules = rules.filter((rule) => rule.selector_missing > 0).length;
   for (const [name, value] of Object.entries(metrics)) check(name as Metrics, value);
+  const inspected = details.reduce((n, row) => n + row.count, 0);
+  const conforming = details.reduce((n, row) => n + row.conforming, 0);
   return {
+    compliance: {
+      inspected,
+      conforming,
+      score: inspected ? Math.round((10000 * conforming) / inspected) / 100 : null,
+    },
     metrics,
     alerts,
     quality: details,

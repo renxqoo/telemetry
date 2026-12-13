@@ -9,6 +9,10 @@ import type {
   ProductAccess,
 } from './index.js';
 
+export function reportRetentionDays(auditDays: number) {
+  return Math.min(auditDays, 30);
+}
+
 export type AnalyticsTask =
   | { kind: 'retention'; input: AnalyticsRetentionQuery }
   | { kind: 'path'; input: AnalyticsPathQuery }
@@ -63,6 +67,7 @@ export interface AnalyticsJobs {
     access: ProductAccess,
     op: OperationOptions,
   ): Promise<Record<string, unknown>>;
+  markRead(id: string, version: number, access: ProductAccess, op: OperationOptions): Promise<void>;
   action(
     id: string,
     action: 'retry' | 'cancel' | 'refresh',

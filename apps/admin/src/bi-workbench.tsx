@@ -4,17 +4,9 @@ import { Button, Input, Drawer, Failure, useApp, Result, useData, Empty } from '
 import { compact, JsonInput } from './editor';
 import { type Row } from './model';
 import { BiReport } from './bi-charts';
-import {
-  basic,
-  dimensions,
-  eventLabel,
-  metrics,
-  comparisons,
-  availableGrains,
-  autoGrain,
-  reportQueries,
-} from './bi-data';
-import './styles/bi.css';
+import { basic, dimensions, eventLabel, metrics, comparisons, availableGrains } from './bi-data';
+import { SavePanel, Subscription } from './report-tools';
+import { MetricShelf, Presets, dragMetric } from './analysis-presets';
 
 const operators: Record<string, string> = {
   eq: '等于',
@@ -360,70 +352,6 @@ function Conditions({
     </Drawer>
   );
 }
-function Schedule({ value, close }: { value: Row; close: () => void }) {
-  const { go, request, scope, range } = useApp();
-  const [type, choose] = useState('detail');
-  const queries = reportQueries(value, range, scope);
-  const [busy, wait] = useState(false);
-  const [error, fail] = useState<unknown>();
-  return (
-    <Drawer
-      name="后台执行"
-      desc="将当前分析条件提交到任务中心。趋势按时间汇总，分组按整个时段汇总。"
-      close={() => {
-        if (!busy) close();
-      }}
-    >
-      <form
-        className="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const fields = Object.fromEntries(new FormData(e.currentTarget));
-          wait(true);
-          void request(
-            'analytics/query',
-            compact({ async: true, ...fields }),
-            'POST',
-            type === 'detail'
-              ? queries.detail
-              : type === 'summary'
-                ? queries.summary
-                : queries.grouped,
-          )
-            .then((r) => go('jobs', { id: r.id }))
-            .catch((e) => {
-              fail(e);
-              wait(false);
-            });
-        }}
-      >
-        <label>
-          统计方式
-          <Select
-            name="统计方式"
-            value={type}
-            change={choose}
-            options={{
-              detail: '整体趋势',
-              summary: '整窗汇总',
-              grouped: '整窗分组（最多 200 组）',
-            }}
-          />
-        </label>
-        <label>
-          任务名
-          <Input name="save_as" placeholder="选填" />
-        </label>
-        <label>
-          周期秒数
-          <Input name="interval_seconds" type="number" placeholder="留空仅执行一次" />
-        </label>
-        <Failure error={error} />
-        <Button disabled={busy}>提交任务</Button>
-      </form>
-    </Drawer>
-  );
-}
 function FindEvent({
   names,
   labels,
@@ -494,10 +422,11 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
   const [value, set] = useState<Row>({
     ...defaults,
     metric: filters.metric ?? 'count',
-    compare: filters.compare ?? defaults.compare,
+    compare: filters.compare ?? (filters.report ? '' : defaults.compare),
     event_name: filters.event_name ?? '',
     filters: filters.conditions ?? [],
     group_by: filters.event_name ? ['service'] : defaults.group_by,
+    ...filters.report,
   });
   const [turn, refresh] = useState(0);
   const [drawer, show] = useState('');
@@ -544,7 +473,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
     });
   };
   const grainOptions = availableGrains(range);
-  const grain = grainOptions.includes(value.granularity) ? value.granularity : autoGrain(range);
+  const [configure, expand] = useState(false);
   const compare = (
     <Select
       name="对比时段"
@@ -679,19 +608,67 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
             >
               <RotateCcw />
             </Button>
-            {can('read:events') && (
-              <Button
-                variant="ghost"
-                size="icon"
-                aria-label="后台执行"
-                title="后台执行"
-                disabled={!ready}
-                onClick={() => show('job')}
-              >
-                <Timer />
-              </Button>
-            )}
           </div>
+          <div className="between report-actions">
+            <div className="row">
+              <Presets apply={update} />
+              <Button variant="ghost" aria-expanded={configure} onClick={() => expand(!configure)}>
+                配置指标
+              </Button>
+            </div>
+            <div className="row">
+              {value.kind === 'event' && (
+                <SavePanel
+                  disabled={!ready}
+                  panel={{
+                    metric: 'analysis',
+                    query: compact(prepared),
+                    title:
+                      filters.title ??
+                      (value.event_name ? eventLabel(value.event_name, labels) : '全部事件') +
+                        ' · ' +
+                        metrics[value.metric],
+                    description: filters.description,
+                  }}
+                />
+              )}
+              {can('read:events') && (
+                <Button
+                  variant="outline"
+                  aria-label="后台执行"
+                  title="后台执行与定时推送"
+                  disabled={!ready}
+                  onClick={() => show('job')}
+                >
+                  <Timer />
+                  订阅报告
+                </Button>
+              )}
+            </div>
+          </div>
+          {configure && (
+            <div className="metric-config">
+              <MetricShelf
+                items={Object.keys(metrics)}
+                active={value.metric}
+                select={changeMetric}
+              />
+              <div
+                className="drop-metric"
+                onDragOver={(e) => {
+                  if (e.dataTransfer.types.includes(dragMetric)) e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const metric = e.dataTransfer.getData(dragMetric);
+                  if (Object.hasOwn(metrics, metric)) changeMetric(metric);
+                }}
+              >
+                <small>点击指标，或拖到这里</small>
+                <b>{metrics[value.metric]}</b>
+              </div>
+            </div>
+          )}
           {(value.filters.length > 0 || value.tag || value.segment) && (
             <div className="row conditions">
               {['tag', 'segment'].map(
@@ -754,7 +731,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
           close={close}
         />
       )}
-      {drawer === 'job' && <Schedule value={{ ...prepared, granularity: grain }} close={close} />}
+      {drawer === 'job' && <Subscription query={prepared} close={close} />}
     </>
   );
 }

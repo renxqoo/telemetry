@@ -3,7 +3,11 @@ import {
   type ProductAccess,
   type OperationOptions,
 } from '../../storage-contract/src/index.js';
-import type { AnalyticsJobs, AnalysisJob } from '../../storage-contract/src/analytics-jobs.js';
+import {
+  reportRetentionDays,
+  type AnalyticsJobs,
+  type AnalysisJob,
+} from '../../storage-contract/src/analytics-jobs.js';
 import type { ProductStoreRuntime } from './product.js';
 import { enqueueAnalysisAlert } from './analysis-alerts.js';
 import { buildAudienceSet } from './audience.js';
@@ -126,7 +130,7 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
               task.kind,
               JSON.stringify({ task, access }),
               schedule.interval_seconds,
-              Math.min(access.auditRetentionDays, 30),
+              reportRetentionDays(access.auditRetentionDays),
             ],
           );
           if (!created.rowCount) throw new StoreError('overloaded');
@@ -201,10 +205,20 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
           throw new StoreError('payload_too_large');
         await execute(
           `UPDATE telemetry.analytics_jobs SET state=CASE WHEN interval_seconds IS NULL THEN 'completed' ELSE 'scheduled' END,
- attempts=0,error=NULL,ticket=NULL,result=$3,version=$4,next_run=statement_timestamp()+coalesce(interval_seconds,0)*interval '1 second'
+ attempts=0,error=NULL,ticket=NULL,result=$3,version=$4,delivered_at=CASE WHEN interval_seconds IS NOT NULL THEN statement_timestamp() END,next_run=statement_timestamp()+coalesce(interval_seconds,0)*interval '1 second'
  WHERE id=$1 AND ticket=$2`,
           [...keys, encoded, version],
         );
+      });
+    },
+    markRead(id, version, access, op) {
+      return transaction(op, access, async (execute) => {
+        const result = await execute(
+          `UPDATE telemetry.analytics_jobs SET read_version=greatest(read_version,$2)
+          WHERE id=$1 AND delivered_at IS NOT NULL AND expires_at>statement_timestamp() AND version >= $2`,
+          [id, version],
+        );
+        if (!result.rowCount) throw new StoreError('config_conflict');
       });
     },
     read(id, page, access, op) {

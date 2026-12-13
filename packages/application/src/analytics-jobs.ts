@@ -7,7 +7,11 @@ import {
   type ProductAccess,
   type OperationOptions,
 } from '../../storage-contract/src/index.js';
-import type { AnalyticsTask, AnalysisJob } from '../../storage-contract/src/analytics-jobs.js';
+import {
+  reportRetentionDays,
+  type AnalyticsTask,
+  type AnalysisJob,
+} from '../../storage-contract/src/analytics-jobs.js';
 import { compileConfig, type ConfigManager, type CompiledAccount } from './config.js';
 import { staffAccount } from './staff.js';
 import { hash } from './security.js';
@@ -80,6 +84,18 @@ export function registerJobRoutes(
     const access = resolve(request, queryParam(request.url, 'environment') ?? '');
     if (!store.jobs) throw new HttpError('storage_unavailable');
     const key = id.safeParse(c.req.param('id'));
+    if (c.req.param('action') === 'read') {
+      const payload = z
+        .strictObject({ version: z.number().int().positive().max(2147483647) })
+        .safeParse(await runtime.readJson(request));
+      if (!key.success || !payload.success) throw new HttpError('invalid_request');
+      await runtime.operation(
+        request,
+        (op) => store.jobs!.markRead(key.data, payload.data.version, access, op),
+        true,
+      );
+      return jsonResponse({ id: key.data, action: 'read' });
+    }
     const action = z.enum(['cancel', 'retry', 'refresh']).safeParse(c.req.param('action'));
     if (!key.success || !action.success) throw new HttpError('invalid_request');
     await runtime.operation(
@@ -103,7 +119,12 @@ export async function enqueueAnalysis(
   if (async !== 'true' || !runtime.store.jobs)
     throw new HttpError(async === 'true' ? 'storage_unavailable' : 'invalid_request');
   const parsed = schedule.safeParse({ name, interval_seconds });
-  if (!parsed.success) throw new HttpError('invalid_request');
+  if (
+    !parsed.success ||
+    (parsed.data.interval_seconds &&
+      parsed.data.interval_seconds >= reportRetentionDays(access.auditRetentionDays) * 86400)
+  )
+    throw new HttpError('invalid_request');
   if ('drilldown' in task.input && task.input.drilldown?.after_user_id)
     throw new HttpError('invalid_request');
   if (task.kind === 'query' && parsed.data.interval_seconds && task.input.compare === 'custom')

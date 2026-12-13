@@ -49,6 +49,7 @@ const errors: Record<string, string> = {
   config_conflict: '版本冲突或变更不允许，请刷新核对后重试',
   not_found: '未找到匹配的记录',
   invalid_cursor: '分页已过期，请返回第一页',
+  payload_too_large: '数据量超过上限，请缩短时间范围或选择服务',
   overloaded: '请求繁忙，请稍后重试',
   storage_unavailable: '存储暂不可用，请核实操作结果',
 };
@@ -80,6 +81,7 @@ export function requester(session?: Session, project?: string, expired?: () => v
           ' · ' +
           res.status +
           (result?.request_id ? ' · ' + result.request_id : ''),
+        { cause: code },
       );
     }
     if (method === 'GET' && path.startsWith('admin/')) {

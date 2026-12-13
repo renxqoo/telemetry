@@ -1,10 +1,15 @@
+import { reportRetentionDays } from '../../storage-contract/src/analytics-jobs.js';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { isValidInstant } from '../../protocol/src/index.js';
 import { jsonResponse, getRequestRemoteAddress } from './http.js';
 import { HttpError } from './errors.js';
 import { createTokenBucket, sha256Hex } from './security.js';
-import type { ProductRoutesRuntime } from './product-routes.js';
+import {
+  analyticsQuerySchema,
+  metricExpression,
+  type ProductRoutesRuntime,
+} from './product-routes.js';
 import {
   attachStaff,
   staffAccount,
@@ -26,32 +31,80 @@ const memberForm = settings.extend({ login: loginName });
 const version = z.number().int().positive();
 const instant = z.string().refine(isValidInstant);
 const filter = z.string().min(1).max(160).optional();
-const boardSchema = z.strictObject({
-  name: z.string().trim().min(1).max(100),
-  visibility: z.enum(['private', 'project']),
-  minutes: z.number().int().min(1).max(10080),
-  service: z.string().min(1).max(64).optional(),
-  panels: z
-    .array(
-      z.strictObject({
-        metric: z.enum([
-          'event_count',
-          'error_count',
-          'affected_users',
-          'span_count',
-          'span_error_count',
-          'p95_ms',
-          'p50_ms',
-          'p99_ms',
-          'error_rate',
+const chart = {
+  style: z.enum(['bar', 'line']),
+  width: z.union([z.literal(1), z.literal(2)]),
+  height: z.number().int().min(160).max(540).optional(),
+  title: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(400).optional(),
+};
+const query = analyticsQuerySchema
+  .pick({
+    metric: true,
+    metric_property: true,
+    kind: true,
+    event_name: true,
+    filters: true,
+    group_by: true,
+    time_field: true,
+    tag: true,
+    segment: true,
+    granularity: true,
+    compare: true,
+  })
+  .extend({
+    kind: z.literal('event'),
+    compare: z
+      .enum(['previous_period', 'previous_week', 'previous_month', 'previous_year'])
+      .optional(),
+  })
+  .refine(
+    (v) =>
+      Boolean(v.metric_property) === !['count', 'unique_users', 'avg_per_user'].includes(v.metric),
+  );
+const boardSchema = z
+  .strictObject({
+    name: z.string().trim().min(1).max(100),
+    visibility: z.enum(['private', 'project']),
+    minutes: z.number().int().min(1).max(43200),
+    service: z.string().min(1).max(64).optional(),
+    environment: z.string().min(1).max(32).optional(),
+    panels: z
+      .array(
+        z.union([
+          z.strictObject({
+            ...chart,
+            metric: z.enum([
+              'event_count',
+              'error_count',
+              'affected_users',
+              'span_count',
+              'span_error_count',
+              'p95_ms',
+              'p50_ms',
+              'p99_ms',
+              'error_rate',
+            ]),
+          }),
+          z.strictObject({ ...chart, metric: z.literal('analysis'), query }),
+          z.strictObject({
+            ...chart,
+            metric: z.literal('formula'),
+            unit: z.string().trim().max(20).optional(),
+            formula: metricExpression.extend({ time_field: analyticsQuerySchema.shape.time_field }),
+          }),
         ]),
-        style: z.enum(['bar', 'line']),
-        width: z.union([z.literal(1), z.literal(2)]),
-      }),
-    )
-    .min(1)
-    .max(24),
-});
+      )
+      .min(1)
+      .max(24),
+  })
+  .refine((board) => {
+    const reports = board.panels.filter((p) => p.metric === 'analysis' || p.metric === 'formula');
+    return (
+      !!reports.length === !!board.environment &&
+      (reports.length === board.panels.length || board.minutes <= 10080)
+    );
+  });
 export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleOptions) {
   const { app, store } = runtime;
   const db = store.console;
@@ -93,6 +146,7 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
       ...basic,
       platform: member.platform,
       can_audit: member.can_audit,
+      report_retention_days: reportRetentionDays(configuration.retention.audit_days),
       config_source: options.source,
       revision: configuration.revision,
       permissions: staffPermissions,
@@ -355,16 +409,49 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
     if (!staff.identity) throw new HttpError('forbidden');
     return staff;
   }
+  function boardAccess(s: Staff) {
+    const identity = s.identity!;
+    return {
+      actor: s.actor,
+      project: s.project,
+      services: identity.sortedServices,
+      environments: identity.permissions.has('read:events') ? [...identity.environments] : [],
+    };
+  }
+  app.post(boards + '/:id/favorite', async (c) => {
+    const req = c.req.raw,
+      s = owner(req);
+    const id = parse(z.uuid(), c.req.param('id'));
+    const { favorite } = parse(
+      z.strictObject({ favorite: z.boolean() }),
+      await runtime.readJson(req),
+    );
+    await runtime.operation(req, (op) => db.favoriteBoard(boardAccess(s), id, favorite, op), true);
+    return jsonResponse({ id, favorite });
+  });
   for (const detail of [false, true]) {
     const path = detail ? boards + '/:id' : boards;
     app.get(path, async (c) => {
       const req = c.req.raw,
         s = owner(req);
       const id = detail ? parse(z.uuid(), c.req.param('id')) : undefined;
-      const input = parse(z.strictObject(pageFields), search(req));
-      const page = pageFor(runtime.cursorKeys, runtime.now, [path, s.actor, s.project], input);
+      const input = parse(
+        z.strictObject({
+          ...pageFields,
+          q: filter,
+          visibility: z.enum(['private', 'project']).optional(),
+          favorite: z.literal('true').optional(),
+        }),
+        search(req),
+      );
+      const page = pageFor(runtime.cursorKeys, runtime.now, [path, boardAccess(s)], input);
       const rows = await runtime.operation(req, (op) =>
-        db.boards(s.project, s.actor, id, page, op),
+        db.boards(
+          boardAccess(s),
+          id,
+          { ...page, query: input.q, visibility: input.visibility, favorite: input.favorite },
+          op,
+        ),
       );
       if (id && !rows.length) throw new HttpError('not_found');
       return jsonResponse(id ? rows[0] : page.wrap(rows));
@@ -380,6 +467,8 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
         )
       : undefined;
     const body = req.method === 'DELETE' ? null : parse(boardSchema, await runtime.readJson(req));
+    if (body?.environment && !boardAccess(staff).environments.includes(body.environment))
+      throw new HttpError('forbidden');
     if (body?.service && !staff.identity!.services.has(body.service))
       throw new HttpError('forbidden');
     const item = await runtime.operation(

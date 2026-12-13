@@ -14,6 +14,7 @@ export interface Session {
   must_change: boolean;
   platform: boolean;
   can_audit: boolean;
+  report_retention_days: number;
   expires_at: string;
   projects: Project[];
   permissions: string[];
@@ -365,7 +366,9 @@ export function percent(current: number, previous: number | undefined) {
 }
 export function maxWindowDays(page: string, tab?: string) {
   return page === 'insights' ||
-    (page === 'analytics' && (!tab || tab === 'query' || tab === 'funnel'))
+    page === 'boards' ||
+    page === 'people' ||
+    (page === 'analytics' && (!tab || tab === 'query' || tab === 'funnel' || tab === 'metric'))
     ? 30
     : 7;
 }
@@ -378,7 +381,9 @@ export function sharedView(session: Session, fragment: string) {
   const from = args.get('from') ?? '',
     to = args.get('to') ?? '';
   const span = Date.parse(to) - Date.parse(from);
+  const board = page === 'boards' ? args.get('id') : null;
   const valid =
+    (board === null || /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(board)) &&
     !!project &&
     (!service || project.services.includes(service)) &&
     project.environments.includes(environment) &&
@@ -388,6 +393,7 @@ export function sharedView(session: Session, fragment: string) {
     page,
     valid,
     requested: !!raw,
+    filters: valid && board ? { id: board } : {},
     project: project?.id,
     environment,
     service,

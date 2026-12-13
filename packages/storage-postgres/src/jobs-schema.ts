@@ -7,6 +7,8 @@ CREATE TABLE IF NOT EXISTS telemetry.analytics_jobs(
  expires_at timestamptz NOT NULL,
  UNIQUE(id,scope)
 );
+ALTER TABLE telemetry.analytics_jobs ADD COLUMN IF NOT EXISTS delivered_at timestamptz;
+ALTER TABLE telemetry.analytics_jobs ADD COLUMN IF NOT EXISTS read_version int NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS analytics_due ON telemetry.analytics_jobs(next_run) WHERE state IN ('queued','running','scheduled');
 CREATE INDEX IF NOT EXISTS analytics_expiry ON telemetry.analytics_jobs(expires_at);
 CREATE INDEX IF NOT EXISTS analytics_domain ON telemetry.analytics_jobs(project_id,environment);

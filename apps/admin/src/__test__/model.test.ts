@@ -84,7 +84,15 @@ it('opens a 30-day analysis link while keeping the 7-day limit for monitoring li
   const viewer = { projects: [{ id: 'a', services: ['api'], environments: ['test'] }] } as Session;
   const query = '?project=a&environment=test&from=2026-11-01T00:00Z&to=2026-12-01T00:00Z';
   expect(sharedView(viewer, '#insights' + query).valid).toBe(true);
+  expect(sharedView(viewer, '#people' + query).valid).toBe(true);
   expect(sharedView(viewer, '#analytics' + query).valid).toBe(true);
   expect(sharedView(viewer, '#overview' + query).valid).toBe(false);
   expect(sharedView(viewer, '#analytics' + query.replace('12-01', '12-02')).valid).toBe(false);
+});
+it('reopens a permitted report by board ID and rejects an invalid link before requesting a board', () => {
+  const viewer = { projects: [{ id: 'p', environments: ['test'], services: ['web'] }] } as Session;
+  const id = '5560d800-fbd4-4ffd-937e-fb99be782228';
+  const link = '#boards?environment=test&project=p&from=2026-11-01T00:00Z&to=2026-11-25T00:00Z&id=';
+  expect(sharedView(viewer, link + id)).toMatchObject({ valid: true, filters: { id } });
+  expect(sharedView(viewer, link + 'invalid')).toMatchObject({ valid: false, filters: {} });
 });

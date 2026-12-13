@@ -170,7 +170,13 @@ export function registerMonitoring(
     const req = c.req.raw;
     const { configuration, identity } = authorize(req, ['read:events']);
     const q = parse(
-      z.strictObject({ ...pageFields, environment: keyword, state: option, kind: option }),
+      z.strictObject({
+        ...pageFields,
+        environment: keyword,
+        state: option,
+        kind: option,
+        inbox: z.enum(['all', 'unread']).optional(),
+      }),
       search(req),
     );
     const access = build(req, configuration, identity, q.environment);
