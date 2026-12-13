@@ -504,12 +504,12 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
       notify('未知分组包含缺失值，无法直接按值筛选');
       return;
     }
-    if (value.filters.length + conditions.length > 16) {
-      notify('筛选条件最多 16 个');
+    if (dims.length === 1 && dims[0] === 'name') {
+      update({ event_name: row.group.name, group_by: ['service'] });
       return;
     }
-    if (dims.length === 1 && dims[0] === 'name') {
-      changeEvent(row.group.name);
+    if (value.filters.length + conditions.length > 16) {
+      notify('筛选条件最多 16 个');
       return;
     }
     update({ filters: [...value.filters, ...conditions], group_by: ['name'] });

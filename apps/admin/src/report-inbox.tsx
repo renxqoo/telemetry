@@ -219,6 +219,9 @@ export function JobReport({ job }: { job: Row }) {
           {display(d.range.from)} – {display(d.range.to)}
         </small>
       )}
+      {(d?.partial || d?.previous_period?.partial) && (
+        <p className="warn">统计时段或对比期超出数据保留范围，结果可能不完整。</p>
+      )}
       {job.kind === 'governance' && d?.quality && <QualityReport data={d} />}
       {job.kind === 'model' && d?.terms && <FormulaResult result={d} />}
       {job.kind === 'query' && d?.rows && <QueryResult data={d} />}
@@ -227,7 +230,8 @@ export function JobReport({ job }: { job: Row }) {
 }
 
 function QueryResult({ data: d }: { data: Row }) {
-  const { metric, granularity, range, previous_period: previous } = d;
+  const { metric, granularity, range } = d;
+  const previous = d.partial || d.previous_period?.partial ? undefined : d.previous_period;
   const label = metrics[metric] ?? metric;
   const canTrend = (period: Row) =>
     period.range &&
@@ -261,7 +265,7 @@ function QueryResult({ data: d }: { data: Row }) {
     <>
       {granularity && canTrend(d) && (
         <Trend
-          rows={timeline({ range, rows: d.rows }, granularity, metric)}
+          rows={timeline({ range, rows: d.rows, partial: d.partial }, granularity, metric)}
           keys={label}
           previous={
             previous && canTrend(previous) ? timeline(previous, granularity, metric) : undefined

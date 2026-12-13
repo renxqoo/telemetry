@@ -4,6 +4,7 @@ import { page } from 'vitest/browser';
 import { Inbox, JobReport } from '../report-inbox';
 import { QualityReport } from '../quality-report';
 import { Context } from '../common';
+import { Boards } from '../boards';
 import { Trend } from '../charts';
 import { EventReport } from '../bi-workbench';
 import { QueryClientProvider, QueryClient } from '@tanstack/react-query';
@@ -17,7 +18,7 @@ async function withScreen(
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
-  const client = new QueryClient();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const workspace = {
     project: { id: 't', services: ['web'] },
     session: { id: 's' },
@@ -211,6 +212,326 @@ it('shows new deliveries in an open empty inbox when the unread check completes'
               },
             ]
           : [],
+      }),
+    },
+  );
+});
+
+function reportContext(current: [string, number][], prior: [string, number][]) {
+  const group = (rows: [string, number][]) =>
+    rows.map(([name, n]) => ({ group: { name }, event_count: n, unique_users: 1 }));
+  return {
+    can: (p: string) => p === 'read:events',
+    go: () => {},
+    request: async (
+      _path: string,
+      _args: unknown,
+      _method: string,
+      body: Record<string, unknown>,
+    ) => {
+      if (body.group_by)
+        return { range, rows: group(current), previous_period: { range, rows: group(prior) } };
+      if (body.granularity) return { range, rows: [], previous_period: { range, rows: [] } };
+      return {
+        range,
+        rows: [{ event_count: 80, unique_users: 6 }],
+        previous_period: { range, rows: [{ event_count: 65, unique_users: 4 }] },
+      };
+    },
+  };
+}
+it('explains a group that disappeared in the current period and opens its original event', async () => {
+  let selected = '';
+  await withScreen(
+    <EventReport home catalog={{ event_labels: { old: '历史订单' } }} />,
+    async (root) => {
+      await expect
+        .element(page.getByRole('button', { name: '展开变化明细' }), { timeout: 2100 })
+        .toBeVisible();
+      await page.getByRole('button', { name: '展开变化明细' }).click();
+      await expect
+        .poll(() => page.getByRole('button', { name: '分析 历史订单' }).elements()[0]?.textContent)
+        .toMatch(/^历史订单\s*35\s*0\s*−35$/);
+      expect(root.querySelector('[aria-label="变化解读"]')?.textContent).toContain('+15');
+      await page.getByRole('button', { name: '分析 历史订单' }).click();
+      expect(selected).toBe('old');
+    },
+    {
+      ...reportContext(
+        [['new', 80]],
+        [
+          ['new', 30],
+          ['old', 35],
+        ],
+      ),
+      go: (_: string, v: { event_name: string }) => (selected = v.event_name),
+    },
+  );
+});
+it('does not mistake a group outside the top 200 for zero', async () => {
+  const rows: [string, number][] = Array.from({ length: 200 }, (_, i) => ['name' + i, 3]);
+  await withScreen(
+    <EventReport home catalog={{}} />,
+    async (root) => {
+      await expect
+        .element(page.getByRole('button', { name: '展开变化明细' }), { timeout: 2100 })
+        .toBeVisible();
+      await page.getByRole('button', { name: '展开变化明细' }).click();
+      expect(root.querySelector('[aria-label="变化解读"]')?.textContent).toContain(
+        '只比较两期均有数据的分组',
+      );
+      expect(page.getByRole('button', { name: '分析 omitted' }).elements()).toHaveLength(0);
+      await expect
+        .poll(() => page.getByRole('button', { name: '分析 name0' }).elements()[0]?.textContent)
+        .toMatch(/^name0\s*10\s*3\s*−7$/);
+    },
+    reportContext(rows, [
+      ['omitted', 90],
+      ['name0', 10],
+    ]),
+  );
+});
+it('renders ready panels while another query is pending, then retries the failed panel independently', async () => {
+  let failed = true;
+  let release!: () => void;
+  const slow = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const panel = (event: string) => ({
+    metric: 'formula',
+    title: event,
+    formula: { terms: [{ events: [event], metric: 'count' }] },
+  });
+  const board = {
+    id: 'daily',
+    version: 1,
+    definition: {
+      name: '日报',
+      environment: 'test',
+      minutes: 60,
+      panels: [panel('slow'), panel('fast')],
+    },
+  };
+  await withScreen(
+    <Boards />,
+    async (root) => {
+      try {
+        await expect
+          .poll(() => root.querySelector('.formula-result strong')?.textContent, { timeout: 2000 })
+          .toContain('123');
+        expect(page.getByRole('button', { name: '导出看板' }).elements()).toHaveLength(0);
+      } finally {
+        release();
+      }
+      await expect.element(page.getByText('此面板暂时失败'), { timeout: 1800 }).toBeVisible();
+      failed = false;
+      await page.getByRole('button', { name: '重试' }).click();
+      await expect.poll(() => root.querySelectorAll('.formula-result strong').length).toBe(2);
+      expect(root.textContent).toContain('456');
+    },
+    {
+      project: { id: 't', services: ['web'], permissions: ['read:events'] },
+      filters: { id: 'daily' },
+      environment: 'test',
+      can: (p: string) => p === 'read:events',
+      request: async (
+        path: string,
+        _args: unknown,
+        _method: string,
+        body: { terms: { events: string[] }[] },
+      ) => {
+        if (path === 'boards/daily') return board;
+        if (path === 'boards') return { items: [board] };
+        if (path !== 'analytics/model') return {};
+        if (body.terms[0].events[0] === 'fast') return { terms: [123], value: 123 };
+        await slow;
+        if (failed) throw new Error('此面板暂时失败');
+        return { terms: [456], value: 456 };
+      },
+    },
+  );
+});
+
+it('keeps whole-window changes when group-level user counts stay equal', async () => {
+  const ctx = reportContext([['order', 80]], [['order', 65]]);
+  await withScreen(
+    <EventReport home catalog={{}} />,
+    async (root) => {
+      await expect.poll(() => root.querySelectorAll('.bi-kpi').length, { timeout: 1500 }).toBe(4);
+      await page.getByText('触发人数', { exact: true }).first().click();
+      await expect
+        .poll(() => root.querySelector('[aria-label="变化解读"]')?.textContent, { timeout: 1500 })
+        .toContain('+2');
+    },
+    ctx,
+  );
+});
+it('keeps the property aggregation when drilling into an event by name', async () => {
+  const ctx = reportContext([['order', 80]], [['order', 65]]);
+  await withScreen(
+    <EventReport catalog={{ events: { order: { amount: { type: 'number' } } } }} />,
+    async () => {
+      await page.getByRole('button', { name: 'order', exact: true }).click();
+      await expect
+        .element(page.getByLabelText('事件名', { exact: true }), { timeout: 1200 })
+        .toHaveValue('order');
+      await expect.element(page.getByLabelText('分析指标'), { timeout: 1000 }).toHaveValue('sum');
+      await expect.element(page.getByLabelText('指标属性')).toHaveValue('amount');
+    },
+    {
+      ...ctx,
+      filters: {
+        report: { kind: 'event', metric: 'sum', metric_property: 'amount', group_by: ['name'] },
+      },
+    },
+  );
+});
+it('does not claim a rise from zero for expired comparison periods', async () => {
+  const ctx = reportContext([['order', 80]], []);
+  await withScreen(
+    <EventReport home catalog={{}} />,
+    async (root) => {
+      await expect
+        .element(page.getByRole('button', { name: 'order', exact: true }), { timeout: 1500 })
+        .toBeVisible();
+      expect(root.textContent).toContain('对比期超出数据保留范围');
+      expect(root.querySelector('[aria-label="变化解读"]')).toBeNull();
+    },
+    {
+      ...ctx,
+      request: async (a: string, b: unknown, c: string, d: Record<string, unknown>) => {
+        const result = await ctx.request(a, b, c, d);
+        return { ...result, previous_period: { ...result.previous_period, partial: true } };
+      },
+    },
+  );
+});
+it('does not let a short trace retention period block export of an event-only monitor', async () => {
+  await withScreen(
+    <Boards />,
+    async () => {
+      await expect
+        .element(page.getByRole('button', { name: '导出看板' }), { timeout: 1500 })
+        .toBeEnabled();
+    },
+    {
+      project: {
+        id: 't',
+        services: ['web'],
+        permissions: ['read:events', 'read:traces', 'export:csv'],
+      },
+      environment: 'test',
+      filters: { id: 'daily' },
+      can: () => true,
+      request: async (path: string, args: { signals: string }) => {
+        if (path === 'boards/daily')
+          return {
+            id: 'daily',
+            version: 1,
+            definition: {
+              name: '事件量',
+              minutes: 60,
+              panels: [{ metric: 'event_count', width: 2, style: 'line' }],
+            },
+          };
+        return { partial: args.signals?.includes('span'), totals: { event_count: 3 }, series: [] };
+      },
+    },
+  );
+});
+
+it('shares whole-window totals across different breakdowns and blocks an incomplete snapshot', async () => {
+  const panels = ['service', 'source'].map((field) => ({
+    metric: 'analysis',
+    title: field,
+    query: { metric: 'count', kind: 'event', group_by: [field], compare: 'previous_period' },
+  }));
+  let totals = 0;
+  await withScreen(
+    <Boards />,
+    async (root) => {
+      await expect
+        .poll(
+          () => Array.from(root.querySelectorAll('.board-total strong'), (el) => el.textContent),
+          { timeout: 1600 },
+        )
+        .toEqual(['20', '20']);
+      await expect.element(page.getByRole('button', { name: '导出看板' })).toBeDisabled();
+      expect(totals).toBe(1);
+      expect(root.textContent).toContain('范围超出保留期');
+    },
+    {
+      project: { id: 't', services: ['web'], permissions: ['read:events', 'export:csv'] },
+      environment: 'test',
+      filters: { id: 'daily' },
+      can: () => true,
+      request: async (
+        path: string,
+        _args: unknown,
+        _method: string,
+        body: { group_by?: string[]; granularity?: string },
+      ) => {
+        if (path === 'boards/daily')
+          return { id: 'daily', version: 1, definition: { name: '事件量', minutes: 60, panels } };
+        if (path !== 'analytics/query') return {};
+        if (!body.group_by && !body.granularity) totals++;
+        const rows = body.granularity
+          ? []
+          : [
+              {
+                event_count: 20,
+                unique_users: 5,
+                group: body.group_by ? { [body.group_by[0]]: 'web' } : {},
+              },
+            ];
+        return { range, rows, previous_period: { partial: true, range, rows: [] } };
+      },
+    },
+  );
+});
+
+it('does not overlay an expired comparison on a delivered report', async () => {
+  await withScreen(
+    <JobReport
+      job={{
+        kind: 'query',
+        result: { ...result, previous_period: { range, rows: [], partial: true } },
+      }}
+    />,
+    async (root) => {
+      expect(root.textContent).toContain('超出数据保留范围');
+      expect(root.textContent).not.toContain('对比期明细');
+      expect(page.getByRole('button', { name: '对比期', exact: true }).elements()).toHaveLength(0);
+    },
+  );
+});
+it('keeps expired minutes blank on the main trend and group trend', async () => {
+  const rows = [
+    { bucket: '2026-12-11T10:02:00Z', group: { name: 'payment' }, event_count: 3, unique_users: 2 },
+    { bucket: '2026-12-11T10:02:00Z', group: { name: 'visit' }, event_count: 4, unique_users: 2 },
+  ];
+  await withScreen(
+    <EventReport catalog={{}} />,
+    async (root) => {
+      await page.getByRole('button', { name: '分组对比' }).click();
+      await expect.poll(() => root.querySelectorAll('.trend').length).toBe(2);
+      const toggle = page.getByRole('button', { name: '表格', exact: true });
+      await toggle.first().click();
+      await toggle.first().click();
+      await expect.poll(() => root.querySelectorAll('.trend tbody tr:first-child').length).toBe(2);
+      expect(
+        [...root.querySelectorAll('.trend tbody tr:first-child')].map(
+          (r) => r.lastElementChild?.textContent,
+        ),
+      ).toEqual(['—', '—']);
+    },
+    {
+      can: () => true,
+      range,
+      request: async (_: string, _a: unknown, _b: string, body: Record<string, unknown>) => ({
+        range,
+        partial: true,
+        rows: body.group_by ? rows : [rows[0]],
       }),
     },
   );

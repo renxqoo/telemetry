@@ -409,6 +409,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
                   : ''
             }
           >
+            {response.partial && <p className="warn">统计时段超出数据保留范围，结果可能不完整。</p>}
             {customMetric ? (
               <FormulaResult
                 formula={executed}

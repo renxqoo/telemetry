@@ -82,6 +82,29 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
       to: new Date().toISOString(),
     });
     expect(minutes.granularity).toBe('minute');
+    const yearly = await call('analytics/query', 'POST', {
+      environment: 'test',
+      kind: 'event',
+      metric: 'count',
+      compare: 'previous_year',
+      time_zone: 'Asia/Singapore',
+      from: new Date(Date.now() - 7200000).toISOString(),
+      to: new Date().toISOString(),
+    });
+    expect(yearly.partial).toBeFalsy();
+    expect(yearly.previous_period.partial).toBe(true);
+    const expired = {
+      environment: 'test',
+      from: new Date(Date.now() - 50 * 86400000).toISOString(),
+      to: new Date(Date.now() - 49 * 86400000).toISOString(),
+    };
+    const oldMetric = await call('analytics/model', 'POST', {
+      ...expired,
+      model: 'metric',
+      operation: 'add',
+      terms: [{ metric: 'count', events: ['smoke_event'] }],
+    });
+    expect(oldMetric.partial).toBe(true);
     expect(new Set(minutes.rows.map((r: { bucket: string }) => r.bucket)).size).toBeGreaterThan(5);
     expect(
       minutes.rows
@@ -104,6 +127,20 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
     expect(await runAnalysisJob(reader, config, new AbortController().signal)).toBe(true);
     expect((await call('analytics/jobs/' + job.id + '?environment=test')).state).toBe('completed');
     expect((await call('analytics/jobs?environment=test')).items[0].id).toBe(job.id);
+    for (const [path, fields] of [
+      ['query', { kind: 'event', metric: 'count' }],
+      ['model', { model: 'metric', terms: [{ events: ['smoke_event'], metric: 'count' }] }],
+    ] as const) {
+      const task = await call(
+        'analytics/' + path + '?async=true',
+        'POST',
+        { ...expired, ...fields },
+        202,
+      );
+      expect(await runAnalysisJob(reader, config, new AbortController().signal)).toBe(true);
+      const archived = await call('analytics/jobs/' + task.id + '?environment=test');
+      expect(archived).toMatchObject({ state: 'completed', result: { partial: true } });
+    }
     const qualityWindow = {
       environment: 'test',
       from: new Date(Date.now() - 7200000).toISOString(),

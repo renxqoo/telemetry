@@ -347,6 +347,7 @@ export interface AnalyticsQueryRow {
 export type AnalyticsTimeField = 'received_at' | 'occurred_at';
 
 export interface AnalyticsQueryPeriod {
+  partial?: boolean;
   range: { from: string; to: string };
   rows: AnalyticsQueryRow[];
 }
@@ -371,7 +372,7 @@ export type AnalysisModelResponse = {
 } & (
   | { model: 'lifecycle'; counts: Record<LifecycleState, number> }
   | { model: 'sequence'; users: number }
-  | { model: 'metric'; terms: (number | null)[]; value: number | null }
+  | { model: 'metric'; terms: (number | null)[]; value: number | null; partial?: boolean }
   | { model: 'attribution'; channels: { channel: string; conversions: number; value: number }[] }
 );
 

@@ -77,6 +77,7 @@ import './styles/app.css';
 import './styles/experience.css';
 import './styles/bi.css';
 import './styles/reports.css';
+import './styles/review.css';
 const BusinessOverview = lazy(() =>
   import('./bi-workbench').then((m) => ({ default: m.BusinessOverview })),
 );

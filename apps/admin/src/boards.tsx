@@ -1,6 +1,9 @@
-import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { boardCaption, BoardTotal, BoardExport, useBoardReports } from './board-results';
+import { BoardTemplates } from './board-templates';
 import {
+  Presentation,
+  Minimize2,
   Star,
   GripVertical,
   MoveUp,
@@ -28,22 +31,27 @@ import { useEditor, Fields, compact } from './editor';
 import { Trend } from './charts';
 import { FormulaResult } from './report-formula';
 import { ShareBoard } from './report-tools';
-import { reportQueries, metrics, timeline, comparisons, groupLabel, metricValue } from './bi-data';
+import { metrics, timeline, comparisons, groupLabel, metricValue } from './bi-data';
 import { display, interval, period, signals, title, type Row } from './model';
 
-const monitorMetrics = [
-  'event_count',
-  'error_count',
-  'affected_users',
-  'error_rate',
-  'span_count',
-  'span_error_count',
-  'p50_ms',
-  'p95_ms',
-  'p99_ms',
-];
+const requirements: Record<string, string[]> = {
+  event_count: ['event'],
+  error_count: ['error'],
+  affected_users: ['error'],
+  error_rate: ['event', 'error'],
+  span_count: ['span'],
+  span_error_count: ['span'],
+  p50_ms: ['span'],
+  p95_ms: ['span'],
+  p99_ms: ['span'],
+};
 function monitor(p: Row) {
-  return monitorMetrics.includes(p.metric);
+  return Object.hasOwn(requirements, p.metric);
+}
+function availableMetrics(allowed: string[]) {
+  return Object.keys(requirements).filter((k) =>
+    requirements[k].every((signal) => allowed.includes(signal)),
+  );
 }
 function panelName(p: Row) {
   return p.title || title(p.metric);
@@ -72,6 +80,7 @@ function checkBoard(v: Row) {
 
 function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void; initial: Row }) {
   const { project } = useApp();
+  const monitorMetrics = availableMetrics(signals(project).split(','));
   const { panels, environment, ...info } = v;
   const [drag, hold] = useState<number>();
   function patch(i: number, fields: Row) {
@@ -247,11 +256,14 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
   );
 }
 function BoardPlots({ board }: { board: Row }) {
-  const { range, scope, session, project, request, select, go, can } = useApp();
+  const { range, scope, project, select, go, can } = useApp();
   const d = board.definition;
   const panels: Row[] = d.panels;
   const source = { environment: scope.environment, service: d.service };
-  const allowed = signals(project);
+  const readable = availableMetrics(signals(project).split(','));
+  const allowed = Array.from(
+    new Set(panels.flatMap((p) => (readable.includes(p.metric) ? requirements[p.metric] : []))),
+  ).join(',');
   const monitorRange = Date.parse(range.to) - Date.parse(range.from) <= 604800000;
   const valid =
     (!d.environment || d.environment === scope.environment) &&
@@ -266,38 +278,18 @@ function BoardPlots({ board }: { board: Row }) {
     { environment: scope.environment },
     valid && can('read:events') && panels.some((p) => !monitor(p)),
   );
-  const reports = useQuery<Row>({
-    queryKey: [session.id, project.id, 'board-reports', board.id, board.version, source, range],
-    enabled: valid && can('read:events') && panels.some((p) => !monitor(p)),
-    queryFn: async ({ signal }) => {
-      const results: Row = {};
-      for (const [i, p] of panels.entries()) {
-        if (monitor(p)) continue;
-        if (signal.aborted) throw signal.reason;
-        try {
-          if (p.formula)
-            results[i] = await request(
-              'analytics/model',
-              {},
-              'POST',
-              { ...p.formula, ...source, ...range, model: 'metric' },
-              undefined,
-              signal,
-            );
-          else {
-            const { detail, grouped, grain, dims } = reportQueries(p.query, range, source);
-            const series = await request('analytics/query', {}, 'POST', detail, undefined, signal);
-            const groups = await request('analytics/query', {}, 'POST', grouped, undefined, signal);
-            results[i] = { series, grain, dims, groups };
-          }
-        } catch (err) {
-          if (signal.aborted) throw err;
-          results[i] = { error: err };
-        }
-      }
-      return results;
-    },
-  });
+  const reports = useBoardReports(panels, source, valid && can('read:events'));
+  const [presenting, present] = useState(false);
+  useEffect(() => {
+    if (!presenting) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('[role=dialog]'))
+        present(false);
+    };
+    window.addEventListener('keydown', escape);
+    window.scrollTo(0, 0);
+    return () => window.removeEventListener('keydown', escape);
+  }, [presenting]);
   if (!valid) return <Empty text="请切换到看板绑定的环境和服务" />;
   const labels = catalog.data?.event_labels ?? {};
   function open(p: Row) {
@@ -314,119 +306,180 @@ function BoardPlots({ board }: { board: Row }) {
       revision: board.version,
     });
   }
+  const results = panels.map((p, i) =>
+    monitor(p)
+      ? monitorRange && allowed
+        ? data
+        : undefined
+      : can('read:events')
+        ? reports[i]
+        : undefined,
+  );
+  const loading = results.filter((q) => q?.isFetching).length;
+  const unavailable = results.filter(
+    (q, i) =>
+      !q ||
+      q.error ||
+      q.data?.partial ||
+      (q.data && monitor(panels[i]) && !Object.hasOwn(q.data.totals, panels[i].metric)),
+  ).length;
   return (
-    <div className="board-grid">
-      {panels.map((p, i) => (
-        <Panel
-          key={i}
-          className={p.width === 2 ? 'wide' : ''}
-          name={panelName(p)}
-          note={
-            p.description ||
-            (monitor(p) ? '监控指标' : p.query ? metrics[p.query.metric] : '组合指标')
-          }
-          tools={
-            !monitor(p) && (
-              <Button variant="outline" size="sm" onClick={() => open(p)}>
-                继续分析
-                <ArrowUpRight />
-              </Button>
-            )
-          }
-        >
-          {monitor(p) ? (
-            !monitorRange ? (
-              <Empty text="监控指标最长 7 天，请缩短时间范围" />
-            ) : !allowed ? (
-              <Empty text="无权查看此信号" />
-            ) : (
-              <Result value={data}>
-                {(r) =>
-                  Object.hasOwn(r.totals, p.metric) ? (
-                    <>
-                      <strong className="plot-total">
-                        {display(r.totals[p.metric], p.metric)}
-                      </strong>
-                      <Trend keys={p.metric} rows={r.series} style={p.style} height={p.height} />
-                    </>
-                  ) : (
-                    <Empty text="缺少此信号的读取权限" />
-                  )
-                }
-              </Result>
-            )
+    <section className="board-workspace" data-present={presenting}>
+      <div className="between board-actions">
+        <div>
+          {presenting ? (
+            <>
+              <h2>{d.name}</h2>
+              <small>
+                {project.name} · {scope.environment} · {d.service ?? '全部授权服务'}
+              </small>
+            </>
           ) : (
-            <Result value={reports}>
-              {(values) => {
-                const result = values[i];
-                if (result.error) return <Failure error={result.error} />;
-                if (p.formula)
-                  return (
-                    <FormulaResult
-                      result={result}
-                      formula={p.formula}
-                      unit={p.unit}
-                      labels={labels}
-                    />
-                  );
-                const { series, grain, groups, dims } = result;
-                const metric = p.query.metric;
-                const rows = timeline(series, grain, metric);
-                return (
-                  <>
-                    <Trend
-                      keys={metrics[metric]}
-                      rows={rows}
-                      height={p.height}
-                      style={p.style}
-                      previous={
-                        series.previous_period
-                          ? timeline(series.previous_period, grain, metric)
-                          : undefined
-                      }
-                      comparisonLabel={comparisons[p.query.compare]}
-                    />
-                    <div className="board-groups">
-                      {groups.rows.slice(0, 5).map((r: Row, j: number) => (
-                        <button
-                          key={j}
-                          onClick={() => {
-                            const conditions = dims.map((k: string) => ({
-                              field: k,
-                              op: 'eq',
-                              value: r.group[k],
-                            }));
-                            const filters = [...(p.query.filters ?? []), ...conditions];
-                            select(d.service ?? '');
-                            go('analytics', {
-                              tab: 'query',
-                              report: { ...p.query, filters, group_by: ['name'] },
-                            });
-                          }}
-                          disabled={
-                            dims.some((k: string) => r.group[k] === 'unknown') ||
-                            (p.query.filters?.length ?? 0) + dims.length > 16
-                          }
-                        >
-                          <span>
-                            {dims.map((k: string) => groupLabel(k, r.group[k], labels)).join(' / ')}
-                          </span>
-                          <b>{display(metricValue(r, metric))}</b>
-                        </button>
-                      ))}
-                    </div>
-                    {groups.rows.length > 5 && (
-                      <small>仅列前 5 组，点击「继续分析」查看详细排名</small>
-                    )}
-                    {!groups.rows.length && <small>当前时段没有匹配的事件</small>}
-                  </>
-                );
-              }}
-            </Result>
+            <small>点击或框选时间段联动所有面板，点击分组继续筛选</small>
           )}
-        </Panel>
-      ))}
-    </div>
+          {loading > 0 ? (
+            <small role="status">　正在更新 {loading} 个面板</small>
+          ) : (
+            unavailable > 0 && <small role="status">　{unavailable} 个面板数据不完整</small>
+          )}
+        </div>
+        <div className="row">
+          <BoardExport board={board} results={results} />
+          <Button
+            size="sm"
+            variant="outline"
+            aria-pressed={presenting}
+            onClick={() => present(!presenting)}
+          >
+            {presenting ? (
+              <>
+                <Minimize2 />
+                退出演示
+              </>
+            ) : (
+              <>
+                <Presentation />
+                演示模式
+              </>
+            )}
+          </Button>
+        </div>
+      </div>
+      <div className="board-grid">
+        {panels.map((p, i) => (
+          <Panel
+            key={i}
+            className={p.width === 2 ? 'wide' : ''}
+            name={panelName(p)}
+            note={boardCaption(p, labels)}
+            tools={
+              !monitor(p) &&
+              can('read:events') &&
+              !presenting && (
+                <Button variant="outline" size="sm" onClick={() => open(p)}>
+                  继续分析
+                  <ArrowUpRight />
+                </Button>
+              )
+            }
+          >
+            {monitor(p) ? (
+              !monitorRange ? (
+                <Empty text="监控指标最长 7 天，请缩短时间范围" />
+              ) : !allowed ? (
+                <Empty text="无权查看此信号" />
+              ) : (
+                <Result value={data}>
+                  {(r) =>
+                    Object.hasOwn(r.totals, p.metric) ? (
+                      <>
+                        <strong className="plot-total">
+                          {display(r.totals[p.metric], p.metric)}
+                        </strong>
+                        <Trend keys={p.metric} rows={r.series} style={p.style} height={p.height} />
+                      </>
+                    ) : (
+                      <Empty text="缺少此信号的读取权限" />
+                    )
+                  }
+                </Result>
+              )
+            ) : !can('read:events') ? (
+              <Empty text="缺少事件读取权限" />
+            ) : (
+              <Result value={reports[i]!}>
+                {(result) => {
+                  if (p.formula)
+                    return (
+                      <FormulaResult
+                        result={result}
+                        formula={p.formula}
+                        unit={p.unit}
+                        labels={labels}
+                      />
+                    );
+                  const { series, grain, groups, dims } = result;
+                  const metric = p.query.metric;
+                  const rows = timeline(series, grain, metric);
+                  return (
+                    <>
+                      <BoardTotal panel={p} result={result} />
+                      <Trend
+                        keys={metrics[metric]}
+                        rows={rows}
+                        height={p.height}
+                        style={p.style}
+                        previous={
+                          series.previous_period && !result.partial
+                            ? timeline(series.previous_period, grain, metric)
+                            : undefined
+                        }
+                        comparisonLabel={comparisons[p.query.compare]}
+                      />
+                      <div className="board-groups">
+                        {groups.rows.slice(0, 5).map((r: Row, j: number) => (
+                          <button
+                            key={j}
+                            onClick={() => {
+                              const conditions = dims.map((k: string) => ({
+                                field: k,
+                                op: 'eq',
+                                value: r.group[k],
+                              }));
+                              const filters = [...(p.query.filters ?? []), ...conditions];
+                              select(d.service ?? '');
+                              go('analytics', {
+                                tab: 'query',
+                                report: { ...p.query, filters, group_by: ['name'] },
+                              });
+                            }}
+                            disabled={
+                              dims.some((k: string) => r.group[k] === 'unknown') ||
+                              (p.query.filters?.length ?? 0) + dims.length > 16
+                            }
+                          >
+                            <span>
+                              {dims
+                                .map((k: string) => groupLabel(k, r.group[k], labels))
+                                .join(' / ')}
+                            </span>
+                            <b>{display(metricValue(r, metric))}</b>
+                          </button>
+                        ))}
+                      </div>
+                      {groups.rows.length > 5 && (
+                        <small>仅列前 5 组，点击「继续分析」查看详细排名</small>
+                      )}
+                      {!groups.rows.length && <small>当前时段没有匹配的事件</small>}
+                    </>
+                  );
+                }}
+              </Result>
+            )}
+          </Panel>
+        ))}
+      </div>
+    </section>
   );
 }
 export function Boards() {
@@ -436,12 +489,16 @@ export function Boards() {
   const [mode, switchMode] = useState('');
   const [search, find] = useState('');
   const [q, submit] = useState('');
-  const list = usePage('boards', {
-    q: q || undefined,
-    visibility: mode && mode !== 'favorite' ? mode : undefined,
-    favorite: mode === 'favorite' ? 'true' : undefined,
-  });
   const { id } = filters;
+  const list = usePage(
+    'boards',
+    {
+      q: q || undefined,
+      visibility: mode && mode !== 'favorite' ? mode : undefined,
+      favorite: mode === 'favorite' ? 'true' : undefined,
+    },
+    !id,
+  );
   const board = useData('boards/' + id, {}, !!id);
   const [pending, busy] = useState('');
   const [error, fail] = useState<unknown>();
@@ -454,18 +511,19 @@ export function Boards() {
     style: 'line',
     width: 1,
   };
-  function form(b?: Row, copy = false) {
+  function form(b?: Row, copy = false, template?: Row) {
     const editing = b && !copy;
-    const v = b?.definition ?? {
-      name: '',
-      service,
-      visibility: 'private',
-      minutes: Math.min(
-        10080,
-        Math.max(1, Math.round((Date.parse(range.to) - Date.parse(range.from)) / 60000)),
-      ),
-      panels: [initial],
-    };
+    const v = template ??
+      b?.definition ?? {
+        name: '',
+        service,
+        visibility: 'private',
+        minutes: Math.min(
+          10080,
+          Math.max(1, Math.round((Date.parse(range.to) - Date.parse(range.from)) / 60000)),
+        ),
+        panels: [initial],
+      };
     edit({
       name: copy ? '复制看板' : '看板布局',
       path: editing ? 'boards/' + b.id : 'boards',
@@ -473,6 +531,13 @@ export function Boards() {
       revision: editing ? b.version : undefined,
       before: editing ? b.definition : undefined,
       value: copy ? { ...v, name: (v.name + ' 副本').slice(0, 100), visibility: 'private' } : v,
+      ...(template && {
+        closeOnSave: true,
+        after: (saved: Row) => {
+          go('boards', { id: saved.id });
+          boardWindow(saved.definition.minutes);
+        },
+      }),
       ...(editing && {
         closeOnSave: true,
         after: (_: unknown, saved: Row) => boardWindow(saved.minutes),
@@ -518,10 +583,13 @@ export function Boards() {
         <Panel
           name="已保存看板"
           tools={
-            <Button onClick={() => form()}>
-              <Plus />
-              新建看板
-            </Button>
+            <div className="row">
+              <BoardTemplates create={(draft) => form(undefined, false, draft)} />
+              <Button onClick={() => form()}>
+                <Plus />
+                新建看板
+              </Button>
+            </div>
           }
         >
           <div className="between">
@@ -593,7 +661,7 @@ export function Boards() {
         <Result value={board}>
           {(d) => (
             <>
-              <div className="between">
+              <div className="between board-heading">
                 <div>
                   <h2>{d.definition.name}</h2>
                   <small>
@@ -605,6 +673,13 @@ export function Boards() {
                 <div className="row">
                   <Button variant="ghost" onClick={() => go('boards')}>
                     返回看板列表
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => boardWindow(d.definition.minutes)}
+                  >
+                    看板默认时长 · {duration(d.definition.minutes)}
                   </Button>
                   {star(d)}
                   {d.definition.visibility === 'project' &&
@@ -637,16 +712,6 @@ export function Boards() {
                     </>
                   )}
                 </div>
-              </div>
-              <div className="between">
-                <small>点击或框选图表时间段，所有面板联动。点击分组可继续筛选。</small>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => boardWindow(d.definition.minutes)}
-                >
-                  看板默认时长 · {duration(d.definition.minutes)}
-                </Button>
               </div>
               <BoardPlots board={d} />
             </>

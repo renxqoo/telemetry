@@ -74,7 +74,11 @@ export function metricValue(r: Row | undefined, metric: string) {
   if (metric === 'avg_per_user') return r.unique_users ? r.event_count / r.unique_users : null;
   return r.value;
 }
-export function timeline(period: { range: Range; rows: Row[] }, grain: string, metric: string) {
+export function timeline(
+  period: { range: Range; rows: Row[]; partial?: boolean },
+  grain: string,
+  metric: string,
+) {
   const { range, rows } = period;
   const start = Date.parse(range.from),
     end = Date.parse(range.to);
@@ -99,7 +103,7 @@ export function timeline(period: { range: Range; rows: Row[] }, grain: string, m
       to: new Date(Math.min(end, date.getTime())).toISOString(),
       [metrics[metric]]: row
         ? metricValue(row, metric)
-        : ['count', 'unique_users', 'distinct_count'].includes(metric)
+        : !period.partial && ['count', 'unique_users', 'distinct_count'].includes(metric)
           ? 0
           : null,
     });
@@ -132,7 +136,16 @@ export function useReport(input: Row, split: string | undefined, refreshKey: num
       const read = (body: Row) => request('analytics/query', {}, 'POST', body, undefined, signal);
       const series = await read(detail);
       const [sum, groups] = await Promise.all([read(summary), read(grouped)]);
-      return { series, totals: sum.rows[0], prior: sum.previous_period?.rows[0], groups };
+      const partial = [series, sum, groups].some((r) => r.partial);
+      const previousPartial = [series, sum, groups].some((r) => r.previous_period?.partial);
+      return {
+        partial,
+        previousPartial,
+        series,
+        totals: sum.rows[0],
+        prior: sum.previous_period?.rows[0],
+        groups,
+      };
     },
   });
   const breakdown = useQuery<Row>({

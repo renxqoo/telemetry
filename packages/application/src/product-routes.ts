@@ -9,7 +9,12 @@ import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
 import { registerReplayRoutes } from './replay-routes.js';
 import { registerAccountRoutes } from './account-routes.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { analysisOwner, enqueueAnalysis, registerJobRoutes } from './analytics-jobs.js';
+import {
+  analysisOwner,
+  enqueueAnalysis,
+  registerJobRoutes,
+  withConsoleRetention,
+} from './analytics-jobs.js';
 import { gzipSync } from 'node:zlib';
 import type { Hono } from 'hono';
 import { z } from 'zod';
@@ -1265,7 +1270,16 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const response = await runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.model(input, access, op),
     );
-    return jsonResponse(response);
+    return jsonResponse(
+      response.model === 'metric'
+        ? withConsoleRetention(
+            response,
+            identity,
+            configuration.retention.event_days,
+            runtime.now(),
+          )
+        : response,
+    );
   });
 
   app.post('/v1/analytics/funnel', async (c) => {
@@ -1387,10 +1401,11 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     };
     const queued = await enqueueAnalysis(runtime, request, { kind: 'query', input }, access);
     if (queued) return queued;
+    const response = await runHeavyAnalytics(request, configuration, (op) =>
+      store.analytics!.query(input, access, op),
+    );
     return jsonResponse(
-      await runHeavyAnalytics(request, configuration, (op) =>
-        store.analytics!.query(input, access, op),
-      ),
+      withConsoleRetention(response, identity, configuration.retention.event_days, runtime.now()),
     );
   });
 

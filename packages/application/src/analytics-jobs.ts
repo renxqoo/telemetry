@@ -142,12 +142,29 @@ export async function enqueueAnalysis(
   return jsonResponse({ ...job, state: 'queued' }, 202);
 }
 
+export function withConsoleRetention<
+  T extends { range: { from: string }; previous_period?: { range: { from: string } } },
+>(data: T, identity: CompiledAccount, days: number, now: number): T {
+  if (!identity.memberVersion) return data;
+  const cutoff = now - days * 86400000;
+  const previous = data.previous_period;
+  return {
+    ...data,
+    ...(Date.parse(data.range.from) < cutoff && { partial: true }),
+    ...(previous &&
+      Date.parse(previous.range.from) < cutoff && {
+        previous_period: { ...previous, partial: true },
+      }),
+  };
+}
+
 async function compute(
   store: TelemetryStore,
   job: AnalysisJob,
   op: OperationOptions,
   owner: CompiledAccount,
   revision: number,
+  days: number,
 ) {
   const { access, task } = job;
   if (!store.analytics) throw new StoreError('storage_unavailable');
@@ -158,7 +175,15 @@ async function compute(
     task.input.to = new Date(end).toISOString();
   }
   if (task.kind === 'audience') return {};
-  if (task.kind === 'query') return { result: await store.analytics.query(task.input, access, op) };
+  if (task.kind === 'query')
+    return {
+      result: withConsoleRetention(
+        await store.analytics.query(task.input, access, op),
+        owner,
+        days,
+        Date.now(),
+      ),
+    };
   if (task.kind === 'governance')
     return {
       result: await governanceReport(store, owner.project, revision, task.input, access, op),
@@ -172,6 +197,8 @@ async function compute(
         : task.kind === 'model'
           ? await store.analytics.model(task.input, access, op)
           : await store.analytics.funnel(task.input, access, op);
+  if ('model' in result && result.model === 'metric')
+    return { result: withConsoleRetention(result, owner, days, Date.now()) };
   if (!result.members) return { result };
   if (result.members.next_after_user_id || result.members.total !== result.members.items.length)
     throw new StoreError('payload_too_large');
@@ -199,7 +226,14 @@ export async function runAnalysisJob(
       : compiled.serviceAccountsByKeyId.get(actorKeyId);
     if (!owner || analysisOwner(owner, job.access.environment) !== job.access.jobScope)
       throw new StoreError('forbidden');
-    const output = await compute(store, job, next(), owner, active.revision);
+    const output = await compute(
+      store,
+      job,
+      next(),
+      owner,
+      active.revision,
+      active.retention.event_days,
+    );
     await store.jobs.finish(job, output, next());
   } catch (error) {
     if (signal.aborted) throw error;

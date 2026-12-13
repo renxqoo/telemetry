@@ -2,234 +2,284 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile, mkdtemp } from 'node:fs/promises';
 import { join } from 'node:path';
-import { test, expect } from '@playwright/test';
+import { test as base, expect, type Page } from '@playwright/test';
 
-test('operators can inspect populated dashboards, open project policy settings and save a board', async ({
-  page,
-}, info) => {
-  const dir = await mkdtemp(join(process.env.TELEMETRY_E2E_STATE_DIR!, 'admin-'));
-  const server = spawn(
-    'bun',
-    ['--no-env-file', 'tests/support/admin-server.ts', dir, info.project.name],
-    { stdio: ['ignore', 'pipe', 'inherit'] },
-  );
-  const closed = once(server, 'exit');
-  try {
-    await expect
-      .poll(
-        async () => {
-          if (server.exitCode !== null) throw new Error('Admin test server stopped');
-          return readFile(join(dir, 'session.json'), 'utf8').then(
-            () => true,
-            () => false,
-          );
-        },
-        { timeout: 12000 },
-      )
-      .toBe(true);
-    const { origin, login, password } = JSON.parse(
-      await readFile(join(dir, 'session.json'), 'utf8'),
+const test = base.extend<{ adminPage: Page }>({
+  adminPage: async ({ page }, use, info) => {
+    const dir = await mkdtemp(join(process.env.TELEMETRY_E2E_STATE_DIR!, 'admin-'));
+    const server = spawn(
+      'bun',
+      ['--no-env-file', 'tests/support/admin-server.ts', dir, info.project.name],
+      { stdio: ['ignore', 'pipe', 'inherit'] },
     );
-    const errors: string[] = [];
-    page.on('pageerror', (e) => errors.push(e.message));
-    await page.goto(origin + '/admin/');
-    await page.getByLabel('账号', { exact: true }).fill(login);
-    await page.getByLabel('密码', { exact: true }).fill(password);
-    await page.getByRole('button', { name: '显示密码', exact: true }).click();
-    await expect(page.getByLabel('密码', { exact: true })).toHaveAttribute('type', 'text');
-    await page.getByRole('button', { name: '隐藏密码', exact: true }).click();
-    await expect(page.getByLabel('密码', { exact: true })).toHaveAttribute('type', 'password');
-    await page.getByText('登录管理台', { exact: true }).click();
-    const nav = (text: string) =>
-      page.locator('nav').getByRole('button', { name: text, exact: true }).click();
-    await expect(page.getByRole('heading', { name: '数据概览' })).toBeVisible();
-    const cards = page.locator('.bi-kpi');
-    await expect(cards.nth(0)).toContainText('480');
-    await expect(cards.nth(1)).toContainText('7');
-    await expect(cards.nth(2)).toContainText('68.57');
-    await expect(page.getByRole('button', { name: '接入验证', exact: true })).toBeVisible();
-    await page.getByRole('button', { name: '接入验证', exact: true }).click();
-    await expect(page.getByLabel('事件名', { exact: true })).toHaveValue('smoke_event');
-    await page.getByRole('button', { name: '分组对比' }).click();
-    await expect(page.getByRole('button', { name: '1 · api' })).toBeVisible();
-    await expect(page.getByRole('button', { name: '2 · web' })).toBeVisible();
-    const exported = page.waitForEvent('download');
-    await page.getByRole('button', { name: '导出分组' }).click();
-    const csv = await readFile(await (await exported).path(), 'utf8');
-    expect(csv).toContain('"api","api","320"');
-    expect(csv).toContain('"web","web","160"');
-    await page.getByRole('button', { name: '筛选', exact: true }).click();
-    await page.getByRole('button', { name: '添加条件' }).click();
-    await page.getByLabel('筛选值 1').selectOption('web');
-    await page.getByRole('button', { name: '应用条件' }).click();
-    await expect(cards.nth(0)).toContainText('160');
-    await expect(cards.nth(1)).toContainText('7');
-    await cards.nth(1).click();
-    await expect(page.getByRole('heading', { name: '触发人数趋势' })).toBeVisible();
-    await page.getByLabel('服务', { exact: true }).selectOption('web');
-    await page.getByRole('button', { name: '转化漏斗', exact: true }).click();
-    await page.getByLabel('步骤 1 服务').selectOption('api');
-    await page.getByLabel('步骤 1 服务').selectOption('');
-    await page.getByLabel('步骤 1 事件').selectOption('smoke_event');
-    await page.getByLabel('步骤 2 事件').selectOption('smoke_event');
-    const funnel = page.waitForRequest(
-      (r) => r.url().endsWith('/v1/analytics/funnel') && r.method() === 'POST',
-    );
-    await page.getByRole('button', { name: '执行查询' }).click();
-    expect((await funnel).postDataJSON().steps).toMatchObject([
-      { service: 'web' },
-      { service: 'web' },
-    ]);
-    await expect(page.getByText(/整体转化率/)).toBeVisible();
-    await page.getByLabel('服务', { exact: true }).selectOption('');
-    await nav('数据概览');
-    await page.getByLabel('时间范围', { exact: true }).selectOption('近 30 天');
-    await expect(page.getByRole('button', { name: '按天', exact: true })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-    await expect(cards.first()).toContainText('480');
-    await nav('监控总览');
-    await expect(page.getByText(/本页仅展示所选区间最后 7 天/)).toBeVisible();
-    await page.getByLabel('时间范围', { exact: true }).selectOption('近 1 小时');
-    await expect(page.locator('.kpi').first()).toContainText('480');
-    await expect(page.locator('.trend svg.recharts-surface').first()).toBeVisible();
-    await page.getByRole('button', { name: '折叠侧栏' }).click();
-    await expect(page.getByRole('button', { name: '展开侧栏' })).toBeVisible();
-    await page.getByRole('button', { name: '展开侧栏' }).click();
-    await page.clock.install();
-    await page.getByLabel('自动刷新', { exact: true }).selectOption('15 秒');
-    await page.getByRole('button', { name: '放大图表' }).first().click();
-    await expect(page.getByRole('dialog').locator('.recharts-surface').first()).toBeVisible();
-    await page.clock.fastForward(16000);
-    await expect(page.getByRole('dialog')).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(page.getByRole('dialog')).toHaveCount(0);
-    await page.getByRole('button', { name: '个人安全' }).click();
-    const current = page.getByLabel('当前密码', { exact: true });
-    await current.fill('not-submitted');
-    await page.getByRole('button', { name: '切换主题' }).click();
-    await expect(current).toHaveValue('not-submitted');
-    await nav('监控总览');
-    await page.getByLabel('自动刷新', { exact: true }).selectOption('30 秒');
-    await page.getByRole('button', { name: '复制脱敏链接' }).click();
-    await expect(page.getByLabel('自动刷新', { exact: true })).toHaveValue('30 秒');
-    await page.getByLabel('自动刷新', { exact: true }).selectOption('暂停刷新');
-    await nav('项目策略');
-    await expect(page.getByRole('button', { name: '基础设置' })).toBeVisible();
-    await nav('错误中心');
-    await page.getByRole('button', { name: 'CheckoutError' }).first().click();
-    await expect(page.getByText('标记解决')).toBeVisible();
-    await nav('服务依赖');
-    await page.locator('.edge').first().click();
-    await expect(page.locator('.water')).toHaveCount(2);
-    await nav('自定义看板');
-    await page.getByText('新建看板').click();
-    await page.getByLabel('名称', { exact: true }).fill('Core metrics');
-    await page.goBack();
-    await expect(page).toHaveURL(/#boards$/);
-    await expect(page.getByRole('button', { name: '继续编辑' })).toBeVisible();
-    await page.getByRole('button', { name: '继续编辑' }).click();
-    await expect(page.getByLabel('名称', { exact: true })).toHaveValue('Core metrics');
-    await page.getByText('预览变更').click();
-    const copied = page.getByRole('button', { name: '复制' }).first();
-    await copied.click();
-    await expect(page.getByRole('button', { name: '确认提交' })).toBeEnabled();
-    await page.getByRole('button', { name: '确认提交', exact: true }).click();
-    await page.getByText('Core metrics', { exact: true }).click();
-    await expect(page.locator('.trend')).toBeVisible();
-    await nav('事件分析');
-    await page.getByRole('button', { name: '执行查询' }).click();
-    await expect(page.getByRole('heading', { name: '查询结果' })).toBeVisible();
-    const action = (name: string) => page.getByRole('button', { name, exact: true });
-    await action('配置指标').click();
-    await page
-      .locator('.metric-shelf')
-      .getByText('触发人数', { exact: true })
-      .dragTo(page.locator('.drop-metric'));
-    await expect(page.getByLabel('分析指标')).toHaveValue('unique_users');
-    await action('常用模板').click();
-    await page.getByRole('button', { name: /用户行为/ }).click();
-    await action('行为轨迹').first().click();
-    await expect(page.locator('.journey li').first()).toBeVisible();
-    await expect(page.getByText('该用户尚无画像')).toBeVisible({ timeout: 2000 });
-    await nav('事件分析');
-    await action('组合指标').click();
-    await action('人均次数模板').click();
-    await page.getByLabel('第 1 项 事件 1').selectOption('smoke_event');
-    await page.getByLabel('第 2 项 事件 1').selectOption('smoke_event');
-    await action('执行查询').click();
-    await expect(page.locator('.formula-result > strong')).toContainText('68.57');
-    await action('保存报告').click();
-    await page.getByLabel('报告名称', { exact: true }).fill('用户人均');
-    await page.getByLabel('看板名称', { exact: true }).fill('分析简报');
-    await page.getByLabel('可见范围').selectOption('project');
-    await page.getByRole('checkbox').check();
-    await action('保存并打开看板').click();
-    await expect(page.locator('.formula-result > strong')).toContainText('68.57');
-    await action('收藏').click();
-    await expect(action('已收藏')).toBeVisible();
-    await action('分享看板').click();
-    const shared = await page.getByLabel('看板链接').inputValue();
-    await action('关闭侧窗').click();
-    await nav('自定义看板');
-    await action('我的收藏').click();
-    await expect(action('分析简报')).toBeVisible();
-    await expect(action('Core metrics')).toHaveCount(0);
-    await page.goto(shared);
-    await page.reload();
-    await expect(page.locator('.formula-result > strong')).toContainText('68.57');
-    await action('继续分析').click();
-    await expect(page.getByLabel('第 2 项 指标')).toHaveValue('unique_users');
-    await action('执行查询').click();
-    await expect(page.locator('.formula-result > strong')).toContainText('68.57');
-    await page.getByLabel('运算方式').selectOption('add');
-    await expect(page.locator('.formula-result')).toHaveCount(0);
-    await action('保存报告').click();
-    await page.getByLabel('报告名称', { exact: true }).fill('两个指标合计');
-    await page.getByLabel('保存位置', { exact: true }).selectOption('replace', { timeout: 4000 });
-    await page.getByRole('checkbox').check();
-    await action('保存并打开看板').click();
-    await expect(page.locator('.formula-result > strong')).toHaveText('487');
-    await expect(page.getByRole('heading', { name: '两个指标合计' })).toBeVisible();
-    await action('继续分析').click();
-    await action('质量巡检').click();
-    await action('执行查询').click();
-    await expect(page.locator('.quality-score')).toContainText('100 / 100');
-    await nav('日志检索');
-    await page.getByRole('button', { name: '下页' }).click();
-    await expect(page.locator('.pager')).toContainText('第 2 页');
-    await nav('监控总览');
-    const destinations = await page.locator('nav button').allTextContents();
-    expect(destinations).toHaveLength(26);
-    await page.setViewportSize({ width: 390, height: 840 });
-    const menu = page.getByLabel('菜单', { exact: true });
-    await menu.click();
-    await page.keyboard.press('Escape');
-    await expect(menu).toBeFocused();
-    for (const label of [...destinations, '个人安全']) {
-      await menu.click();
-      if (label === '个人安全')
-        await page.getByRole('button', { name: label, exact: true }).click();
-      else await nav(label);
-      await expect(page.locator('h1')).toHaveText(label);
-      await expect(page.locator('nav')).toBeHidden();
-      await expect(page.locator('article .animate-spin')).toHaveCount(0);
-      await expect(page.locator('article [role=alert]')).toHaveCount(0);
-      const overflow = await page
-        .locator('article')
-        .evaluate((el) => el.scrollWidth - el.clientWidth);
-      expect(overflow, label).toBeLessThanOrEqual(1);
+    const closed = once(server, 'exit');
+    try {
+      await expect
+        .poll(
+          async () => {
+            if (server.exitCode !== null) throw new Error('Admin test server stopped');
+            return readFile(join(dir, 'session.json'), 'utf8').then(
+              () => true,
+              () => false,
+            );
+          },
+          { timeout: 12000 },
+        )
+        .toBe(true);
+      const { origin, login, password } = JSON.parse(
+        await readFile(join(dir, 'session.json'), 'utf8'),
+      );
+      const errors: string[] = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.goto(origin + '/admin/');
+      await page.getByLabel('账号', { exact: true }).fill(login);
+      await page.getByLabel('密码', { exact: true }).fill(password);
+      await page.getByRole('button', { name: '显示密码', exact: true }).click();
+      await expect(page.getByLabel('密码', { exact: true })).toHaveAttribute('type', 'text');
+      await page.getByRole('button', { name: '隐藏密码', exact: true }).click();
+      await expect(page.getByLabel('密码', { exact: true })).toHaveAttribute('type', 'password');
+      await page.getByText('登录管理台', { exact: true }).click();
+      await use(page);
+      expect(errors).toEqual([]);
+    } finally {
+      server.kill('SIGTERM');
+      await closed;
     }
-    await expect(page.getByLabel('菜单', { exact: true })).toBeVisible();
-    await expect
-      .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
-      .toBeLessThanOrEqual(390);
-    await page.getByRole('button', { name: '退出', exact: true }).click();
-    await expect(page.getByText('登录管理台')).toBeVisible();
-    expect(errors).toEqual([]);
-  } finally {
-    server.kill('SIGTERM');
-    await closed;
+  },
+});
+test('operators can inspect populated dashboards, open project policy settings and save a board', async ({
+  adminPage: page,
+}) => {
+  const nav = (text: string) =>
+    page.locator('nav').getByRole('button', { name: text, exact: true }).click();
+  await expect(page.getByRole('heading', { name: '数据概览' })).toBeVisible();
+  const cards = page.locator('.bi-kpi');
+  await expect(cards.nth(0)).toContainText('480');
+  await expect(cards.nth(1)).toContainText('7');
+  await expect(cards.nth(2)).toContainText('68.57');
+  await expect(page.getByRole('button', { name: '接入验证', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '接入验证', exact: true }).click();
+  await expect(page.getByLabel('事件名', { exact: true })).toHaveValue('smoke_event');
+  await page.getByRole('button', { name: '分组对比' }).click();
+  await expect(page.getByRole('button', { name: '1 · api' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '2 · web' })).toBeVisible();
+  const exported = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出分组' }).click();
+  const csv = await readFile(await (await exported).path(), 'utf8');
+  expect(csv).toContain('"api","api","320"');
+  expect(csv).toContain('"web","web","160"');
+  await page.getByRole('button', { name: '筛选', exact: true }).click();
+  await page.getByRole('button', { name: '添加条件' }).click();
+  await page.getByLabel('筛选值 1').selectOption('web');
+  await page.getByRole('button', { name: '应用条件' }).click();
+  await expect(cards.nth(0)).toContainText('160');
+  await expect(cards.nth(1)).toContainText('7');
+  await cards.nth(1).click();
+  await expect(page.getByRole('heading', { name: '触发人数趋势' })).toBeVisible();
+  await page.getByLabel('服务', { exact: true }).selectOption('web');
+  await page.getByRole('button', { name: '转化漏斗', exact: true }).click();
+  await page.getByLabel('步骤 1 服务').selectOption('api');
+  await page.getByLabel('步骤 1 服务').selectOption('');
+  await page.getByLabel('步骤 1 事件').selectOption('smoke_event');
+  await page.getByLabel('步骤 2 事件').selectOption('smoke_event');
+  const funnel = page.waitForRequest(
+    (r) => r.url().endsWith('/v1/analytics/funnel') && r.method() === 'POST',
+  );
+  await page.getByRole('button', { name: '执行查询' }).click();
+  expect((await funnel).postDataJSON().steps).toMatchObject([
+    { service: 'web' },
+    { service: 'web' },
+  ]);
+  await expect(page.getByText(/整体转化率/)).toBeVisible();
+  await page.getByLabel('服务', { exact: true }).selectOption('');
+  await nav('数据概览');
+  await page.getByLabel('时间范围', { exact: true }).selectOption('近 30 天');
+  await expect(page.getByRole('button', { name: '按天', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(cards.first()).toContainText('480');
+  await nav('监控总览');
+  await expect(page.getByText(/本页仅展示所选区间最后 7 天/)).toBeVisible();
+  await page.getByLabel('时间范围', { exact: true }).selectOption('近 1 小时');
+  await expect(page.locator('.kpi').first()).toContainText('480');
+  await expect(page.locator('.trend svg.recharts-surface').first()).toBeVisible();
+  await page.getByRole('button', { name: '折叠侧栏' }).click();
+  await expect(page.getByRole('button', { name: '展开侧栏' })).toBeVisible();
+  await page.getByRole('button', { name: '展开侧栏' }).click();
+  await page.clock.install();
+  await page.getByLabel('自动刷新', { exact: true }).selectOption('15 秒');
+  await page.getByRole('button', { name: '放大图表' }).first().click();
+  await expect(page.getByRole('dialog').locator('.recharts-surface').first()).toBeVisible();
+  await page.clock.fastForward(16000);
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.getByRole('button', { name: '个人安全' }).click();
+  const current = page.getByLabel('当前密码', { exact: true });
+  await current.fill('not-submitted');
+  await page.getByRole('button', { name: '切换主题' }).click();
+  await expect(current).toHaveValue('not-submitted');
+  await nav('监控总览');
+  await page.getByLabel('自动刷新', { exact: true }).selectOption('30 秒');
+  await page.getByRole('button', { name: '复制脱敏链接' }).click();
+  await expect(page.getByLabel('自动刷新', { exact: true })).toHaveValue('30 秒');
+  await page.getByLabel('自动刷新', { exact: true }).selectOption('暂停刷新');
+  await nav('项目策略');
+  await expect(page.getByRole('button', { name: '基础设置' })).toBeVisible();
+  await nav('错误中心');
+  await page.getByRole('button', { name: 'CheckoutError' }).first().click();
+  await expect(page.getByText('标记解决')).toBeVisible();
+  await nav('服务依赖');
+  await page.locator('.edge').first().click();
+  await expect(page.locator('.water')).toHaveCount(2);
+  await nav('自定义看板');
+  await page.getByText('新建看板').click();
+  await page.getByLabel('名称', { exact: true }).fill('Core metrics');
+  await page.goBack();
+  await expect(page).toHaveURL(/#boards$/);
+  await expect(page.getByRole('button', { name: '继续编辑' })).toBeVisible();
+  await page.getByRole('button', { name: '继续编辑' }).click();
+  await expect(page.getByLabel('名称', { exact: true })).toHaveValue('Core metrics');
+  await page.getByText('预览变更').click();
+  const copied = page.getByRole('button', { name: '复制' }).first();
+  await copied.click();
+  await expect(page.getByRole('button', { name: '确认提交' })).toBeEnabled();
+  await page.getByRole('button', { name: '确认提交', exact: true }).click();
+  await page.getByText('Core metrics', { exact: true }).click();
+  await expect(page.locator('.trend')).toBeVisible();
+  await nav('事件分析');
+  await page.getByRole('button', { name: '执行查询' }).click();
+  await expect(page.getByRole('heading', { name: '查询结果' })).toBeVisible();
+  const action = (name: string) => page.getByRole('button', { name, exact: true });
+  await action('配置指标').click();
+  await page
+    .locator('.metric-shelf')
+    .getByText('触发人数', { exact: true })
+    .dragTo(page.locator('.drop-metric'));
+  await expect(page.getByLabel('分析指标')).toHaveValue('unique_users');
+  await action('常用模板').click();
+  await page.getByRole('button', { name: /用户行为/ }).click();
+  await action('行为轨迹').first().click();
+  await expect(page.locator('.journey li').first()).toBeVisible();
+  await expect(page.getByText('该用户尚无画像')).toBeVisible({ timeout: 2000 });
+  await nav('事件分析');
+  await action('组合指标').click();
+  await action('人均次数模板').click();
+  await page.getByLabel('第 1 项 事件 1').selectOption('smoke_event');
+  await page.getByLabel('第 2 项 事件 1').selectOption('smoke_event');
+  await action('执行查询').click();
+  await expect(page.locator('.formula-result > strong')).toContainText('68.57');
+  await action('保存报告').click();
+  await page.getByLabel('报告名称', { exact: true }).fill('用户人均');
+  await page.getByLabel('看板名称', { exact: true }).fill('分析简报');
+  await page.getByLabel('可见范围').selectOption('project');
+  await page.getByRole('checkbox').check();
+  await action('保存并打开看板').click();
+  await expect(page.locator('.formula-result > strong')).toContainText('68.57');
+  await action('收藏').click();
+  await expect(action('已收藏')).toBeVisible();
+  await action('分享看板').click();
+  const shared = await page.getByLabel('看板链接').inputValue();
+  await action('关闭侧窗').click();
+  await nav('自定义看板');
+  await action('我的收藏').click();
+  await expect(action('分析简报')).toBeVisible();
+  await expect(action('Core metrics')).toHaveCount(0);
+  await page.goto(shared);
+  await page.reload();
+  await expect(page.locator('.formula-result > strong')).toContainText('68.57');
+  await action('继续分析').click();
+  await expect(page.getByLabel('第 2 项 指标')).toHaveValue('unique_users');
+  await action('执行查询').click();
+  await expect(page.locator('.formula-result > strong')).toContainText('68.57');
+  await page.getByLabel('运算方式').selectOption('add');
+  await expect(page.locator('.formula-result')).toHaveCount(0);
+  await action('保存报告').click();
+  await page.getByLabel('报告名称', { exact: true }).fill('两个指标合计');
+  await page.getByLabel('保存位置', { exact: true }).selectOption('replace', { timeout: 4000 });
+  await page.getByRole('checkbox').check();
+  await action('保存并打开看板').click();
+  await expect(page.locator('.formula-result > strong')).toHaveText('487');
+  await expect(page.getByRole('heading', { name: '两个指标合计' })).toBeVisible();
+  await action('继续分析').click();
+  await action('质量巡检').click();
+  await action('执行查询').click();
+  await expect(page.locator('.quality-score')).toContainText('100 / 100');
+  await nav('日志检索');
+  await page.getByRole('button', { name: '下页' }).click();
+  await expect(page.locator('.pager')).toContainText('第 2 页');
+  await nav('监控总览');
+  const destinations = await page.locator('nav button').allTextContents();
+  expect(destinations).toHaveLength(26);
+  await page.setViewportSize({ width: 390, height: 840 });
+  const menu = page.getByLabel('菜单', { exact: true });
+  await menu.click();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeFocused();
+  for (const label of [...destinations, '个人安全']) {
+    await menu.click();
+    if (label === '个人安全') await page.getByRole('button', { name: label, exact: true }).click();
+    else await nav(label);
+    await expect(page.locator('h1')).toHaveText(label);
+    await expect(page.locator('nav')).toBeHidden();
+    await expect(page.locator('article .animate-spin')).toHaveCount(0);
+    await expect(page.locator('article [role=alert]')).toHaveCount(0);
+    const overflow = await page
+      .locator('article')
+      .evaluate((el) => el.scrollWidth - el.clientWidth);
+    expect(overflow, label).toBeLessThanOrEqual(1);
   }
+  await expect(page.getByLabel('菜单', { exact: true })).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(390);
+  await page.getByRole('button', { name: '退出', exact: true }).click();
+  await expect(page.getByText('登录管理台')).toBeVisible();
+});
+
+test('builds a private event board, exports full-window counts and enters presentation mode', async ({
+  adminPage: page,
+}) => {
+  const action = (name: string) => page.getByRole('button', { name, exact: true });
+  await action('自定义看板').click();
+  await action('使用模板').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('button', { name: /交易分析/ }).click();
+  await expect(dialog.getByText(/没有包含数值属性的事件/)).toBeVisible();
+  await expect(action('使用模板并调整')).toBeDisabled();
+  await dialog.getByRole('button', { name: /事件运营/ }).click();
+  await page.getByLabel('模板事件').selectOption('smoke_event');
+  await action('使用模板并调整').click();
+  await expect(page.getByLabel('名称', { exact: true })).toHaveValue('事件运营 · 接入验证');
+  await action('预览变更').click();
+  await action('确认提交').click();
+  await expect(page.getByRole('heading', { name: '事件运营 · 接入验证' })).toBeVisible();
+  await expect(page.getByText(/私有 · 版本 1/)).toBeVisible();
+  const totals = page.locator('.board-total strong');
+  await expect(totals).toHaveText(['480', '7', '68.57', '480']);
+  const users = page
+    .locator('.board-grid .panel')
+    .filter({ has: page.getByRole('heading', { name: '用户覆盖' }) });
+  await expect(users).toContainText('接入验证 · 接收时间');
+  await expect(users).toContainText('按平台分组');
+  const file = page.waitForEvent('download');
+  await action('导出看板').click();
+  const csv = await readFile(await (await file).path(), 'utf8');
+  expect(csv).toContain('"用户覆盖","触发人数","","7"');
+  expect(csv).toContain('"smoke_event","接收时间","平台"');
+  expect(csv.trim().split('\r\n')).toHaveLength(5);
+  await action('演示模式').click();
+  await expect(page.locator('nav')).toBeHidden();
+  await expect(action('编辑布局')).toBeHidden();
+  await expect(action('退出演示')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(action('编辑布局')).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(() => page.locator('article').evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeLessThanOrEqual(1);
+  await page.getByRole('button', { name: '继续分析' }).nth(1).click();
+  await expect(page.getByLabel('分析指标')).toHaveValue('unique_users');
+  await expect(page.getByLabel('事件名', { exact: true })).toHaveValue('smoke_event');
 });

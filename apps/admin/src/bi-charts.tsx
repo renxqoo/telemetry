@@ -1,3 +1,4 @@
+import { ChangeReview } from './change-review';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -166,10 +167,12 @@ function GroupTrends({
             ' · ' +
             dims.map((k) => groupLabel(k, group.group[k], labels)).join(' / ');
           const rows = d.rows.filter((r: Row) => dims.every((k) => r.group[k] === group.group[k]));
-          timeline({ range: d.range, rows }, grain, query.metric).forEach((r, i) => {
-            points[i] ??= { from: r.from, to: r.to };
-            points[i][key] = r[metrics[query.metric]];
-          });
+          timeline({ range: d.range, rows, partial: d.partial }, grain, query.metric).forEach(
+            (r, i) => {
+              points[i] ??= { from: r.from, to: r.to };
+              points[i][key] = r[metrics[query.metric]];
+            },
+          );
         });
         return (
           <>
@@ -376,7 +379,11 @@ function Series({
 }) {
   const [bars, bar] = useState(false);
   const { can } = useApp();
-  const current = timeline({ rows: data.rows, range: data.range }, grain, metric);
+  const current = timeline(
+    { rows: data.rows, range: data.range, partial: data.partial },
+    grain,
+    metric,
+  );
   const previous = data.previous_period ? timeline(data.previous_period, grain, metric) : undefined;
   const label = metrics[metric];
   return (
@@ -494,10 +501,12 @@ export function BiReport({
     refreshKey,
   );
   const metric = value.metric;
-  const compare = value.compare;
   return (
     <Result value={report}>
-      {({ totals, prior, series, groups }) => {
+      {({ totals, prior, series, groups, partial, previousPartial }) => {
+        const compare = partial || previousPartial ? '' : value.compare;
+        const trend =
+          !compare && series.previous_period ? { ...series, previous_period: undefined } : series;
         const cards = basic.map((id, i) => ({
           id,
           Icon: [MousePointerClick, Users, Repeat2][i],
@@ -515,6 +524,7 @@ export function BiReport({
           });
         return (
           <>
+            {previousPartial && <p className="warn">对比期超出数据保留范围，已隐藏跨期对比。</p>}
             {!home && (
               <div className="bi-result">
                 <h2>查询结果</h2>
@@ -575,9 +585,19 @@ export function BiReport({
                 </button>
               )}
             </div>
+            <ChangeReview
+              data={groups}
+              dims={dims}
+              labels={labels}
+              metric={metric}
+              compare={compare}
+              current={metricValue(totals, metric)}
+              previous={metricValue(prior, metric)}
+              open={(row) => onGroup(row, dims)}
+            />
             <div className={home ? 'bi-pair' : 'bi-single'}>
               <Series
-                data={series}
+                data={trend}
                 metric={metric}
                 grain={grain}
                 comparison={compare}
