@@ -2,7 +2,6 @@ import {
   clipUtf8,
   countryPattern,
   hasControlChar,
-  isSafeFiniteNumber,
   localePattern,
   parseErrorStack,
   platformPattern,
@@ -25,52 +24,6 @@ import { read } from './adapters.js';
 import type { CaptureContext, PropertyDefinitions } from './types.js';
 
 export { read };
-
-export function sanitizeProfileIncrement(
-  deltas: Readonly<Record<string, number>>,
-): Record<string, number> | null {
-  const valid: Record<string, number> = {};
-  let count = 0;
-  for (const [k, v] of Object.entries(deltas)) {
-    if (
-      k &&
-      k !== '__proto__' &&
-      !k.includes('\0') &&
-      utf8Bytes(k) <= 128 &&
-      isSafeFiniteNumber(v)
-    ) {
-      if (count >= 32) return null;
-      Object.defineProperty(valid, k, {
-        value: v,
-        enumerable: true,
-        configurable: true,
-        writable: true,
-      });
-      count += 1;
-    }
-  }
-  return count > 0 ? valid : null;
-}
-
-export function sanitizeProfileUnset(keys: readonly string[]): string[] | null {
-  const valid: string[] = [];
-  const seen = new Set<string>();
-  for (const k of keys) {
-    if (
-      typeof k === 'string' &&
-      k &&
-      k !== '__proto__' &&
-      !k.includes('\0') &&
-      utf8Bytes(k) <= 128 &&
-      !seen.has(k)
-    ) {
-      if (valid.length >= 32) return null;
-      seen.add(k);
-      valid.push(k);
-    }
-  }
-  return valid.length > 0 ? valid : null;
-}
 
 export function safeProperties(
   input: unknown,
@@ -151,9 +104,6 @@ export function safeProperties(
 
 export function normalizeContext(
   input: CaptureContext | undefined,
-  userId?: string,
-  sessionId?: string,
-  deviceId?: string,
   defaults?: Partial<CaptureContext>,
 ): { context: EventContext; truncated: boolean } {
   const result: EventContext = {};
@@ -191,17 +141,7 @@ export function normalizeContext(
     let value: unknown;
     if (key === 'traceId') value = useActiveTrace ? defaults?.traceId : traceId;
     else if (key === 'spanId') value = useActiveTrace ? defaults?.spanId : spanId;
-    else {
-      const fallback =
-        key === 'userId'
-          ? userId
-          : key === 'sessionId'
-            ? sessionId
-            : key === 'deviceId'
-              ? deviceId
-              : defaults?.[key];
-      value = read(input, key) ?? fallback;
-    }
+    else value = read(input, key) ?? defaults?.[key];
     if (value === undefined) continue;
     if (typeof value !== 'string' || value.includes('\0'))
       throw new Error('Invalid capture context');

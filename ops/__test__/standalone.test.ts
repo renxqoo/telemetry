@@ -11,19 +11,29 @@ import { unitFiles } from '../standalone/timers.js';
 const source = readFileSync('ops/production/telemetry.yaml', 'utf8');
 const config = parseSettings(source);
 
-test('property: an application cannot share a listener with PostgreSQL', () => {
+test('property: any two standalone services sharing a listener invalidate the deployment', () => {
   forAll(
     arb.int(1024, 65535),
     (port) => {
-      expect(() =>
-        parseSettings(
+      const step = port > 65532 ? -1 : 1;
+      const distinct = [port, port + step, port + 2 * step, port + 3 * step];
+      function parse([collector_port, query_port, worker_port, databasePort]: number[]) {
+        return parseSettings(
           JSON.stringify({
             ...config,
-            database: { ...config.database, port },
-            server: { ...config.server, collector_port: port },
+            database: { ...config.database, port: databasePort },
+            server: { ...config.server, collector_port, query_port, worker_port },
           }),
-        ),
-      ).toThrow(/distinct/);
+        );
+      }
+      expect(() => parse(distinct)).not.toThrow();
+      for (let i = 0; i < distinct.length; i++) {
+        for (let j = i + 1; j < distinct.length; j++) {
+          const collision = distinct.slice();
+          collision[j] = collision[i]!;
+          expect(() => parse(collision)).toThrow(/distinct/);
+        }
+      }
     },
     { seed: 4123, runs: 40 },
   );

@@ -950,7 +950,7 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
   }
 });
 
-it('regression: analytics path avoids million-row planner cost inflation and data sessions disable JIT to prevent 503 statement timeouts', async () => {
+it('property: every path depth preserves the ordered edges without JIT timeouts or inflated planner costs', async () => {
   const database = await startPostgres();
   const admin = new Client({ connectionString: database.url });
   const writer = createPostgresStore({
@@ -1070,58 +1070,39 @@ it('regression: analytics path avoids million-row planner cost inflation and dat
       queryDigest: '0'.repeat(64),
       auditRetentionDays: 30,
     };
-    const pathMax2 = await reader.analytics!.path(
-      {
-        from,
-        to,
-        direction: 'forward',
-        mode: 'event',
-        anchor_event: 'page_view',
-        max_steps: 2,
-        session_gap_seconds: 1800,
-        limit: 20,
-      },
-      pathAccess,
-      operation(),
-    );
-    expect(pathMax2.edges).toEqual([
-      { step: 1, from: 'page_view', to: 'view_cart', count: 1, unique_users: 1 },
-    ]);
-
-    const pathMax5 = await reader.analytics!.path(
-      {
-        from,
-        to,
-        direction: 'forward',
-        mode: 'event',
-        anchor_event: 'page_view',
-        max_steps: 5,
-        session_gap_seconds: 1800,
-        limit: 20,
-      },
-      pathAccess,
-      operation(),
-    );
-    expect(pathMax5.edges).toEqual([
-      { step: 1, from: 'page_view', to: 'view_cart', count: 1, unique_users: 1 },
-      { step: 2, from: 'view_cart', to: 'order_paid', count: 1, unique_users: 1 },
-    ]);
-
-    const pathMax8 = await reader.analytics!.path(
-      {
-        from,
-        to,
-        direction: 'forward',
-        mode: 'event',
-        anchor_event: 'page_view',
-        max_steps: 8,
-        session_gap_seconds: 1800,
-        limit: 20,
-      },
-      pathAccess,
-      operation(),
-    );
-    expect(pathMax8.edges).toEqual(pathMax5.edges);
+    for (const mode of ['event', 'route'] as const) {
+      const labels =
+        mode === 'event' ? ['page_view', 'view_cart', 'order_paid'] : ['/home', '/cart', '/paid'];
+      for (const direction of ['forward', 'backward'] as const) {
+        const anchor_event = direction === 'forward' ? 'page_view' : 'order_paid';
+        for (let max_steps = 2; max_steps <= 8; max_steps++) {
+          const input = {
+            from,
+            to,
+            direction,
+            mode,
+            anchor_event,
+            max_steps,
+            session_gap_seconds: 1800,
+            limit: 20,
+          };
+          const result = await reader.analytics!.path(input, pathAccess, operation());
+          const path =
+            direction === 'forward' ? labels.slice(0, max_steps) : labels.slice(-max_steps);
+          const edges = path.slice(1).map((to, i) => ({
+            step: i + 1,
+            from: path[i],
+            to,
+            count: 1,
+            unique_users: 1,
+          }));
+          const scenario = JSON.stringify({ mode, direction, max_steps });
+          expect(result.edges, scenario).toEqual(edges);
+          expect(result.top_paths, scenario).toEqual([{ path, count: 1, unique_users: 1 }]);
+          expect(result.total_actors, scenario).toBe(1);
+        }
+      }
+    }
 
     await admin.query('BEGIN');
     await admin.query('SET LOCAL ROLE telemetry_query');

@@ -419,7 +419,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             connection,
             `INSERT INTO telemetry.telemetry_events
  (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level,identity_epoch)
- SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,u.occurred_at,$6,$7,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,r.policy_version,r.retain_until,u.level,${identityEpochSql('$18::jsonb')}
+ SELECT r.project_id,r.environment,r.service,r.source,r.first_received_at,r.event_id,r.kind,u.occurred_at,$6,$7,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,r.policy_version,r.retain_until,u.level,${identityEpochSql('$18::jsonb', 'r.kind', 'r.project_id', 'r.environment')}
  FROM unnest($1::text[],$9::timestamptz[],$10::text[],$11::jsonb[],$12::jsonb[],$13::jsonb[],$14::text[],$15::boolean[],$16::double precision[],$17::text[])
   AS u(id,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate,level)
  JOIN telemetry.ingest_receipts r ON r.project_id=$2 AND r.environment=$3 AND r.service=$4 AND r.source=$5 AND r.event_id=u.id

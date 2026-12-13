@@ -10,6 +10,7 @@ import {
   TelemetryProvider,
   useTelemetry,
 } from '../next/client.js';
+import { forAllAsync } from '../../../../tests/support/property.js';
 import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 function ackTransport() {
@@ -665,6 +666,74 @@ describe('structured logs across adapters', () => {
     });
   }
 
+  it.each(['flush', 'close', 'disable'] as const)(
+    'property: a peer %s cannot erase unconfirmed offline events from other clients',
+    async (action) => {
+      await forAllAsync(
+        (rng) => rng.shuffle([0, 1, 0, 1, 0, 1]),
+        async (order) => {
+          installOfflineStorage();
+          const { transport } = ackTransport();
+          const create = () =>
+            createBrowserTelemetry({
+              dsn: 'https://pub_shared@telemetry.example.com/production/web',
+              limits: { flushIntervalMs: 60000 },
+              transport,
+            });
+          const clients = [create(), create()];
+          try {
+            const remaining: string[] = [];
+            for (const index of order) {
+              const id = clients[index]!.track('pending');
+              expect(id).toBeTruthy();
+              if (index === 1) remaining.push(id!);
+            }
+            const first = clients[0]!;
+            if (action === 'disable') first.setEnabled(false);
+            else expect((await first[action]()).acknowledgedIds).toHaveLength(3);
+            const restored = create();
+            clients.push(restored);
+            expect((await restored.flush()).acknowledgedIds).toEqual(remaining);
+            const latest = clients[1]!.track('latest');
+            const next = create();
+            clients.push(next);
+            expect((await next.flush()).acknowledgedIds).toEqual([latest]);
+          } finally {
+            for (const client of clients) await client.close();
+          }
+        },
+        { seed: 1202, runs: 5 },
+      );
+    },
+  );
+
+  it.each([1, 5, 20])(
+    'property: %i logs temporarily displaced from the snapshot return when event confirmations free space',
+    async (count) => {
+      installOfflineStorage();
+      const { transport } = ackTransport();
+      const options = { dsn: 'https://pub_burst@telemetry.example.com/production/web', transport };
+      let restored: ReturnType<typeof createBrowserTelemetry> | undefined;
+      const client = createBrowserTelemetry({
+        ...options,
+        transport: async (input, init) => {
+          const { events } = JSON.parse(decodeWireBody(init)) as { events: { kind: string }[] };
+          if (events[0]!.kind === 'log') restored ??= createBrowserTelemetry(options);
+          return transport(input, init);
+        },
+      });
+      try {
+        const logs = Array.from({ length: count }, () => client.info('queued'));
+        for (let i = 0; i < 100; i++) expect(client.track('priority')).toBeTruthy();
+        expect((await client.flush()).acknowledgedIds).toHaveLength(100 + count);
+        expect((await restored?.flush())?.acknowledgedIds).toEqual(logs);
+      } finally {
+        await client.close();
+        await restored?.close();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
   it('restores separate offline browser batches with original identity and clears disabled logs', async () => {
     installOfflineStorage();
     const { requests, transport } = ackTransport();

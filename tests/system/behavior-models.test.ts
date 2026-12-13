@@ -386,3 +386,72 @@ it('enforces the public member page budget independently from a stored analysis'
     }),
   ).toMatchObject({ channels: [{ channel: 'search', conversions: 1, value: 20 }] });
 });
+
+it('property: ordered and strict sequences and funnel membership agree with exhaustive subsequence search', async () => {
+  const binaryWords = (size: number) =>
+    Array.from({ length: 2 ** size }, (_, n) => n.toString(2).padStart(size, '0'));
+  const name = (digit: string) => 'step_' + digit;
+  const streams = [1, 2, 3, 4, 5].flatMap(binaryWords);
+  for (const word of streams) {
+    await append(
+      'actor_' + word,
+      Array.from(word).map((digit, i) => [name(digit), '2025-04-01T00:00:0' + i]),
+    );
+  }
+  function matches(word: string, pattern: string, window: number, strict: boolean) {
+    for (let selection = 1; selection < 2 ** word.length; selection++) {
+      const indexes = Array.from({ length: word.length }, (_, i) => i).filter(
+        (i) => (selection & (1 << i)) !== 0,
+      );
+      const elapsed = indexes.at(-1)! - indexes[0]!;
+      if (elapsed > window || (strict && elapsed + 1 !== indexes.length)) continue;
+      if (indexes.map((i) => word[i]).join('') === pattern) return true;
+    }
+    return false;
+  }
+  for (const pattern of [2, 3].flatMap(binaryWords)) {
+    const steps = Array.from(pattern).map(name);
+    for (const window_seconds of [1, 2, 4]) {
+      for (const mode of ['ordered', 'strict']) {
+        const users = streams
+          .filter((word) => matches(word, pattern, window_seconds, mode === 'strict'))
+          .map((word) => 'actor_' + word)
+          .sort();
+        const members = {
+          total: users.length,
+          items: users.map((user_id) => ({ user_id })),
+          next_after_user_id: null,
+        };
+        const result = await call('model', {
+          model: 'sequence',
+          steps,
+          mode,
+          window_seconds,
+          drilldown: { limit: 100 },
+          from: '2025-04-01T00:00:00.000Z',
+          to: '2025-04-02T00:00:00.000Z',
+          time_field: 'occurred_at',
+        });
+        expect(result, JSON.stringify({ pattern, window_seconds, mode })).toMatchObject({
+          users: users.length,
+          members,
+        });
+        if (mode === 'ordered') {
+          const funnel = await call('funnel', {
+            steps: steps.map((name) => ({ name })),
+            window_seconds,
+            drilldown: { status: 'converted', step: steps.length, limit: 100 },
+          });
+          expect(funnel).toMatchObject({
+            members,
+            steps: steps.map((_, i) => ({
+              users: streams.filter((word) =>
+                matches(word, pattern.slice(0, i + 1), window_seconds, false),
+              ).length,
+            })),
+          });
+        }
+      }
+    }
+  }
+});

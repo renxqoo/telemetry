@@ -729,3 +729,135 @@ it('regression: CLI rejects symlink credentials and symlink symbolicate inputs, 
   );
   expect(await runCli(['traces', 'list', '--environment', 'production'], badInstantIo)).toBe(1);
 });
+
+it.each([429, 503])(
+  'property: a pending cancellation on HTTP %i cannot block the CLI',
+  async (status) => {
+    let finish!: () => void;
+    const cancelling = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const cancel = vi.fn(() => cancelling);
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status }))
+      .mockResolvedValueOnce(Response.json({ api_version: '1', project_id: 'healthy-project' }));
+    const io = ioFixture(fetcher);
+    io.env.TELEMETRY_ENDPOINTS = 'https://zone-a.example,https://zone-b.example';
+    const result = runCli(['doctor'], io);
+    try {
+      expect(
+        await Promise.race([
+          result,
+          new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+        ]),
+      ).toBe(status === 503 ? 0 : 1);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(fetcher).toHaveBeenCalledTimes(status === 503 ? 2 : 1);
+    } finally {
+      finish();
+      await result;
+    }
+  },
+);
+
+it.each([
+  'environment',
+  'service',
+  'source',
+  'project',
+  'before',
+  'end',
+  'range',
+  'invalid',
+  'release',
+  'name',
+  'user_id',
+] as const)(
+  'property: mismatched %s stops export before any row from the offending page',
+  async (field) => {
+    const valid = { ...event(), occurred_at: filters[5]!, context: { user_id: 'customer' } };
+    const bad = { ...valid, id: 'a0000000-0000-4000-8000-000000000001' };
+    const final = { ...page(null, []), items: [valid, bad] };
+    switch (field) {
+      case 'environment':
+        bad.environment = 'staging';
+        break;
+      case 'service':
+        bad.service = 'api';
+        break;
+      case 'source':
+        bad.source = 'server';
+        break;
+      case 'project':
+        bad.project_id = 'a0000000-0000-4000-8000-000000000002';
+        break;
+      case 'before':
+        bad.received_at = '2026-10-31T23:59:59.999Z';
+        break;
+      case 'end':
+        bad.received_at = filters[5]!;
+        break;
+      case 'range':
+        final.range.to = '2026-11-01T17:00:00.000Z';
+        break;
+      case 'invalid':
+        final.range.from = 'invalid';
+        break;
+      case 'release':
+        bad.release = 'other';
+        break;
+      case 'name':
+        bad.name = 'worker.task';
+        break;
+      case 'user_id':
+        bad.context = { user_id: 'another' };
+        break;
+    }
+    const io = ioFixture(
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          Response.json({
+            ...page('next', []),
+            items: [
+              {
+                ...valid,
+                id: 'a0000000-0000-4000-8000-000000000003',
+                received_at: '2026-11-01T23:59:59.999Z',
+              },
+            ],
+          }),
+        )
+        .mockResolvedValueOnce(Response.json(final)),
+    );
+    const file = join(await temp(), 'events.ndjson');
+    expect(
+      await runCli(
+        [
+          'export',
+          ...filters,
+          '--source',
+          'browser',
+          '--service',
+          'web',
+          '--release',
+          'v1',
+          '--name',
+          valid.name,
+          '--user_id',
+          'customer',
+          '--out',
+          file,
+        ],
+        io,
+      ),
+    ).toBe(3);
+    expect((await readFile(file, 'utf8')).trim().split('\n')).toHaveLength(1);
+    expect(JSON.parse(await readFile(file + '.manifest.json', 'utf8'))).toMatchObject({
+      complete: false,
+      count: 1,
+      range: page(null, []).range,
+    });
+  },
+);

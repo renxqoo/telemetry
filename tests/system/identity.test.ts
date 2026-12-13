@@ -550,3 +550,115 @@ it('a first server login also joins anonymous errors within that batch', async (
     (await reader.issues!.findIssues({ sort: 'count', limit: 5 }, a, operation())).items,
   ).toMatchObject([{ event_count: 2, affected_users: 1 }]);
 });
+
+it.each(['browser', 'server'] as const)(
+  'property: anonymous %s logs keep the right device binding through retries, account changes and maintenance',
+  async (source) => {
+    const access = { ...account(), readLogs: true };
+    function log(name: string, user?: string) {
+      const item = event(name, user);
+      item.payload.kind = 'log';
+      item.payload.level = 'INFO';
+      return item;
+    }
+    async function logs(actorId: string) {
+      const { items } = await reader.profiles!.activity!(
+        { ...range(), actorId, order: 'asc', signals: ['log'] },
+        access,
+        operation(),
+      );
+      return items.map((item) => item.name!).sort();
+    }
+    const first = log('before_login');
+    await send(access, source, first);
+    await bind(access, 'alice');
+    for (const user of ['bob', 'carol', 'dave']) {
+      await bind(access, user);
+      await send(access, source, log(user + '.fresh'), log(user + '.explicit', 'other'));
+      await send(access, source, first, log(user + '.partial'));
+      expect((await timeline(access, 'shared')).resolved_user_id).toBe(user);
+      expect.soft(await logs(user)).toEqual([user + '.fresh', user + '.partial']);
+      expect.soft(await logs('alice')).toEqual(['before_login']);
+    }
+    await writer.profiles!.mutate(
+      {
+        projectId: access.projectId,
+        environment: access.environment,
+        userId: 'dave',
+        deviceId: 'shared',
+        unlink: true,
+      },
+      operation(),
+    );
+    await send(access, source, log('gap'));
+    expect(await logs('shared')).toEqual([]);
+    const gap = await admin.query(
+      "SELECT context FROM telemetry.telemetry_events WHERE project_id=$1 AND name='gap'",
+      [access.projectId],
+    );
+    expect(gap.rows).toEqual([{ context: { device_id: 'shared' } }]);
+    await bind(access, 'erin');
+    await send(access, source, log('after_login'));
+    await maintain(db.url, { batchSize: 10 });
+    for (const user of ['bob', 'carol', 'dave'])
+      expect.soft(await logs(user)).toEqual([user + '.fresh', user + '.partial']);
+    expect.soft(await logs('alice')).toEqual(['before_login']);
+    expect.soft(await logs('erin')).toEqual(['after_login']);
+    expect(await logs('other')).toEqual(['bob.explicit', 'carol.explicit', 'dave.explicit']);
+    await reader.accounts!.manage(
+      [access],
+      'operator',
+      { action: 'forget', account_id: 'carol' },
+      operation(),
+    );
+    await maintain(db.url);
+    const erased = await admin.query(
+      'SELECT name FROM telemetry.telemetry_events WHERE project_id=$1 AND context IS NULL ORDER BY name',
+      [access.projectId],
+    );
+    expect(erased.rows).toEqual([{ name: 'carol.fresh' }, { name: 'carol.partial' }]);
+  },
+);
+
+it.each(['before_login', 'alice', 'bob'] as const)(
+  'property: a legacy anonymous log written during %s stays unassigned without a recorded generation',
+  async (stage) => {
+    const access = { ...account(), readLogs: true };
+    const item = event('legacy');
+    item.payload.kind = 'log';
+    item.payload.level = 'WARN';
+    for (const step of ['before_login', 'alice', 'bob']) {
+      if (step !== 'before_login') await bind(access, step);
+      if (step === stage) {
+        await send(access, 'browser', item);
+        await admin.query(
+          'UPDATE telemetry.telemetry_events SET identity_epoch=NULL WHERE project_id=$1',
+          [access.projectId],
+        );
+      }
+    }
+    await migrate(db.url);
+    for (const actorId of ['alice', 'bob']) {
+      const { items } = await reader.profiles!.activity!(
+        { ...range(), actorId, order: 'asc', signals: ['log'] },
+        access,
+        operation(),
+      );
+      expect(items).toEqual([]);
+    }
+    for (const account_id of ['alice', 'bob']) {
+      await reader.accounts!.manage(
+        [access],
+        'operator',
+        { action: 'forget', account_id },
+        operation(),
+      );
+      await maintain(db.url);
+      const legacy = await admin.query(
+        'SELECT context FROM telemetry.telemetry_events WHERE project_id=$1',
+        [access.projectId],
+      );
+      expect(legacy.rows).toEqual([{ context: { device_id: 'shared' } }]);
+    }
+  },
+);

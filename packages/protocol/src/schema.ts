@@ -169,11 +169,14 @@ export async function readBoundedBytes(
   if (declared !== null) {
     const parsed = Number(declared);
     if (Number.isFinite(parsed) && parsed > maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
+      void response.body?.cancel().catch(() => undefined);
       throw new Error('Oversized response');
     }
   }
-  if (signal?.aborted) throw new Error('Aborted');
+  if (signal?.aborted) {
+    void response.body?.cancel().catch(() => undefined);
+    throw new Error('Aborted');
+  }
   const reader = response.body?.getReader();
   if (!reader) return new Uint8Array(0);
   const chunks: Uint8Array[] = [];
@@ -204,7 +207,7 @@ export async function readBoundedBytes(
     return combined;
   } finally {
     signal?.removeEventListener('abort', onAbort);
-    await reader.cancel().catch(() => undefined);
+    void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 }

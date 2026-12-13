@@ -36,15 +36,7 @@ class CliError extends Error {
     super(message);
   }
 }
-const filters = [
-  'environment',
-  'from',
-  'to',
-  'limit',
-  'source',
-  'name',
-  'service',
-  'release',
+const contextFilters = [
   'request_id',
   'trace_id',
   'span_id',
@@ -58,6 +50,17 @@ const filters = [
   'country',
   'region',
   'city',
+] as const;
+const filters = [
+  'environment',
+  'from',
+  'to',
+  'limit',
+  'source',
+  'name',
+  'service',
+  'release',
+  ...contextFilters,
   'code',
   'fingerprint',
 ];
@@ -273,7 +276,7 @@ async function requestRawText(
       throw new CliError('Endpoint connection failed.');
     }
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
+      void response.body?.cancel().catch(() => undefined);
       if (retryable && response.status >= 500 && attempt + 1 < maxAttempts) {
         index = (index + 1) % auth.endpoints.length;
         continue;
@@ -357,7 +360,64 @@ function isStoredEvent(value: unknown): value is StoredEvent {
 function validPageCursor(cursor: unknown): boolean {
   return cursor === null || (typeof cursor === 'string' && cursor.trim().length > 0);
 }
-function eventPage(value: unknown): EventPage {
+function pageScope(options: Record<string, string>) {
+  let { from, to } = options;
+  let project: string | undefined;
+  return (page: EventPage | SpanPage) => {
+    const range = page.range;
+    if (
+      !range ||
+      typeof range.from !== 'string' ||
+      typeof range.to !== 'string' ||
+      !isValidInstant(range.from) ||
+      !isValidInstant(range.to) ||
+      range.from >= range.to
+    )
+      return false;
+    from ??= range.from;
+    to ??= range.to;
+    if (from !== range.from || to !== range.to) return false;
+    for (const item of page.items) {
+      if (
+        !projectIdSchema.safeParse(item.project_id).success ||
+        item.received_at < from ||
+        item.received_at >= to
+      )
+        return false;
+      project ??= item.project_id.toLowerCase();
+      if (item.project_id.toLowerCase() !== project) return false;
+    }
+    return true;
+  };
+}
+function matchesExport(event: StoredEvent, options: Record<string, string>): boolean {
+  for (const key of [
+    'environment',
+    'service',
+    'source',
+    'release',
+    'name',
+    'level',
+    'fingerprint',
+  ] as const)
+    if (options[key] && event[key] !== options[key]) return false;
+  if (options.code && event.error?.code !== options.code) return false;
+  for (const key of contextFilters) {
+    const filter = options[key];
+    if (!filter) continue;
+    const actual = event.context?.[key];
+    if ((key === 'browser' || key === 'os') && actual?.split(' ', 1)[0] === filter) continue;
+    const expected =
+      key === 'country'
+        ? filter.toUpperCase()
+        : options.span_id && (key === 'trace_id' || key === 'span_id')
+          ? filter.toLowerCase()
+          : filter;
+    if (actual !== expected) return false;
+  }
+  return true;
+}
+function eventPage(value: unknown, inScope: ReturnType<typeof pageScope>): EventPage {
   const page = value as EventPage;
   if (
     !page ||
@@ -368,9 +428,7 @@ function eventPage(value: unknown): EventPage {
     page.consistency !== 'primary_committed' ||
     page.pagination !== 'live-pagination' ||
     typeof page.query_id !== 'string' ||
-    !page.range ||
-    typeof page.range.from !== 'string' ||
-    typeof page.range.to !== 'string'
+    !inScope(page)
   )
     throw new CliError('Endpoint returned an invalid page.');
   return page;
@@ -472,7 +530,8 @@ async function exportEvents(
   let count = 0;
   let complete = false;
   let failure = '';
-  let range: EventPage['range'] = { from: options.from!, to: options.to! };
+  const range = { from: options.from!, to: options.to! };
+  const inScope = pageScope(options);
   const seen = new Set<string>();
   try {
     if (format === 'csv') {
@@ -483,10 +542,13 @@ async function exportEvents(
       await output.writeFile(`${columns.join(',')}\n`);
     }
     for (;;) {
-      const page = eventPage(await request(`/v1/${kind}?${params}`, auth, io));
-      if (page.items.some((item) => !allowedKinds.includes(item.kind)))
-        throw new CliError('Unexpected signal in export.');
-      range = page.range;
+      const page = eventPage(await request(`/v1/${kind}?${params}`, auth, io), inScope);
+      if (
+        page.items.some(
+          (item) => !allowedKinds.includes(item.kind) || !matchesExport(item, options),
+        )
+      )
+        throw new CliError('Unexpected record in export.');
       for (const event of page.items) {
         await output.writeFile(
           format === 'csv' ? storedEventToCsvLine(event) : `${JSON.stringify(event)}\n`,
@@ -675,7 +737,11 @@ async function importEvents(
   );
   return 0;
 }
-function tracePage(value: unknown, options: Record<string, string>): SpanPage {
+function tracePage(
+  value: unknown,
+  options: Record<string, string>,
+  inScope: ReturnType<typeof pageScope>,
+): SpanPage {
   const page = value as SpanPage & { trace_id?: unknown; completeness?: unknown };
   const traceId = (options.id ?? options.trace_id)?.toLowerCase();
   const spanId = options.span_id?.toLowerCase();
@@ -688,9 +754,6 @@ function tracePage(value: unknown, options: Record<string, string>): SpanPage {
     page.consistency !== 'primary_committed' ||
     page.pagination !== 'live-pagination' ||
     !validPageCursor(page.next_cursor) ||
-    !page.range ||
-    typeof page.range.from !== 'string' ||
-    typeof page.range.to !== 'string' ||
     typeof page.query_id !== 'string' ||
     !page.items.every(
       (item) =>
@@ -709,11 +772,16 @@ function tracePage(value: unknown, options: Record<string, string>): SpanPage {
         typeof item.received_at === 'string' &&
         isValidInstant(item.received_at) &&
         typeof item.duration_ns === 'string' &&
-        /^\d+$/.test(item.duration_ns) &&
+        /^\d{1,20}$/.test(item.duration_ns) &&
+        (!options.name || item.name === options.name) &&
+        (!options.status_code || item.status?.code === Number(options.status_code)) &&
+        (!options.min_duration_ns || BigInt(item.duration_ns) >= BigInt(options.min_duration_ns)) &&
+        (!options.max_duration_ns || BigInt(item.duration_ns) <= BigInt(options.max_duration_ns)) &&
         Array.isArray(item.attributes) &&
         Array.isArray(item.events) &&
         Array.isArray(item.links),
-    )
+    ) ||
+    !inScope(page)
   )
     throw new CliError('Endpoint returned an invalid trace page.');
   return page;
@@ -748,9 +816,10 @@ async function traceCommand(
   for (const [key, value] of Object.entries(options))
     if (!['format', 'out', 'id', 'credentials'].includes(key)) params.set(key, value);
   const route = detail ? `/v1/traces/${options.id.toLowerCase()}` : '/v1/spans';
+  const inScope = pageScope(options);
   if (format === 'json') {
     await io.stdout(
-      `${JSON.stringify(tracePage(await request(`${route}?${params}`, auth, io), options))}\n`,
+      `${JSON.stringify(tracePage(await request(`${route}?${params}`, auth, io), options, inScope))}\n`,
     );
     return 0;
   }
@@ -761,11 +830,13 @@ async function traceCommand(
   const seenCursors = new Set<string>();
   try {
     for (;;) {
-      const page = tracePage(await request(`${route}?${params}`, auth, io), options);
+      const page = tracePage(await request(`${route}?${params}`, auth, io), options, inScope);
       for (const item of page.items) {
         const key = `${item.received_at}:${item.trace_id}:${item.span_id}`;
         if (lastKey && key >= lastKey) throw new CliError('Trace pagination did not advance.');
         lastKey = key;
+      }
+      for (const item of page.items) {
         const line = `${JSON.stringify(item)}\n`;
         if (file) await file.writeFile(line);
         else await io.stdout(line);

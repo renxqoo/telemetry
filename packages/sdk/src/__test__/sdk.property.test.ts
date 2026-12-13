@@ -1156,6 +1156,64 @@ describe('event SDK property invariants and bug regressions', () => {
     }
   });
 
+  it.each(['increment', 'unset'] as const)(
+    'property: a malformed profile %s never sends a partial mutation or reports success',
+    async (operation) => {
+      const requests: unknown[] = [];
+      const client = createServerClient({
+        endpoints: ['https://one.example/v1/ingest/server'],
+        writeToken: `writer.${'s'.repeat(32)}`,
+        environment: 'production',
+        service: 'api',
+        release: '1',
+        buildId: 'b1',
+        transport: async (_, init) => {
+          requests.push(JSON.parse(decodeWireBody(init)));
+          return new Response(null, { status: 200 });
+        },
+      });
+      try {
+        await forAllAsync(
+          arb.int(1, 31),
+          async (count, rng) => {
+            const keys = Array.from({ length: count }, (_, i) => 'field' + i);
+            const badKey = rng.pick(['', 'bad\0key', '__proto__', '字'.repeat(43)]);
+            const mixed = rng.shuffle([...keys, badKey]);
+            const valid = Object.fromEntries(keys.map((key) => [key, 1]));
+            const before = requests.length;
+            if (operation === 'increment') {
+              for (const amount of [NaN, Infinity, 2 ** 53]) {
+                expect(await client.profileIncrement('person', { ...valid, invalid: amount })).toBe(
+                  false,
+                );
+              }
+              expect(await client.profileIncrement('person', { ...valid, [badKey]: 1 })).toBe(
+                false,
+              );
+            } else {
+              expect(await client.profileUnset('person', mixed)).toBe(false);
+              expect(await client.profileUnset('person', Array<string>(33).fill('active'))).toBe(
+                false,
+              );
+            }
+            expect(requests).toHaveLength(before);
+            const ok =
+              operation === 'increment'
+                ? await client.profileIncrement('person', valid)
+                : await client.profileUnset('person', [...keys, keys[0]!]);
+            expect(ok).toBe(true);
+            expect(requests.at(-1)).toMatchObject(
+              operation === 'increment' ? { increment: valid } : { unset: keys },
+            );
+          },
+          { seed: 1203, runs: 12 },
+        );
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   it.each(['set', 'setOnce', 'increment', 'unset'] as const)(
     'property: profile %s cannot outlive consent or propagate an input exception during validation',
     async (action) => {
@@ -1180,6 +1238,10 @@ describe('event SDK property invariants and bug regressions', () => {
               get(target, property) {
                 if (property === '0') read();
                 return Reflect.get(target, property);
+              },
+              getOwnPropertyDescriptor(target, property) {
+                if (property === '0') read();
+                return Reflect.getOwnPropertyDescriptor(target, property);
               },
             }),
           );

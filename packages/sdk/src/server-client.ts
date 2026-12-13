@@ -1,16 +1,15 @@
-import { utf8Bytes } from '../../protocol/src/index.js';
+import { parseProfileMutation } from '../../protocol/src/index.js';
 import type { ProfileMutationRequest } from '../../protocol/src/types.js';
 import { configuration } from './config.js';
 import { createClient } from './core.js';
 import { forwardLogs, registerClient } from './adapters.js';
-import { safeProperties, sanitizeProfileIncrement, sanitizeProfileUnset } from './normalize.js';
+import { safeProperties } from './normalize.js';
 import { sendProfileMutation } from './transport.js';
 import type { ServerClient, ServerOptions, TrackProperties } from './types.js';
 
-type ProfilePatch = Omit<
-  ProfileMutationRequest,
-  'schema_version' | 'environment' | 'service' | 'user_id'
->;
+type ProfilePatch = Pick<ProfileMutationRequest, 'set' | 'set_once' | 'increment'> & {
+  unset?: readonly string[];
+};
 
 export function createServerClient(options: ServerOptions): ServerClient {
   const config = configuration(options, 'server');
@@ -22,30 +21,24 @@ export function createServerClient(options: ServerOptions): ServerClient {
     userId: string,
     prepare: () => ProfilePatch | null,
   ): Promise<boolean> {
-    if (
-      !internal.isEnabled() ||
-      !config.profileEndpoints.length ||
-      typeof userId !== 'string' ||
-      !userId ||
-      userId.includes('\0') ||
-      utf8Bytes(userId) > 128
-    )
-      return false;
+    if (!internal.isEnabled() || !config.profileEndpoints.length) return false;
     const { signal } = profileLifetime;
-    let patch: ProfilePatch | null;
+    let mutation: ProfileMutationRequest;
     try {
-      patch = prepare();
+      const patch = prepare();
+      if (!patch) return false;
+      mutation = parseProfileMutation({
+        schema_version: '1',
+        environment: config.envelope.environment,
+        service: config.envelope.service,
+        user_id: userId,
+        ...patch,
+      });
+      if (mutation.unset) mutation.unset = [...new Set(mutation.unset)];
     } catch {
       return false;
     }
-    if (!patch || signal.aborted) return false;
-    const mutation: ProfileMutationRequest = {
-      schema_version: '1',
-      environment: config.envelope.environment,
-      service: config.envelope.service,
-      user_id: userId,
-      ...patch,
-    };
+    if (signal.aborted) return false;
     return sendProfileMutation(
       config.transport,
       config.profileEndpoints,
@@ -93,16 +86,10 @@ export function createServerClient(options: ServerOptions): ServerClient {
       return profileProperties(userId, properties, true);
     },
     profileIncrement(userId, deltas) {
-      return mutateProfile(userId, () => {
-        const increment = sanitizeProfileIncrement(deltas);
-        return increment ? { increment } : null;
-      });
+      return mutateProfile(userId, () => ({ increment: deltas }));
     },
     profileUnset(userId, keys) {
-      return mutateProfile(userId, () => {
-        const unset = sanitizeProfileUnset(keys);
-        return unset ? { unset } : null;
-      });
+      return mutateProfile(userId, () => ({ unset: keys }));
     },
   };
   registerClient(client, internal);

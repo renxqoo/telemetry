@@ -44,7 +44,7 @@ await telemetry.close({ timeoutMs: 2000 });
 
 关闭 `captureStackFrames` 时 SDK 不从文本生成栈帧。Collector 的结构化 ErrorFrame 协议和 CLI 本地符号化能力独立保留。原始栈不属于 SDK 采集字段，省略它不设置 `truncated`；上下文发生裁剪时仍设置该标记。
 
-服务端创建函数为 `createServerClient`，使用 `writeToken`，不接受 `projectKey`，不安装进程错误监听，不提供 identify/reset。每次调用显式传入用户或请求上下文。浏览器 `identify` 只接受不透明标识，帐号切换或退出调用 `reset()`（默认清空 `user_id` 并轮换 `session_id`，保留持久化 `device_id`；传 `reset({ resetDevice: true })` 可一并轮换 `device_id`）；已排队事件保留原用户与会话快照。
+服务端创建函数为 `createServerClient`，使用 `writeToken`，不接受 `projectKey`，不安装进程错误监听，不提供 identify/reset。每次调用显式传入用户或请求上下文。浏览器 `identify` 只接受不透明标识，帐号切换或退出调用 `reset()`（默认清空 `user_id` 并轮换 `session_id`，保留持久化 `device_id`；传 `reset({ resetDevice: true })` 可一并轮换 `device_id`）；已排队事件保留原用户与会话快照。单例在首个自动页面事件前应用初始化前缓存的身份。手动和自动采集共用滚动会话，包括全局异常和框架适配器。
 
 日志与普通事件使用同一上报地址。每个请求只发送日志，或发送普通事件和异常。单批最多 20 条、32 KiB，每条最多 8 KiB。普通事件和日志分别达到批次阈值（`batchSize` 或 `batchBytes`）时立即调度，余量按默认 1 秒间隔合并。异常立即调度。每实例同一时刻最多一个常规请求，优先发送到期的异常和普通事件。`limits` 只允许在协议上界内调整队列、批次和重试预算。
 
@@ -106,9 +106,9 @@ const result = await recording.stop();
 
 除低层严格白名单入口外，SDK 提供统一安全开箱入口，支持单字符串 `dsn`（`https://<credential>@host/<environment>/<service>`）或根地址 `endpoint`，默认开启 `mode: 'standard'`、自动 PII 脱敏、忽略 `undefined` 可选属性、脱敏前端堆栈采集（`captureStackFrames: true`）、三层身份标识（`localStorage` 持久化 `device_id`、`sessionStorage` 30 分钟滚动 `session_id`、`identify(userId)` 设置事件的业务用户标识，可通过 `persistence: 'memory'` 关闭本地存储）、结构化低熵端环境与 UTM 白名单自动采集（`platform`、`device_type`、`os`、`browser`、`route`、`referrer_host`、`locale`、`viewport`、`utm_*`，可通过 `autoContext: false` 关闭；同时支持 `country`/`region`/`city` 粗粒度地域上下文透传，浏览器上报时由 Collector 边缘自动补齐且不保存 IP）、静态/动态公共属性（`registerProperties`）、单调事件计时器（`trackTimerStart`/`Pause`/`Resume`/`End` -> `event_duration_ms`）、服务端用户画像原子操作（`profileSet`/`profileSetOnce`/`profileIncrement`/`profileUnset`）、浏览器离线队列持久化（`offlineQueue: true`）、页面停留时长（`autoPageLeave` -> `page_leave`）、调试与干跑模式（`debug: true | 'dry_run'`）与运行时同意开关（`setEnabled(boolean)` / `isEnabled()`）。
 
-停用采集会清空未发送的事件、计时器和错误去重记录，并取消在途的离页补发和正在准备或发送的画像请求。画像输入读取失败或校验期间停用采集时返回 false。重新开启后，页面停留时间从重新开启时计算。采集过程中执行的回调如果停用或关闭客户端，该次采集返回 null。离页补发和常规请求共用每个事件的尝试次数上限。启用链路的统一入口要求 flush 和 close 的 timeoutMs 为 1–30000 的整数，超出范围时两路均不启动该操作。
+停用采集会清空未发送的事件、计时器和错误去重记录，并取消在途的离页补发和正在准备或发送的画像请求。画像输入读取失败或校验期间停用采集时返回 false。画像增量和移除操作对整组输入校验，最多 32 项，移除键校验后去重。任意一项非法时返回 false，整组均不发送。重新开启后，页面停留时间从重新开启时计算。采集过程中执行的回调如果停用或关闭客户端，该次采集返回 null。离页补发和常规请求共用每个事件的尝试次数上限。启用链路的统一入口要求 flush 和 close 的 timeoutMs 为 1–30000 的整数，超出范围时两路均不启动该操作。
 
-浏览器离线队列绑定项目、环境、服务、release、build ID 和采集模式。持久化快照最多保留 100 条，序列化后最长 131072 个 UTF-16 代码单元。优先保留最近的普通事件和异常，剩余空间存放最近的日志。恢复时使用入队时的身份与上下文。干跑队列仅留在内存，离页补送沿用干跑地址。画像写入只有收到 Collector 可重试且明确未提交的错误时才自动换端点。响应丢失或提交结果未知时，调用方可先查画像确认结果。
+浏览器离线队列绑定项目、环境、服务、release、build ID 和采集模式。持久化快照最多保留 100 条，序列化后最长 131072 个 UTF-16 代码单元。优先保留最近的普通事件和异常，剩余空间存放最近的日志。同一作用域的客户端按事件 ID 合并快照，保留交错写入的待发记录。恢复时使用入队时的身份与上下文。多个标签页可重复投递同一记录，由收据去重。localStorage 不提供跨标签页读改写事务，同时写入、存储容量不足或不可用时无法保证恢复。干跑队列仅留在内存，离页补送沿用干跑地址。画像写入只有收到 Collector 可重试且明确未提交的错误时才自动换端点。响应丢失或提交结果未知时，调用方可先查画像确认结果。
 
 - **浏览器**：`createBrowserTelemetry({ dsn })` 或全局单例 `telemetry.init({ dsn })`（`@oneaster/telemetry/browser`）
 - **可选轻量浏览器插件**（独立零 Zod/零 React 入口 `@oneaster/telemetry/browser/plugins`，按需引入、不增加核心包体积）：

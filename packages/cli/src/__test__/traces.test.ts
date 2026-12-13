@@ -10,6 +10,7 @@ function page(id: string, time: string, next_cursor: string | null) {
   return {
     items: [
       {
+        project_id: 'a0000000-0000-4000-8000-000000000001',
         trace_id: trace,
         span_id: id.repeat(16),
         service: 'web',
@@ -369,3 +370,92 @@ it('property: trace NDJSON preserves the verified ordered prefix across page fai
     { seed: 608, runs: 24 },
   );
 });
+
+it.each([
+  'range',
+  'project',
+  'before',
+  'end',
+  'name',
+  'status',
+  'min',
+  'max',
+  'order',
+  'valid',
+] as const)(
+  'property: trace export preserves the requested bounds and the first project across pages (%s)',
+  async (fault) => {
+    for (const fixed of [true, false]) {
+      const first = page('3', '2026-11-01T23:59:59.999Z', 'next');
+      const final = page('2', '2026-11-01T00:00:00.001Z', null);
+      const bad = { ...final.items[0]!, span_id: '1'.repeat(16), received_at: final.range.from };
+      final.items.push(bad);
+      for (const entry of [...first.items, ...final.items])
+        Object.assign(entry, {
+          name: 'checkout',
+          status: { code: 1 },
+          duration_ns: '9007199254740993',
+        });
+      switch (fault) {
+        case 'order':
+          Object.assign(bad, final.items[0]);
+          break;
+        case 'range':
+          final.range.to = '2026-11-01T12:00:00.000Z';
+          break;
+        case 'project':
+          bad.project_id = 'a0000000-0000-4000-8000-000000000002';
+          break;
+        case 'before':
+          bad.received_at = '2026-10-31T23:59:59.999Z';
+          break;
+        case 'end':
+          bad.received_at = final.range.to;
+          break;
+        case 'name':
+          Object.assign(bad, { name: 'other' });
+          break;
+        case 'status':
+          Object.assign(bad, { status: { code: 2 } });
+          break;
+        case 'min':
+          bad.duration_ns = '9007199254740992';
+          break;
+        case 'max':
+          bad.duration_ns = '9007199254740994';
+          break;
+      }
+      const output: string[] = [];
+      const result = await runCli(
+        [
+          'traces',
+          'list',
+          '--environment',
+          'test',
+          '--format',
+          'ndjson',
+          '--name',
+          'checkout',
+          '--status_code',
+          '1',
+          '--min_duration_ns',
+          '9007199254740993',
+          '--max_duration_ns',
+          '9007199254740993',
+          ...(fixed ? ['--from', first.range.from, '--to', first.range.to] : []),
+        ],
+        {
+          env,
+          fetch: vi
+            .fn<typeof fetch>()
+            .mockResolvedValueOnce(Response.json(first))
+            .mockResolvedValueOnce(Response.json(final)),
+          stdout: (line) => output.push(line),
+          stderr: () => undefined,
+        },
+      );
+      expect(result).toBe(fault === 'valid' ? 0 : 3);
+      expect(output).toHaveLength(fault === 'valid' ? 3 : 1);
+    }
+  },
+);

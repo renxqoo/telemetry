@@ -301,48 +301,79 @@ export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
 export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapter {
   const storageKey = `${queueStoragePrefix}${scopeKey}`;
   const serialized = new WeakMap<TelemetryEvent, string>();
-  return {
-    load(): TelemetryEvent[] {
-      const raw = readStorage('local', storageKey);
-      if (!raw) return [];
+  let previous = new Set<string>();
+  const displaced = new Set<string>();
+  let lastRaw: string | null = null;
+  let saved: TelemetryEvent[] = [];
+
+  function snapshot(): TelemetryEvent[] {
+    const raw = readStorage('local', storageKey);
+    if (raw === lastRaw) return saved;
+    lastRaw = raw;
+    saved = [];
+    if (raw && raw.length <= queueStorageCharLimit) {
       try {
-        const parsed = JSON.parse(raw);
-        if (!Array.isArray(parsed)) return [];
-        return parsed.slice(0, queueStorageLimit) as TelemetryEvent[];
-      } catch {
-        return [];
-      }
-    },
-    save(events: readonly TelemetryEvent[]): void {
-      if (events.length === 0) {
-        removeStorage('local', storageKey);
-        return;
-      }
-      const parts: string[] = [];
-      let length = 2;
-      for (const logs of [false, true]) {
-        const group: string[] = [];
-        for (let i = events.length - 1; i >= 0; i--) {
-          if (parts.length + group.length >= queueStorageLimit) break;
-          const event = events[i]!;
-          if ((event.kind === 'log') !== logs) continue;
-          let item = serialized.get(event);
-          if (item === undefined) {
-            item = JSON.stringify(event);
-            serialized.set(event, item);
-          }
-          const next = length + item.length + (parts.length || group.length ? 1 : 0);
-          if (next > queueStorageCharLimit) break;
-          length = next;
-          group.push(item);
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed))
+          saved = parsed.slice(0, queueStorageLimit).filter((item) => typeof item?.id === 'string');
+      } catch {}
+    }
+    return saved;
+  }
+
+  function save(pending: readonly TelemetryEvent[]): void {
+    const local = new Map(pending.map((event) => [event.id, event]));
+    const merged = new Map<string, TelemetryEvent>();
+    for (const id of displaced) {
+      const event = local.get(id);
+      if (event) merged.set(id, event);
+    }
+    for (const event of snapshot()) {
+      if (!previous.has(event.id)) merged.set(event.id, event);
+      else if (local.has(event.id)) merged.set(event.id, local.get(event.id)!);
+    }
+    for (const event of pending) {
+      if (!previous.has(event.id)) merged.set(event.id, event);
+    }
+    previous = new Set(local.keys());
+    const events = [...merged.values()];
+    saved = [];
+    const parts: string[] = [];
+    let length = 2;
+    for (const logs of [false, true]) {
+      const group: TelemetryEvent[] = [];
+      for (let i = events.length - 1; i >= 0; i--) {
+        if (parts.length + group.length >= queueStorageLimit) break;
+        const event = events[i]!;
+        if ((event.kind === 'log') !== logs) continue;
+        let item = serialized.get(event);
+        if (item === undefined) {
+          item = JSON.stringify(event);
+          serialized.set(event, item);
         }
-        parts.push(...group.reverse());
+        const next = length + item.length + (parts.length || group.length ? 1 : 0);
+        if (next > queueStorageCharLimit) break;
+        length = next;
+        group.push(event);
       }
-      writeStorage('local', storageKey, `[${parts.join(',')}]`);
+      saved.push(...group.reverse());
+      for (const event of group) parts.push(serialized.get(event)!);
+    }
+    displaced.clear();
+    for (const id of merged.keys()) if (local.has(id)) displaced.add(id);
+    for (const event of saved) displaced.delete(event.id);
+    lastRaw = parts.length ? `[${parts.join(',')}]` : null;
+    if (lastRaw) writeStorage('local', storageKey, lastRaw);
+    else removeStorage('local', storageKey);
+  }
+  return {
+    load() {
+      const events = snapshot();
+      previous = new Set(events.map((event) => event.id));
+      return events;
     },
-    clear(): void {
-      removeStorage('local', storageKey);
-    },
+    save,
+    clear: () => save([]),
   };
 }
 

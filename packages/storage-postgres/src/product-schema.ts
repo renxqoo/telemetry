@@ -7,9 +7,17 @@ const batchSession = "NULLIF(u.ctx->>'session_id','')";
 const batchAnalyticsActorSql = analyticsActorSql(batchUser, batchDevice, batchSession);
 const batchActorSql = `COALESCE(${batchUser},${batchDevice},${batchSession})`;
 
-export function identityEpochSql(epochs: string) {
-  return `CASE WHEN ${epochs} IS NOT NULL AND NULLIF(u.context->>'user_id','') IS NULL
- THEN (${epochs}->>(u.context->>'device_id'))::bigint END`;
+export function identityEpochSql(
+  epochs: string,
+  kind: string,
+  project: string,
+  environment: string,
+) {
+  return `CASE WHEN NULLIF(u.context->>'user_id','') IS NULL AND NULLIF(u.context->>'device_id','') IS NOT NULL
+ THEN CASE WHEN ${kind}='log' THEN COALESCE((
+  SELECT l.identity_epoch FROM telemetry.identity_links l
+  WHERE l.project_id=${project} AND l.environment=${environment} AND l.device_id=u.context->>'device_id'
+ ),0) ELSE (${epochs}->>(u.context->>'device_id'))::bigint END END`;
 }
 
 export const traceHistogramBoundsMs = [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000];

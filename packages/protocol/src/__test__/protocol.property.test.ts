@@ -624,3 +624,51 @@ describe('protocol property invariants and bug regressions', () => {
     );
   });
 });
+
+it.each(['declared', 'streamed', 'pre-aborted', 'aborted'] as const)(
+  'property: %s responses release the reader and settle even if cancellation is pending',
+  async (stage) => {
+    await forAllAsync(
+      arb.int(1, 1024),
+      async (limit) => {
+        let release!: () => void;
+        const cancellation = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let cancelled = 0;
+        const signal = new AbortController();
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (stage === 'streamed') controller.enqueue(new Uint8Array(limit + 1));
+          },
+          cancel() {
+            cancelled++;
+            return cancellation;
+          },
+        });
+        const response = new Response(body, {
+          headers: stage === 'declared' ? { 'content-length': String(limit + 1) } : {},
+        });
+        if (stage === 'pre-aborted') signal.abort();
+        const read = readBoundedBytes(response, limit, signal.signal).then(
+          () => 'accepted',
+          (error: Error) => error.message,
+        );
+        if (stage === 'aborted') signal.abort();
+        try {
+          const result = await Promise.race([
+            read,
+            new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
+          ]);
+          expect(result).toBe(stage.endsWith('aborted') ? 'Aborted' : 'Oversized response');
+          expect(cancelled).toBe(1);
+          expect(body.locked).toBe(false);
+        } finally {
+          release();
+          await read;
+        }
+      },
+      { seed: 1204, runs: 4 },
+    );
+  },
+);

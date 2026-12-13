@@ -128,10 +128,7 @@ export function createClient(
   let cooldownUntil = 0;
   let readingRateLimit = false;
   let expectedProject = config.projectId;
-  let userId: string | undefined;
-  let sessionId: string | undefined;
-  let deviceId: string | undefined;
-  let contextProvider: (() => Partial<CaptureContext>) | undefined;
+  let contextProvider: ((interaction: boolean) => Partial<CaptureContext>) | undefined;
   let eventAuthorizationFailed = false;
   let logAuthorizationFailed = false;
   let enabled = true;
@@ -718,8 +715,7 @@ export function createClient(
           captureSafeMessage: config.captureSafeMessage,
         },
       );
-      const defaults = contextProvider?.();
-      const normalizedContext = normalizeContext(context, userId, sessionId, deviceId, defaults);
+      const normalizedContext = normalizeContext(context, contextProvider?.(false));
       const operation = read(context, 'operation');
       const propertiesResult = safeProperties(
         operation === undefined ? {} : { operation },
@@ -848,8 +844,7 @@ export function createClient(
         count('invalid_event');
         return null;
       }
-      const defaults = interaction ? undefined : contextProvider?.();
-      const normalized = normalizeContext(context, userId, sessionId, deviceId, defaults);
+      const normalized = normalizeContext(context, contextProvider?.(interaction));
       const wasTruncated = normalized.truncated || sanitized.truncated;
       return enqueue(
         {
@@ -976,9 +971,6 @@ export function createClient(
         }
         cancelRequests();
         deduplication = new WeakMap();
-        userId = undefined;
-        sessionId = undefined;
-        deviceId = undefined;
         contextProvider = undefined;
         config.token = undefined;
         config.events = {};
@@ -998,13 +990,6 @@ export function createClient(
     },
     getDiagnostics() {
       return { dropped: { ...dropped }, queuedEvents: queue.length, queuedBytes, state };
-    },
-    setBrowserContext(nextUserId, nextSessionId, nextDeviceId) {
-      if (state === 'active' || state === 'flushing') {
-        userId = nextUserId;
-        sessionId = nextSessionId;
-        deviceId = nextDeviceId;
-      }
     },
     setContextProvider(provider) {
       if (state === 'active' || state === 'flushing') contextProvider = provider;

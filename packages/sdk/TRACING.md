@@ -28,7 +28,7 @@ await tracer.close({ timeoutMs: 5000 });
 
 endpoints 是根地址，服务端发送到 `/v1/traces`；使用 HTTPS，HTTP 仅允许 loopback。`writeToken` 需要 `write:traces` 权限。Collector 必须注册环境、服务和安全 trace_policy；未知名称会替换为 span/event，未知属性删除。配置 `resourceAttributes`、`scope` 及 `traceStateRules` 可提供资源、仪器库和精确安全 tracestate 值；保留的属性仍由 Collector 独立校验。
 
-`startSpan({name,kind?,parent?,attributes?,links?})` 创建非激活的 handle。`withSpan` 在本实例异步上下文中激活，自动结束；异常设置 ERROR、原样抛出，不上传异常 message 或 stack。parent 省略时继承当前上下文，null 强制新 trace。`currentContext()` 只返回本实例当前不可变上下文。根按 trace ID 低 64 位确定性采样，sampleRate 为 [0,1]；合法父上下文继承 sampled 位。未采样 handle 仍可传播上下文。
+`startSpan({name,kind?,parent?,attributes?,links?})` 创建非激活的 handle。`withSpan` 在本实例异步上下文中激活，自动结束；异常设置 ERROR、原样抛出，不上传异常 message 或 stack。parent 省略时继承当前上下文，null 强制新 trace。`currentContext()` 只返回本实例当前不可变上下文。根按 trace ID 低 64 位确定性采样，sampleRate 为 [0,1]；合法父上下文继承 sampled 位。未采样 handle 仍可传播上下文。停用会使当前异步作用域失效。在停用期间启动、或启动时跨过停用边界的回调仍执行，重新开启后不会自动继承这些上下文。属性数组必须稠密，资源与作用域配置非法时初始化失败，单个 span 的非法初始属性整组丢弃。
 
 handle 提供 context、setAttribute、addEvent、setStatus、end。时间使用 Unix 锚点加单调时钟差，纳秒用字符串输出。end 幂等，之后修改不影响导出内容。属性使用类型化 `{type:'string',value:'safe'}`、bool、int（十进制字符串）、double、bytes（base64）、array、kvlist 或 empty，属性集合是 `{key,value}[]`。double 的数值 NaN、Infinity、-Infinity 在快照中转成对应字符串；同名字符串和有限数值均可直接使用。resource 的 service.name/deployment.environment.name 由 SDK 添加，业务不得覆盖。event/error 关联使用现有 SDK 显式传入 `{traceId,spanId}`，不隐式读取 tracer。
 

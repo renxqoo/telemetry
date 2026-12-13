@@ -1656,15 +1656,33 @@ describe('production hardening regressions', () => {
     }
   });
 
-  it.each(['request', 'DNS resolution', 'robot acknowledgement'] as const)(
+  it.each([
+    'request',
+    'DNS resolution',
+    'robot acknowledgement',
+    'oversized acknowledgement',
+  ] as const)(
     'regression: a cancelled webhook does not keep the worker alive during %s',
     async (stage) => {
       const { config, store, recordDelivery } = thresholdAlert([
-        stage === 'robot acknowledgement' ? 'feishu' : 'webhook',
+        stage.endsWith('acknowledgement') ? 'feishu' : 'webhook',
       ]);
       const entered = deferred<void>();
       const resolution = deferred<string[]>();
       const fetchAlert: typeof fetch = async (_input, options) => {
+        if (stage === 'oversized acknowledgement') {
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new Uint8Array(65537));
+              },
+              async cancel() {
+                entered.resolve();
+                await resolution.promise;
+              },
+            }),
+          );
+        }
         if (stage === 'robot acknowledgement') {
           return new Response(
             new ReadableStream(
@@ -2506,3 +2524,43 @@ describe('production hardening regressions', () => {
     expect((await res.json()).error.code).toBe('storage_unavailable');
   });
 });
+
+it.each(['collector', 'query'] as const)(
+  'property: %s cannot report ready after expiry or draining during a storage check',
+  async (role) => {
+    for (const change of ['unchanged', 'expired', 'draining'] as const) {
+      const value = configuration();
+      let clock = now;
+      let drain!: () => void;
+      const options = {
+        config: createConfigManager(value, { now: () => clock }),
+        now: () => clock,
+        store: storeFixture(),
+        onMetricsSink: (sink: { startDraining(): void }) => {
+          drain = () => sink.startDraining();
+        },
+      };
+      const app =
+        role === 'collector'
+          ? createCollector(options)
+          : createQueryApi({ ...options, cursorKeys: [{ id: 'current', secret }] });
+      apps.push(app);
+      const entered = deferred<void>();
+      const done = deferred<{ ready: boolean }>();
+      options.store.readiness = () => {
+        entered.resolve();
+        return done.promise;
+      };
+      const response = app.request('/ready');
+      await entered.promise;
+      if (change === 'expired') clock = Date.parse(value.expires_at!);
+      if (change === 'draining') drain();
+      done.resolve({ ready: true });
+      const result = await response;
+      expect.soft(result.status, change).toBe(change === 'unchanged' ? 200 : 503);
+      expect
+        .soft(await result.json(), change)
+        .toMatchObject({ ready: change === 'unchanged', valid: change !== 'expired' });
+    }
+  },
+);

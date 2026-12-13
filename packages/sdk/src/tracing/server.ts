@@ -126,7 +126,7 @@ export function createTracer(input: TracerOptions): Tracer {
   function count(key: string, amount = 1) {
     if (amount) counts[key] = (counts[key] ?? 0) + amount;
   }
-  const als = new AsyncLocalStorage<{ context: SpanContext; generation: number }>();
+  const als = new AsyncLocalStorage<{ context: SpanContext; generation: number | undefined }>();
   const activeSpans = new Set<WeakRef<() => void>>();
   let enabled = true;
   let generation = 0;
@@ -216,13 +216,17 @@ export function createTracer(input: TracerOptions): Tracer {
             throw new Error('Invalid double');
           return { type: 'double', value: special };
         }
-        case 'array':
-          if (!Array.isArray(value.value) || value.value.length > limits.maxValueNodes)
+        case 'array': {
+          const values = value.value;
+          if (!Array.isArray(values) || values.length > limits.maxValueNodes)
             throw new Error('Invalid array');
           return {
             type: 'array',
-            value: value.value.map((v) => copyValue(v, depth + 1, counter, seen)),
+            value: Array.from({ length: values.length }, (_, i) =>
+              copyValue(values[i]!, depth + 1, counter, seen),
+            ),
           };
+        }
         case 'kvlist':
           return { type: 'kvlist', value: copyAttributes(value.value, depth + 1, counter, seen) };
         default:
@@ -241,7 +245,9 @@ export function createTracer(input: TracerOptions): Tracer {
     if (!Array.isArray(attributes) || attributes.length > limits.maxAttributes)
       throw new Error('Invalid attributes');
     const keys = new Set<string>();
-    return attributes.map((item) => {
+    return Array.from({ length: attributes.length }, (_, i) => {
+      const item = attributes[i];
+      if (!item) throw new Error('Invalid attribute');
       const key = safeText(item.key, limits.maxKeyBytes);
       counter.bytes += Buffer.byteLength(JSON.stringify(key)) + 32;
       if (counter.bytes > counter.maxBytes) throw new Error('Recording byte budget');
@@ -303,8 +309,8 @@ export function createTracer(input: TracerOptions): Tracer {
     const store = als.getStore();
     return enabled && store?.generation === generation ? store.context : undefined;
   }
-  function startSpan(start: StartSpanOptions): SpanHandle {
-    const spanGeneration = generation;
+  function startScope(start: StartSpanOptions) {
+    const spanGeneration = enabled ? generation : undefined;
     let parent: SpanContext | undefined;
     try {
       const candidate = start.parent === undefined ? currentContext() : start.parent;
@@ -358,7 +364,7 @@ export function createTracer(input: TracerOptions): Tracer {
     }
     if (
       !closed &&
-      enabled &&
+      spanGeneration === generation &&
       !exporter.isAuthorizationFailed() &&
       flags & 1 &&
       active < limits.maxActiveSpans
@@ -459,7 +465,7 @@ export function createTracer(input: TracerOptions): Tracer {
       count(
         closed
           ? 'closing'
-          : !enabled
+          : spanGeneration !== generation
             ? 'disabled'
             : exporter.isAuthorizationFailed()
               ? 'authorization'
@@ -495,7 +501,7 @@ export function createTracer(input: TracerOptions): Tracer {
         count('invalid_update');
       }
     }
-    return {
+    const handle: SpanHandle = {
       context,
       setAttribute(key, value) {
         update((next) => {
@@ -580,11 +586,12 @@ export function createTracer(input: TracerOptions): Tracer {
         exporter.enqueue(payload);
       },
     };
+    return { span: handle, scope: { context, generation: spanGeneration } };
   }
   return {
-    startSpan,
+    startSpan: (start) => startScope(start).span,
     withSpan<T>(start: StartSpanOptions, callback: (span: SpanHandle) => T): T {
-      const span = startSpan(start);
+      const { span, scope } = startScope(start);
       contexts++;
       function finish() {
         try {
@@ -594,7 +601,7 @@ export function createTracer(input: TracerOptions): Tracer {
           if (closed && contexts === 0) als.disable();
         }
       }
-      return als.run({ context: span.context, generation }, () => {
+      return als.run(scope, () => {
         let asynchronous = false;
         try {
           const result = callback(span);
@@ -618,8 +625,7 @@ export function createTracer(input: TracerOptions): Tracer {
       });
     },
     async withStreamSpan(start, callback) {
-      const span = startSpan(start);
-      const scope = { context: span.context, generation };
+      const { span, scope } = startScope(start);
       const available = () => enabled && !closed && generation === scope.generation;
       contexts++;
       try {

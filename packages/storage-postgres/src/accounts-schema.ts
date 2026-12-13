@@ -1,3 +1,4 @@
+import { storedIdentityEpochSql } from './product-analytics.js';
 import { clearReplayFields, replayCleanupBatch } from './replay-schema.js';
 export const accountSchema = `
 CREATE TABLE IF NOT EXISTS telemetry.account_aliases(
@@ -122,7 +123,7 @@ BEGIN
  (e.ctx_user_id=ANY(job.users) OR (NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL AND EXISTS (
   SELECT 1 FROM (SELECT device_id,identity_epoch FROM telemetry.identity_links WHERE project_id=job.project_id AND environment=job.environment AND user_id=ANY(job.users)
   UNION ALL SELECT device_id,identity_epoch FROM telemetry.identity_history WHERE project_id=job.project_id AND environment=job.environment AND user_id=ANY(job.users)) links
-  WHERE links.device_id=e.ctx_device_id AND links.identity_epoch=COALESCE(e.identity_epoch,0))))
+  WHERE links.device_id=e.ctx_device_id AND links.identity_epoch=${storedIdentityEpochSql})))
  LIMIT batch_size
  )
  UPDATE telemetry.telemetry_events e SET context=NULL,identity_epoch=NULL,properties='{}'

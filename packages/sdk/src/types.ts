@@ -220,13 +220,10 @@ export interface InternalClient extends TelemetryClient {
     mechanism: Mechanism,
     handled: boolean,
   ): string | null;
-  setBrowserContext(
+  setContextProvider(
     this: void,
-    userId: string | undefined,
-    sessionId: string,
-    deviceId?: string,
+    provider: ((interaction: boolean) => Partial<CaptureContext>) | undefined,
   ): void;
-  setContextProvider(this: void, provider: (() => Partial<CaptureContext>) | undefined): void;
   onClose(this: void, cleanup: () => void): void;
   supplementWithKeepalive(this: void): void;
 }

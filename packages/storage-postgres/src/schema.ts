@@ -1,3 +1,4 @@
+import { storedIdentityEpochSql } from './product-analytics.js';
 import { replaySchema, replayCleanupBatch } from './replay-schema.js';
 import { accountSchema, accountMaintenance, accountViews } from './accounts-schema.js';
 import { Client } from 'pg';
@@ -363,7 +364,7 @@ BEGIN
    (project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,error,fingerprint,truncated,sample_rate,policy_version,retain_until,level,identity_epoch)
   SELECT p_project_id,p_environment,p_service,p_source,v_now,u.id,u.kind,u.occurred_at,
          p_release,p_build_id,u.name,u.properties,u.context,u.error,u.fingerprint,u.truncated,u.sample_rate,
-         p_policy_version,v_retain,u.level,${identityEpochSql('v_epochs')}
+         p_policy_version,v_retain,u.level,${identityEpochSql('v_epochs', 'u.kind', 'p_project_id', 'p_environment')}
   FROM unnest(p_ids,p_kinds,p_occurred_ats,p_names,p_properties,p_contexts,p_errors,p_fingerprints,p_truncateds,p_sample_rates,p_levels)
     AS u(id,kind,occurred_at,name,properties,context,error,fingerprint,truncated,sample_rate,level);
   GET DIAGNOSTICS v_ev = ROW_COUNT;
@@ -1047,8 +1048,8 @@ export async function maintain(
   CASE WHEN c.barrier<=c.oldest THEN greatest((
    SELECT max(e.retain_until) FROM telemetry.telemetry_events e
    WHERE e.project_id=c.project_id AND e.environment=c.environment AND e.ctx_device_id=c.device_id
-     AND NULLIF(e.ctx_user_id,'') IS NULL AND e.kind <> 'log'
-     AND COALESCE(e.identity_epoch,0)=c.identity_epoch AND e.retain_until > $1
+     AND NULLIF(e.ctx_user_id,'') IS NULL
+     AND ${storedIdentityEpochSql}=c.identity_epoch AND e.retain_until > $1
   ),(
    SELECT max(r.expires_at) FROM telemetry.replay_recordings r
    WHERE r.project_id=c.project_id AND r.environment=c.environment AND r.device_id=c.device_id

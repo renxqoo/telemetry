@@ -709,3 +709,113 @@ describe('tracing SDK property invariants and bug regressions', () => {
     );
   });
 });
+
+it.each(['span', 'nested', 'kvlist', 'resource', 'scope'] as const)(
+  'property: sparse %s attributes cannot poison delivery of adjacent valid spans',
+  async (location) => {
+    for (const hole of [0, 1, 2]) {
+      const items: { key: string; value: { type: 'string'; value: string } }[] = [];
+      items.length = 3;
+      for (let i = 0; i < items.length; i++) {
+        if (i !== hole) items[i] = { key: 'key' + i, value: { type: 'string', value: 'ok' } };
+      }
+      const values = items.map((item) => item.value);
+      const sent: string[] = [];
+      const config = {
+        endpoints: ['https://collector.example'],
+        service: 'web',
+        environment: 'production',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        sampleRate: 1,
+        transport: (async (_url, init) => {
+          if (typeof init?.body !== 'string') throw new Error('Expected JSON');
+          sent.push(init.body);
+          return Response.json({});
+        }) as typeof fetch,
+      };
+      if (location === 'resource' || location === 'scope') {
+        const options =
+          location === 'resource'
+            ? { resourceAttributes: items }
+            : { scope: { name: 'test', attributes: items } };
+        expect(() => createTracer({ ...config, ...options })).toThrow();
+        continue;
+      }
+      const tracer = createTracer(config);
+      try {
+        tracer.startSpan({ name: 'good' }).end();
+        tracer
+          .startSpan({
+            name: 'other',
+            attributes:
+              location === 'span'
+                ? items
+                : [
+                    {
+                      key: 'list',
+                      value:
+                        location === 'nested'
+                          ? { type: 'array', value: values }
+                          : { type: 'kvlist', value: items },
+                    },
+                  ],
+          })
+          .end();
+        expect((await tracer.flush()).confirmedSpans).toBe(2);
+        expect(sent).toHaveLength(1);
+        const decoded = decodeTraces(new TextEncoder().encode(sent[0]!), false);
+        expect(decoded.rejected).toBe(0);
+        expect(decoded.candidates.map(({ span }) => span.name)).toEqual(['good', 'other']);
+        expect(decoded.candidates[1]!.span.dropped_attributes_count).toBe(
+          location === 'span' ? 3 : 1,
+        );
+      } finally {
+        await tracer.close();
+      }
+    }
+  },
+);
+
+it.each(['disabled', 'reentrant', 'enableInParent'] as const)(
+  'property: a %s start cannot reactivate a discarded trace context after enabling',
+  async (stage) => {
+    const tracer = createTracer({
+      endpoints: ['https://collector.example'],
+      service: 'web',
+      environment: 'production',
+      writeToken: `writer.${'s'.repeat(32)}`,
+      sampleRate: 1,
+      transport: async () => Response.json({}),
+    });
+    try {
+      if (stage !== 'reentrant') tracer.setEnabled(false);
+      await tracer.withSpan(
+        {
+          get parent() {
+            if (stage === 'enableInParent') tracer.setEnabled(true);
+            return null;
+          },
+          get name() {
+            if (stage === 'reentrant') {
+              tracer.setEnabled(false);
+              tracer.setEnabled(true);
+            }
+            return 'discarded';
+          },
+        },
+        async (parent) => {
+          await Promise.resolve();
+          tracer.setEnabled(true);
+          expect(tracer.currentContext()).toBeUndefined();
+          tracer.withSpan({ name: 'child' }, (child) => {
+            expect(tracer.currentContext()).toEqual(child.context);
+            expect(child.context.traceId).not.toBe(parent.context.traceId);
+          });
+        },
+      );
+      expect((await tracer.flush()).confirmedSpans).toBe(1);
+    } finally {
+      await tracer.close();
+    }
+  },
+);

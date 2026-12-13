@@ -594,16 +594,12 @@ function runtime(options: ApplicationOptions, role: 'collector' | 'query'): Runt
     const readiness = await operation(request, (operationOptions) =>
       options.store.readiness(operationOptions),
     );
-    if (!readiness.ready)
-      return jsonResponse(
-        { ready: false, profile: context.configuration.profile, ...options.config.status() },
-        503,
-      );
-    return jsonResponse({
-      ready: true,
-      profile: context.configuration.profile,
-      ...options.config.status(),
-    });
+    const status = options.config.status();
+    const ready = readiness.ready && !draining && status.valid;
+    return jsonResponse(
+      { ready, profile: context.configuration.profile, ...status },
+      ready ? 200 : 503,
+    );
   });
 
   app.get('/metrics', () => {

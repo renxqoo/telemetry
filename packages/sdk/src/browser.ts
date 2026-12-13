@@ -135,7 +135,7 @@ function listen(
   };
 }
 
-export function createBrowserClient(options: BrowserOptions): BrowserClient {
+function startBrowserClient(options: BrowserOptions, asDefault: boolean): BrowserClient {
   const config = configuration(options, 'browser');
   const persistence: BrowserPersistence =
     options.persistence ?? (config.mode === 'standard' ? 'localStorage' : 'memory');
@@ -160,10 +160,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
   const session: NonNullable<InternalClient['browserSession']> = {
     config,
     plugins: new Map(),
-    track(name, properties) {
-      if (internal.isEnabled()) syncIdentity(true);
-      return internal.captureInteraction(name, properties);
-    },
+    track: internal.captureInteraction,
   };
   function stopPlugins() {
     for (const stop of session.plugins.values()) stop();
@@ -181,42 +178,39 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
   const utmTracker = autoContext ? createUtmTracker(persistence) : undefined;
   let userId: string | undefined;
 
-  function syncIdentity(touch = false): void {
-    const sid = touch ? identityManager.touchSession() : identityManager.getSessionId();
-    internal.setBrowserContext(userId, sid, identityManager.getDeviceId());
+  function getIdentity(): BrowserIdentity {
+    const deviceId = identityManager.getDeviceId();
+    return {
+      sessionId: identityManager.getSessionId(),
+      ...(deviceId !== undefined ? { deviceId } : {}),
+      ...(userId !== undefined ? { userId } : {}),
+    };
+  }
+
+  const staticContext = autoContext ? readStaticBrowserContext(options.platform) : undefined;
+  internal.setContextProvider((interaction) => {
+    if (!internal.isEnabled()) return {};
+    identityManager.touchSession();
     session.notify?.();
-  }
-
-  syncIdentity(false);
-
-  if (autoContext) {
-    const staticContext = readStaticBrowserContext(options.platform);
-    internal.setContextProvider(() => readDynamicBrowserContext(staticContext, utmTracker));
-  }
+    return {
+      ...(!interaction && staticContext
+        ? readDynamicBrowserContext(staticContext, utmTracker)
+        : {}),
+      ...getIdentity(),
+    };
+  });
 
   const client: BrowserClient = {
-    ...forwardLogs(() => {
-      if (internal.isEnabled()) syncIdentity(true);
-      return internal;
-    }),
-    track(name, properties, context) {
-      if (internal.isEnabled()) syncIdentity(true);
-      return internal.track(name, properties, context);
-    },
-    captureError(error, context) {
-      if (internal.isEnabled()) syncIdentity(true);
-      return internal.captureError(error, context);
-    },
+    ...forwardLogs(() => internal),
+    track: internal.track,
+    captureError: internal.captureError,
     registerProperties: internal.registerProperties,
     unregisterProperty: internal.unregisterProperty,
     getRegisteredProperties: internal.getRegisteredProperties,
     trackTimerStart: internal.trackTimerStart,
     trackTimerPause: internal.trackTimerPause,
     trackTimerResume: internal.trackTimerResume,
-    trackTimerEnd(eventName, properties, context) {
-      if (internal.isEnabled()) syncIdentity(true);
-      return internal.trackTimerEnd(eventName, properties, context);
-    },
+    trackTimerEnd: internal.trackTimerEnd,
     flush: internal.flush,
     close: internal.close,
     getDiagnostics: internal.getDiagnostics,
@@ -235,23 +229,17 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
         throw new Error('Invalid telemetry user ID');
       if (userId !== (id ?? undefined)) stopPlugins();
       userId = id ?? undefined;
-      syncIdentity(true);
+      identityManager.touchSession();
+      session.notify?.();
     },
     reset(resetOptions?: ResetOptions) {
       userId = undefined;
       stopPlugins();
       identityManager.rotateSession();
       if (resetOptions?.resetDevice) identityManager.rotateDevice();
-      syncIdentity(false);
+      session.notify?.();
     },
-    getIdentity(): BrowserIdentity {
-      const deviceId = identityManager.getDeviceId();
-      return {
-        sessionId: identityManager.getSessionId(),
-        ...(deviceId !== undefined ? { deviceId } : {}),
-        ...(userId !== undefined ? { userId } : {}),
-      };
-    },
+    getIdentity,
   };
   registerClient(client, internal);
   let leave: ReturnType<typeof watchPageLeave> | undefined;
@@ -295,6 +283,7 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
       () => leave?.flush(),
     ),
   );
+  if (asDefault) setDefaultBrowserClient(client);
   if (options.autoPageView && typeof window !== 'undefined') {
     const initialRoute = currentBrowserRoute();
     if (initialRoute) client.track('page_view', {}, { route: initialRoute });
@@ -302,12 +291,20 @@ export function createBrowserClient(options: BrowserOptions): BrowserClient {
   return client;
 }
 
-export function createBrowserTelemetry(options: BrowserOptions): BrowserClient {
-  return createBrowserClient({
+export function createBrowserClient(options: BrowserOptions): BrowserClient {
+  return startBrowserClient(options, false);
+}
+
+function standardOptions(options: BrowserOptions): BrowserOptions {
+  return {
     mode: 'standard',
     offlineQueue: options.mode !== 'strict',
     ...options,
-  });
+  };
+}
+
+export function createBrowserTelemetry(options: BrowserOptions): BrowserClient {
+  return startBrowserClient(standardOptions(options), false);
 }
 
 const emptyFlushResult: FlushResult = {
@@ -329,9 +326,7 @@ export const telemetry: DefaultTelemetry = {
   init(options: BrowserOptions): BrowserClient {
     const existing = getDefaultBrowserClient();
     if (existing) return existing;
-    const client = createBrowserTelemetry(options);
-    setDefaultBrowserClient(client);
-    return client;
+    return startBrowserClient(standardOptions(options), true);
   },
   getClient() {
     return getDefaultBrowserClient();

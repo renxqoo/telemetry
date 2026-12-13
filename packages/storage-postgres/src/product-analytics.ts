@@ -16,9 +16,11 @@ export const identityBindingsSql = `(
  UNION ALL
  SELECT project_id, environment, device_id, identity_epoch, user_id FROM telemetry.identity_history
 )`;
+export const storedIdentityEpochSql =
+  "COALESCE(e.identity_epoch,CASE WHEN e.kind<>'log' THEN 0 END)";
 export const identityJoinSql = `LEFT JOIN ${identityBindingsSql} il ON il.project_id=e.project_id AND il.environment=e.environment
  AND NULLIF(e.ctx_user_id,'') IS NULL AND e.ctx_device_id IS NOT NULL
- AND il.device_id=NULLIF(e.ctx_device_id,'') AND il.identity_epoch=COALESCE(e.identity_epoch,0)
+ AND il.device_id=NULLIF(e.ctx_device_id,'') AND il.identity_epoch=${storedIdentityEpochSql}
 ${accountJoinSql}`;
 
 const keyPattern = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
