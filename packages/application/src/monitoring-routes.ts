@@ -195,6 +195,12 @@ export function registerMonitoring(
     return jsonResponse({
       ...(p.has('read:events') && {
         events: project.events,
+        event_labels: Object.fromEntries(
+          Object.entries(project.event_metadata ?? {}).map(([name, meta]) => [
+            name,
+            meta.display_name,
+          ]),
+        ),
         tags:
           project.audiences?.tags
             .filter((t) => !('environment' in t) || t.environment === q.environment)

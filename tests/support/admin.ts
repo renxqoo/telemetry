@@ -12,6 +12,7 @@ export async function adminFixture(bundle?: string, port = 0) {
   const { configuration, projectId } = fixture;
   const project = configuration.projects[0]!;
   project.name = 'Telemetry Lab';
+  project.event_metadata = { smoke_event: { display_name: '接入验证', owner: '测试组' } };
   const serverPort = port || (await freePort());
   const origin = 'http://127.0.0.1:' + serverPort;
   const reader = createPostgresStore({

@@ -353,7 +353,7 @@ export interface AnalyticsQueryPeriod {
 
 export interface AnalyticsQueryResponse extends AnalyticsQueryPeriod {
   metric: AnalyticsMetricOp;
-  granularity?: AnalyticsGranularity;
+  granularity?: AnalyticsGranularity | 'minute';
   time_field?: AnalyticsTimeField;
   time_zone?: string;
   previous_period?: AnalyticsQueryPeriod;

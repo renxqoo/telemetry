@@ -26,6 +26,9 @@ import { Empty, useApp, DataTable } from './common';
 const palette = ['#346ce3', '#05a58b', '#f39b35', '#9a68ee', '#ee6170', '#6298bd'];
 export function color(key: string, i = 0) {
   const fixed: Record<string, string> = {
+    count: '#306ae8',
+    unique_users: '#0ba58b',
+    avg_per_user: '#9665de',
     event_count: '#386be7',
     error_count: '#ed5960',
     span_count: '#09a79c',
@@ -54,6 +57,8 @@ export function Trend({
   x = 'from',
   zoom = true,
   previous,
+  comparisonLabel,
+  seriesLabels = {},
 }: {
   rows: Row[];
   keys: string;
@@ -63,6 +68,8 @@ export function Trend({
   x?: string;
   zoom?: boolean;
   previous?: Row[];
+  comparisonLabel?: string;
+  seriesLabels?: Record<string, string>;
 }) {
   const { zoom: focus } = useApp();
   const [expanded, expand] = useState(false);
@@ -71,8 +78,9 @@ export function Trend({
     [end, setEnd] = useState<number>();
   const [hidden, toggle] = useState<string[]>([]);
   const [table, view] = useState(false),
-    [compare, setCompare] = useState(false);
+    [compare, setCompare] = useState(!!comparisonLabel);
   const id = useId().replaceAll(':', '');
+  const label = (k: string) => (Object.hasOwn(seriesLabels, k) ? seriesLabels[k] : title(k));
   const metrics = keys.split(' ').filter(Boolean);
   if (!rows?.length || !metrics.length) return <Empty />;
   const visible = metrics.filter((k) => !hidden.includes(k));
@@ -80,8 +88,12 @@ export function Trend({
   const chartHeight = expanded ? Math.max(280, Math.round(window.innerHeight * 0.61)) : height;
   const comparing = previous && previous.length > 0 && compare;
   const time = x === 'from' && rows[0].to;
+  const aligned =
+    comparing && previous.length > rows.length
+      ? [...rows, ...previous.slice(rows.length).map((p) => ({ [x]: '仅对比 · ' + display(p[x]) }))]
+      : rows;
   const format = (v: any) =>
-    time
+    time && !String(v).startsWith('仅对比 · ')
       ? new Date(v).toLocaleString('zh-CN', {
           ...(Date.parse(rows[rows.length - 1].to) - Date.parse(rows[0].from) >= 86400000
             ? { month: 'numeric', day: 'numeric' }
@@ -126,7 +138,7 @@ export function Trend({
             }
           >
             <i style={{ background: color(key, i) }} />
-            {title(key)}
+            {label(key)}
           </button>
         ))}
         <div className="plot-tools">
@@ -135,10 +147,10 @@ export function Trend({
               type="button"
               aria-pressed={compare}
               onClick={() => setCompare(!compare)}
-              title="虚线代表前一个等长时段"
+              title="虚线代表对比时段"
             >
               <GitCompareArrows size={14} />
-              对比前期
+              {comparisonLabel ?? '对比前期'}
             </button>
           )}
           <button type="button" onClick={() => view(!table)}>
@@ -160,7 +172,7 @@ export function Trend({
         <DataTable
           rows={
             comparing
-              ? rows.map((r, i) => ({
+              ? aligned.map((r, i) => ({
                   ...r,
                   ...Object.fromEntries(
                     [x, ...shown].map((k) => ['previous.' + k, previous[i]?.[k]]),
@@ -168,12 +180,13 @@ export function Trend({
                 }))
               : rows
           }
+          headers={seriesLabels}
           cols={[
             x,
             ...(comparing ? ['previous.' + x] : []),
             ...shown.flatMap((k) => (comparing ? [k, 'previous.' + k] : [k])),
           ].join(' ')}
-          open={canZoom ? (r) => focus({ from: r.from, to: r.to }) : undefined}
+          open={canZoom ? (r) => r.to && focus({ from: r.from, to: r.to }) : undefined}
         />
       ) : (
         <div style={{ height: chartHeight }}>
@@ -186,7 +199,7 @@ export function Trend({
           >
             <ComposedChart
               syncId={time && !expanded ? 'window' : undefined}
-              data={comparing ? rows.map((r, i) => ({ ...r, previous: previous[i] })) : rows}
+              data={comparing ? aligned.map((r, i) => ({ ...r, previous: previous[i] })) : rows}
               margin={{ top: 12, right: 12, bottom: 0, left: -16 }}
               onMouseDown={(e) => {
                 if (canZoom && e.activeTooltipIndex != null) setStart(Number(e.activeTooltipIndex));
@@ -237,7 +250,7 @@ export function Trend({
                     ? { fill: 'var(--tone)' }
                     : { stroke: 'var(--muted-foreground)', strokeDasharray: '3 4' }
                 }
-                formatter={(v, k) => [display(v, String(k)), title(String(k))]}
+                formatter={(v, k) => [display(v, String(k)), label(String(k))]}
                 contentStyle={{
                   borderRadius: 10,
                   boxShadow: '0 8px 28px #132d5017',
@@ -282,7 +295,7 @@ export function Trend({
                     strokeWidth={1.5}
                     strokeOpacity={0.7}
                     strokeDasharray="4 4"
-                    dot={rows.length === 1}
+                    dot={previous.length === 1}
                   />
                 ))}
               {start !== undefined && end !== undefined && rows[start] && rows[end] && (
@@ -316,7 +329,7 @@ export function Trend({
           trigger.current?.focus({ preventScroll: true });
         }}
       >
-        <DialogTitle>{metrics.map(title).join(' · ')}</DialogTitle>
+        <DialogTitle>{metrics.map(label).join(' · ')}</DialogTitle>
         <DialogDescription>
           {time ? display(rows[0].from) + ' – ' + display(rows[rows.length - 1].to) + ' · ' : ''}按
           Esc 退出放大

@@ -12,7 +12,9 @@ import {
   useData,
 } from './common';
 import { Fields, JsonInput, compact } from './editor';
-import { Trend, Ranking } from './charts';
+import { Trend } from './charts';
+import { FunnelSteps, FunnelChart } from './bi-funnel';
+import { EventReport } from './bi-workbench';
 import { display, type Row } from './model';
 
 const titles: Record<string, string> = {
@@ -54,18 +56,6 @@ const time = { time_zone: timezone, time_field: 'received_at' };
 const models = ['lifecycle', 'sequence', 'attribution', 'metric'];
 function definitions(event: string, second: string, service: string) {
   const configs: Record<string, Row> = {
-    query: {
-      event_name: event,
-      kind: 'event',
-      metric: 'count',
-      metric_property: '',
-      granularity: 'hour',
-      group_by: [],
-      filters: [],
-      compare: '',
-      ...cohort,
-      ...time,
-    },
     timeseries: { granularity: 'hour', event_name: '', ...cohort },
     top: { kind: 'events', limit: 20 },
     breakdown: { dimension: 'browser', kind: 'event', event_name: '' },
@@ -108,52 +98,60 @@ function definitions(event: string, second: string, service: string) {
 }
 export function Analytics() {
   const { scope, filters, go, can } = useApp();
-  const catalog = useData('analytics/catalog', scope);
+  const catalog = useData('analytics/catalog', { environment: scope.environment });
   const tabs = Object.keys(titles).filter((k) =>
     can('read:events')
       ? k !== 'sql' || can('run:sql')
       : ['timeseries', 'top', 'breakdown', 'query', 'distribution'].includes(k),
   );
-  const tab = tabs.includes(filters.tab) ? filters.tab : tabs[0];
+  const tab = tabs.includes(filters.tab) ? filters.tab : 'query';
+  const common = ['query', 'funnel', 'retention', 'path', 'sessions', 'distribution'].filter((k) =>
+    tabs.includes(k),
+  );
+  const other = tabs.filter((k) => !common.includes(k));
   return (
     <>
-      <div className="analysis-tools">
-        {[
-          ['基础分析', 'query', 'timeseries', 'top', 'breakdown', 'distribution', 'interval'],
-          ['用户行为', 'funnel', 'retention', 'path', 'sessions', 'heatmap', 'sequence'],
-          ['进阶分析', 'lifecycle', 'attribution', 'metric', 'audience', 'governance', 'sql'],
-        ].map(([label, ...items]) => {
-          const allowed = items.filter((t) => tabs.includes(t));
-          return allowed.length ? (
-            <div role="group" aria-label={label} className="tabs" key={label}>
-              <small>{label}</small>
-              {allowed.map((t) => (
-                <button
-                  key={t}
-                  aria-pressed={tab === t}
-                  onClick={() => go('analytics', { tab: t })}
-                >
-                  {titles[t]}
-                </button>
-              ))}
-            </div>
-          ) : null;
-        })}
+      <div className="bi-tabs">
+        {common.map((t) => (
+          <button key={t} aria-pressed={tab === t} onClick={() => go('analytics', { tab: t })}>
+            {titles[t]}
+          </button>
+        ))}
+        <select
+          aria-label="更多分析"
+          value={other.includes(tab) ? tab : ''}
+          onChange={(e) => go('analytics', { tab: e.target.value })}
+        >
+          <option value="" disabled>
+            更多分析
+          </option>
+          {other.map((t) => (
+            <option key={t} value={t}>
+              {titles[t]}
+            </option>
+          ))}
+        </select>
       </div>
-      <Result value={catalog}>{(d) => <Workbench key={tab} tab={tab} catalog={d} />}</Result>
+      <Result value={catalog}>
+        {(d) =>
+          tab === 'query' ? (
+            <EventReport catalog={d} />
+          ) : (
+            <Workbench key={tab} tab={tab} catalog={d} />
+          )
+        }
+      </Result>
     </>
   );
 }
 function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
-  const { project, range, environment, scope, request, can, go, filters } = useApp();
+  const { project, range, environment, scope, request, can, go } = useApp();
   const names = Object.keys(catalog.events ?? {});
   const endpoint = models.includes(tab) ? 'model' : tab;
   const sql = tab === 'sql';
   const initial = definitions(names[0] ?? '', names[1] ?? '', scope.service || project.services[0])[
     tab
   ];
-  if (tab === 'query' && filters.event_name && can('read:events'))
-    initial.event_name = filters.event_name;
   if (!can('read:events') && initial.kind) {
     initial.kind = tab === 'top' ? 'errors' : 'error';
     initial.event_name = '';
@@ -166,9 +164,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
   const [invalid, markInvalid] = useState(false);
   const [job, save] = useState({ save_as: '', interval_seconds: '' });
   const [executed, remember] = useState<Row>();
-  const asyncCapable = ['query', 'funnel', 'path', 'model', 'audience', 'governance'].includes(
-    endpoint,
-  );
+  const asyncCapable = ['funnel', 'path', 'model', 'audience', 'governance'].includes(endpoint);
   const choices = {
     event_name: ['', ...names],
     cohort_event: names,
@@ -207,7 +203,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         ...compact(value),
         environment,
         ...range,
-        steps: value.steps.map((s: Row) => compact({ service: scope.service, ...s })),
+        steps: value.steps.map((s: Row) => compact({ ...s, service: s.service || scope.service })),
       };
     return compact({
       ...scope,
@@ -277,6 +273,27 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           />
         ) : json ? (
           <JsonInput value={value} set={set} onInvalid={markInvalid} />
+        ) : tab === 'funnel' ? (
+          (() => {
+            const { steps, ...settings } = value;
+            if (!Array.isArray(steps) || steps.some((s) => !s || typeof s.name !== 'string'))
+              return <Failure error="请在高级模式检查步骤中的事件名称" />;
+            return (
+              <>
+                <FunnelSteps
+                  catalog={catalog}
+                  steps={steps}
+                  set={(next) => set({ ...value, steps: next })}
+                />
+                <Fields
+                  value={settings}
+                  set={(next) => set({ ...next, steps })}
+                  choices={choices}
+                  parent={tab}
+                />
+              </>
+            );
+          })()
         ) : (
           <Fields value={value} set={set} choices={choices} parent={tab} />
         )}
@@ -325,7 +342,12 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
                 : ''
           }
         >
-          <Visual data={response} tab={tab} drill={(v) => void run('now', v)} />
+          <Visual
+            data={response}
+            labels={catalog.event_labels ?? {}}
+            tab={tab}
+            drill={(v) => void run('now', v)}
+          />
           {response.members?.next_after_user_id && (
             <Button
               onClick={() =>
@@ -351,7 +373,17 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     </>
   );
 }
-function Visual({ data: d, tab, drill }: { data: Row; tab: string; drill: (v: Row) => void }) {
+function Visual({
+  data: d,
+  tab,
+  drill,
+  labels,
+}: {
+  labels: Record<string, string>;
+  data: Row;
+  tab: string;
+  drill: (v: Row) => void;
+}) {
   const rows: Row[] =
     d.points ??
     (Array.isArray(d.rows) ? d.rows : undefined) ??
@@ -426,27 +458,7 @@ function Visual({ data: d, tab, drill }: { data: Row; tab: string; drill: (v: Ro
           })}
         </div>
       ) : tab === 'funnel' ? (
-        <>
-          <Ranking
-            rows={d.steps}
-            label="name"
-            metric="users"
-            open={(r) => drill({ drilldown: { step: r.step, status: 'converted' } })}
-          />
-          <DataTable
-            rows={d.steps}
-            actions={(r) =>
-              r.step < d.steps.length && (
-                <Button
-                  variant="outline"
-                  onClick={() => drill({ drilldown: { step: r.step, status: 'dropped' } })}
-                >
-                  流失名单
-                </Button>
-              )
-            }
-          />
-        </>
+        <FunnelChart data={d} labels={labels} drill={drill} />
       ) : tab === 'path' ? (
         <Paths
           rows={d.edges}

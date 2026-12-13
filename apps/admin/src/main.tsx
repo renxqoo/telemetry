@@ -17,6 +17,7 @@ import {
   Boxes,
   Bug,
   ChartNoAxesCombined,
+  ChartPie,
   ChevronDown,
   ClipboardList,
   Clock,
@@ -55,7 +56,15 @@ import {
   CommandList,
 } from './components/ui/command';
 import { Button, Choice, Context, client, requester, Failure, Input, Drawer } from './common';
-import { sharedView, params, period, type Range, type Row, type Session } from './model';
+import {
+  sharedView,
+  maxWindowDays,
+  params,
+  period,
+  type Range,
+  type Row,
+  type Session,
+} from './model';
 import { SignIn, Logo, Account } from './auth';
 import { Overview, Dependencies } from './dashboard';
 import { Explore, Issues, Traces } from './explore';
@@ -64,6 +73,9 @@ import { Alerts, Boards, Deliveries, Jobs, People } from './operations';
 import './styles/index.css';
 import './styles/app.css';
 import './styles/experience.css';
+const BusinessOverview = lazy(() =>
+  import('./bi-workbench').then((m) => ({ default: m.BusinessOverview })),
+);
 const Analytics = lazy(() => import('./analytics').then((m) => ({ default: m.Analytics })));
 const Replays = lazy(() => import('./replay').then((m) => ({ default: m.Replays })));
 type Page = [string, string, LucideIcon, ComponentType<{ accept: () => void }>, string];
@@ -71,6 +83,17 @@ const monitored = 'read:events read:errors read:traces';
 const rules = 'read:errors manage:alerts admin:control';
 const admin = 'admin:control platform';
 const groups: [string, Page[]][] = [
+  [
+    '数据分析',
+    [
+      ['insights', '数据概览', ChartPie, BusinessOverview, 'read:events'],
+      ['analytics', '事件分析', ChartNoAxesCombined, Analytics, 'read:events read:errors'],
+      ['events', '事件检索', Activity, Explore, 'read:events'],
+      ['boards', '自定义看板', LayoutGrid, Boards, monitored],
+      ['people', '用户与账号', UserRound, People, 'read:events read:errors'],
+      ['jobs', '任务中心', ListChecks, Jobs, 'read:events'],
+    ],
+  ],
   [
     '监控',
     [
@@ -80,20 +103,18 @@ const groups: [string, Page[]][] = [
       ['traces', '链路性能', Workflow, Traces, 'read:traces'],
       ['dependencies', '服务依赖', Network, Dependencies, 'read:traces'],
       ['logs', '日志检索', FileText, Explore, 'read:logs'],
-      ['events', '事件检索', Activity, Explore, 'read:events'],
+
       ['errors', '异常样本', ClipboardList, Explore, 'read:errors'],
-      ['boards', '自定义看板', LayoutGrid, Boards, monitored],
     ],
   ],
   [
-    '告警与分析',
+    '告警与接入',
     [
       ['alerts', '告警规则', Bell, Alerts, rules],
       ['deliveries', '投递分析', ArrowRightLeft, Deliveries, rules],
-      ['analytics', '事件分析', ChartNoAxesCombined, Analytics, 'read:events read:errors'],
-      ['jobs', '任务中心', ListChecks, Jobs, 'read:events'],
+
       ['replays', '会话回放', PlayCircle, Replays, 'read:replays'],
-      ['people', '用户与账号', UserRound, People, 'read:events read:errors'],
+
       ['diagnostics', '接入诊断', RadioTower, Diagnostics, 'read:events read:errors admin:control'],
       [
         'releases',
@@ -125,6 +146,7 @@ const presets: Record<string, number> = {
   '近 6 小时': 360,
   '近 24 小时': 1440,
   '近 7 天': 10080,
+  '近 30 天': 43200,
 };
 const hints: Record<string, string> = {
   me: '查看当前授权与会话，管理登录密码',
@@ -210,8 +232,8 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   const [search, find] = useState(false),
     [term, type] = useState(''),
     [custom, open] = useState(false);
-  const [preset, presetChange] = useState(entry.valid ? '自定义' : '近 1 小时'),
-    [range, setRange] = useState(entry.valid ? entry.range : period(60)),
+  const [selectedPreset, presetChange] = useState(entry.valid ? '自定义' : '近 1 小时'),
+    [selectedRange, setRange] = useState(entry.valid ? entry.range : period(60)),
     [auto, tick] = useState('暂停刷新'),
     [error, fail] = useState<unknown>();
   const project = session.projects.find((p) => p.id === projectId) ??
@@ -246,8 +268,21 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   const pages = visible.flatMap(([, items]) => items);
   const me: Page = ['me', '个人安全', UserRound, Account, ''];
   const [page, label, , View] =
-    location.page === 'me' ? me : (pages.find(([key]) => key === location.page) ?? pages[0] ?? me);
+    location.page === 'me'
+      ? me
+      : (pages.find(([key]) => key === location.page) ??
+        pages.find(([key]) => key === 'insights') ??
+        pages.find(([key]) => key === 'overview') ??
+        pages[0] ??
+        me);
   const filters = page === location.page ? location.filters : {};
+  const maxDays = maxWindowDays(page, filters.tab);
+  const shortened =
+    Date.parse(selectedRange.to) - Date.parse(selectedRange.from) > maxDays * 86400000;
+  const range = shortened ? period(maxDays * 1440, Date.parse(selectedRange.to)) : selectedRange;
+  const preset = shortened ? '自定义' : selectedPreset;
+  const keepAnalysis =
+    page === 'insights' || (page === 'analytics' && (!filters.tab || filters.tab === 'query'));
   const scope = { environment, service: service || undefined };
   const request = requester(session, project.id, () => accept());
   const pause = () => tick('暂停刷新');
@@ -268,8 +303,8 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       switchEnv(environment);
       switchService(service);
       setLocation(location);
-      setRange(range);
-      presetChange(preset);
+      setRange(selectedRange);
+      presetChange(selectedPreset);
       pause();
       remember(beforeZoom);
       requestAnimationFrame(() => window.scrollTo(0, scroll));
@@ -468,7 +503,13 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 switchProject(e.target.value);
                 switchEnv('');
                 switchService('');
-                go('overview');
+                go(
+                  session.projects
+                    .find((p) => p.id === e.target.value)
+                    ?.permissions.includes('read:events')
+                    ? 'insights'
+                    : 'overview',
+                );
               }}
             >
               {session.projects.map((p) => (
@@ -521,7 +562,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
             <div className="pagehead">
               <div>
                 <h1 tabIndex={-1}>{label}</h1>
-                <small>{timed ? windowLabel(range) : hints[page]}</small>
+                <small>
+                  {timed ? windowLabel(range) : hints[page]}
+                  {timed && shortened ? ' · 本页仅展示所选区间最后 ' + maxDays + ' 天' : ''}
+                </small>
               </div>
               <div className="row">
                 {environment &&
@@ -545,7 +589,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                       empty="全部服务"
                       onChange={(v) => {
                         switchService(v);
-                        go(page);
+                        if (!keepAnalysis) go(page, page === 'analytics' ? filters : {});
                       }}
                     />
                   )}
@@ -553,7 +597,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                   <>
                     <Choice
                       label="时间范围"
-                      options={[...Object.keys(presets), '自定义']}
+                      options={[
+                        ...Object.keys(presets).filter((k) => presets[k] <= maxDays * 1440),
+                        '自定义',
+                      ]}
                       value={preset}
                       onChange={(v) => {
                         if (v === '自定义') open(true);
@@ -647,7 +694,13 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
               <Suspense fallback={<p>正在加载页面…</p>}>
                 <View
                   accept={() => accept()}
-                  key={JSON.stringify([project.id, environment, service, page, filters])}
+                  key={JSON.stringify([
+                    project.id,
+                    environment,
+                    keepAnalysis ? '' : service,
+                    page,
+                    filters,
+                  ])}
                 />
               </Suspense>
             )}
@@ -661,7 +714,11 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
         </div>
       )}
       {custom && (
-        <Drawer name="自定义时间" desc="使用本地时区，时间窗最多 7 天。" close={() => open(false)}>
+        <Drawer
+          name="自定义时间"
+          desc={'使用本地时区，时间窗最多 ' + maxDays + ' 天。'}
+          close={() => open(false)}
+        >
           <form
             className="stack"
             onSubmit={(e) => {
@@ -669,7 +726,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
               const data = new FormData(e.currentTarget);
               const a = new Date(data.get('from') as string),
                 b = new Date(data.get('to') as string);
-              if (!(b > a) || b.getTime() - a.getTime() > 604800000) {
+              if (!(b > a) || b.getTime() - a.getTime() > maxDays * 86400000) {
                 e.currentTarget.querySelector('input')!.setCustomValidity('时间范围无效');
                 e.currentTarget.reportValidity();
                 return;
@@ -679,6 +736,32 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
             }}
             onInput={(e) => e.currentTarget.querySelector('input')!.setCustomValidity('')}
           >
+            <div className="row">
+              {['今天', '昨天', '本周至今', '本月至今'].map((label, index) => {
+                const now = new Date();
+                const from = new Date(now);
+                from.setHours(0, 0, 0, 0);
+                const to = index === 1 ? new Date(from) : now;
+                if (index === 1) from.setDate(from.getDate() - 1);
+                if (index === 2) from.setDate(from.getDate() - ((from.getDay() + 6) % 7));
+                if (index === 3) from.setDate(1);
+                if (+to <= +from || +to - +from > maxDays * 86400000) return null;
+                return (
+                  <Button
+                    key={label}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      zoom({ from: from.toISOString(), to: to.toISOString() });
+                      open(false);
+                    }}
+                  >
+                    {label}
+                  </Button>
+                );
+              })}
+            </div>
             {(['from', 'to'] as const).map((k) => (
               <label key={k}>
                 {k === 'from' ? '开始' : '结束'}

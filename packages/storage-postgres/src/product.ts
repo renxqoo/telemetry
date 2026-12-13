@@ -1925,7 +1925,10 @@ LIMIT $10`,
         input.kind ? [input.kind] : ['event', 'error'],
       );
       if (
-        (input.time_zone !== undefined && !input.granularity) ||
+        (input.time_zone !== undefined &&
+          !input.granularity &&
+          !input.audience &&
+          !['previous_week', 'previous_month', 'previous_year'].includes(input.compare ?? '')) ||
         (input.event_name && input.event_names)
       )
         throw new StoreError('invalid_request');
@@ -2013,7 +2016,12 @@ LIMIT $10`,
         let colPos = 0;
 
         if (input.granularity) {
-          const unit = input.granularity === 'day' ? 'day' : 'hour';
+          const unit =
+            input.granularity === 'day'
+              ? 'day'
+              : input.granularity === 'minute'
+                ? 'minute'
+                : 'hour';
           params.push(input.time_zone ?? 'UTC');
           innerGroupSelects.push(
             `date_trunc('${unit}', ${timeColumn}, $${params.length}::text) AS bucket`,

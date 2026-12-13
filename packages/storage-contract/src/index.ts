@@ -612,7 +612,7 @@ export interface AnalyticsGenericQuery extends AudienceSelection {
   metric_property?: string;
   filters?: AnalyticsFilter[];
   group_by?: string[];
-  granularity?: AnalyticsGranularity;
+  granularity?: AnalyticsQueryResponse['granularity'];
   limit: number;
 }
 

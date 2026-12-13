@@ -274,12 +274,14 @@ export function DataTable({
   open,
   actions,
   format,
+  headers = {},
 }: {
   rows?: Row[];
   cols?: string;
   open?: (r: Row) => void;
   actions?: (r: Row) => ReactNode;
   format?: (key: string, row: Row) => ReactNode;
+  headers?: Record<string, string>;
 }) {
   const keys = cols
     ? cols.split(' ')
@@ -321,6 +323,9 @@ export function DataTable({
           <thead>
             <tr>
               {table.getAllLeafColumns().map((column) => {
+                const label = Object.hasOwn(headers, column.id)
+                  ? headers[column.id]
+                  : title(column.id);
                 const order = column.getIsSorted();
                 const Icon = order === 'asc' ? ArrowUp : order === 'desc' ? ArrowDown : ArrowUpDown;
                 return (
@@ -335,10 +340,10 @@ export function DataTable({
                       className="sorter"
                       type="button"
                       title="仅排序本页，依次为升序、降序、原始顺序"
-                      aria-label={'按' + title(column.id) + '排序'}
+                      aria-label={'按' + label + '排序'}
                       onClick={column.getToggleSortingHandler()}
                     >
-                      {title(column.id)}
+                      {label}
                       <Icon size={13} />
                     </button>
                   </th>

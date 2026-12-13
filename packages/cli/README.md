@@ -60,7 +60,7 @@ To delete a server recording, run `replays delete --environment production --ser
 - `analytics timeseries --environment production [--granularity hour|day] [--from ...] [--to ...] [--service ...] [--event_name ...]`
 - `analytics top --environment production [--kind events|errors|logs|spans] [--limit 20]`
 - `analytics funnel --environment production --steps page_view,checkout_started [--window 3600] [--join_property order_id] [--group_by ctx.platform] [--filters '[...]']`
-- `analytics query --environment production --metric count|unique_users|avg_per_user|distinct_count|sum|avg|min|max|p50|p95|p99 [--metric_property prop.amount] [--event_name pay] [--group_by prop.plan,user.tier] [--filters '[...]'] [--granularity hour|day]`
+- `analytics query --environment production --metric count|unique_users|avg_per_user|distinct_count|sum|avg|min|max|p50|p95|p99 [--metric_property prop.amount] [--event_name pay] [--group_by prop.plan,user.tier] [--filters '[...]'] [--granularity minute|hour|day]`
 - `analytics sql --environment production --sql "SELECT name, count(*) FROM telemetry_events GROUP BY 1" [--limit 1000] [--format json|csv] [--out /abs/result.csv]`
 - `analytics path --environment production --anchor_event page_view [--direction forward|backward] [--mode event|route] [--anchor_route /home] [--max_steps 5] [--session_gap_seconds 1800]`
 - `analytics sessions --environment production [--service web] [--source browser] [--group_by platform|device_type|os|browser|utm_source|release|country|region] [--limit 50]`

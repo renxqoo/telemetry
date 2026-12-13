@@ -363,6 +363,12 @@ export function percent(current: number, previous: number | undefined) {
   const delta = 100 * (current / previous - 1);
   return (delta > 0 ? '+' : '') + delta.toFixed(1) + '%';
 }
+export function maxWindowDays(page: string, tab?: string) {
+  return page === 'insights' ||
+    (page === 'analytics' && (!tab || tab === 'query' || tab === 'funnel'))
+    ? 30
+    : 7;
+}
 export function sharedView(session: Session, fragment: string) {
   const [page, raw] = fragment.replace(/^#/, '').split('?');
   const args = new URLSearchParams(raw);
@@ -377,7 +383,7 @@ export function sharedView(session: Session, fragment: string) {
     (!service || project.services.includes(service)) &&
     project.environments.includes(environment) &&
     span > 0 &&
-    span <= 604800000;
+    span <= maxWindowDays(page) * 86400000;
   return {
     page,
     valid,

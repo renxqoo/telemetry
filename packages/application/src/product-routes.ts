@@ -268,7 +268,7 @@ const analyticsQuerySchema = z.strictObject({
   metric_property: z.string().min(1).max(128).optional(),
   filters: z.array(analyticsFilterSchema).max(16).optional(),
   group_by: z.array(z.string().min(1).max(128)).max(3).optional(),
-  granularity: z.enum(['hour', 'day']).optional(),
+  granularity: z.enum(['minute', 'hour', 'day']).optional(),
   limit: z.number().int().min(1).max(200).default(50),
 });
 
@@ -1321,7 +1321,14 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
     const body = parseBody(analyticsQuerySchema, await runtime.readJson(request));
-    if (body.time_zone && !body.granularity) throw new HttpError('invalid_request');
+    if (
+      body.time_zone &&
+      !body.granularity &&
+      !body.tag &&
+      !body.segment &&
+      !['previous_week', 'previous_month', 'previous_year'].includes(body.compare ?? '')
+    )
+      throw new HttpError('invalid_request');
     if (body.event_names && body.event_name) throw new HttpError('invalid_request');
     if (body.compare === 'custom') {
       if (!body.compare_from || !body.compare_to) throw new HttpError('invalid_request');

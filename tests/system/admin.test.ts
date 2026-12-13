@@ -70,6 +70,31 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
       undefined,
       400,
     );
+    const minutes = await call('analytics/query', 'POST', {
+      environment: 'test',
+      kind: 'event',
+      granularity: 'minute',
+      metric: 'count',
+      group_by: ['service'],
+      time_zone: 'Asia/Singapore',
+      limit: 200,
+      from: new Date(Date.now() - 7200000).toISOString(),
+      to: new Date().toISOString(),
+    });
+    expect(minutes.granularity).toBe('minute');
+    expect(new Set(minutes.rows.map((r: { bucket: string }) => r.bucket)).size).toBeGreaterThan(5);
+    expect(
+      minutes.rows
+        .filter((r: { group: { service: string } }) => r.group.service === 'web')
+        .reduce((sum: number, r: { value: number }) => sum + r.value, 0),
+    ).toBe(6);
+    expect(minutes.rows.reduce((sum: number, r: { value: number }) => sum + r.value, 0)).toBe(16);
+    await call(
+      'analytics/query',
+      'POST',
+      { environment: 'test', kind: 'event', granularity: 'second' },
+      400,
+    );
     const job = await call(
       'analytics/query?async=true',
       'POST',
@@ -86,7 +111,8 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
     });
     await call('console/audit?' + time);
     await call('analytics/jobs?environment=test');
-    await call('analytics/catalog?environment=test');
+    const catalog = await call('analytics/catalog?environment=test');
+    expect(catalog.event_labels).toEqual({ smoke_event: '接入验证' });
     await call('admin/projects/' + projectId);
     const board = {
       name: 'Monitor',

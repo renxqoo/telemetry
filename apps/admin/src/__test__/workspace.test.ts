@@ -20,7 +20,16 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await page.getByPlaceholder('请输入登录名').fill(auth.login);
   await page.getByPlaceholder('请输入密码').fill(auth.password);
   await button('登录管理台').click();
-  await expect.element(byText('服务概况')).toBeVisible();
+  await expect.element(byText('事件排行'), { timeout: 3000 }).toBeVisible();
+  await expect.element(page.getByRole('button', { name: '接入验证', exact: true })).toBeVisible();
+  await button('接入验证').click();
+  await expect.element(page.getByLabelText('事件名', { exact: true })).toHaveValue('smoke_event');
+  await expect.element(byText('查询结果'), { timeout: 4500 }).toBeVisible();
+  const service = page.getByLabelText('服务', { exact: true });
+  await service.selectOptions('web');
+  await expect.element(page.getByLabelText('事件名', { exact: true })).toHaveValue('smoke_event');
+  await service.selectOptions('');
+  await open('监控总览', '服务概况');
   await button('对比前期').first().click();
   await button('放大图表').first().click();
   const enlarged = page.getByRole('dialog');
@@ -95,7 +104,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await open('投递分析', '通道投递明细');
   await open('事件分析', '执行查询');
   await button('执行查询').click();
-  await expect.element(byText('查询结果')).toBeVisible();
+  await expect.element(byText('查询结果'), { timeout: 4500 }).toBeVisible();
   for (const tab of [
     '趋势',
     '排行',
@@ -107,9 +116,23 @@ it('moves from monitored signals to investigation and checks the authorized mana
     '会话',
     '质量巡检',
   ]) {
-    await button(tab).click();
+    if (['趋势', '排行', '维度分解', '质量巡检'].includes(tab))
+      await page
+        .getByLabelText('更多分析')
+        .selectOptions(page.getByRole('option', { name: tab, exact: true }));
+    else await button(tab).click();
+    if (tab === '转化漏斗') {
+      await service.selectOptions('web');
+      await page.getByLabelText('步骤 1 事件').selectOptions('smoke_event');
+      await page.getByLabelText('步骤 2 事件').selectOptions('smoke_event');
+    }
     await button('执行查询').click();
-    await expect.element(byText('查询结果')).toBeVisible();
+    await expect.element(byText('查询结果'), { timeout: 4500 }).toBeVisible();
+    if (tab === '转化漏斗') {
+      await expect.element(page.getByText(/整体转化率/)).toBeVisible();
+      await expect.element(page.getByTitle('查看到达名单').first()).toBeVisible();
+      await service.selectOptions('');
+    }
   }
   await open('任务中心', '个人任务');
   await open('会话回放', '选择回放服务');

@@ -42,6 +42,56 @@ test('operators can inspect populated dashboards, open project policy settings a
     await page.getByText('登录管理台', { exact: true }).click();
     const nav = (text: string) =>
       page.locator('nav').getByRole('button', { name: text, exact: true }).click();
+    await expect(page.getByRole('heading', { name: '数据概览' })).toBeVisible();
+    const cards = page.locator('.bi-kpi');
+    await expect(cards.nth(0)).toContainText('480');
+    await expect(cards.nth(1)).toContainText('7');
+    await expect(cards.nth(2)).toContainText('68.57');
+    await expect(page.getByRole('button', { name: '接入验证', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: '接入验证', exact: true }).click();
+    await expect(page.getByLabel('事件名', { exact: true })).toHaveValue('smoke_event');
+    await page.getByRole('button', { name: '分组对比' }).click();
+    await expect(page.getByRole('button', { name: '1 · api' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '2 · web' })).toBeVisible();
+    const exported = page.waitForEvent('download');
+    await page.getByRole('button', { name: '导出分组' }).click();
+    const csv = await readFile(await (await exported).path(), 'utf8');
+    expect(csv).toContain('"api","api","320"');
+    expect(csv).toContain('"web","web","160"');
+    await page.getByRole('button', { name: '筛选', exact: true }).click();
+    await page.getByRole('button', { name: '添加条件' }).click();
+    await page.getByLabel('筛选值 1').selectOption('web');
+    await page.getByRole('button', { name: '应用条件' }).click();
+    await expect(cards.nth(0)).toContainText('160');
+    await expect(cards.nth(1)).toContainText('7');
+    await cards.nth(1).click();
+    await expect(page.getByRole('heading', { name: '触发人数趋势' })).toBeVisible();
+    await page.getByLabel('服务', { exact: true }).selectOption('web');
+    await page.getByRole('button', { name: '转化漏斗', exact: true }).click();
+    await page.getByLabel('步骤 1 服务').selectOption('api');
+    await page.getByLabel('步骤 1 服务').selectOption('');
+    await page.getByLabel('步骤 1 事件').selectOption('smoke_event');
+    await page.getByLabel('步骤 2 事件').selectOption('smoke_event');
+    const funnel = page.waitForRequest(
+      (r) => r.url().endsWith('/v1/analytics/funnel') && r.method() === 'POST',
+    );
+    await page.getByRole('button', { name: '执行查询' }).click();
+    expect((await funnel).postDataJSON().steps).toMatchObject([
+      { service: 'web' },
+      { service: 'web' },
+    ]);
+    await expect(page.getByText(/整体转化率/)).toBeVisible();
+    await page.getByLabel('服务', { exact: true }).selectOption('');
+    await nav('数据概览');
+    await page.getByLabel('时间范围', { exact: true }).selectOption('近 30 天');
+    await expect(page.getByRole('button', { name: '按天', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(cards.first()).toContainText('480');
+    await nav('监控总览');
+    await expect(page.getByText(/本页仅展示所选区间最后 7 天/)).toBeVisible();
+    await page.getByLabel('时间范围', { exact: true }).selectOption('近 1 小时');
     await expect(page.locator('.kpi').first()).toContainText('480');
     await expect(page.locator('.trend svg.recharts-surface').first()).toBeVisible();
     await page.getByRole('button', { name: '折叠侧栏' }).click();
@@ -96,7 +146,7 @@ test('operators can inspect populated dashboards, open project policy settings a
     await expect(page.locator('.pager')).toContainText('第 2 页');
     await nav('监控总览');
     const destinations = await page.locator('nav button').allTextContents();
-    expect(destinations).toHaveLength(25);
+    expect(destinations).toHaveLength(26);
     await page.setViewportSize({ width: 390, height: 840 });
     const menu = page.getByLabel('菜单', { exact: true });
     await menu.click();

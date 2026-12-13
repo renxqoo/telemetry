@@ -151,11 +151,28 @@ it('applies one current audience to both periods using the selected clock and lo
       '--compare',
       'previous_period',
     ]);
+    const totals = await cli(['query', '--event_name', 'opened', '--compare', 'previous_period']);
+    expect(totals.rows).toEqual([{ group: {}, value: 2, event_count: 2, unique_users: 1 }]);
+    expect(totals.previous_period.rows).toMatchObject([{ value: 1, unique_users: 1 }]);
     expect(result.rows).toHaveLength(2);
     expect(result.previous_period.rows).toMatchObject([{ value: 1, unique_users: 1 }]);
   } finally {
     await app.close();
   }
+});
+
+it('keeps a 31-day previous calendar window in local time for unbucketed rankings', async () => {
+  const result = await query({
+    from: '2025-03-31T16:00:00.000Z',
+    to: '2025-04-30T16:00:00.000Z',
+    group_by: ['service'],
+    compare: 'previous_month',
+    time_zone: 'Asia/Singapore',
+  });
+  expect(result.previous_period?.range).toEqual({
+    from: '2025-02-28T16:00:00.000Z',
+    to: '2025-03-31T16:00:00.000Z',
+  });
 });
 
 it('keeps receipt time and the UTC response shape by default but includes late arrivals on the event clock', async () => {

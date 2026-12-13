@@ -1,0 +1,760 @@
+import { useState } from 'react';
+import { ArrowRight, Filter, Plus, RotateCcw, Search, X, Timer } from 'lucide-react';
+import { Button, Input, Drawer, Failure, useApp, Result, useData, Empty } from './common';
+import { compact, JsonInput } from './editor';
+import { type Row } from './model';
+import { BiReport } from './bi-charts';
+import {
+  basic,
+  dimensions,
+  eventLabel,
+  metrics,
+  comparisons,
+  availableGrains,
+  autoGrain,
+  reportQueries,
+} from './bi-data';
+import './styles/bi.css';
+
+const operators: Record<string, string> = {
+  eq: '等于',
+  neq: '不等于',
+  contains: '包含',
+  exists: '有值',
+  gt: '大于',
+  gte: '不小于',
+  lt: '小于',
+  lte: '不大于',
+  in: '属于任一值',
+};
+function Select({
+  name,
+  value,
+  change,
+  options,
+  empty,
+}: {
+  name: string;
+  value: string;
+  change: (v: string) => void;
+  options: Record<string, string>;
+  empty?: string;
+}) {
+  return (
+    <select aria-label={name} value={value} onChange={(e) => change(e.target.value)}>
+      {empty && <option value="">{empty}</option>}
+      {value && !Object.hasOwn(options, value) && <option value={value}>{value}</option>}
+      {Object.entries(options).map(([k, v]) => (
+        <option key={k} value={k}>
+          {v}
+        </option>
+      ))}
+    </select>
+  );
+}
+function validField(key: unknown) {
+  return (
+    typeof key === 'string' &&
+    (Object.hasOwn(dimensions, key) ||
+      key === 'kind' ||
+      /^(prop|user|ctx)\.[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(key))
+  );
+}
+function validFilter(row: Row) {
+  if (
+    !row ||
+    !validField(row.field) ||
+    typeof row.op !== 'string' ||
+    !Object.hasOwn(operators, row.op)
+  )
+    return false;
+  const scalar = (v: unknown) =>
+    typeof v === 'string'
+      ? !!v.trim() && v.length <= 256
+      : typeof v === 'boolean' || Number.isFinite(v) || v === null;
+  if (row.op === 'exists') return true;
+  if (row.op === 'in')
+    return (
+      Array.isArray(row.value) &&
+      row.value.length > 0 &&
+      row.value.length <= 64 &&
+      row.value.every(scalar)
+    );
+  if (row.op === 'contains') return typeof row.value === 'string' && scalar(row.value);
+  if (row.op === 'eq' || row.op === 'neq') return scalar(row.value);
+  return Number.isFinite(row.value);
+}
+function Conditions({
+  initial,
+  apply,
+  close,
+  fields,
+  catalog,
+}: {
+  initial: Row;
+  apply: (patch: Row) => void;
+  close: () => void;
+  fields: Record<string, string>;
+  catalog: Row;
+}) {
+  const [state, set] = useState<Row>({
+    filters: initial.filters,
+    group_by: initial.group_by,
+    time_field: initial.time_field,
+    tag: initial.tag,
+    segment: initial.segment,
+  });
+  const [advanced, mode] = useState(false);
+  const [invalid, mark] = useState(false);
+  const [error, fail] = useState('');
+  const update = (key: string, v: unknown) => set({ ...state, [key]: v });
+  const rows: Row[] = state.filters;
+  const groups: string[] = state.group_by;
+  const { project } = useApp();
+  const unsupported = Object.keys(state).filter(
+    (k) => !['filters', 'group_by', 'time_field', 'tag', 'segment'].includes(k),
+  );
+  const valid =
+    !unsupported.length &&
+    Array.isArray(rows) &&
+    rows.length <= 16 &&
+    rows.every(validFilter) &&
+    Array.isArray(groups) &&
+    groups.length <= 3 &&
+    groups.every(validField) &&
+    new Set(groups).size === groups.length &&
+    ['received_at', 'occurred_at'].includes(state.time_field) &&
+    [state.tag, state.segment].every((v) => v === undefined || typeof v === 'string');
+  function submit() {
+    if (!valid) {
+      fail('请补全筛选字段与值，分组最多选三个且不能重复');
+      return;
+    }
+    apply({
+      filters: rows,
+      group_by: groups,
+      time_field: state.time_field,
+      tag: state.tag ?? '',
+      segment: state.segment ?? '',
+    });
+    close();
+  }
+  return (
+    <Drawer
+      name="筛选与分组"
+      desc="条件之间为「且」的关系，趋势展示筛选后的整体数据。分组明细按整个时段计算。"
+      close={close}
+    >
+      <div className="between">
+        <h3>分析条件</h3>
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => mode(!advanced)}
+          disabled={invalid || (advanced && !valid)}
+        >
+          {advanced ? '表单模式' : '高级模式'}
+        </Button>
+      </div>
+      {advanced ? (
+        <>
+          <JsonInput value={state} set={set} onInvalid={mark} />
+          {unsupported.length > 0 && (
+            <Failure error={'不支持的条件字段 ' + unsupported.join('、')} />
+          )}
+        </>
+      ) : (
+        <>
+          <div className="formbox stack">
+            <div className="between">
+              <b>筛选条件</b>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={rows.length >= 16}
+                onClick={() =>
+                  update('filters', [...rows, { field: 'service', op: 'eq', value: '' }])
+                }
+              >
+                <Plus />
+                添加条件
+              </Button>
+            </div>
+            {!rows.length && <small>未添加条件，统计所选范围内的全部记录。</small>}
+            {rows.map((r, i) => {
+              const modify = (v: Row) =>
+                update(
+                  'filters',
+                  rows.map((item, j) => (i === j ? v : item)),
+                );
+              const numeric = ['gt', 'gte', 'lt', 'lte'].includes(r.op);
+              const choices =
+                ['eq', 'neq'].includes(r.op) && r.value !== null
+                  ? r.field === 'service' && project.services.length
+                    ? Object.fromEntries(project.services.map((s) => [s, s]))
+                    : r.field === 'source'
+                      ? { browser: '浏览器', server: '服务端' }
+                      : undefined
+                  : undefined;
+              return (
+                <div className="bi-condition" key={i}>
+                  <Select
+                    name={'筛选字段 ' + (i + 1)}
+                    value={r.field}
+                    options={fields}
+                    change={(field) => modify({ field, op: 'eq', value: '' })}
+                  />
+                  <Select
+                    name={'筛选关系 ' + (i + 1)}
+                    value={r.op}
+                    options={operators}
+                    change={(op) =>
+                      modify({
+                        field: r.field,
+                        op,
+                        ...(op !== 'exists' && { value: op === 'in' ? [''] : '' }),
+                      })
+                    }
+                  />
+                  {choices ? (
+                    <Select
+                      name={'筛选值 ' + (i + 1)}
+                      value={r.value}
+                      empty="请选择"
+                      options={choices}
+                      change={(value) => modify({ ...r, value })}
+                    />
+                  ) : r.op !== 'exists' ? (
+                    <Input
+                      type={numeric ? 'number' : 'text'}
+                      aria-label={'筛选值 ' + (i + 1)}
+                      placeholder={
+                        r.value === null
+                          ? '空值'
+                          : r.op === 'in'
+                            ? '多个值用逗号分隔'
+                            : '输入筛选值'
+                      }
+                      value={Array.isArray(r.value) ? r.value.join(',') : (r.value ?? '')}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        modify({
+                          ...r,
+                          value:
+                            numeric && v !== '' ? Number(v) : r.op === 'in' ? v.split(/[,，]/) : v,
+                        });
+                      }}
+                    />
+                  ) : (
+                    <span />
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label={'删除条件 ' + (i + 1)}
+                    onClick={() =>
+                      update(
+                        'filters',
+                        rows.filter((_, j) => i !== j),
+                      )
+                    }
+                  >
+                    <X />
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="formbox stack">
+            <div className="between">
+              <b>分组维度</b>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={groups.length >= 3}
+                onClick={() =>
+                  update('group_by', [
+                    ...groups,
+                    Object.keys(fields).find((k) => !groups.includes(k)),
+                  ])
+                }
+              >
+                <Plus />
+                添加维度
+              </Button>
+            </div>
+            {groups.map((k, i) => (
+              <div className="row" key={i}>
+                <Select
+                  name={'分组维度 ' + (i + 1)}
+                  value={k}
+                  options={fields}
+                  change={(v) =>
+                    update(
+                      'group_by',
+                      groups.map((s, j) => (j === i ? v : s)),
+                    )
+                  }
+                />
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={'删除维度 ' + (i + 1)}
+                  onClick={() =>
+                    update(
+                      'group_by',
+                      groups.filter((_, j) => i !== j),
+                    )
+                  }
+                >
+                  <X />
+                </Button>
+              </div>
+            ))}
+          </div>
+          <label>
+            时间口径
+            <Select
+              name="时间口径"
+              value={state.time_field}
+              options={{ received_at: '接收时间', occurred_at: '发生时间' }}
+              change={(v) => update('time_field', v)}
+            />
+          </label>
+          {initial.kind === 'event' &&
+            ['tag', 'segment'].map((k) => {
+              const options: string[] = catalog[k + 's'] ?? [];
+              const label = k === 'tag' ? '用户标签' : '用户分群';
+              return options.length ? (
+                <label key={k}>
+                  {label}
+                  <Select
+                    name={label}
+                    empty="全部"
+                    value={state[k]}
+                    options={Object.fromEntries(options.map((s) => [s, s]))}
+                    change={(v) => update(k, v)}
+                  />
+                </label>
+              ) : null;
+            })}
+        </>
+      )}
+      <Failure
+        error={
+          invalid || (advanced && !valid)
+            ? '请修正高级条件的字段、取值和分组格式'
+            : valid
+              ? ''
+              : error
+        }
+      />
+      <div className="row editbar">
+        <Button variant="ghost" onClick={close}>
+          取消
+        </Button>
+        <Button disabled={invalid} onClick={submit}>
+          应用条件
+        </Button>
+      </div>
+    </Drawer>
+  );
+}
+function Schedule({ value, close }: { value: Row; close: () => void }) {
+  const { go, request, scope, range } = useApp();
+  const [type, choose] = useState('detail');
+  const queries = reportQueries(value, range, scope);
+  const [busy, wait] = useState(false);
+  const [error, fail] = useState<unknown>();
+  return (
+    <Drawer
+      name="后台执行"
+      desc="将当前分析条件提交到任务中心。趋势按时间汇总，分组按整个时段汇总。"
+      close={() => {
+        if (!busy) close();
+      }}
+    >
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault();
+          const fields = Object.fromEntries(new FormData(e.currentTarget));
+          wait(true);
+          void request(
+            'analytics/query',
+            compact({ async: true, ...fields }),
+            'POST',
+            type === 'detail'
+              ? queries.detail
+              : type === 'summary'
+                ? queries.summary
+                : queries.grouped,
+          )
+            .then((r) => go('jobs', { id: r.id }))
+            .catch((e) => {
+              fail(e);
+              wait(false);
+            });
+        }}
+      >
+        <label>
+          统计方式
+          <Select
+            name="统计方式"
+            value={type}
+            change={choose}
+            options={{
+              detail: '整体趋势',
+              summary: '整窗汇总',
+              grouped: '整窗分组（最多 200 组）',
+            }}
+          />
+        </label>
+        <label>
+          任务名
+          <Input name="save_as" placeholder="选填" />
+        </label>
+        <label>
+          周期秒数
+          <Input name="interval_seconds" type="number" placeholder="留空仅执行一次" />
+        </label>
+        <Failure error={error} />
+        <Button disabled={busy}>提交任务</Button>
+      </form>
+    </Drawer>
+  );
+}
+function FindEvent({
+  names,
+  labels,
+  change,
+  close,
+}: {
+  names: string[];
+  labels: Record<string, string>;
+  change: (v: string) => void;
+  close: () => void;
+}) {
+  const [text, search] = useState('');
+  const found = names.filter((n) =>
+    (n + ' ' + eventLabel(n, labels)).toLowerCase().includes(text.trim().toLowerCase()),
+  );
+  return (
+    <Drawer
+      name="查找事件"
+      desc="按业务名称或事件标识搜索，也可以直接输入尚未登记的事件标识。"
+      close={close}
+    >
+      <Input
+        autoFocus
+        type="search"
+        value={text}
+        placeholder="输入名称或标识"
+        onChange={(e) => search(e.target.value)}
+      />
+      <div className="bi-events">
+        {found.map((n) => (
+          <button key={n} onClick={() => change(n)}>
+            <span>{eventLabel(n, labels)}</span>
+            <small>{n}</small>
+          </button>
+        ))}
+      </div>
+      {!found.length && <Empty text="目录中没有匹配的事件" />}
+      {text.trim() && !names.includes(text.trim()) && (
+        <Button disabled={text.trim().length > 64} onClick={() => change(text.trim())}>
+          按输入标识查询
+        </Button>
+      )}
+    </Drawer>
+  );
+}
+export function BusinessOverview() {
+  const { scope } = useApp();
+  const catalog = useData('analytics/catalog', { environment: scope.environment });
+  return <Result value={catalog}>{(d) => <EventReport home catalog={d} />}</Result>;
+}
+export function EventReport({ home = false, catalog }: { home?: boolean; catalog: Row }) {
+  const { go, range, filters, can, notify } = useApp();
+  const labels = catalog.event_labels ?? {};
+  const names = Object.keys(catalog.events ?? {});
+  const defaults = {
+    kind: can('read:events') ? 'event' : 'error',
+    metric: 'count',
+    event_name: '',
+    metric_property: '',
+    filters: [],
+    group_by: ['name'],
+    time_field: 'received_at',
+    tag: '',
+    segment: '',
+    compare: 'previous_period',
+    granularity: '',
+  };
+  const [value, set] = useState<Row>({
+    ...defaults,
+    metric: filters.metric ?? 'count',
+    compare: filters.compare ?? defaults.compare,
+    event_name: filters.event_name ?? '',
+    filters: filters.conditions ?? [],
+    group_by: filters.event_name ? ['service'] : defaults.group_by,
+  });
+  const [turn, refresh] = useState(0);
+  const [drawer, show] = useState('');
+  const close = () => show('');
+  const update = (v: Row) => set({ ...value, ...v });
+  const groups: string[] = value.group_by?.length ? value.group_by : ['name'];
+  const schemas: Row[] =
+    value.kind === 'error'
+      ? [catalog.errors?.fields]
+      : value.event_name
+        ? [catalog.events?.[value.event_name]]
+        : Object.values(catalog.events ?? {});
+  const properties = Array.from(new Set(schemas.flatMap((schema) => Object.keys(schema ?? {}))));
+  const metricFields = (metric: string) =>
+    metric === 'distinct_count'
+      ? properties
+      : properties.filter((k) => schemas.some((s) => s?.[k]?.type === 'number'));
+  const fields: Record<string, string> = {
+    ...dimensions,
+    ...Object.fromEntries(properties.map((k) => ['prop.' + k, '属性 · ' + k])),
+  };
+  if (value.kind === 'event') delete fields.error_code;
+  const options = Object.fromEntries(
+    names.map((n) => [n, Object.hasOwn(labels, n) ? labels[n] + ' · ' + n : n]),
+  );
+  const changeEvent = (v: string) => {
+    update({
+      event_name: v,
+      group_by: [v ? 'service' : 'name'],
+      metric_property: '',
+      metric: basic.includes(value.metric) ? value.metric : 'count',
+    });
+    close();
+  };
+  const changeMetric = (metric: string) => {
+    const candidates = metricFields(metric);
+    update({
+      metric,
+      metric_property: basic.includes(metric)
+        ? ''
+        : candidates.includes(value.metric_property)
+          ? value.metric_property
+          : (candidates[0] ?? ''),
+    });
+  };
+  const grainOptions = availableGrains(range);
+  const grain = grainOptions.includes(value.granularity) ? value.granularity : autoGrain(range);
+  const compare = (
+    <Select
+      name="对比时段"
+      value={value.compare}
+      change={(compare) => update({ compare })}
+      empty="不对比"
+      options={comparisons}
+    />
+  );
+  const ready = basic.includes(value.metric) || value.metric_property.trim().length > 0;
+  const prepared =
+    properties.includes(value.metric_property) && value.metric_property.includes('.')
+      ? { ...value, metric_property: 'prop.' + value.metric_property }
+      : value;
+  function group(row: Row, dims: string[]) {
+    if (home) {
+      go('analytics', {
+        tab: 'query',
+        event_name: row.group.name,
+        conditions: [],
+        metric: value.metric,
+        compare: value.compare,
+      });
+      return;
+    }
+    const conditions = dims.map((field) => ({ field, op: 'eq', value: row.group[field] }));
+    if (conditions.some((c) => c.value === 'unknown')) {
+      notify('未知分组包含缺失值，无法直接按值筛选');
+      return;
+    }
+    if (value.filters.length + conditions.length > 16) {
+      notify('筛选条件最多 16 个');
+      return;
+    }
+    if (dims.length === 1 && dims[0] === 'name') {
+      changeEvent(row.group.name);
+      return;
+    }
+    update({ filters: [...value.filters, ...conditions], group_by: ['name'] });
+  }
+  return (
+    <>
+      {home ? (
+        <div className="bi-welcome">
+          <span>
+            普通事件 <small>按接收时间统计，同一用户在整个时段内只计一次</small>
+          </span>
+          <div className="row">
+            {compare}
+            <Button onClick={() => go('analytics')}>
+              分析事件
+              <ArrowRight />
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="bi-controls">
+          <div className="row">
+            {can('read:errors') && can('read:events') && (
+              <Select
+                name="数据类型"
+                value={value.kind}
+                change={(kind) => set({ ...defaults, kind })}
+                options={{ event: '普通事件', error: '异常' }}
+              />
+            )}
+            <div className="bi-picker">
+              <Select
+                name="事件名"
+                value={value.event_name}
+                empty={value.kind === 'event' ? '全部事件' : '全部异常'}
+                options={value.kind === 'event' ? options : {}}
+                change={changeEvent}
+              />
+              <Button
+                variant="ghost"
+                size="icon"
+                title="查找事件"
+                aria-label="查找事件"
+                onClick={() => show('search')}
+              >
+                <Search />
+              </Button>
+            </div>
+            <Select name="分析指标" value={value.metric} options={metrics} change={changeMetric} />
+            {!basic.includes(value.metric) && (
+              <Input
+                aria-label="指标属性"
+                list="bi-properties"
+                key={value.metric + ':' + value.metric_property}
+                defaultValue={value.metric_property}
+                placeholder="输入属性后回车"
+                maxLength={128}
+                onBlur={(e) => update({ metric_property: e.target.value.trim() })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur();
+                }}
+              />
+            )}
+            <datalist id="bi-properties">
+              {metricFields(value.metric).map((k) => (
+                <option key={k} value={k} />
+              ))}
+            </datalist>
+            <Select
+              name="分组"
+              value={groups.join('|')}
+              options={{
+                ...Object.fromEntries(
+                  Object.entries(fields).map(([k, v]) => [k, '按' + v + '分组']),
+                ),
+                ...(groups.length > 1
+                  ? { [groups.join('|')]: groups.map((k) => fields[k] ?? k).join(' / ') }
+                  : {}),
+              }}
+              change={(v) => update({ group_by: v.split('|') })}
+            />
+            {compare}
+            <Button variant="outline" onClick={() => show('filter')}>
+              <Filter />
+              筛选{value.filters.length ? ' · ' + value.filters.length : ''}
+            </Button>
+            <Button onClick={() => refresh(turn + 1)} disabled={!ready}>
+              执行查询
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label="重置分析"
+              title="重置分析"
+              onClick={() => set(defaults)}
+            >
+              <RotateCcw />
+            </Button>
+            {can('read:events') && (
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label="后台执行"
+                title="后台执行"
+                disabled={!ready}
+                onClick={() => show('job')}
+              >
+                <Timer />
+              </Button>
+            )}
+          </div>
+          {(value.filters.length > 0 || value.tag || value.segment) && (
+            <div className="row conditions">
+              {['tag', 'segment'].map(
+                (k) =>
+                  value[k] && (
+                    <button key={k} onClick={() => update({ [k]: '' })}>
+                      <span>
+                        {k === 'tag' ? '用户标签' : '用户分群'} · {value[k]}
+                      </span>
+                      <X size={14} />
+                    </button>
+                  ),
+              )}
+              {value.filters.map((v: Row, i: number) => (
+                <button
+                  key={i}
+                  onClick={() =>
+                    update({ filters: value.filters.filter((_: Row, j: number) => i !== j) })
+                  }
+                >
+                  <span>
+                    {fields[v.field] ?? v.field} {operators[v.op]}{' '}
+                    {v.value === null ? '空值' : String(v.value ?? '')}
+                  </span>
+                  <X size={14} />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {ready ? (
+        <BiReport
+          home={home}
+          refreshKey={turn}
+          value={prepared}
+          labels={labels}
+          grainOptions={grainOptions}
+          onMetric={changeMetric}
+          onGrain={(granularity) => update({ granularity })}
+          onGroup={group}
+        />
+      ) : (
+        <Empty text="选择或输入要计算的事件属性" />
+      )}
+      {drawer === 'filter' && (
+        <Conditions
+          initial={value}
+          catalog={catalog}
+          fields={fields}
+          apply={update}
+          close={close}
+        />
+      )}
+      {drawer === 'search' && (
+        <FindEvent
+          names={value.kind === 'event' ? names : []}
+          labels={labels}
+          change={changeEvent}
+          close={close}
+        />
+      )}
+      {drawer === 'job' && <Schedule value={{ ...prepared, granularity: grain }} close={close} />}
+    </>
+  );
+}

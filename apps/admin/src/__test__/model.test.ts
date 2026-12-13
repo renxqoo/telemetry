@@ -80,3 +80,11 @@ it('refuses to expand a shared link when the recipient lacks its service', () =>
     page: 'overview',
   });
 });
+it('opens a 30-day analysis link while keeping the 7-day limit for monitoring links', () => {
+  const viewer = { projects: [{ id: 'a', services: ['api'], environments: ['test'] }] } as Session;
+  const query = '?project=a&environment=test&from=2026-11-01T00:00Z&to=2026-12-01T00:00Z';
+  expect(sharedView(viewer, '#insights' + query).valid).toBe(true);
+  expect(sharedView(viewer, '#analytics' + query).valid).toBe(true);
+  expect(sharedView(viewer, '#overview' + query).valid).toBe(false);
+  expect(sharedView(viewer, '#analytics' + query.replace('12-01', '12-02')).valid).toBe(false);
+});
