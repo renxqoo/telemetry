@@ -1,3 +1,5 @@
+import { behaviorBody, behaviorSummary } from './behavior';
+import { retentionCells } from './retention';
 import { useState } from 'react';
 import { useQueries, hashKey } from '@tanstack/react-query';
 import { Download } from 'lucide-react';
@@ -54,11 +56,19 @@ export function useBoardReports(panels: Row[], source: Row, enabled: boolean) {
     return key;
   }
   const recipes = panels.map((p) => {
+    if (p.analysis)
+      return {
+        keys: [include('analytics/' + p.metric, behaviorBody(p.metric, p.analysis, source, range))],
+      };
     if (p.formula)
       return {
         keys: [include('analytics/model', { ...p.formula, ...source, ...range, model: 'metric' })],
       };
     if (!p.query) return;
+    if (p.metric === 'pivot')
+      return {
+        keys: [include('analytics/query', { ...p.query, ...source, ...range, limit: 200 })],
+      };
     const { detail, summary, grouped, grain, dims } = reportQueries(p.query, range, source);
     return {
       keys: [summary, detail, grouped].map((body) => include('analytics/query', body)),
@@ -71,7 +81,11 @@ export function useBoardReports(panels: Row[], source: Row, enabled: boolean) {
       enabled,
       queryKey: [session.id, project.id, 'board-panel', key],
       queryFn: ({ signal }: { signal: AbortSignal }) =>
-        run(signal, () => request(path, {}, 'POST', body, undefined, signal)),
+        run(signal, () =>
+          path === 'analytics/retention'
+            ? request(path, body, 'GET', undefined, undefined, signal)
+            : request(path, {}, 'POST', body, undefined, signal),
+        ),
     })),
   });
   const byKey = new Map(Array.from(stored.keys(), (key, i) => [key, results[i]]));
@@ -99,10 +113,20 @@ function grouping(query: Row) {
   return dims.map((k) => dimensions[k] ?? k.replace(/^prop\./, '属性 · ')).join('、');
 }
 function clockLabel(panel: Row) {
+  if (panel.analysis)
+    return panel.metric === 'retention'
+      ? panel.analysis.time_field === 'occurred_at'
+        ? '发生时间'
+        : '接收时间'
+      : '按接收时间筛选，按发生时间排序';
   if (!panel.query && !panel.formula) return '接收时间';
   return (panel.query ?? panel.formula).time_field === 'occurred_at' ? '发生时间' : '接收时间';
 }
 export function boardCaption(panel: Row, labels: Record<string, string>) {
+  if (panel.analysis)
+    return [behaviorSummary(panel.metric, panel.analysis, labels), panel.description]
+      .filter(Boolean)
+      .join(' · ');
   const query = panel.query;
   if (!query)
     return panel.description || (panel.formula ? '组合指标 · ' + clockLabel(panel) : '监控指标');
@@ -114,6 +138,25 @@ export function boardCaption(panel: Row, labels: Record<string, string>) {
 }
 
 function summary(p: Row, result: Row) {
+  if (p.analysis) {
+    if (p.metric === 'funnel')
+      return {
+        current: result.steps[0]?.users ? result.steps.at(-1).conversion_from_start : null,
+        previous: null,
+        label: '整体转化率（0–1）',
+      };
+    if (p.metric === 'path')
+      return { current: result.edges.length, previous: null, label: '展示路径边数' };
+    const rows = retentionCells(result, p.analysis).filter((r) => r.cells[1] && !r.cells[1].state);
+    const count = rows.reduce((sum, row) => sum + row.size, 0);
+    return {
+      current: count ? rows.reduce((sum, row) => sum + row.cells[1].count, 0) / count : null,
+      previous: null,
+      label: '完整建组加权次期留存率（0–1）',
+    };
+  }
+  if (p.metric === 'pivot')
+    return { current: result.rows.length, previous: null, label: '展示交叉组合数' };
   if (p.formula) return { current: result.value, previous: null, label: '组合指标' };
   if (!p.query) return { current: result.totals[p.metric], previous: null, label: title(p.metric) };
   const { metric, metric_property } = p.query;
@@ -142,14 +185,22 @@ export function BoardTotal({ panel, result }: { panel: Row; result: Row }) {
   );
 }
 
-export function BoardExport({ board, results }: { board: Row; results: (Row | undefined)[] }) {
+export function BoardExport({
+  board,
+  results,
+  linked,
+}: {
+  board: Row;
+  results: (Row | undefined)[];
+  linked: (i: number) => string | undefined;
+}) {
   const { can, project, environment, range } = useApp();
   if (!can('export:csv')) return null;
   const d = board.definition;
   const ready = results.every((q, i) => {
     if (!q?.data || q.isFetching || q.error || q.data.partial) return false;
     const p = d.panels[i];
-    return !!(p.query || p.formula || Object.hasOwn(q.data.totals, p.metric));
+    return !!(p.analysis || p.query || p.formula || Object.hasOwn(q.data.totals, p.metric));
   });
   return (
     <Button
@@ -183,6 +234,7 @@ export function BoardExport({ board, results }: { board: Row; results: (Row | un
               对比值: previous,
               变化率: compare ? percent(current, previous) : '',
               口径: p.description ?? '',
+              ...(linked(i) && { 联动筛选: linked(i) }),
             };
           }),
         );

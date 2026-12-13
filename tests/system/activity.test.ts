@@ -411,6 +411,11 @@ it('drills into a retention cell and a path node with cohort filters, stable pag
     next_after_user_id: 'alice',
   });
   expect(node.edges[0]).toMatchObject({ from: 'arrive', to: 'order', unique_users: 2 });
+  const edgeMembers = async (previous_node: string) =>
+    (await request('analytics/path', { ...path, drilldown: { ...path.drilldown, previous_node } }))
+      .members.total;
+  expect(await edgeMembers('arrive')).toBe(2);
+  expect(await edgeMembers('again')).toBe(0);
   const nodePage = await cli([
     'analytics',
     'path',

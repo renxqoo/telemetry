@@ -27,7 +27,9 @@ export interface StaffRequest {
 export interface Listing {
   limit: number;
   offset: number;
+  reports?: string;
   inbox?: 'all' | 'unread';
+  snapshots?: 'true';
   visibility?: 'project' | 'private';
   favorite?: string;
   query?: string;
@@ -60,6 +62,7 @@ export interface Board {
     unit?: string;
     query?: Record<string, unknown>;
     formula?: Record<string, unknown>;
+    analysis?: Record<string, unknown>;
   }[];
   environment?: string;
   minutes: number;

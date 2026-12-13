@@ -1,5 +1,5 @@
 import { Bell, ReceiptText } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Button,
@@ -191,6 +191,9 @@ function InboxList({ close, latest }: { close: () => void; latest?: Row }) {
   );
 }
 
+const BehaviorReport = lazy(() =>
+  import('./analytics').then((m) => ({ default: m.BehaviorReport })),
+);
 export function JobReport({ job }: { job: Row }) {
   const d = job.result;
   return (
@@ -222,6 +225,7 @@ export function JobReport({ job }: { job: Row }) {
       {(d?.partial || d?.previous_period?.partial) && (
         <p className="warn">统计时段或对比期超出数据保留范围，结果可能不完整。</p>
       )}
+      {d && ['retention', 'path', 'funnel'].includes(job.kind) && <BehaviorReport job={job} />}
       {job.kind === 'governance' && d?.quality && <QualityReport data={d} />}
       {job.kind === 'model' && d?.terms && <FormulaResult result={d} />}
       {job.kind === 'query' && d?.rows && <QueryResult data={d} />}

@@ -8,6 +8,10 @@ import { HttpError } from './errors.js';
 import { createTokenBucket, sha256Hex } from './security.js';
 import {
   analyticsQuerySchema,
+  funnelSchema,
+  retentionDrillSchema,
+  analyticsPathSchema,
+  canAnalyzeAudiences,
   metricExpression,
   type ProductRoutesRuntime,
 } from './product-routes.js';
@@ -63,6 +67,14 @@ const query = analyticsQuerySchema
     (v) =>
       Boolean(v.metric_property) === !['count', 'unique_users', 'avg_per_user'].includes(v.metric),
   );
+const transient = {
+  environment: true,
+  from: true,
+  to: true,
+  drilldown: true,
+  snapshot_id: true,
+  snapshot_version: true,
+} as const;
 const boardSchema = z
   .strictObject({
     name: z.string().trim().min(1).max(100),
@@ -90,6 +102,36 @@ const boardSchema = z
           z.strictObject({ ...chart, metric: z.literal('analysis'), query }),
           z.strictObject({
             ...chart,
+            metric: z.literal('pivot'),
+            query: z.strictObject({
+              kind: z.literal('event'),
+              metric: z.enum(['count', 'unique_users', 'avg_per_user']),
+              event_name: analyticsQuerySchema.shape.event_name,
+              filters: analyticsQuerySchema.shape.filters,
+              group_by: z
+                .array(z.string().min(1).max(128))
+                .length(2)
+                .refine((a) => a[0] !== a[1]),
+              time_field: analyticsQuerySchema.shape.time_field,
+            }),
+          }),
+          z.strictObject({
+            ...chart,
+            metric: z.literal('funnel'),
+            analysis: funnelSchema.omit(transient),
+          }),
+          z.strictObject({
+            ...chart,
+            metric: z.literal('retention'),
+            analysis: retentionDrillSchema.omit({ ...transient, service: true }),
+          }),
+          z.strictObject({
+            ...chart,
+            metric: z.literal('path'),
+            analysis: analyticsPathSchema.omit({ ...transient, service: true }),
+          }),
+          z.strictObject({
+            ...chart,
             metric: z.literal('formula'),
             unit: z.string().trim().max(20).optional(),
             formula: metricExpression.extend({ time_field: analyticsQuerySchema.shape.time_field }),
@@ -100,7 +142,7 @@ const boardSchema = z
       .max(24),
   })
   .refine((board) => {
-    const reports = board.panels.filter((p) => p.metric === 'analysis' || p.metric === 'formula');
+    const reports = board.panels.filter((p) => 'query' in p || 'formula' in p || 'analysis' in p);
     return (
       !!reports.length === !!board.environment &&
       (reports.length === board.panels.length || board.minutes <= 10080)
@@ -168,6 +210,7 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
                 }
               : {}),
             permissions: identity ? [...identity.permissions] : [],
+            can_analyze_audiences: !!identity && canAnalyzeAudiences(identity),
           },
         ];
       }),
@@ -510,6 +553,7 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
           q: filter,
           visibility: z.enum(['private', 'project']).optional(),
           favorite: z.literal('true').optional(),
+          reports: z.string().min(1).max(32).optional(),
         }),
         search(req),
       );
@@ -518,7 +562,13 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
         db.boards(
           boardAccess(s),
           id,
-          { ...page, query: input.q, visibility: input.visibility, favorite: input.favorite },
+          {
+            ...page,
+            query: input.q,
+            visibility: input.visibility,
+            favorite: input.favorite,
+            reports: input.reports,
+          },
           op,
         ),
       );
@@ -540,6 +590,15 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
       throw new HttpError('forbidden');
     if (body?.service && !staff.identity!.services.has(body.service))
       throw new HttpError('forbidden');
+    for (const panel of body?.panels ?? []) {
+      if (
+        panel.metric === 'funnel' &&
+        panel.analysis.steps.some(
+          (step) => step.service && !staff.identity!.services.has(step.service),
+        )
+      )
+        throw new HttpError('forbidden');
+    }
     const item = await runtime.operation(
       req,
       (op) => db!.saveBoard(staff.project, staff, id, rev, body, op),

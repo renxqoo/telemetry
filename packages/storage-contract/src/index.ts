@@ -651,7 +651,7 @@ export interface AnalyticsSqlQuery {
 }
 
 export interface AnalyticsPathQuery extends AudienceSelection {
-  drilldown?: MemberPage & { step: number; node: string };
+  drilldown?: MemberPage & { step: number; node: string; previous_node?: string };
   direction: AnalyticsPathDirection;
   mode: AnalyticsPathMode;
   anchor_event: string;

@@ -212,6 +212,85 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
       panels: [{ metric: 'event_count', style: 'line', width: 1 }],
       minutes: 30,
     };
+    const rules = {
+      cohort_event: 'smoke_event',
+      return_event: 'smoke_event',
+      granularity: 'week',
+      time_zone: 'Asia/Singapore',
+      periods: 2,
+    };
+    const retained = await call(
+      'analytics/retention' + query + '&' + new URLSearchParams({ ...rules, periods: '2' }),
+    );
+    expect(Date.parse(retained.observed_at) - Date.parse(retained.available_from)).toBe(
+      config.current().value.retention.event_days * 86400000,
+    );
+    expect(retained.cohorts[0].rates[0]).toBe(1);
+    const weekly = await call(
+      'analytics/retention?async=true&interval_seconds=3600',
+      'POST',
+      { ...rules, environment: 'test' },
+      202,
+    );
+    expect(await runAnalysisJob(reader, config, new AbortController().signal)).toBe(true);
+    expect(await call('analytics/jobs/' + weekly.id + '?environment=test')).toMatchObject({
+      state: 'scheduled',
+      result: {
+        granularity: 'week',
+        time_zone: 'Asia/Singapore',
+        cohort_mode: 'every',
+        range: { from: expect.any(String), to: expect.any(String) },
+        cohorts: expect.any(Array),
+        observed_at: expect.any(String),
+      },
+    });
+    const frozen = await call(
+      'analytics/funnel?async=true&save_as=first_visit',
+      'POST',
+      {
+        environment: 'test',
+        steps: [{ name: 'smoke_event' }, { name: 'smoke_event' }],
+        drilldown: { step: 1, status: 'converted' },
+      },
+      202,
+    );
+    expect(await runAnalysisJob(reader, config, new AbortController().signal)).toBe(true);
+    expect(
+      (await call('analytics/jobs?environment=test&snapshots=true')).items.map(
+        (v: { id: string }) => v.id,
+      ),
+    ).toEqual([frozen.id]);
+    const users = await call('analytics/query', 'POST', {
+      environment: 'test',
+      kind: 'event',
+      snapshot_id: frozen.id,
+      snapshot_version: 1,
+      metric: 'unique_users',
+    });
+    expect(users.rows[0].unique_users).toBe(7);
+    const grid = {
+      ...board,
+      environment: 'test',
+      panels: [
+        { metric: 'retention', analysis: rules, style: 'line', width: 2, title: '回访明细' },
+        { metric: 'path', analysis: { anchor_event: 'smoke_event' }, style: 'line', width: 1 },
+      ],
+    };
+    const added = await call('boards', 'POST', grid, 201);
+    expect((await call('boards?reports=test&q=' + encodeURIComponent('回访'))).items).toMatchObject(
+      [{ id: added.id, definition: { panels: grid.panels } }],
+    );
+    for (const extra of [
+      { drilldown: { period: 1 } },
+      { environment: 'other' },
+      { snapshot_id: frozen.id },
+    ])
+      await call(
+        'boards',
+        'POST',
+        { ...grid, panels: [{ ...grid.panels[0], analysis: { ...rules, ...extra } }] },
+        400,
+      );
     const created = await call('boards', 'POST', board, 201);
     expect((await call('boards/' + created.id)).definition).toEqual(board);
     headers['if-match'] = '"1"';
@@ -324,6 +403,8 @@ it('requires a password change, rechecks grants, rejects stale config writes and
     expect((await get(initial, 'console/session')).status).toBe(401);
     const analystSession = await sign('analyst', next);
     expect(analystSession.data.projects[0].services).toEqual(['api']);
+    expect(analystSession.data.projects[0].can_analyze_audiences).toBe(false);
+    expect(admin.data.projects[0].can_analyze_audiences).toBe(true);
     expect((await get(analystSession, 'events?environment=test&kind=event')).status).toBe(200);
     expect((await get(analystSession, 'events?environment=test&service=web')).status).toBe(403);
     expect((await get(analystSession, 'console/members')).status).toBe(403);
@@ -377,6 +458,33 @@ it('requires a password change, rechecks grants, rejects stale config writes and
         headers: analystSession.headers,
         body: JSON.stringify({ favorite }),
       });
+    const scopedFunnel = (user: typeof admin) =>
+      fetch(origin + '/v1/boards', {
+        method: 'POST',
+        headers: user.headers,
+        body: JSON.stringify({
+          name: '混合服务转化',
+          visibility: 'project',
+          minutes: 60,
+          environment: 'test',
+          panels: [
+            {
+              metric: 'funnel',
+              style: 'line',
+              width: 2,
+              analysis: {
+                steps: [{ service: 'web', name: 'smoke_event' }, { name: 'smoke_event' }],
+              },
+            },
+          ],
+        }),
+      });
+    expect((await scopedFunnel(analystSession)).status).toBe(403);
+    const byStep = await scopedFunnel(admin);
+    expect(byStep.status).toBe(201);
+    const funnelId = (await byStep.json()).id;
+    expect((await get(analystSession, 'boards/' + funnelId)).status).toBe(404);
+    expect((await star(funnelId, true)).status).toBe(404);
     expect((await get(analystSession, 'boards/' + restricted)).status).toBe(404);
     expect((await star(privateId, true)).status).toBe(404);
     expect((await star(restricted, true)).status).toBe(404);

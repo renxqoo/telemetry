@@ -6,6 +6,7 @@ export interface Project {
   environments: string[];
   environment_settings?: { id: string; name: string; disabled?: boolean }[];
   permissions: string[];
+  can_analyze_audiences?: boolean;
 }
 export interface Session {
   id: string;
@@ -365,11 +366,23 @@ export function percent(current: number, previous: number | undefined) {
   const delta = 100 * (current / previous - 1);
   return (delta > 0 ? '+' : '') + delta.toFixed(1) + '%';
 }
+export function homePreference(member: string, project: string, environment: string) {
+  return JSON.stringify(['business-home', member, project, environment]);
+}
 export function maxWindowDays(page: string, tab?: string) {
-  return page === 'insights' ||
-    page === 'boards' ||
-    page === 'people' ||
-    (page === 'analytics' && (!tab || tab === 'query' || tab === 'funnel' || tab === 'metric'))
+  return [
+    'insights',
+    'boards',
+    'people',
+    'analytics',
+    'funnel',
+    'retention',
+    'path',
+    'metric',
+    'segments',
+    'pivot',
+  ].includes(page) &&
+    (!tab || !['sessions', 'heatmap'].includes(tab))
     ? 30
     : 7;
 }

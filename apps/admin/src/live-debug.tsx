@@ -172,7 +172,7 @@ export function LiveDebug() {
             事件治理
           </Button>
         )}
-        <Button variant="ghost" size="sm" onClick={() => go('analytics', { tab: 'governance' })}>
+        <Button variant="ghost" size="sm" onClick={() => go('inspection')}>
           质量巡检
         </Button>
       </div>

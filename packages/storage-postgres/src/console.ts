@@ -30,6 +30,8 @@ function member(row: Record<string, any> | undefined) {
 const visibleBoards = `b.project_id=$1 AND (b.owner=$2 OR b.definition->>'visibility'='project')
  AND ($3::uuid IS NULL OR b.id=$3)
  AND (b.definition->>'service' IS NULL OR b.definition->>'service'=ANY($4::text[]))
+ AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(b.definition->'panels') panel,
+ jsonb_array_elements(panel->'analysis'->'steps') step WHERE NOT (step->>'service'=ANY($4::text[])))
  AND (b.definition->>'environment' IS NULL OR b.definition->>'environment'=ANY($5::text[]))`;
 function boardArgs(a: BoardAccess, id?: string) {
   return [a.project, a.actor, id, a.services, a.environments];
@@ -276,10 +278,20 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
         exec(
           `SELECT b.*,f.board_id IS NOT NULL AS favorite FROM telemetry.console_boards b LEFT JOIN telemetry.console_board_favorites f ON b.id=f.board_id AND f.actor=$2
  WHERE ${visibleBoards} AND ($6::text IS NULL OR b.definition->>'visibility'=$6)
- AND ($7::text IS NULL OR strpos(lower(b.definition->>'name'),lower($7))>0)
+ AND ($11::text IS NULL OR b.definition->>'environment'=$11)
+ AND ($7::text IS NULL OR strpos(lower(b.definition->>'name'),lower($7))>0
+ OR ($11::text IS NOT NULL AND EXISTS(SELECT 1 FROM jsonb_array_elements(b.definition->'panels') p WHERE strpos(lower(concat_ws(' ',p->>'title',p->>'description')),lower($7))>0)))
  AND ($8::text IS NULL OR f.board_id IS NOT NULL)
  ORDER BY b.updated_at DESC,b.id LIMIT $9 OFFSET $10`,
-          [...boardArgs(access, id), q.visibility, q.query, q.favorite, q.limit + 1, q.offset],
+          [
+            ...boardArgs(access, id),
+            q.visibility,
+            q.query,
+            q.favorite,
+            q.limit + 1,
+            q.offset,
+            q.reports,
+          ],
         ),
       );
     },
@@ -319,9 +331,18 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
   CASE WHEN kind='governance' THEN jsonb_array_length(result->'alerts') END AS quality_alerts,
   CASE WHEN state IN ('queued','scheduled') THEN next_run END AS next_run FROM telemetry.analytics_jobs
   WHERE scope=$1 AND expires_at>statement_timestamp() AND ($2::text IS NULL OR state=$2) AND ($3::text IS NULL OR kind=$3)
+  AND (NOT $7::boolean OR EXISTS(SELECT 1 FROM telemetry.analytics_versions v WHERE v.job_id=analytics_jobs.id))
   AND ($6::text IS NULL OR (delivered_at IS NOT NULL AND ($6='all' OR read_version<version)))
   ORDER BY CASE WHEN $6::text IS NOT NULL THEN delivered_at END DESC,created_at DESC,id LIMIT $4 OFFSET $5`,
-          [access.jobScope, q.state, q.kind, q.limit + 1, q.offset, q.inbox],
+          [
+            access.jobScope,
+            q.state,
+            q.kind,
+            q.limit + 1,
+            q.offset,
+            q.inbox,
+            q.snapshots === 'true',
+          ],
         );
       });
     },

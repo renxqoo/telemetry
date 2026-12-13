@@ -101,7 +101,7 @@ export function FunnelChart({
 }: {
   data: Row;
   labels: Record<string, string>;
-  drill: (patch: Row) => void;
+  drill?: (patch: Row) => void;
 }) {
   const steps: Row[] = data.steps;
   const rate = (value: number, base: number) => (base ? display(value, 'conversion_rate') : '—');
@@ -109,7 +109,9 @@ export function FunnelChart({
     <div className="stack">
       <div className="between">
         <h3>整体转化率　{rate(steps[steps.length - 1].conversion_from_start, steps[0].users)}</h3>
-        <small>按首步人数绘制，名单仅包含可识别账号</small>
+        <small>
+          {drill ? '按首步人数绘制，名单仅包含可识别账号' : '历史报告只读，按首步人数绘制'}
+        </small>
       </div>
       <ol className="bi-funnel">
         {steps.map((row, i) => {
@@ -120,12 +122,13 @@ export function FunnelChart({
               <div>
                 <small>第 {row.step} 步</small>
                 <b>{eventLabel(row.name, labels)}</b>
-                <small>{row.name}</small>
+                {labels[row.name] && <small>{row.name}</small>}
               </div>
               <button
                 className="bi-stage"
-                onClick={() => drill({ drilldown: { step: row.step, status: 'converted' } })}
-                title="查看到达名单"
+                disabled={!drill}
+                onClick={() => drill?.({ drilldown: { step: row.step, status: 'converted' } })}
+                title={drill ? '查看到达名单' : undefined}
               >
                 <span>{display(row.users)} 人</span>
                 <i style={{ width: 100 * row.conversion_from_start + '%' }} />
@@ -140,7 +143,8 @@ export function FunnelChart({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => drill({ drilldown: { step: row.step, status: 'dropped' } })}
+                  disabled={!drill}
+                  onClick={() => drill?.({ drilldown: { step: row.step, status: 'dropped' } })}
                 >
                   流失 {display(lost)} 人
                 </Button>

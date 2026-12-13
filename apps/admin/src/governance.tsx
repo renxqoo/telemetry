@@ -140,9 +140,7 @@ export function ProjectAdmin() {
                       '可视化采集',
                     )}
                     {can('read:events') && (
-                      <Button onClick={() => go('analytics', { tab: 'governance' })}>
-                        质量巡检
-                      </Button>
+                      <Button onClick={() => go('inspection')}>质量巡检</Button>
                     )}
                   </div>
                   <Raw

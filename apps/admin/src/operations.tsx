@@ -17,6 +17,8 @@ import {
 } from './common';
 import { useEditor, Fields } from './editor';
 import { encode, pick, period, interval, display, title, type Row } from './model';
+import { lazy } from 'react';
+const UserDirectory = lazy(() => import('./pivot').then((m) => ({ default: m.UserDirectory })));
 import { Journey } from './user-journey';
 import { JobReport } from './report-inbox';
 import { Trend } from './charts';
@@ -305,7 +307,7 @@ export function Deliveries() {
   );
 }
 export function People() {
-  const { environment, range, scope, can, filters, go, request, project } = useApp();
+  const { page, environment, range, scope, can, filters, go, request, project } = useApp();
   const { user_id: id } = filters;
   const catalog = useData('analytics/catalog', { environment }, !!id && can('read:events'));
   const profile = useData('users/' + encode(id) + '/profile', { environment }, !!id);
@@ -340,7 +342,10 @@ export function People() {
   const [query, set] = useState<Row>({ action: 'resolve', ...actions.resolve });
   return (
     <>
-      <Filters value={filters} fields="user_id" apply={(v) => go('people', v)} />
+      {page === 'people' && (
+        <Filters value={filters} fields="user_id" apply={(v) => go('people', v)} />
+      )}
+      {page === 'people' && !id && can('read:events') && <UserDirectory />}
       {id && (
         <>
           <Panel name="用户画像">
@@ -369,7 +374,7 @@ export function People() {
           )}
         </>
       )}
-      {can('read:events') && (
+      {page === 'accounts' && can('read:events') && (
         <Panel name="账号、别名与组织" note="查询账号关系需要当前项目全部服务的权限。">
           <Choice
             translate
@@ -392,7 +397,7 @@ export function People() {
           <Failure error={error} />
         </Panel>
       )}
-      {can('admin:control') && (
+      {page === 'accounts' && can('admin:control') && (
         <Panel name="管理账号关系">
           <div className="row">
             {Object.entries(writes).map(([action, v], i) => (
@@ -427,9 +432,14 @@ export function People() {
   );
 }
 export function Jobs() {
-  const { filters, go, environment } = useApp();
+  const { filters, go, environment, project } = useApp();
   const { edit, editor } = useEditor();
-  const list = usePage('analytics/jobs', { environment, ...pick(filters, 'state kind') });
+  const [view, selectView] = useState('');
+  const list = usePage('analytics/jobs', {
+    environment,
+    ...pick(filters, 'state kind'),
+    ...(view === 'snapshots' ? { snapshots: 'true' } : view ? { inbox: view } : {}),
+  });
   const { id } = filters;
   const path = 'analytics/jobs/' + encode(id);
   const job = useData(
@@ -452,6 +462,18 @@ export function Jobs() {
   return (
     <>
       <Filters fields="state kind" value={filters} apply={(v) => go('jobs', v)} />
+      <div className="bi-tabs" role="group" aria-label="报告分类">
+        {Object.entries({
+          '': '全部任务',
+          all: '已投递',
+          unread: '未读报告',
+          snapshots: '分群快照',
+        }).map(([key, title]) => (
+          <button key={key} aria-pressed={view === key} onClick={() => selectView(key)}>
+            {title}
+          </button>
+        ))}
+      </div>
       <Panel name="个人任务">
         <Result value={list}>
           {(d) => (
@@ -496,6 +518,18 @@ export function Jobs() {
             {(d) => (
               <>
                 <JobReport job={d} />
+                {d.trend && project.can_analyze_audiences && (
+                  <Button
+                    variant="outline"
+                    onClick={() =>
+                      go('analytics', {
+                        report: { snapshot_id: d.id, snapshot_version: d.version },
+                      })
+                    }
+                  >
+                    分析该人群
+                  </Button>
+                )}
                 {d.trend && (
                   <>
                     <Trend
@@ -510,7 +544,20 @@ export function Jobs() {
                     />
                   </>
                 )}
-                {d.items && <DataTable rows={d.items} />}
+                {d.items && (
+                  <DataTable
+                    rows={d.items}
+                    actions={(r) => (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => go('people', { user_id: r.user_id })}
+                      >
+                        行为轨迹
+                      </Button>
+                    )}
+                  />
+                )}
                 {d.next_after_user_id && (
                   <Button
                     onClick={() => go('jobs', { ...filters, after_user_id: d.next_after_user_id })}

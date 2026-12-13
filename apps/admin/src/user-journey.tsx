@@ -20,7 +20,7 @@ export function Journey({
 }) {
   const [signal, choose] = useState('');
   const [table, mode] = useState(false);
-  const { go } = useApp();
+  const { go, can, select } = useApp();
   const rows = items.filter((r) => !signal || r.signal === signal);
   return (
     <>
@@ -71,6 +71,37 @@ export function Journey({
                     分析事件
                   </Button>
                 )}
+                {r.trace_id && can('read:traces') && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => go('traces', { trace_id: r.trace_id })}
+                  >
+                    链路瀑布
+                  </Button>
+                )}
+                {r.trace_id && can('read:logs') && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => go('logs', { trace_id: r.trace_id })}
+                  >
+                    关联日志
+                  </Button>
+                )}
+                {(r.signal === 'replay' || (r.signal === 'error' && r.source === 'browser')) &&
+                  can('read:replays') && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        select(r.service);
+                        go('replays', r.signal === 'replay' ? { id: r.id } : { error_id: r.id });
+                      }}
+                    >
+                      查看回放
+                    </Button>
+                  )}
                 <Button variant="ghost" size="sm" onClick={() => open(r)}>
                   详情
                 </Button>

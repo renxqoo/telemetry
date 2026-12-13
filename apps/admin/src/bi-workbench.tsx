@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { lazy, useState } from 'react';
 import { ArrowRight, Filter, Plus, RotateCcw, Search, X, Timer } from 'lucide-react';
 import { Button, Input, Drawer, Failure, useApp, Result, useData, Empty } from './common';
 import { compact, JsonInput } from './editor';
-import { type Row } from './model';
+import { homePreference, encode, type Row } from './model';
 import { BiReport } from './bi-charts';
 import { basic, dimensions, eventLabel, metrics, comparisons, availableGrains } from './bi-data';
 import { SavePanel, Subscription } from './report-tools';
@@ -314,6 +314,7 @@ function Conditions({
             />
           </label>
           {initial.kind === 'event' &&
+            (project.can_analyze_audiences || initial.tag || initial.segment) &&
             ['tag', 'segment'].map((k) => {
               const options: string[] = catalog[k + 's'] ?? [];
               const label = k === 'tag' ? '用户标签' : '用户分群';
@@ -397,10 +398,62 @@ function FindEvent({
     </Drawer>
   );
 }
+const BoardPlots = lazy(() => import('./boards').then((m) => ({ default: m.BoardPlots })));
 export function BusinessOverview() {
-  const { scope } = useApp();
-  const catalog = useData('analytics/catalog', { environment: scope.environment });
-  return <Result value={catalog}>{(d) => <EventReport home catalog={d} />}</Result>;
+  const { project, session, scope, environment, service, go } = useApp();
+  const key = homePreference(session.id, project.id, environment);
+  const [id, pin] = useState(() => localStorage.getItem(key));
+  const [overview, change] = useState(false);
+  const board = useData(id ? 'boards/' + encode(id) : '', {}, !!id);
+  const mismatch = !!service && board.data && board.data.definition.service !== service;
+  const events = !id || overview || mismatch;
+  const catalog = useData('analytics/catalog', { environment: scope.environment }, !!events);
+  return (
+    <>
+      {id && (
+        <div className="between">
+          <div className="bi-tabs" role="group" aria-label="概览视图">
+            <button aria-pressed={!events} onClick={() => change(false)} disabled={!!mismatch}>
+              业务看板
+            </button>
+            <button aria-pressed={!!events} onClick={() => change(true)}>
+              事件总览
+            </button>
+          </div>
+          {mismatch && <small>当前服务与首页看板范围不同，已切换至事件总览。</small>}
+          <div className="row">
+            {board.data && (
+              <Button variant="outline" size="sm" onClick={() => go('boards', { id })}>
+                打开看板
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                localStorage.removeItem(key);
+                pin(null);
+              }}
+            >
+              取消业务首页
+            </Button>
+          </div>
+        </div>
+      )}
+      {events ? (
+        <Result value={catalog}>{(d) => <EventReport home catalog={d} />}</Result>
+      ) : (
+        <Result value={board}>
+          {(d) => (
+            <>
+              <h2>{d.definition.name}</h2>
+              <BoardPlots key={d.id + d.version} board={d} />
+            </>
+          )}
+        </Result>
+      )}
+    </>
+  );
 }
 export function EventReport({ home = false, catalog }: { home?: boolean; catalog: Row }) {
   const { go, range, filters, can, notify } = useApp();
@@ -617,7 +670,17 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
               </Button>
             </div>
             <div className="row">
-              {value.kind === 'event' && (
+              {value.snapshot_id && (
+                <span className="chip">
+                  个人分群 · 第 {value.snapshot_version} 期{' '}
+                  <button
+                    onClick={() => update({ snapshot_id: undefined, snapshot_version: undefined })}
+                  >
+                    移除
+                  </button>
+                </span>
+              )}
+              {value.kind === 'event' && !value.snapshot_id && (
                 <SavePanel
                   disabled={!ready}
                   panel={{
@@ -637,7 +700,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
                   variant="outline"
                   aria-label="后台执行"
                   title="后台执行与定时推送"
-                  disabled={!ready}
+                  disabled={!ready || !!value.snapshot_id}
                   onClick={() => show('job')}
                 >
                   <Timer />

@@ -3,7 +3,7 @@ import { BellPlus, ChartNoAxesCombined, BookmarkPlus, FolderPlus, Share2 } from 
 import { useQuery } from '@tanstack/react-query';
 import { Button, Drawer, Input, useApp, Failure, useData, client } from './common';
 import { compact } from './editor';
-import { type Row, params } from './model';
+import { type Row, display, params } from './model';
 import { reportQueries } from './bi-data';
 
 function textField(form: FormData, key: string) {
@@ -260,13 +260,11 @@ function SaveDialog({ panel, close }: { panel: Row; close: () => void }) {
 
 export function Subscription({
   query,
-  formula,
-  quality,
+  task,
   close,
 }: {
   query?: Row;
-  formula?: Row;
-  quality?: boolean;
+  task?: { endpoint: string; body: Row };
   close: () => void;
 }) {
   const { go, request, scope, range, session, project } = useApp();
@@ -276,22 +274,24 @@ export function Subscription({
   const days = session.report_retention_days;
   const [cadence, set] = useState(days > 1 ? '86400' : '3600');
   const minutes = (Date.parse(range.to) - Date.parse(range.from)) / 60000;
-  const base = { ...scope, ...range };
+  const snapshot = task?.endpoint === 'audience' || !!task?.body.drilldown;
   const { detail, grouped, summary } = reportQueries(query ?? {}, range, scope);
-  const path = quality ? 'governance' : formula ? 'model' : 'query';
-  const body = quality
-    ? base
-    : formula
-      ? { ...base, ...formula, model: 'metric' }
-      : output === 'summary'
-        ? summary
-        : output === 'detail'
-          ? detail
-          : grouped;
+  const path = task?.endpoint ?? 'query';
+  const body = task
+    ? task.body
+    : output === 'summary'
+      ? summary
+      : output === 'detail'
+        ? detail
+        : grouped;
   return (
     <Drawer
-      name="订阅报告"
-      desc={`立即计算首期，后续按周期滚动计算并推送至个人站内收件箱。有效期 ${days} 天，推送间隔须短于有效期。可在任务中心取消。`}
+      name={snapshot ? '保存为个人分群' : '订阅报告'}
+      desc={
+        snapshot
+          ? `按相同条件重新计算全部匹配账号，最多 50,000 人。仅本人可见，有效期 ${days} 天。`
+          : `立即计算首期，后续按周期滚动计算并推送至个人站内收件箱。有效期 ${days} 天，推送间隔须短于有效期。可在报告中心取消。`
+      }
       close={() => {
         if (!busy) close();
       }}
@@ -304,7 +304,7 @@ export function Subscription({
           const form = new FormData(e.currentTarget);
           const fields = compact({
             async: true,
-            interval_seconds: cadence === 'custom' ? form.get('seconds') : cadence,
+            interval_seconds: snapshot ? '' : cadence === 'custom' ? form.get('seconds') : cadence,
             save_as: textField(form, 'name'),
           });
           wait(true);
@@ -320,7 +320,21 @@ export function Subscription({
       >
         <div className="report-tip">
           <ChartNoAxesCombined size={18} />
-          每期统计最近 {Math.round(minutes * 100) / 100} 分钟 · {scope.service ?? '全部授权服务'}
+          {snapshot && task ? (
+            <>
+              {display(task.body.from)} 至 {display(task.body.to)} ·{' '}
+              {task.body.steps
+                ? [...new Set(task.body.steps.map((s: Row) => s.service ?? '全部授权服务'))].join(
+                    '、',
+                  )
+                : (task.body.service ?? '全部授权服务')}
+            </>
+          ) : (
+            <>
+              每期统计最近 {Math.round(minutes * 100) / 100} 分钟 ·{' '}
+              {scope.service ?? '全部授权服务'}
+            </>
+          )}
         </div>
         {query && (
           <label>
@@ -333,25 +347,29 @@ export function Subscription({
           </label>
         )}
         <label>
-          任务名
+          {snapshot ? '分群标识' : '报告标识'}
           <Input
             name="name"
+            aria-label={snapshot ? '分群标识' : '报告标识'}
+            required={snapshot}
             maxLength={64}
             pattern="[a-z][a-z0-9_.\-]{0,63}"
-            placeholder="选填，例如 daily_orders"
+            placeholder={snapshot ? '例如 paid_users' : '选填，例如 daily_orders'}
           />
           <small>小写字母开头，可用小写字母、数字、点、横线和下划线</small>
         </label>
-        <label>
-          推送周期
-          <select aria-label="推送周期" value={cadence} onChange={(e) => set(e.target.value)}>
-            <option value="">只执行一次，结果见任务中心</option>
-            <option value="3600">每小时</option>
-            {days > 1 && <option value="86400">每天</option>}
-            {days > 7 && <option value="604800">每周</option>}
-            <option value="custom">自定义间隔</option>
-          </select>
-        </label>
+        {!snapshot && (
+          <label>
+            推送周期
+            <select aria-label="推送周期" value={cadence} onChange={(e) => set(e.target.value)}>
+              <option value="">只执行一次，结果见报告中心</option>
+              <option value="3600">每小时</option>
+              {days > 1 && <option value="86400">每天</option>}
+              {days > 7 && <option value="604800">每周</option>}
+              <option value="custom">自定义间隔</option>
+            </select>
+          </label>
+        )}
         {cadence === 'custom' && (
           <label>
             周期秒数
@@ -361,7 +379,7 @@ export function Subscription({
         <Failure error={error} />
         <Button disabled={busy}>
           <BellPlus />
-          {busy ? '提交中' : cadence ? '确认订阅' : '提交任务'}
+          {busy ? '提交中' : snapshot ? '确认保存' : cadence ? '确认订阅' : '提交任务'}
         </Button>
       </form>
     </Drawer>

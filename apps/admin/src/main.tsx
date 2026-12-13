@@ -11,6 +11,17 @@ import {
 import { QueryClientProvider, useIsFetching } from '@tanstack/react-query';
 import {
   Activity,
+  Funnel,
+  CalendarDays,
+  Route,
+  ChartColumn,
+  ChartScatter,
+  Calculator,
+  Table2,
+  UsersRound,
+  Contact,
+  FileChartColumn,
+  Sheet,
   Link2,
   Layers,
   Radio,
@@ -72,7 +83,7 @@ import { Overview, Dependencies } from './dashboard';
 import { Explore, Issues, Traces } from './explore';
 import { Members, ProjectAdmin, Diagnostics, Health } from './governance';
 import { Inbox } from './report-inbox';
-import { Boards } from './boards';
+const Boards = lazy(() => import('./boards').then((m) => ({ default: m.Boards })));
 import { Alerts, Deliveries, Jobs, People } from './operations';
 import './styles/index.css';
 import './styles/app.css';
@@ -81,6 +92,7 @@ import './styles/bi.css';
 import './styles/reports.css';
 import './styles/review.css';
 import './styles/connections.css';
+import './styles/studio.css';
 const Connections = lazy(() => import('./connections').then((m) => ({ default: m.Connections })));
 const LiveDebug = lazy(() => import('./live-debug').then((m) => ({ default: m.LiveDebug })));
 const BusinessOverview = lazy(() =>
@@ -92,19 +104,56 @@ type Page = [string, string, LucideIcon, ComponentType<{ accept: () => void }>, 
 const monitored = 'read:events read:errors read:traces';
 const rules = 'read:errors manage:alerts admin:control';
 const admin = 'admin:control platform';
-const groups: [string, Page[]][] = [
+const Segments = lazy(() => import('./segments').then((m) => ({ default: m.Segments })));
+const Pivot = lazy(() => import('./pivot').then((m) => ({ default: m.Pivot })));
+const Library = lazy(() => import('./library').then((m) => ({ default: m.Library })));
+const bi = '数据分析',
+  monitor = '应用监控',
+  dataSpace = '数据管理',
+  system = '系统管理';
+const read = 'read:events';
+const groups: [string, string, Page[]][] = [
   [
-    '数据分析',
+    bi,
+    '工作台',
     [
-      ['insights', '数据概览', ChartPie, BusinessOverview, 'read:events'],
-      ['analytics', '事件分析', ChartNoAxesCombined, Analytics, 'read:events read:errors'],
-      ['events', '事件检索', Activity, Explore, 'read:events'],
+      ['insights', '数据概览', ChartPie, BusinessOverview, read],
       ['boards', '自定义看板', LayoutGrid, Boards, monitored],
-      ['people', '用户与账号', UserRound, People, 'read:events read:errors'],
-      ['jobs', '任务中心', ListChecks, Jobs, 'read:events'],
+      ['jobs', '报告中心', FileChartColumn, Jobs, read],
     ],
   ],
   [
+    bi,
+    '行为分析',
+    [
+      ['analytics', '事件分析', ChartNoAxesCombined, Analytics, 'read:events read:errors'],
+      ['funnel', '漏斗分析', Funnel, Analytics, read],
+      ['retention', '留存分析', CalendarDays, Analytics, read],
+      ['path', '路径分析', Route, Analytics, read],
+      ['models', '更多分析', ChartScatter, Analytics, 'read:events read:errors'],
+    ],
+  ],
+  [
+    bi,
+    '用户分析',
+    [
+      ['people', '用户画像', UserRound, People, 'read:events read:errors'],
+      ['segments', '用户分群', UsersRound, Segments, read],
+    ],
+  ],
+  [
+    bi,
+    '数据探索',
+    [
+      ['pivot', '多维分析', Table2, Pivot, read],
+      ['metric', '组合指标', Calculator, Analytics, read],
+      ['library', '指标中心', ChartColumn, Library, read],
+      ['events', '事件明细', Activity, Explore, read],
+      ['sql', 'SQL 查询', Sheet, Analytics, 'run:sql'],
+    ],
+  ],
+  [
+    monitor,
     '监控',
     [
       ['overview', '监控总览', LayoutDashboard, Overview, monitored],
@@ -118,6 +167,7 @@ const groups: [string, Page[]][] = [
     ],
   ],
   [
+    monitor,
     '告警与发布',
     [
       ['alerts', '告警规则', Bell, Alerts, rules],
@@ -135,6 +185,7 @@ const groups: [string, Page[]][] = [
     ],
   ],
   [
+    dataSpace,
     '数据接入',
     [
       ['connect', '接入中心', Link2, Connections, admin],
@@ -146,12 +197,21 @@ const groups: [string, Page[]][] = [
     ],
   ],
   [
+    dataSpace,
+    '数据治理',
+    [
+      ['governance', '事件治理', Database, ProjectAdmin, admin],
+      ['inspection', '质量巡检', ListChecks, Analytics, read],
+      ['accounts', '账号与组织', Contact, People, read],
+      ['policies', '项目策略', ShieldCheck, ProjectAdmin, admin],
+    ],
+  ],
+  [
+    system,
     '项目与管理',
     [
       ['projects', '项目管理', FolderKanban, ProjectAdmin, admin],
-      ['policies', '项目策略', ShieldCheck, ProjectAdmin, admin],
 
-      ['governance', '事件治理', Database, ProjectAdmin, admin],
       ['members', '成员授权', Users, Members, 'platform'],
       ['audit', '操作审计', ClipboardList, Members, 'audit'],
       ['health', '平台状态', RadioTower, Health, 'platform'],
@@ -181,7 +241,9 @@ const hints: Record<string, string> = {
   members: '管理成员身份与项目访问范围',
   health: '检查实例就绪状态与配置版本',
   settings: '查看和维护平台级配置',
-  jobs: '跟踪分析任务进度，查看结果或重试',
+  jobs: '查看订阅报告、下载结果并管理后台任务',
+  library: '查看已保存的指标口径，进入看板或复用定义',
+  sql: '仅对当前环境执行授权查询',
   alerts: '设置触发条件与通知通道，验证投递',
   replays: '按用户、会话或异常定位录制',
 };
@@ -213,6 +275,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   const [location, setLocation] = useState({ page: entry.page, filters: entry.filters as Row });
   const memory = useRef(new Map<string, () => void>());
   const [mobile, menu] = useState(false);
+  const [menuSpace, chooseSpace] = useState('');
   const [notice, notify] = useState('');
   const [beforeZoom, remember] = useState<{ preset: string; range: Range; auto: string }>();
   const guard = useRef<((event: PopStateEvent) => void) | null>(null);
@@ -279,17 +342,19 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
           : project.permissions.includes(k),
     );
   const visible = groups.map(
-    ([label, items]) =>
+    ([space, label, items]) =>
       [
+        space,
         label,
         items.filter(
           ([key, , , , perm]) =>
+            (key !== 'sql' || can('read:events')) &&
             can(...perm.split(' ')) &&
             (!!project.id || ['projects', 'members', 'settings', 'audit', 'health'].includes(key)),
         ),
       ] as const,
   );
-  const pages = visible.flatMap(([, items]) => items);
+  const pages = visible.flatMap(([, , items]) => items);
   const me: Page = ['me', '个人安全', UserRound, Account, ''];
   const [page, label, , View] =
     location.page === 'me'
@@ -299,15 +364,51 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
         pages.find(([key]) => key === 'overview') ??
         pages[0] ??
         me);
+  const spaces = Array.from(
+    new Set(visible.filter(([, , items]) => items.length).map(([space]) => space)),
+  );
+  const currentSpace =
+    visible.find(([, , items]) => items.some(([key]) => key === page))?.[0] ?? spaces[0];
+  const shownSpace = mobile && spaces.includes(menuSpace) ? menuSpace : currentSpace;
+  function spaceBar(small: boolean) {
+    return (
+      <div
+        className={'space-tabs ' + (small ? 'space-mobile' : 'space-wide')}
+        role="group"
+        aria-label="工作空间"
+      >
+        {spaces.map((space) => (
+          <button
+            key={space}
+            aria-pressed={shownSpace === space}
+            onClick={() => {
+              if (small) chooseSpace(space);
+              else if (space !== currentSpace)
+                go(visible.find(([s, , items]) => s === space && items.length)![2][0][0]);
+            }}
+          >
+            {space}
+          </button>
+        ))}
+      </div>
+    );
+  }
+  const analytical = View === Analytics;
   const filters = page === location.page ? location.filters : {};
   const maxDays = maxWindowDays(page, filters.tab);
   const shortened =
     Date.parse(selectedRange.to) - Date.parse(selectedRange.from) > maxDays * 86400000;
   const range = shortened ? period(maxDays * 1440, Date.parse(selectedRange.to)) : selectedRange;
   const preset = shortened ? '自定义' : selectedPreset;
-  const keepAnalysis =
-    page === 'insights' ||
-    (page === 'analytics' && (!filters.tab || filters.tab === 'query' || filters.tab === 'metric'));
+  const keepAnalysis = [
+    'insights',
+    'analytics',
+    'metric',
+    'funnel',
+    'path',
+    'retention',
+    'pivot',
+  ].includes(page);
   const scope = { environment, service: service || undefined };
   const request = requester(session, project.id, () => accept());
   const pause = () => tick('暂停刷新');
@@ -409,7 +510,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   }, [session, focus]);
   const timed = !Object.hasOwn(hints, page);
   useEffect(() => {
-    if (!timed || page === 'analytics' || auto === '暂停刷新' || !presets[preset]) return;
+    if (!timed || analytical || auto === '暂停刷新' || !presets[preset]) return;
     const timer = setInterval(
       () => {
         if (
@@ -422,13 +523,15 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       parseInt(auto) * 1000,
     );
     return () => clearInterval(timer);
-  }, [auto, preset, timed, page]);
+  }, [auto, preset, timed, analytical]);
   const nav = (
     <>
       <Logo />
+      {spaceBar(true)}
       <nav aria-label="功能导航">
         {visible.map(
-          ([group, items]) =>
+          ([space, group, items]) =>
+            space === shownSpace &&
             items.length > 0 && (
               <section key={group}>
                 <small>{group}</small>
@@ -521,10 +624,14 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
               ref={menuButton}
               aria-expanded={mobile}
               aria-controls="navigation"
-              onClick={() => menu(!mobile)}
+              onClick={() => {
+                chooseSpace(currentSpace);
+                menu(!mobile);
+              }}
             >
               <Menu />
             </Button>
+            {spaceBar(false)}
             <div className="divide" />
             <select
               aria-label="项目"
@@ -629,6 +736,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                     'audit',
                     'alerts',
                     'jobs',
+                    'library',
+                    'segments',
+                    'accounts',
+                    'sql',
                   ].includes(page) && (
                     <Choice
                       label="服务"
@@ -637,7 +748,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                       empty="全部服务"
                       onChange={(v) => {
                         switchService(v);
-                        if (!keepAnalysis) go(page, page === 'analytics' ? filters : {});
+                        if (!keepAnalysis) go(page, analytical ? filters : {});
                       }}
                     />
                   )}
@@ -716,7 +827,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                         <Link2 />
                       </Button>
                     )}
-                    {preset !== '自定义' && page !== 'analytics' && (
+                    {preset !== '自定义' && !analytical && (
                       <Choice
                         label="自动刷新"
                         value={auto}

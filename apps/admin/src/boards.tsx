@@ -1,3 +1,6 @@
+import { behaviorTitles } from './behavior';
+import { PivotTable } from './pivot';
+import { Visual } from './analytics';
 import { useEffect, useState } from 'react';
 import { boardCaption, BoardTotal, BoardExport, useBoardReports } from './board-results';
 import { BoardTemplates } from './board-templates';
@@ -31,8 +34,8 @@ import { useEditor, Fields, compact } from './editor';
 import { Trend } from './charts';
 import { FormulaResult } from './report-formula';
 import { ShareBoard } from './report-tools';
-import { metrics, timeline, comparisons, groupLabel, metricValue } from './bi-data';
-import { display, interval, period, signals, title, type Row } from './model';
+import { dimensions, metrics, timeline, comparisons, groupLabel, metricValue } from './bi-data';
+import { homePreference, display, interval, period, signals, title, type Row } from './model';
 
 const requirements: Record<string, string[]> = {
   event_count: ['event'],
@@ -146,7 +149,11 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
           <div className="between">
             <b>
               {i + 1}.{' '}
-              {monitor(p) ? title(p.metric) : p.metric === 'formula' ? '组合指标' : '事件分析'}
+              {monitor(p)
+                ? title(p.metric)
+                : p.metric === 'formula'
+                  ? '组合指标'
+                  : (behaviorTitles[p.metric] ?? '事件分析')}
             </b>
             <div className="row">
               <Button
@@ -198,7 +205,7 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
                 onChange={(metric) => patch(i, { metric })}
               />
             )}
-            {p.metric !== 'formula' && (
+            {!p.analysis && p.metric !== 'pivot' && p.metric !== 'formula' && (
               <select
                 aria-label={'图形 ' + (i + 1)}
                 value={p.style}
@@ -217,7 +224,7 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
               <option value="2">整行</option>
             </select>
           </div>
-          {p.metric !== 'formula' && (
+          {!p.analysis && p.metric !== 'pivot' && p.metric !== 'formula' && (
             <label>
               图表高度 · {p.height ?? 244} px
               <input
@@ -255,10 +262,90 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
     </>
   );
 }
-function BoardPlots({ board }: { board: Row }) {
+function filterable(p: Row) {
+  const definition = p.query ?? (['path', 'funnel'].includes(p.metric) ? p.analysis : undefined);
+  return !!definition && (definition.filters?.length ?? 0) < 16;
+}
+function LinkedFilter({
+  count,
+  total,
+  condition,
+  apply,
+}: {
+  count: number;
+  total: number;
+  condition?: Row;
+  apply: (v?: Row) => void;
+}) {
+  const [field, choose] = useState('release');
+  const [value, write] = useState('');
+  return (
+    <form
+      className="linked-filter"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (value.trim()) apply({ field, op: 'eq', value: value.trim() });
+      }}
+    >
+      <b>联动筛选</b>
+      <select aria-label="联动维度" value={field} onChange={(e) => choose(e.target.value)}>
+        {[
+          'release',
+          'ctx.platform',
+          'ctx.browser',
+          'ctx.device_type',
+          'ctx.country',
+          'ctx.utm_source',
+        ].map((k) => (
+          <option key={k} value={k}>
+            {dimensions[k]}
+          </option>
+        ))}
+      </select>
+      <Input
+        aria-label="联动值"
+        placeholder="输入精确值"
+        value={value}
+        onChange={(e) => write(e.target.value)}
+        maxLength={256}
+      />
+      <Button type="submit" size="sm" disabled={!value.trim()}>
+        应用筛选
+      </Button>
+      {condition && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            write('');
+            apply();
+          }}
+        >
+          清除联动
+        </Button>
+      )}
+      <small>
+        {condition ? dimensions[condition.field] + ' = ' + condition.value + ' · ' : ''}联动 {count}{' '}
+        / {total} 个面板 · 保留原条件，仅本次查看有效
+      </small>
+    </form>
+  );
+}
+export function BoardPlots({ board }: { board: Row }) {
   const { range, scope, project, select, go, can } = useApp();
   const d = board.definition;
-  const panels: Row[] = d.panels;
+  const original: Row[] = d.panels;
+  const [condition, apply] = useState<Row>();
+  const count = original.filter(filterable).length;
+  const panels = original.map((p) => {
+    if (!condition || !filterable(p)) return p;
+    const key = p.query ? 'query' : 'analysis';
+    return { ...p, [key]: { ...p[key], filters: [...(p[key].filters ?? []), condition] } };
+  });
+  const linked = (i: number) =>
+    condition &&
+    (original[i] === panels[i] ? '未联动' : dimensions[condition.field] + ' = ' + condition.value);
   const source = { environment: scope.environment, service: d.service };
   const readable = availableMetrics(signals(project).split(','));
   const allowed = Array.from(
@@ -292,19 +379,23 @@ function BoardPlots({ board }: { board: Row }) {
   }, [presenting]);
   if (!valid) return <Empty text="请切换到看板绑定的环境和服务" />;
   const labels = catalog.data?.event_labels ?? {};
-  function open(p: Row) {
+  function open(p: Row, drill?: Row) {
     select(d.service ?? '');
-    go('analytics', {
-      tab: p.formula ? 'metric' : 'query',
-      formula: p.formula,
-      report: p.query,
-      unit: p.unit,
-      title: p.title,
-      description: p.description,
-      board: board.id,
-      index: panels.indexOf(p),
-      revision: board.version,
-    });
+    go(
+      p.analysis ? p.metric : p.formula ? 'metric' : p.metric === 'pivot' ? 'pivot' : 'analytics',
+      {
+        analysis: p.analysis,
+        drill,
+        formula: p.formula,
+        report: p.query,
+        unit: p.unit,
+        title: p.title,
+        description: p.description,
+        board: condition ? undefined : board.id,
+        index: panels.indexOf(p),
+        revision: board.version,
+      },
+    );
   }
   const results = panels.map((p, i) =>
     monitor(p)
@@ -335,7 +426,10 @@ function BoardPlots({ board }: { board: Row }) {
               </small>
             </>
           ) : (
-            <small>点击或框选时间段联动所有面板，点击分组继续筛选</small>
+            <small>
+              {scope.environment} · {d.service ?? '全部授权服务'} ·
+              时间范围联动全部面板，点击数据继续分析
+            </small>
           )}
           {loading > 0 ? (
             <small role="status">　正在更新 {loading} 个面板</small>
@@ -344,7 +438,11 @@ function BoardPlots({ board }: { board: Row }) {
           )}
         </div>
         <div className="row">
-          <BoardExport board={board} results={results} />
+          <BoardExport
+            board={{ ...board, definition: { ...d, panels } }}
+            results={results}
+            linked={linked}
+          />
           <Button
             size="sm"
             variant="outline"
@@ -365,13 +463,16 @@ function BoardPlots({ board }: { board: Row }) {
           </Button>
         </div>
       </div>
+      {count > 0 && can('read:events') && (
+        <LinkedFilter count={count} total={panels.length} condition={condition} apply={apply} />
+      )}
       <div className="board-grid">
         {panels.map((p, i) => (
           <Panel
             key={i}
             className={p.width === 2 ? 'wide' : ''}
             name={panelName(p)}
-            note={boardCaption(p, labels)}
+            note={[linked(i), boardCaption(p, labels)].filter(Boolean).join(' · ')}
             tools={
               !monitor(p) &&
               can('read:events') &&
@@ -409,6 +510,34 @@ function BoardPlots({ board }: { board: Row }) {
             ) : (
               <Result value={reports[i]!}>
                 {(result) => {
+                  if (p.analysis)
+                    return (
+                      <Visual
+                        tab={p.metric}
+                        config={p.analysis}
+                        labels={labels}
+                        data={result}
+                        drill={(v) => open(p, v)}
+                      />
+                    );
+                  if (p.metric === 'pivot')
+                    return (
+                      <PivotTable
+                        data={result}
+                        definition={p.query}
+                        label={(k, v) => groupLabel(k, v, labels)}
+                        drill={(filters) => {
+                          select(d.service ?? '');
+                          go('analytics', {
+                            report: {
+                              ...p.query,
+                              filters: [...(p.query.filters ?? []), ...filters],
+                              group_by: ['name'],
+                            },
+                          });
+                        }}
+                      />
+                    );
                   if (p.formula)
                     return (
                       <FormulaResult
@@ -486,6 +615,8 @@ export function Boards() {
   const { filters, session, go, service, project, range, zoom, request, notify, environment, can } =
     useApp();
   const { editor, edit } = useEditor();
+  const key = homePreference(session.id, project.id, environment);
+  const [home, pin] = useState(() => localStorage.getItem(key));
   const [mode, switchMode] = useState('');
   const [search, find] = useState('');
   const [q, submit] = useState('');
@@ -681,6 +812,27 @@ export function Boards() {
                   >
                     看板默认时长 · {duration(d.definition.minutes)}
                   </Button>
+                  {can('read:events') &&
+                    (!d.definition.environment || d.definition.environment === environment) && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-pressed={home === id}
+                        onClick={() => {
+                          if (home === id) {
+                            localStorage.removeItem(key);
+                            pin(null);
+                            notify('已恢复事件总览');
+                          } else {
+                            localStorage.setItem(key, id);
+                            pin(id);
+                            notify('已设为本机当前项目和环境的业务首页');
+                          }
+                        }}
+                      >
+                        {home === id ? '取消业务首页' : '设为业务首页'}
+                      </Button>
+                    )}
                   {star(d)}
                   {d.definition.visibility === 'project' &&
                     (!d.definition.environment || d.definition.environment === environment) && (
@@ -713,7 +865,7 @@ export function Boards() {
                   )}
                 </div>
               </div>
-              <BoardPlots board={d} />
+              <BoardPlots key={d.id + d.version} board={d} />
             </>
           )}
         </Result>

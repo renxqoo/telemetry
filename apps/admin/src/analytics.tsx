@@ -1,23 +1,22 @@
-import { useState } from 'react';
+import { PathFlow } from './path-flow';
+import { RetentionMatrix } from './retention';
+import { useState, useEffect } from 'react';
 import {
-  Panel,
-  Button,
-  Result,
-  DataTable,
-  Raw,
-  Empty,
-  Failure,
-  Input,
-  useApp,
-  useData,
-} from './common';
+  BehaviorForm,
+  behaviorTitles,
+  behaviorBody,
+  behaviorSummary,
+  behaviorIssue,
+} from './behavior';
+import { Panel, Button, Result, DataTable, Raw, Failure, Input, useApp, useData } from './common';
 import { Fields, JsonInput, compact } from './editor';
 import { Trend } from './charts';
-import { FunnelSteps, FunnelChart } from './bi-funnel';
+import { FunnelChart } from './bi-funnel';
 import { FormulaFields, FormulaResult } from './report-formula';
 import { QualityReport } from './quality-report';
 import { SavePanel, Subscription } from './report-tools';
-import { EventReport } from './bi-workbench';
+import { lazy } from 'react';
+const EventReport = lazy(() => import('./bi-workbench').then((m) => ({ default: m.EventReport })));
 import { display, type Row } from './model';
 
 const titles: Record<string, string> = {
@@ -104,48 +103,43 @@ function definitions(event: string, second: string, service: string) {
   return configs;
 }
 export function Analytics() {
-  const { scope, filters, go, can } = useApp();
+  const { scope, filters, go, can, page } = useApp();
   const catalog = useData('analytics/catalog', { environment: scope.environment });
-  const tabs = Object.keys(titles).filter((k) =>
-    can('read:events')
-      ? k !== 'sql' || can('run:sql')
-      : ['timeseries', 'top', 'breakdown', 'query', 'distribution'].includes(k),
-  );
-  const tab = tabs.includes(filters.tab) ? filters.tab : 'query';
-  const common = [
-    'query',
-    'funnel',
-    'retention',
-    'path',
-    'sessions',
+  const extra = [
     'distribution',
-    'metric',
-    'governance',
-  ].filter((k) => tabs.includes(k));
-  const other = tabs.filter((k) => !common.includes(k));
+    'interval',
+    'sessions',
+    'heatmap',
+    'lifecycle',
+    'sequence',
+    'attribution',
+    'timeseries',
+    'top',
+    'breakdown',
+  ].filter(
+    (k) => can('read:events') || ['distribution', 'timeseries', 'top', 'breakdown'].includes(k),
+  );
+  const tab =
+    page === 'analytics'
+      ? 'query'
+      : page === 'inspection'
+        ? 'governance'
+        : page === 'models'
+          ? extra.includes(filters.tab)
+            ? filters.tab
+            : extra[0]
+          : page;
   return (
     <>
-      <div className="bi-tabs">
-        {common.map((t) => (
-          <button key={t} aria-pressed={tab === t} onClick={() => go('analytics', { tab: t })}>
-            {titles[t]}
-          </button>
-        ))}
-        <select
-          aria-label="更多分析"
-          value={other.includes(tab) ? tab : ''}
-          onChange={(e) => go('analytics', { tab: e.target.value })}
-        >
-          <option value="" disabled>
-            更多分析
-          </option>
-          {other.map((t) => (
-            <option key={t} value={t}>
-              {titles[t]}
-            </option>
+      {page === 'models' && (
+        <div className="bi-tabs" role="group" aria-label="分析模型">
+          {extra.map((k) => (
+            <button key={k} aria-pressed={k === tab} onClick={() => go('models', { tab: k })}>
+              {titles[k]}
+            </button>
           ))}
-        </select>
-      </div>
+        </div>
+      )}
       <Result value={catalog}>
         {(d) =>
           tab === 'query' ? (
@@ -159,7 +153,7 @@ export function Analytics() {
   );
 }
 function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
-  const { project, range, environment, scope, request, can, go, filters } = useApp();
+  const { project, range, environment, scope, request, can, filters } = useApp();
   const [subscribe, open] = useState(false);
   const [unit, selectUnit] = useState<string>(filters.unit ?? '');
   const names = Object.keys(catalog.events ?? {});
@@ -172,22 +166,35 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     initial.kind = tab === 'top' ? 'errors' : 'error';
     initial.event_name = '';
   }
+  const saved = filters.analysis;
   const [value, set] = useState<Row>(
-      tab === 'metric' && filters.formula ? filters.formula : initial,
+      tab === 'metric' && filters.formula
+        ? filters.formula
+        : saved && tab === 'retention'
+          ? {
+              ...initial,
+              return_event: saved.cohort_event,
+              time_zone: 'UTC',
+              cohort_mode: 'every',
+              ...saved,
+            }
+          : { ...initial, ...saved },
     ),
     [response, show] = useState<Row>(),
     [error, fail] = useState<unknown>(),
     [busy, wait] = useState(false),
     [json, mode] = useState(false);
   const [invalid, markInvalid] = useState(false);
-  const [job, save] = useState({ save_as: '', interval_seconds: '' });
+  const behavior = Object.hasOwn(behaviorTitles, tab);
   const [executed, remember] = useState<Row>();
   const customMetric = tab === 'metric';
   const inspection = tab === 'governance';
   const reusable =
     customMetric &&
     Object.keys(value).every((k) => ['operation', 'terms', 'time_field'].includes(k));
-  const asyncCapable = ['funnel', 'path', 'model', 'audience', 'governance'].includes(endpoint);
+  const asyncCapable = ['funnel', 'retention', 'path', 'model', 'audience', 'governance'].includes(
+    endpoint,
+  );
   const choices = {
     event_name: ['', ...names],
     cohort_event: names,
@@ -213,21 +220,15 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
       'city',
     ],
     cohort_mode: ['first', 'every'],
-    tag: ['', ...(catalog.tags ?? [])],
-    segment: ['', ...(catalog.segments ?? [])],
+    tag: ['', ...(project.can_analyze_audiences ? (catalog.tags ?? []) : [])],
+    segment: ['', ...(project.can_analyze_audiences ? (catalog.segments ?? []) : [])],
     direction: ['forward', 'backward'],
     method: ['first', 'last', 'linear'],
     operation: ['add', 'subtract', 'multiply', 'divide'],
   };
   function input() {
     if (sql) return { ...value, environment };
-    if (tab === 'funnel')
-      return {
-        ...compact(value),
-        environment,
-        ...range,
-        steps: value.steps.map((s: Row) => compact({ ...s, service: s.service || scope.service })),
-      };
+    if (behavior) return behaviorBody(tab, value, scope, range);
     return compact({
       ...scope,
       ...range,
@@ -236,19 +237,60 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
       ...(tab === 'audience' && { service: undefined }),
     });
   }
+  const malformed =
+    tab === 'funnel' &&
+    (!Array.isArray(value.steps) || value.steps.some((s: Row) => !s || typeof s.name !== 'string'));
+  const wrongGap =
+    tab === 'path' &&
+    value.session_gap_seconds !== undefined &&
+    (!Number.isInteger(value.session_gap_seconds) ||
+      value.session_gap_seconds < 60 ||
+      value.session_gap_seconds > 86400);
+  const missingAccess =
+    !project.can_analyze_audiences && !!(value.segment || value.tag || value.snapshot_id);
+  const issue = behavior && !malformed ? behaviorIssue(tab, value) : '';
+  const blocked = invalid || malformed || wrongGap || missingAccess || !!issue;
+  const [folded, fold] = useState(false);
+  const [submitted, saveInput] = useState('');
+  const matching = !invalid && !malformed && submitted === JSON.stringify(input());
+  const compactView = behavior && folded && matching && !json;
+  useEffect(() => {
+    if (!filters.drill || !behavior || blocked) return;
+    const abort = new AbortController();
+    const base = input();
+    const body = { ...base, ...filters.drill };
+    wait(true);
+    void request('analytics/' + tab, {}, 'POST', body, undefined, abort.signal)
+      .then((result) => {
+        if (!abort.signal.aborted) {
+          show(result);
+          remember(body);
+          fold(true);
+          saveInput(JSON.stringify(base));
+        }
+      })
+      .catch((e) => {
+        if (!abort.signal.aborted) fail(e);
+      })
+      .finally(() => {
+        if (!abort.signal.aborted) wait(false);
+      });
+    return () => abort.abort();
+  }, [filters.drill]);
   async function run(kind = 'now', drill?: Row) {
     if (busy) return;
     wait(true);
     fail(undefined);
     try {
-      const body = drill && executed ? { ...executed, ...drill } : input();
+      const base = input();
+      const body = drill && executed ? { ...executed, ...drill } : { ...base };
       if (kind === 'csv') body.format = 'csv';
       const get =
         ['timeseries', 'top', 'breakdown', 'sessions', 'heatmap'].includes(tab) ||
         (tab === 'retention' && !body.drilldown);
       const result = await request(
         'analytics/' + endpoint,
-        get ? body : kind === 'job' ? { async: true, ...compact(job) } : {},
+        get ? body : {},
         get ? 'GET' : 'POST',
         get ? undefined : body,
       );
@@ -259,10 +301,11 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         anchor.download = 'telemetry.csv';
         anchor.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
-      } else if (kind === 'job') go('jobs', { id: result.id });
-      else {
+      } else {
+        saveInput(JSON.stringify(base));
         show(result);
         remember(body);
+        fold(true);
       }
     } catch (e) {
       fail(e);
@@ -273,25 +316,47 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
   return (
     <>
       <Panel
-        name={titles[tab]}
+        name={
+          compactView
+            ? behaviorSummary(tab, value, catalog.event_labels ?? {})
+            : behavior
+              ? '分析条件'
+              : titles[tab]
+        }
         note={
-          sql
-            ? '仅执行授权数据的只读查询。导出将重新执行当前语句。'
-            : inspection
-              ? '检查当前与上一时段的合规率和异常变化。每期最多 5,000 条，超限请缩短时间范围或选择服务。'
-              : customMetric
-                ? '拖入指标、选择事件，计算自定义指标并保存统计口径。'
-                : '选择事件和指标，可直接添加筛选条件与分组。'
+          compactView
+            ? undefined
+            : behavior
+              ? (
+                  {
+                    funnel: '按顺序选择转化事件，可分别设置服务与属性条件。',
+                    retention: '按项目可用的历史数据建组，回访观察期可延伸至所选日期之后。',
+                    path: '选定起点或终点，查看同一会话内的行为流向。',
+                  } as Record<string, string>
+                )[tab]
+              : sql
+                ? '仅执行授权数据的只读查询。导出将重新执行当前语句。'
+                : inspection
+                  ? '检查当前与上一时段的合规率和异常变化。每期最多 5,000 条，超限请缩短时间范围或选择服务。'
+                  : customMetric
+                    ? '拖入指标、选择事件，计算自定义指标并保存统计口径。'
+                    : '选择事件和指标，可直接添加筛选条件与分组。'
         }
         tools={
-          !sql && (
-            <Button variant="outline" disabled={invalid} onClick={() => mode(!json)}>
-              {json ? '切换表单' : '高级模式'}
+          compactView ? (
+            <Button variant="outline" onClick={() => fold(false)}>
+              编辑条件
             </Button>
+          ) : (
+            !sql && (
+              <Button variant="outline" disabled={invalid} onClick={() => mode(!json)}>
+                {json ? '切换表单' : '高级模式'}
+              </Button>
+            )
           )
         }
       >
-        {sql ? (
+        {compactView ? null : sql ? (
           <textarea
             rows={6}
             aria-label="只读 SQL"
@@ -313,39 +378,41 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
               />
             </label>
           </>
-        ) : tab === 'funnel' ? (
-          (() => {
-            const { steps, ...settings } = value;
-            if (!Array.isArray(steps) || steps.some((s) => !s || typeof s.name !== 'string'))
-              return <Failure error="请在高级模式检查步骤中的事件名称" />;
-            return (
-              <>
-                <FunnelSteps
-                  catalog={catalog}
-                  steps={steps}
-                  set={(next) => set({ ...value, steps: next })}
-                />
-                <Fields
-                  value={settings}
-                  set={(next) => set({ ...next, steps })}
-                  choices={choices}
-                  parent={tab}
-                />
-              </>
-            );
-          })()
+        ) : behavior ? (
+          malformed ? (
+            <Failure error="请在高级模式检查步骤中的事件名称" />
+          ) : (
+            <BehaviorForm tab={tab} value={value} set={set} catalog={catalog} />
+          )
         ) : (
           <Fields value={value} set={set} choices={choices} parent={tab} />
         )}
         <div className="row">
           {invalid && <Failure error="JSON 格式无效，请修正后再执行" />}
-          <Button disabled={busy || invalid} onClick={() => void run()}>
+          {missingAccess && (
+            <Failure error="分群分析需要全部服务及标签依赖权限，请移除分群或申请授权" />
+          )}
+          {issue && <Failure error={issue} />}
+          {wrongGap && <Failure error="会话间隔需在 1 分钟至 1 天之间，精确到秒" />}
+          <Button disabled={busy || blocked} onClick={() => void run()}>
             {busy ? '执行中' : '执行查询'}
           </Button>
           {sql && can('export:csv') && (
             <Button disabled={busy} variant="outline" onClick={() => void run('csv')}>
               导出 CSV
             </Button>
+          )}
+          {behavior && (
+            <SavePanel
+              disabled={busy || blocked}
+              panel={{
+                metric: tab,
+                analysis: compact(value),
+                title: filters.title ?? behaviorTitles[tab],
+                description: filters.description,
+                width: 2,
+              }}
+            />
           )}
           {reusable && (
             <SavePanel
@@ -360,101 +427,75 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
               }}
             />
           )}
-          {(reusable || (inspection && !value.candidate && !value.include_events)) && (
-            <Button variant="outline" disabled={busy || invalid} onClick={() => open(true)}>
-              订阅报告
+          {asyncCapable && (!inspection || !value.candidate) && (
+            <Button variant="outline" disabled={busy || blocked} onClick={() => open(true)}>
+              {tab === 'audience' ? '保存快照' : '订阅报告'}
             </Button>
           )}
-          {subscribe && (
-            <Subscription
-              formula={customMetric ? value : undefined}
-              quality={inspection}
-              close={() => open(false)}
-            />
-          )}
-          {asyncCapable && !reusable && (!inspection || value.include_events) && (
-            <>
-              <Input
-                aria-label="任务名"
-                placeholder="任务名（选填）"
-                value={job.save_as}
-                onChange={(e) => save({ ...job, save_as: e.target.value })}
-              />
-              <Input
-                type="number"
-                aria-label="周期秒数"
-                placeholder="周期秒数（可选）"
-                value={job.interval_seconds}
-                onChange={(e) => save({ ...job, interval_seconds: e.target.value })}
-              />
-              <Button variant="outline" disabled={busy || invalid} onClick={() => void run('job')}>
-                后台执行
-              </Button>
-            </>
+          {subscribe && !malformed && (
+            <Subscription task={{ endpoint, body: input() }} close={() => open(false)} />
           )}
         </div>
         <Failure error={error} />
-        <Raw value={catalog} label="已登记事件、字段与人群" />
+        {!compactView && <Raw value={catalog} label="已登记事件、字段与人群" />}
       </Panel>
-      {response &&
-        (!(customMetric || inspection) ||
-          (!invalid && JSON.stringify(executed) === JSON.stringify(input()))) && (
-          <Panel
-            name="查询结果"
-            note={
-              response.truncated
-                ? '结果已截断'
-                : executed?.from
-                  ? display(executed.from) + ' — ' + display(executed.to)
-                  : ''
-            }
-          >
-            {response.partial && <p className="warn">统计时段超出数据保留范围，结果可能不完整。</p>}
-            {customMetric ? (
-              <FormulaResult
-                formula={executed}
-                unit={unit}
-                labels={catalog.event_labels ?? {}}
-                result={response}
-              />
-            ) : inspection ? (
-              <QualityReport data={response} labels={catalog.event_labels ?? {}} />
-            ) : (
-              <Visual
-                data={response}
-                labels={catalog.event_labels ?? {}}
-                tab={tab}
-                drill={(v) => void run('now', v)}
-              />
-            )}
-            {response.members?.next_after_user_id && (
-              <Button
-                onClick={() =>
-                  void run('now', {
-                    drilldown: {
-                      ...executed?.drilldown,
-                      after_user_id: response.members.next_after_user_id,
-                    },
-                  })
-                }
-              >
-                下一页成员
-              </Button>
-            )}
-            {response.next_after_user_id && (
-              <Button
-                onClick={() => void run('now', { after_user_id: response.next_after_user_id })}
-              >
-                下一页
-              </Button>
-            )}
-            <Raw value={response} label="完整结果" />
-          </Panel>
-        )}
+      {response && matching && (
+        <Panel
+          name="查询结果"
+          note={
+            response.truncated
+              ? '结果已截断'
+              : executed?.from
+                ? display(executed.from) + ' — ' + display(executed.to)
+                : ''
+          }
+        >
+          {response.partial && <p className="warn">统计时段超出数据保留范围，结果可能不完整。</p>}
+          {customMetric ? (
+            <FormulaResult
+              formula={executed}
+              unit={unit}
+              labels={catalog.event_labels ?? {}}
+              result={response}
+            />
+          ) : inspection ? (
+            <QualityReport data={response} labels={catalog.event_labels ?? {}} />
+          ) : (
+            <Visual
+              data={response}
+              config={executed!}
+              labels={catalog.event_labels ?? {}}
+              tab={tab}
+              drill={(v) => void run('now', v)}
+            />
+          )}
+          {response.members?.next_after_user_id && (
+            <Button
+              onClick={() =>
+                void run('now', {
+                  drilldown: {
+                    ...executed?.drilldown,
+                    after_user_id: response.members.next_after_user_id,
+                  },
+                })
+              }
+            >
+              下一页成员
+            </Button>
+          )}
+          {response.next_after_user_id && (
+            <Button onClick={() => void run('now', { after_user_id: response.next_after_user_id })}>
+              下一页
+            </Button>
+          )}
+          <Raw value={response} label="完整结果" />
+        </Panel>
+      )}
     </>
   );
 }
-function Visual({
+export function Visual({
+  config,
   data: d,
   tab,
   drill,
@@ -462,10 +503,12 @@ function Visual({
 }: {
   labels: Record<string, string>;
   data: Row;
+  config: Row;
   tab: string;
   drill: (v: Row) => void;
 }) {
-  const { go } = useApp();
+  const { go, project } = useApp();
+  const [save, open] = useState(false);
   const rows: Row[] =
     d.points ??
     (Array.isArray(d.rows) ? d.rows : undefined) ??
@@ -487,7 +530,27 @@ function Visual({
   return (
     <>
       {d.members && (
-        <Panel name={'匹配成员 · ' + d.members.total}>
+        <Panel
+          name={'匹配成员 · ' + d.members.total}
+          tools={
+            project.can_analyze_audiences ? (
+              <Button variant="outline" disabled={!d.members.total} onClick={() => open(true)}>
+                保存为分群
+              </Button>
+            ) : (
+              <small>保存和复用分群需全部服务及标签相关权限</small>
+            )
+          }
+        >
+          {save && (
+            <Subscription
+              task={{
+                endpoint: tab,
+                body: { ...config, drilldown: { ...config.drilldown, after_user_id: undefined } },
+              }}
+              close={() => open(false)}
+            />
+          )}
           <DataTable
             rows={d.members.items}
             actions={(r) =>
@@ -505,40 +568,7 @@ function Visual({
         </Panel>
       )}
       {tab === 'retention' ? (
-        <div className="gridscroll">
-          <table>
-            <thead>
-              <tr>
-                <th>建组日期</th>
-                <th>人数</th>
-                {d.cohorts[0]?.rates.map((_: number, i: number) => (
-                  <th key={i}>+{i}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {d.cohorts.map((r: Row) => (
-                <tr key={r.cohort_day}>
-                  <td>{r.cohort_day}</td>
-                  <td>{r.cohort_size}</td>
-                  {r.rates.map((v: number, i: number) => (
-                    <td style={{ background: `rgba(59,130,246,${v * 0.7})` }} key={i}>
-                      <button
-                        onClick={() =>
-                          drill({
-                            drilldown: { cohort_day: r.cohort_day, period: i, status: 'retained' },
-                          })
-                        }
-                      >
-                        {display(v, 'retained_rate')}
-                      </button>
-                    </td>
-                  ))}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <RetentionMatrix data={d} config={config} drill={drill} />
       ) : tab === 'heatmap' ? (
         <div className="heat" style={{ gridTemplateColumns: 'repeat(' + d.columns + ',1fr)' }}>
           {Array.from({ length: d.columns * d.rows }, (_, i) => {
@@ -555,9 +585,12 @@ function Visual({
       ) : tab === 'funnel' ? (
         <FunnelChart data={d} labels={labels} drill={drill} />
       ) : tab === 'path' ? (
-        <Paths
-          rows={d.edges}
-          select={(r) => drill({ drilldown: { step: r.step + 1, node: r.to } })}
+        <PathFlow
+          data={d}
+          labels={labels}
+          select={(r) =>
+            drill({ drilldown: { step: r.step + 1, node: r.to, previous_node: r.from } })
+          }
         />
       ) : (
         <>
@@ -585,52 +618,10 @@ function Visual({
     </>
   );
 }
-function Paths({ rows, select }: { rows: Row[]; select: (r: Row) => void }) {
-  if (!rows?.length) return <Empty />;
-  const max = Math.max(...rows.map((r) => r.count));
-  const steps = Array.from(new Set(rows.map((r) => r.step))).sort((a, b) => a - b);
-  const labels = steps.map((s) =>
-    Array.from(new Set(rows.filter((r) => r.step === s).map((r) => r.to))),
-  );
-  labels.unshift(Array.from(new Set(rows.filter((r) => r.step === steps[0]).map((r) => r.from))));
-  return (
-    <>
-      <div className="gridscroll">
-        <svg
-          width={labels.length * 195}
-          height={Math.max(...labels.map((l) => l.length)) * 46 + 20}
-        >
-          {rows.map((r, i) => {
-            const index = steps.indexOf(r.step);
-            const x = index * 195 + 92,
-              y = labels[index].indexOf(r.from) * 46 + 24,
-              end = labels[index + 1].indexOf(r.to) * 46 + 24;
-            return (
-              <path
-                key={i}
-                d={`M ${x} ${Math.max(24, y)} C ${x + 60} ${Math.max(24, y)}, ${x + 40} ${end}, ${x + 100} ${end}`}
-                stroke="#638ae4"
-                opacity=".55"
-                onClick={() => select(r)}
-                fill="none"
-                strokeWidth={1 + (20 * r.count) / max}
-              >
-                <title>
-                  {r.from} → {r.to} · {r.count}
-                </title>
-              </path>
-            );
-          })}
-          {labels.map((l, i) =>
-            l.map((v, j) => (
-              <text fill="currentColor" fontSize={12} key={i + ':' + j} x={i * 195} y={j * 46 + 28}>
-                {String(v).slice(0, 12)}
-              </text>
-            )),
-          )}
-        </svg>
-      </div>
-      <DataTable rows={rows} open={select} />
-    </>
-  );
+export function BehaviorReport({ job }: { job: Row }) {
+  const d = job.result;
+  if (job.kind === 'retention' && d?.cohorts) return <RetentionMatrix data={d} config={d} />;
+  if (job.kind === 'funnel' && d?.steps?.length) return <FunnelChart data={d} labels={{}} />;
+  if (job.kind === 'path' && d?.edges) return <PathFlow data={d} />;
+  return null;
 }

@@ -2423,7 +2423,7 @@ ORDER BY period.is_previous, ${rowOrder}`;
           ? memberPageSql(
               drill,
               params,
-              `SELECT DISTINCT substr(actor,3) AS user_id FROM paths WHERE actor LIKE 'u:%' AND seq[$${params.push(drill.step)}::int]=$${params.push(drill.node)}`,
+              `SELECT DISTINCT substr(actor,3) AS user_id FROM paths WHERE actor LIKE 'u:%' AND seq[$${params.push(drill.step)}::int]=$${params.push(drill.node)}${drill.previous_node ? ` AND seq[$${params.push(drill.step - 1)}::int]=$${params.push(drill.previous_node)}` : ''}`,
             )
           : '';
         const routeSelect = needsRoute ? ", NULLIF(e.context->>'route','') AS route" : '';

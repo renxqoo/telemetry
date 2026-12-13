@@ -189,6 +189,7 @@ async function compute(
       result: await governanceReport(store, owner.project, revision, task.input, access, op),
     };
   if ('drilldown' in task.input && task.input.drilldown) task.input.drilldown.limit = 50001;
+  const observed = Date.now();
   const result =
     task.kind === 'retention'
       ? await store.analytics.retention(task.input, access, op)
@@ -199,6 +200,20 @@ async function compute(
           : await store.analytics.funnel(task.input, access, op);
   if ('model' in result && result.model === 'metric')
     return { result: withConsoleRetention(result, owner, days, Date.now()) };
+  if (owner.memberVersion && task.kind === 'retention' && !result.members) {
+    return {
+      result: {
+        ...result,
+        range: { from: task.input.from, to: task.input.to },
+        cohort_mode: task.input.cohort_mode ?? 'every',
+        observed_at: new Date(observed).toISOString(),
+        available_from: new Date(observed - days * 86400000).toISOString(),
+        time_zone: task.input.time_zone ?? 'UTC',
+        granularity: task.input.granularity ?? 'day',
+        time_field: task.input.time_field ?? 'received_at',
+      },
+    };
+  }
   if (!result.members) return { result };
   if (result.members.next_after_user_id || result.members.total !== result.members.items.length)
     throw new StoreError('payload_too_large');

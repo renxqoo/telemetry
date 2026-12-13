@@ -14,6 +14,35 @@ it('moves from monitored signals to investigation and checks the authorized mana
   const byText = (label: string) => page.getByText(label, { exact: true });
   const button = (name: string) => page.getByRole('button', { name, exact: true });
   const open = async (name: string, expected: string) => {
+    const space = [
+      '监控总览',
+      '服务监控',
+      '错误中心',
+      '链路性能',
+      '服务依赖',
+      '日志检索',
+      '异常样本',
+      '告警规则',
+      '投递分析',
+      '会话回放',
+      '版本与 SourceMap',
+    ].includes(name)
+      ? '应用监控'
+      : ['项目管理', '成员授权', '操作审计', '平台状态', '平台设置'].includes(name)
+        ? '系统管理'
+        : [
+              '事件明细',
+              '自定义看板',
+              '事件分析',
+              '漏斗分析',
+              '路径分析',
+              '留存分析',
+              '更多分析',
+              '报告中心',
+            ].includes(name)
+          ? '数据分析'
+          : '数据管理';
+    await button(space).click();
     await page.getByRole('navigation').getByRole('button', { name, exact: true }).click();
     await expect.element(byText(expected).first()).toBeVisible();
   };
@@ -69,7 +98,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await expect.element(byText('Span 明细')).not.toBeInTheDocument();
   await expect.element(page.getByText(/完整性未知/)).toBeVisible();
   await open('日志检索', '日志级别');
-  await open('事件检索', '窗口事件排行');
+  await open('事件明细', '窗口事件排行');
   await open('异常样本', '错误趋势');
   await open('自定义看板', '新建看板');
   await button('新建看板').click();
@@ -116,11 +145,14 @@ it('moves from monitored signals to investigation and checks the authorized mana
     '会话',
     '质量巡检',
   ]) {
-    if (['趋势', '排行', '维度分解'].includes(tab))
-      await page
-        .getByLabelText('更多分析')
-        .selectOptions(page.getByRole('option', { name: tab, exact: true }));
-    else await button(tab).click();
+    if (['趋势', '排行', '维度分解', '分布', '会话'].includes(tab)) {
+      await open('更多分析', '执行查询');
+      await button(tab).click();
+    } else
+      await open(
+        tab === '转化漏斗' ? '漏斗分析' : tab === '质量巡检' ? tab : tab + '分析',
+        '执行查询',
+      );
     if (tab === '转化漏斗') {
       await service.selectOptions('web');
       await page.getByLabelText('步骤 1 事件').selectOptions('smoke_event');
@@ -135,7 +167,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
       await service.selectOptions('');
     }
   }
-  await open('任务中心', '个人任务');
+  await open('报告中心', '个人任务');
   await open('会话回放', '选择回放服务');
   await button('web').click();
   await expect.element(byText('回放 ID')).toBeVisible();
@@ -149,7 +181,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('预览变更').click();
   await button('确认提交').click();
   await expect.element(byText('当前范围暂无数据')).toBeVisible();
-  await open('用户与账号', '账号、别名与组织');
+  await open('账号与组织', '账号、别名与组织');
   await open('接入诊断', '拒绝原因与样本');
   await open('版本与 SourceMap', '上传');
   await open('项目管理', '新建项目');

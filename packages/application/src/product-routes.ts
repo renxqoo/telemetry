@@ -282,7 +282,7 @@ export const analyticsQuerySchema = z.strictObject({
   limit: z.number().int().min(1).max(200).default(50),
 });
 
-const funnelSchema = z.strictObject({
+export const funnelSchema = z.strictObject({
   drilldown: z
     .strictObject({
       ...pageFields,
@@ -321,6 +321,25 @@ const funnelSchema = z.strictObject({
     .max(8),
 });
 
+export function canAnalyzeAudiences(identity: CompiledAccount) {
+  return (
+    identity.permissions.has('read:events') &&
+    identity.project.services.every((service) => identity.services.has(service)) &&
+    (identity.project.audiences?.tags ?? []).every((tag) =>
+      tag.kind === 'trace'
+        ? identity.permissions.has('read:traces')
+        : tag.kind !== 'error' || identity.permissions.has('read:errors'),
+    )
+  );
+}
+function withObservation(data: object, identity: CompiledAccount, days: number, now: number) {
+  if (!identity.memberVersion) return data;
+  return {
+    ...data,
+    observed_at: new Date(now).toISOString(),
+    available_from: new Date(now - days * 86400000).toISOString(),
+  };
+}
 const analyticsSqlSchema = z.strictObject({
   environment: z.string().min(1).max(32),
   sql: z.string().min(1).max(8192),
@@ -328,7 +347,7 @@ const analyticsSqlSchema = z.strictObject({
   format: z.enum(['json', 'csv']).default('json'),
 });
 
-const retentionDrillSchema = z.strictObject({
+export const retentionDrillSchema = z.strictObject({
   ...retentionOptions.shape,
   environment: z.string().min(1).max(32),
   service: z.string().min(1).max(64).optional(),
@@ -344,16 +363,18 @@ const retentionDrillSchema = z.strictObject({
     status: z.enum(['cohort', 'retained', 'dropped']).default('retained'),
   }),
 });
-const analyticsPathSchema = z.strictObject({
+const pathNode = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((v) => !v.includes('\0'));
+export const analyticsPathSchema = z.strictObject({
   drilldown: z
     .strictObject({
       ...pageFields,
       step: z.int().min(1).max(8),
-      node: z
-        .string()
-        .min(1)
-        .max(512)
-        .refine((v) => !v.includes('\0')),
+      node: pathNode,
+      previous_node: pathNode.optional(),
     })
     .optional(),
   ...cohortFields,
@@ -818,11 +839,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     body: { tag?: string; segment?: string; snapshot_id?: string; snapshot_version?: number },
     access: ProductAccess,
   ) {
-    if (
-      !identity.permissions.has('read:events') ||
-      !identity.project.services.every((service) => identity.services.has(service))
-    )
-      throw new HttpError('forbidden');
+    if (!canAnalyzeAudiences(identity)) throw new HttpError('forbidden');
     const definition = identity.project.audiences ?? { tags: [], segments: [] };
     if (
       (body.tag && !definition.tags.some((tag) => tag.name === body.tag)) ||
@@ -832,9 +849,6 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const extra: ('error' | 'span')[] = [];
     if (definition.tags.some((tag) => tag.kind === 'trace')) extra.push('span');
     if (definition.tags.some((tag) => tag.kind === 'error')) extra.push('error');
-    for (const kind of extra)
-      if (!identity.permissions.has(kind === 'span' ? 'read:traces' : 'read:errors'))
-        throw new HttpError('forbidden');
     access.audienceKinds = extra;
     if (body.snapshot_version && !body.snapshot_id) throw new HttpError('invalid_request');
     return {
@@ -1646,8 +1660,13 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(retentionDrillSchema, await runtime.readJson(request));
-    if (body.drilldown.period > body.periods) throw new HttpError('invalid_request');
+    const summary = identity.memberVersion && queryParam(request.url, 'async') === 'true';
+    const body = parseBody(
+      summary ? retentionDrillSchema.partial({ drilldown: true }) : retentionDrillSchema,
+      await runtime.readJson(request),
+    );
+    if (body.drilldown && body.drilldown.period > body.periods)
+      throw new HttpError('invalid_request');
     const range = parseTimeRange(
       body.from,
       body.to,
@@ -1672,13 +1691,15 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     };
     const queued = await enqueueAnalysis(runtime, request, { kind: 'retention', input }, access);
     if (queued) return queued;
+    const observed = runtime.now();
+    const data = await runHeavyAnalytics(
+      request,
+      configuration,
+      (op) => store.analytics!.retention(input, access, op),
+      true,
+    );
     return jsonResponse(
-      await runHeavyAnalytics(
-        request,
-        configuration,
-        (op) => store.analytics!.retention(input, access, op),
-        true,
-      ),
+      withObservation(data, identity, configuration.retention.event_days, observed),
     );
   });
 
@@ -1708,24 +1729,26 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     );
     const access = buildProductAccess(request, configuration, identity, environment, service);
     const audience = selectAudience(identity, options, access, configuration, { from, to });
-    return jsonResponse(
-      await runHeavyAnalytics(
-        request,
-        configuration,
-        (op) =>
-          store.analytics!.retention(
-            { audience, ...options, from, to, cohort_event, return_event, service, periods },
-            access,
-            op,
-          ),
-        Boolean(
-          audience ||
-          options.granularity ||
-          options.cohort_mode ||
-          options.time_field ||
-          options.time_zone,
+    const observed = runtime.now();
+    const data = await runHeavyAnalytics(
+      request,
+      configuration,
+      (op) =>
+        store.analytics!.retention(
+          { audience, ...options, from, to, cohort_event, return_event, service, periods },
+          access,
+          op,
         ),
+      Boolean(
+        audience ||
+        options.granularity ||
+        options.cohort_mode ||
+        options.time_field ||
+        options.time_zone,
       ),
+    );
+    return jsonResponse(
+      withObservation(data, identity, configuration.retention.event_days, observed),
     );
   });
 
@@ -1863,7 +1886,11 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       body.environment,
       body.service,
     );
-    if (body.drilldown && body.drilldown.step > body.max_steps)
+    if (
+      body.drilldown &&
+      (body.drilldown.step > body.max_steps ||
+        (body.drilldown.previous_node && body.drilldown.step === 1))
+    )
       throw new HttpError('invalid_request');
     const audience = selectAudience(
       identity,
