@@ -129,13 +129,15 @@ export function Analytics() {
   );
 }
 function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
-  const { project, range, environment, scope, request, can, go } = useApp();
+  const { project, range, environment, scope, request, can, go, filters } = useApp();
   const names = Object.keys(catalog.events ?? {});
   const endpoint = models.includes(tab) ? 'model' : tab;
   const sql = tab === 'sql';
   const initial = definitions(names[0] ?? '', names[1] ?? '', scope.service || project.services[0])[
     tab
   ];
+  if (tab === 'query' && filters.event_name && can('read:events'))
+    initial.event_name = filters.event_name;
   if (!can('read:events') && initial.kind) {
     initial.kind = tab === 'top' ? 'errors' : 'error';
     initial.event_name = '';
@@ -239,12 +241,12 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         note={
           sql
             ? '仅执行授权数据的只读查询。导出将重新执行当前语句。'
-            : '查询当前范围。高级条件可在 JSON 模式填写。'
+            : '选择事件和指标，可直接添加筛选条件与分组。'
         }
         tools={
           !sql && (
             <Button variant="outline" onClick={() => mode(!json)}>
-              {json ? '切换表单' : '编辑 JSON'}
+              {json ? '切换表单' : '高级模式'}
             </Button>
           )
         }
@@ -259,7 +261,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         ) : json ? (
           <JsonInput value={value} set={set} />
         ) : (
-          <Fields value={value} set={set} choices={choices} />
+          <Fields value={value} set={set} choices={choices} parent={tab} />
         )}
         <div className="row">
           <Button disabled={busy} onClick={() => void run()}>

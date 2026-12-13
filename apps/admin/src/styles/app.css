@@ -739,3 +739,221 @@ tr:last-child td {
     padding: 24px;
   }
 }
+
+.formbox {
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--canvas) 62%, var(--card));
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.formbox.stack {
+  gap: 12px;
+}
+.formbox input:not([type='checkbox']),
+.formbox select {
+  background: var(--card);
+}
+.formbox .formbox {
+  background: var(--card);
+}
+.propertyhead {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: end;
+}
+.valuepair {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 160px;
+}
+.record {
+  display: grid;
+  grid-template-columns: minmax(80px, 28%) minmax(0, 1fr);
+  font-size: 13px;
+}
+.record dt,
+.record dd {
+  padding: 9px 6px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.record dt {
+  color: var(--muted-foreground);
+}
+.record dd {
+  white-space: pre-wrap;
+}
+.record details {
+  white-space: normal;
+}
+.record .record {
+  margin-top: 5px;
+  padding-left: 9px;
+  border-left: 2px solid var(--border);
+  grid-template-columns: minmax(50px, 30%) minmax(0, 1fr);
+}
+.record details .record {
+  display: block;
+}
+.record details .record dt {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.record details .record dd {
+  padding-top: 2px;
+}
+.eventsearch {
+  display: flex;
+  align-items: center;
+  position: relative;
+  width: min(310px, 100%);
+}
+.eventsearch svg {
+  position: absolute;
+  left: 10px;
+  color: var(--muted-foreground);
+}
+.eventsearch input {
+  padding-left: 34px;
+}
+.chip {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 2px 4px 2px 0;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--canvas);
+  font-size: 12px;
+  max-width: 125px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.badge.active {
+  background: #10b9811b;
+  color: #07835d;
+}
+.dark .badge.active {
+  color: #63e6b9;
+}
+.badge.deprecated {
+  background: #fbac191b;
+  color: #b67a10;
+}
+.badge.retired,
+.remove {
+  color: var(--destructive);
+}
+.catalog td:last-child {
+  max-width: none;
+  width: 1%;
+}
+.catalog td .row {
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+.editbar {
+  position: sticky;
+  bottom: -30px;
+  background: var(--card);
+  z-index: 3;
+  border-top: 1px solid var(--border);
+  justify-content: flex-end;
+  padding: 14px 0;
+}
+.drawer .stack label {
+  min-width: 0;
+}
+.drawer table td {
+  max-width: 220px;
+}
+@media (max-width: 560px) {
+  .catalog td:last-child {
+    position: sticky;
+    right: 0;
+    background: var(--card);
+    border-left: 1px solid var(--border);
+  }
+  .catalog td:last-child button:not(:nth-child(2)) {
+    display: none;
+  }
+  .catalog td:last-child button:only-child {
+    display: inline-flex;
+  }
+  .editbar {
+    bottom: -15px;
+  }
+  .propertyhead {
+    gap: 6px;
+  }
+}
+
+.fielditem,
+.scalar,
+.listline {
+  display: flex;
+  min-width: 0;
+  gap: 8px;
+}
+.scalar > select:only-child,
+.fielditem > .scalar {
+  width: 100%;
+}
+.fielditem {
+  flex-direction: column;
+  font-size: 13px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.fielditem > button {
+  align-self: flex-start;
+}
+.fielditem:has(> .checkline) {
+  justify-content: center;
+}
+.scalar,
+.listline {
+  align-items: center;
+}
+.listline > .scalar {
+  flex: 1;
+}
+.checkline {
+  display: inline-flex;
+  align-items: center;
+  flex-direction: row;
+  gap: 8px;
+  cursor: pointer;
+}
+.checkline:has(input:checked) {
+  color: var(--blue);
+}
+.hint {
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--tone);
+  color: var(--blue);
+  font-size: 13px;
+}
+.objectview {
+  font-size: 13px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.objectview > .row {
+  margin: 6px 0;
+  justify-content: flex-end;
+}
+.objectview > summary {
+  font-weight: 500;
+}
+.objectview .record dd {
+  word-break: break-word;
+}
+.drawer .formbox .fieldgrid {
+  grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr));
+}

@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { CredentialForm, credentialPayload } from './credentials';
+import { EventCatalog, useCatalogView } from './event-catalog';
 import {
   useApp,
   usePage,
@@ -22,6 +24,7 @@ export function ProjectAdmin() {
   const { project, session, page, environment, go, service, filters, range, can } = useApp();
   const path = 'admin/projects/' + encode(project.id);
   const { edit, editor } = useEditor();
+  const catalogView = useCatalogView();
   const writable = session.config_source === 'database';
   const admin =
     page === 'policies' ||
@@ -48,6 +51,7 @@ export function ProjectAdmin() {
   const settings = page === 'settings';
   function form(d: Row, fields: string, name: string) {
     const value = pick(d, fields);
+    if (fields.split(' ').includes('page_events')) value.page_events = d.page_events ?? null;
     return (
       writable && (
         <Button
@@ -117,15 +121,15 @@ export function ProjectAdmin() {
                   const value = i
                     ? {
                         key_id: '',
-                        services: d.services,
-                        environments: d.environments,
+                        services: [service || d.services[0]],
+                        environments: [environment || d.environments[0]],
                         permissions: ['read:events'],
                       }
                     : {
                         key: '',
-                        environment: d.environments[0],
-                        service: d.services[0],
-                        origins: [],
+                        environment: environment || d.environments[0],
+                        service: service || d.services[0],
+                        origins: [''],
                         allow_logs: false,
                         allow_replay: false,
                       };
@@ -147,11 +151,14 @@ export function ProjectAdmin() {
                                 name: '创建' + name,
                                 value,
                                 secret: !!i,
-                                choices: { service: d.services, environment: d.environments },
+                                render: (v, set) => (
+                                  <CredentialForm project={d} value={v} set={set} server={!!i} />
+                                ),
+                                transform: (v) => credentialPayload(v, !!i),
                               })
                             }
                           >
-                            创建
+                            创建{name}
                           </Button>
                         )
                       }
@@ -191,22 +198,7 @@ export function ProjectAdmin() {
               </>
             ) : page === 'governance' ? (
               <>
-                <Panel
-                  name="事件目录"
-                  tools={form(
-                    { ...d, event_metadata: d.event_metadata ?? {} },
-                    'events event_metadata',
-                    '编辑事件与负责人',
-                  )}
-                >
-                  <DataTable
-                    rows={Object.entries(d.events).map(([name, fields]) => ({
-                      name,
-                      fields,
-                      ...d.event_metadata?.[name],
-                    }))}
-                  />
-                </Panel>
+                <EventCatalog view={catalogView} project={d} path={path} writable={writable} />
                 <Panel name="采集与人群" note="变更前可在事件分析的质量巡检中提交候选配置预演。">
                   <div className="row">
                     {form(
@@ -241,7 +233,7 @@ export function ProjectAdmin() {
                     )}
                   </div>
                   <Raw
-                    expanded
+                    label="查看采集与人群配置"
                     value={pick(
                       d,
                       'audiences event_mappings profile_rules page_events event_governance visual_rules',
@@ -259,14 +251,18 @@ export function ProjectAdmin() {
                     form(d, 'endpoints trusted_proxies retention', '修改平台配置')
                   ) : (
                     <>
-                      {form(d, 'name policy_mode environments services redact_keys', '基础设置')}
+                      {form(
+                        { name: '', policy_mode: 'strict', redact_keys: [], ...d },
+                        'name policy_mode environments services redact_keys',
+                        '基础设置',
+                      )}
                       {form(
                         { ...d, logs: d.logs ?? {} },
                         'error_policy trace_policy logs',
                         '错误、日志与链路策略',
                       )}
                       {form(
-                        d,
+                        { resource_quotas: {}, ...d },
                         'quota browser_ip_quota trace_quota query_quota log_quota resource_quotas',
                         '采集与查询配额',
                       )}

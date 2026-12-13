@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { AlertForm, alertPayload } from './alert-form';
 import {
   Panel,
   Button,
@@ -14,7 +15,7 @@ import {
   usePage,
   Empty,
 } from './common';
-import { useEditor, compact, Fields } from './editor';
+import { useEditor, Fields } from './editor';
 import { encode, pick, period, interval, signals, display, title, type Row } from './model';
 import { Trend } from './charts';
 
@@ -39,10 +40,16 @@ export function Alerts() {
   const detail = useData('alerts/rules/' + id, { environment }, !!id);
   function rule(r?: Row) {
     const value = r
-      ? pick(
-          r,
-          'name enabled source service event_name threshold_value window_seconds cooldown_seconds log_level log_match baseline correlation',
-        )
+      ? {
+          service: '',
+          source: 'all',
+          event_name: '',
+          threshold_value: '',
+          ...pick(
+            r,
+            'name enabled source service event_name threshold_value window_seconds cooldown_seconds log_level log_match baseline correlation',
+          ),
+        }
       : {
           name: '',
           kind: kinds[0],
@@ -61,18 +68,36 @@ export function Alerts() {
       path: 'alerts/rules' + (r ? '/' + r.id : ''),
       method: r ? 'PATCH' : 'POST',
       query: r ? { environment } : undefined,
-      choices: {
-        kind: kinds,
-        source: ['all', 'server', 'browser'],
-        service: ['', ...project.services],
-      },
-      note: '通道支持 webhook、slack、feishu 与 dingtalk。编辑时默认保留原通道，需替换时在 JSON 中填写完整 channels。',
-      transform: (v) => ({
-        ...compact(v),
-        ...(!r && { environment: scope.environment }),
-        ...(v.threshold_value !== undefined &&
-          v.threshold_value !== '' && { threshold_value: Number(v.threshold_value) }),
-      }),
+      render: (data, set) => (
+        <AlertForm
+          data={data}
+          set={set}
+          kind={r?.kind}
+          choices={{
+            kind: kinds,
+            source: ['all', 'server', 'browser'],
+            service: ['', ...project.services],
+          }}
+        />
+      ),
+      note: '编辑时保留现有通知通道。替换通道时请填写全部接收地址。',
+      transform: (v) => alertPayload(v, r, scope.environment),
+      preview: (v) => (
+        <Raw
+          label="将提交"
+          expanded
+          value={{
+            ...alertPayload(v, r, scope.environment),
+            ...(v.channels && {
+              channels: v.channels.map((ch: Row) => ({
+                type: ch.type,
+                url: new URL(ch.url).origin,
+                secret: ch.secret === null ? '移除' : ch.secret ? '已填写' : '未填写',
+              })),
+            }),
+          }}
+        />
+      ),
     });
   }
   function action(r: Row, type: string) {

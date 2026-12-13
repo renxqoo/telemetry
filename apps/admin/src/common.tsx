@@ -250,7 +250,13 @@ export function DataTable({
           {table.getRowModel().rows.map(({ id, original: r }) => (
             <tr key={id} className={open ? 'clickable' : ''} onClick={() => open?.(r)}>
               {keys.map((k, i) => {
-                const v = display(r[k], k);
+                const cell = r[k];
+                const v =
+                  cell && typeof cell === 'object'
+                    ? Array.isArray(cell) && cell.every((x) => typeof x !== 'object')
+                      ? cell.join('、') || '—'
+                      : Object.keys(cell).length + ' 项'
+                    : display(cell, k);
                 const item =
                   format?.(k, r) ??
                   (['status', 'state', 'level', 'ready', 'enabled'].includes(k) ? (
@@ -278,6 +284,72 @@ export function DataTable({
     </div>
   );
 }
+function RecordValue({ value, field }: { value: unknown; field?: string }) {
+  const [limit, more] = useState(32);
+  if (value === null || typeof value !== 'object') return <>{display(value, field)}</>;
+  const items = Object.entries(value);
+  if (!items.length) return <small>未设置</small>;
+  const list = Array.isArray(value);
+  return (
+    <>
+      <dl className="record">
+        {items.slice(0, limit).map(([k, v], i) => (
+          <div key={k} style={{ display: 'contents' }}>
+            <dt>{list ? '第 ' + (i + 1) + ' 项' : title(k)}</dt>
+            <dd>
+              {v && typeof v === 'object' ? (
+                Object.keys(v).length === 0 ? (
+                  <small>未设置</small>
+                ) : Array.isArray(v) && v.length <= 12 && v.every((x) => typeof x !== 'object') ? (
+                  v.map((x, j) => (
+                    <span key={j} className="chip" title={String(x)}>
+                      {display(x)}
+                    </span>
+                  ))
+                ) : (
+                  <details>
+                    <summary>{Object.keys(v).length} 项 · 展开查看</summary>
+                    <RecordValue value={v} />
+                  </details>
+                )
+              ) : (
+                <>
+                  {display(v, k)}
+                  {['token', 'dsn', 'temporary_password', 'key'].includes(k) &&
+                    typeof v === 'string' && <CopyValue text={v} label={'复制' + title(k)} />}
+                </>
+              )}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {items.length > limit && (
+        <Button variant="outline" type="button" size="sm" onClick={() => more(limit + 32)}>
+          显示更多
+        </Button>
+      )}
+    </>
+  );
+}
+function CopyValue({ text, label }: { text: string; label: string }) {
+  const [copied, set] = useState<boolean>();
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="ghost"
+      onClick={() =>
+        void navigator.clipboard
+          .writeText(text)
+          .then(() => set(true))
+          .catch(() => set(false))
+      }
+    >
+      {copied ? <Check /> : <Copy />}
+      {copied ? '已复制' : copied === false ? '复制失败' : label}
+    </Button>
+  );
+}
 export function Raw({
   value,
   label = '查看数据',
@@ -287,26 +359,22 @@ export function Raw({
   label?: string;
   expanded?: boolean;
 }) {
-  const [copied, set] = useState(false);
-  const text = JSON.stringify(value, null, 2);
+  const [show, set] = useState(false);
+  const [mounted, open] = useState(expanded);
   return (
-    <details open={expanded}>
+    <details open={expanded} className="objectview" onToggle={(e) => open(e.currentTarget.open)}>
       <summary>{label}</summary>
-      <Button
-        type="button"
-        size="sm"
-        variant="ghost"
-        onClick={() =>
-          void navigator.clipboard
-            .writeText(text)
-            .then(() => set(true))
-            .catch(() => set(false))
-        }
-      >
-        {copied ? <Check /> : <Copy />}
-        {copied ? '已复制' : '复制'}
-      </Button>
-      <pre>{text}</pre>
+      {mounted && (
+        <>
+          <div className="row">
+            <Button type="button" size="sm" variant="ghost" onClick={() => set(!show)}>
+              {show ? '字段视图' : '查看原文'}
+            </Button>
+            <CopyValue text={JSON.stringify(value, null, 2) ?? ''} label="复制" />
+          </div>
+          {show ? <pre>{JSON.stringify(value, null, 2)}</pre> : <RecordValue value={value} />}
+        </>
+      )}
     </details>
   );
 }
