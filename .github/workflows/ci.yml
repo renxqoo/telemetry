@@ -8,8 +8,22 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    outputs:
+      version: ${{ steps.package_version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+      - name: Read the release version from package.json
+        id: package_version
+        shell: bash
+        run: |
+          number='(0|[1-9][0-9]*)'
+          pre="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          build='[0-9A-Za-z-]+'
+          pattern="\\A$number([.]$number){2}(-$pre([.]$pre)*)?([+]$build([.]$build)*)?\\z"
+          if ! jq -er --arg pattern "$pattern" '.version | strings | select(test($pattern)) | "version=\(.)"' package.json >> "$GITHUB_OUTPUT"; then
+            echo "::error file=package.json::Expected a semantic version in package.json" >&2
+            exit 1
+          fi
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -97,12 +111,18 @@ jobs:
       - name: Publish the verified package to GitHub Releases
         shell: bash
         env:
+          PACKAGE_VERSION: ${{ needs.verify.outputs.version }}
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           asset=telemetry-linux-amd64.tar.gz
-          tag="build-${GITHUB_SHA:0:12}"
+          tag="v${PACKAGE_VERSION:?Missing verified package version}"
+          flags=(--latest)
+          if [[ "${PACKAGE_VERSION%%+*}" == *-* ]]; then
+            flags=(--prerelease --latest=false)
+          fi
+          flags+=(--title "Telemetry $tag")
           sha256sum --check "$asset.sha256"
           head_sha=$(gh api "repos/$GH_REPO/branches/main" --jq .commit.sha)
           if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
@@ -111,6 +131,10 @@ jobs:
           fi
           tag_sha=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .object.sha")
           if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+            if existing=$(gh release view "$tag" --json isDraft) && jq -e '.isDraft == false' <<< "$existing" >/dev/null; then
+              echo "Skipped publication because $tag is already published. Bump package.json version for a new release." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
             echo "Tag $tag already points to a different commit" >&2
             exit 1
           fi
@@ -121,11 +145,11 @@ jobs:
                 exit 1
               fi
               gh release upload "$tag" "$asset" "$asset.sha256" --clobber
-              gh release edit "$tag" --draft=false --latest
+              gh release edit "$tag" --draft=false "${flags[@]}"
             fi
           else
             gh release create "$tag" "$asset" "$asset.sha256" \
-              --target "$GITHUB_SHA" --latest --title "Telemetry $tag" \
+              --target "$GITHUB_SHA" "${flags[@]}" \
               --notes "Linux amd64 · [安装与升级](https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/DEPLOY-SINGLE-HOST.md) · [源码](https://github.com/$GH_REPO/commit/$GITHUB_SHA)"
           fi
           published=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)

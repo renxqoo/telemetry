@@ -6,7 +6,9 @@
 
 从 [GitHub Releases](https://github.com/renxqoo/telemetry/releases/latest) 下载最新的 [Linux amd64 原生包](https://github.com/renxqoo/telemetry/releases/latest/download/telemetry-linux-amd64.tar.gz) 和 [SHA-256 校验文件](https://github.com/renxqoo/telemetry/releases/latest/download/telemetry-linux-amd64.tar.gz.sha256)。可直接跳到[校验与解压](#校验与解压)。
 
-`main` 分支最新提交通过 CI 和原生包冒烟检查后，GitHub Actions 发布该次构建的两个文件。标签格式为 `build-` 加提交 SHA 的前 12 位。需要固定版本或回退时，从[版本列表](https://github.com/renxqoo/telemetry/releases)选择同一标签下的两个文件。拉取请求和其他分支不会发布。
+GitHub Actions 从仓库根目录 [package.json](../package.json) 的 `version` 读取版本号。例如 `0.1.0` 对应标签 `v0.1.0` 和标题 `Telemetry v0.1.0`。只有 `main` 最新提交通过 CI 和原生包冒烟检查后才会发布。拉取请求和其他分支只做验证。
+
+发布新包前更新根目录的版本号。后续提交沿用已发布版本时，CI 继续验证，保留原标签及下载文件。预发布版本（如 `0.2.0-rc.1`）不会替换最新稳定版。固定版本或回退时，从[版本列表](https://github.com/renxqoo/telemetry/releases)选择同一标签下的安装包和校验文件。
 
 ## 生成原生独立包
 
