@@ -8,7 +8,7 @@ import {
   useRef,
   type ComponentType,
 } from 'react';
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider, useIsFetching } from '@tanstack/react-query';
 import {
   Activity,
   Link2,
@@ -35,6 +35,8 @@ import {
   PlayCircle,
   RadioTower,
   RefreshCw,
+  RotateCcw,
+  Check,
   Search,
   Settings,
   ShieldCheck,
@@ -53,7 +55,7 @@ import {
   CommandList,
 } from './components/ui/command';
 import { Button, Choice, Context, client, requester, Failure, Input, Drawer } from './common';
-import { sharedView, params, display, period, type Range, type Row, type Session } from './model';
+import { sharedView, params, period, type Range, type Row, type Session } from './model';
 import { SignIn, Logo, Account } from './auth';
 import { Overview, Dependencies } from './dashboard';
 import { Explore, Issues, Traces } from './explore';
@@ -61,9 +63,10 @@ import { Members, ProjectAdmin, Diagnostics, Health } from './governance';
 import { Alerts, Boards, Deliveries, Jobs, People } from './operations';
 import './styles/index.css';
 import './styles/app.css';
+import './styles/experience.css';
 const Analytics = lazy(() => import('./analytics').then((m) => ({ default: m.Analytics })));
 const Replays = lazy(() => import('./replay').then((m) => ({ default: m.Replays })));
-type Page = [string, string, LucideIcon, ComponentType, string];
+type Page = [string, string, LucideIcon, ComponentType<{ accept: () => void }>, string];
 const monitored = 'read:events read:errors read:traces';
 const rules = 'read:errors manage:alerts admin:control';
 const admin = 'admin:control platform';
@@ -123,6 +126,39 @@ const presets: Record<string, number> = {
   '近 24 小时': 1440,
   '近 7 天': 10080,
 };
+const hints: Record<string, string> = {
+  me: '查看当前授权与会话，管理登录密码',
+  projects: '维护项目、环境与服务范围',
+  policies: '管理当前项目的采集规则与数据保留策略',
+  credentials: '为浏览器和服务端配置上报与读取权限',
+  governance: '登记事件、定义属性并管理事件映射',
+  members: '管理成员身份与项目访问范围',
+  health: '检查实例就绪状态与配置版本',
+  settings: '查看和维护平台级配置',
+  jobs: '跟踪分析任务进度，查看结果或重试',
+  alerts: '设置触发条件与通知通道，验证投递',
+  replays: '按用户、会话或异常定位录制',
+};
+function FetchProgress() {
+  const active = useIsFetching();
+  return active ? <div className="fetching" role="progressbar" aria-label="正在更新数据" /> : null;
+}
+function windowLabel(range: Range) {
+  const from = new Date(range.from),
+    to = new Date(range.to);
+  const clock = (d: Date) => d.toLocaleTimeString('zh-CN', { hour12: false });
+  const day = (d: Date) => d.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' });
+  return (
+    day(from) +
+    ' ' +
+    clock(from) +
+    ' – ' +
+    (day(from) === day(to) ? '' : day(to) + ' ') +
+    clock(to) +
+    ' · ' +
+    Intl.DateTimeFormat().resolvedOptions().timeZone
+  );
+}
 function Workspace({ session, accept }: { session: Session; accept: (s?: Session) => void }) {
   const entry = sharedView(session, window.location.hash);
   const [projectId, switchProject] = useState(entry.project ?? ''),
@@ -130,11 +166,47 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
     [svc, switchService] = useState(entry.valid ? entry.service : '');
   const [location, setLocation] = useState({ page: entry.page, filters: {} as Row });
   const memory = useRef(new Map<string, () => void>());
-  const [copied, mark] = useState(false);
+  const [mobile, menu] = useState(false);
+  const [notice, notify] = useState('');
+  const [beforeZoom, remember] = useState<{ preset: string; range: Range; auto: string }>();
+  const guard = useRef<((event: PopStateEvent) => void) | null>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => notify(''), 2600);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
+  useEffect(() => {
+    if (!mobile) return;
+    const trigger = menuButton.current;
+    const wide = matchMedia('(min-width: 901px)');
+    const close = () => menu(false);
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    const target =
+      sidebar.current?.querySelector<HTMLButtonElement>(
+        '[aria-current=page],nav button[data-active=true]',
+      ) ?? sidebar.current?.querySelector<HTMLButtonElement>('button');
+    target?.focus();
+    wide.addEventListener('change', close);
+    window.addEventListener('keydown', escape);
+    return () => {
+      wide.removeEventListener('change', close);
+      window.removeEventListener('keydown', escape);
+      trigger?.focus({ preventScroll: true });
+    };
+  }, [mobile]);
   const [blocked, block] = useState(entry.requested && !entry.valid);
-  const [collapsed, collapse] = useState(false),
-    [mobile, menu] = useState(false),
+  const [collapsed, collapse] = useState(
+      () => localStorage.getItem('compact-navigation') === 'true',
+    ),
     [dark, theme] = useState(localStorage.getItem('theme') === 'dark');
+  useEffect(() => {
+    localStorage.setItem('compact-navigation', String(collapsed));
+  }, [collapsed]);
   const [search, find] = useState(false),
     [term, type] = useState(''),
     [custom, open] = useState(false);
@@ -172,7 +244,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       ] as const,
   );
   const pages = visible.flatMap(([, items]) => items);
-  const me = ['me', '个人安全', UserRound, () => <Account accept={() => accept()} />, ''] as Page;
+  const me: Page = ['me', '个人安全', UserRound, Account, ''];
   const [page, label, , View] =
     location.page === 'me' ? me : (pages.find(([key]) => key === location.page) ?? pages[0] ?? me);
   const filters = page === location.page ? location.filters : {};
@@ -184,6 +256,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
     presetChange('自定义');
     setRange(target);
   }, []);
+  function zoom(target: Range) {
+    remember((current) => current ?? { preset, range, auto });
+    focus(target);
+  }
   function go(name: string, values: Row = {}) {
     const key = crypto.randomUUID();
     const scroll = window.scrollY;
@@ -192,15 +268,20 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       switchEnv(environment);
       switchService(service);
       setLocation(location);
-      focus(range);
+      setRange(range);
+      presetChange(preset);
+      pause();
+      remember(beforeZoom);
       requestAnimationFrame(() => window.scrollTo(0, scroll));
     };
     if (memory.current.size >= 80) memory.current.delete(memory.current.keys().next().value!);
     memory.current.set(key, restore);
-    history.replaceState({ key }, '');
-    history.pushState(null, '', '#' + name);
+    const position = history.state?.position ?? 0;
+    history.replaceState({ key, position }, '');
+    history.pushState({ position: position + 1 }, '', '#' + name);
     block(false);
-    mark(false);
+    fail(undefined);
+    if (name !== page) remember(undefined);
     if (Object.keys(values).length) pause();
     setLocation({ page: name, filters: values });
     find(false);
@@ -228,7 +309,8 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
     localStorage.setItem('theme', dark ? 'dark' : 'light');
   }, [dark]);
   useEffect(() => {
-    const pop = () => {
+    const pop = (event: PopStateEvent) => {
+      if (guard.current) return guard.current(event);
       const restore = memory.current.get(history.state?.key);
       if (restore) {
         restore();
@@ -245,8 +327,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       setLocation({ page: view.page, filters: {} });
     };
     const shortcut = (e: KeyboardEvent) => {
+      if (document.querySelector('.drawer, .expanded-chart')) return;
       if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
+        menu(false);
         find((v) => !v);
       }
     };
@@ -257,40 +341,40 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       window.removeEventListener('keydown', shortcut);
     };
   }, [session, focus]);
+  const timed = !Object.hasOwn(hints, page);
   useEffect(() => {
-    if (auto === '暂停刷新' || !presets[preset]) return;
+    if (!timed || page === 'analytics' || auto === '暂停刷新' || !presets[preset]) return;
     const timer = setInterval(
       () => {
-        if (!document.hidden) setRange(period(presets[preset]));
+        if (
+          !document.hidden &&
+          !document.querySelector('[role="dialog"]') &&
+          !document.activeElement?.closest('.filters, .gridscroll, .tabletools')
+        )
+          setRange(period(presets[preset]));
       },
       parseInt(auto) * 1000,
     );
     return () => clearInterval(timer);
-  }, [auto, preset]);
-  const timed = ![
-    'me',
-    'projects',
-    'policies',
-    'credentials',
-    'governance',
-    'members',
-    'health',
-    'settings',
-    'jobs',
-    'alerts',
-    'replays',
-  ].includes(page);
+  }, [auto, preset, timed, page]);
   const nav = (
     <>
       <Logo />
-      <nav>
+      <nav aria-label="功能导航">
         {visible.map(
           ([group, items]) =>
             items.length > 0 && (
               <section key={group}>
                 <small>{group}</small>
                 {items.map(([key, name, Icon]) => (
-                  <button key={key} title={name} data-active={key === page} onClick={() => go(key)}>
+                  <button
+                    key={key}
+                    title={name}
+                    aria-label={name}
+                    aria-current={key === page ? 'page' : undefined}
+                    data-active={key === page}
+                    onClick={() => go(key)}
+                  >
                     <Icon size={17} />
                     <span>{name}</span>
                   </button>
@@ -299,7 +383,13 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
             ),
         )}
       </nav>
-      <button className="profile" title="个人安全" onClick={() => go('me')}>
+      <button
+        className="profile"
+        title="个人安全"
+        aria-label="个人安全"
+        aria-current={page === 'me' ? 'page' : undefined}
+        onClick={() => go('me')}
+      >
         <b>{session.display_name[0]}</b>
         <span>
           {session.display_name}
@@ -322,6 +412,9 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
         go,
         request,
         focus,
+        zoom,
+        notify,
+        guard,
         page,
         filters,
         select: switchService,
@@ -333,14 +426,23 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
     >
       <div className={'shell ' + (collapsed ? 'compact ' : '') + (mobile ? 'mobile' : '')}>
         {mobile && <button aria-label="关闭菜单" className="cover" onClick={() => menu(false)} />}
-        <aside>{nav}</aside>
-        <main>
+        <aside ref={sidebar} id="navigation">
+          {nav}
+        </aside>
+        <main inert={mobile}>
+          <button className="skip" onClick={() => document.querySelector('h1')?.focus()}>
+            跳到页面内容
+          </button>
           <header>
+            <FetchProgress />
             <Button
               className="desktop"
               variant="ghost"
               size="icon"
-              aria-label="折叠侧栏"
+              aria-label={collapsed ? '展开侧栏' : '折叠侧栏'}
+              title={collapsed ? '展开侧栏' : '折叠侧栏'}
+              aria-expanded={!collapsed}
+              aria-controls="navigation"
               onClick={() => collapse(!collapsed)}
             >
               <PanelLeft />
@@ -350,6 +452,9 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
               variant="ghost"
               size="icon"
               aria-label="菜单"
+              ref={menuButton}
+              aria-expanded={mobile}
+              aria-controls="navigation"
               onClick={() => menu(!mobile)}
             >
               <Menu />
@@ -383,36 +488,51 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 }}
               />
             )}
-            <button className="search" onClick={() => find(true)}>
+            <button
+              className="search"
+              aria-label="快速定位"
+              title="快速定位 · Ctrl K / ⌘ K"
+              onClick={() => find(true)}
+            >
               <Search size={15} />
               <span>搜索页面或定位记录</span>
               <kbd>⌘ K</kbd>
             </button>
-            <Button variant="ghost" aria-label="切换主题" size="icon" onClick={() => theme(!dark)}>
+            <Button
+              variant="ghost"
+              aria-label="切换主题"
+              title={dark ? '切换为浅色' : '切换为深色'}
+              size="icon"
+              onClick={() => theme(!dark)}
+            >
               {dark ? <Sun /> : <Moon />}
             </Button>
-            <Button variant="ghost" aria-label="退出" size="icon" onClick={() => void logout()}>
+            <Button
+              variant="ghost"
+              aria-label="退出"
+              title="退出登录"
+              size="icon"
+              onClick={() => void logout()}
+            >
               <LogOut />
             </Button>
           </header>
-          <article>
+          <article data-page={page}>
             <div className="pagehead">
               <div>
-                <h1>{label}</h1>
-                {timed && (
-                  <small>
-                    {display(range.from)} — {display(range.to)} ·{' '}
-                    {Intl.DateTimeFormat().resolvedOptions().timeZone}
-                  </small>
-                )}
+                <h1 tabIndex={-1}>{label}</h1>
+                <small>{timed ? windowLabel(range) : hints[page]}</small>
               </div>
               <div className="row">
                 {environment &&
+                  !(page === 'boards' && filters.id) &&
                   ![
                     'members',
                     'projects',
                     'me',
                     'settings',
+                    'policies',
+                    'governance',
                     'health',
                     'audit',
                     'alerts',
@@ -438,6 +558,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                       onChange={(v) => {
                         if (v === '自定义') open(true);
                         else {
+                          remember(undefined);
                           presetChange(v);
                           setRange(period(presets[v]));
                         }
@@ -446,11 +567,28 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                     <Button
                       variant="outline"
                       aria-label="自定义时间"
+                      title="自定义时间"
                       size="icon"
                       onClick={() => open(true)}
                     >
                       <Clock />
                     </Button>
+                    {beforeZoom && (
+                      <Button
+                        variant="outline"
+                        aria-label="恢复时间范围"
+                        title="恢复时间范围"
+                        onClick={() => {
+                          setRange(beforeZoom.range);
+                          presetChange(beforeZoom.preset);
+                          tick(beforeZoom.auto);
+                          remember(undefined);
+                        }}
+                      >
+                        <RotateCcw />
+                        还原
+                      </Button>
+                    )}
                     {environment && (
                       <Button
                         variant="outline"
@@ -458,7 +596,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                         aria-label="复制脱敏链接"
                         title="只包含页面、项目、服务、环境和时间"
                         onClick={() => {
-                          focus(range);
+                          if (!navigator.clipboard) {
+                            fail('当前浏览器无法访问剪贴板');
+                            return;
+                          }
                           void navigator.clipboard
                             .writeText(
                               window.location.origin +
@@ -467,11 +608,11 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                                 page +
                                 params({ ...scope, project: project.id, ...range }),
                             )
-                            .then(() => mark(true))
+                            .then(() => notify('已复制当前时间范围的脱敏链接'))
                             .catch(fail);
                         }}
                       >
-                        {copied ? '✓' : <Link2 />}
+                        <Link2 />
                       </Button>
                     )}
                     {preset !== '自定义' && page !== 'analytics' && (
@@ -487,8 +628,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 <Button
                   variant="outline"
                   aria-label="刷新数据"
+                  title="刷新数据"
                   size="icon"
                   onClick={() => {
+                    fail(undefined);
                     refresh();
                     void profile().catch(fail);
                   }}
@@ -502,12 +645,21 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
               <p className="warn">链接的服务、权限或时间范围无效，请从侧栏选择可访问页面。</p>
             ) : (
               <Suspense fallback={<p>正在加载页面…</p>}>
-                <View key={JSON.stringify([project.id, environment, service, page, filters])} />
+                <View
+                  accept={() => accept()}
+                  key={JSON.stringify([project.id, environment, service, page, filters])}
+                />
               </Suspense>
             )}
           </article>
         </main>
       </div>
+      {notice && (
+        <div className="toast" role="status">
+          <Check size={17} />
+          {notice}
+        </div>
+      )}
       {custom && (
         <Drawer name="自定义时间" desc="使用本地时区，时间窗最多 7 天。" close={() => open(false)}>
           <form
@@ -522,7 +674,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 e.currentTarget.reportValidity();
                 return;
               }
-              focus({ from: a.toISOString(), to: b.toISOString() });
+              zoom({ from: a.toISOString(), to: b.toISOString() });
               open(false);
             }}
             onInput={(e) => e.currentTarget.querySelector('input')!.setCustomValidity('')}
@@ -548,7 +700,10 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       )}
       <CommandDialog
         open={search}
-        onOpenChange={find}
+        onOpenChange={(v) => {
+          find(v);
+          if (!v) type('');
+        }}
         title="快速定位"
         description="按页面或标识定位"
       >
@@ -603,6 +758,7 @@ function App() {
     set(next);
   }
   useEffect(() => {
+    document.documentElement.classList.toggle('dark', localStorage.getItem('theme') === 'dark');
     void requester()('console/session')
       .then(set)
       .catch(() => set(undefined))
@@ -619,7 +775,12 @@ function App() {
     );
     return () => clearTimeout(timer);
   }, [session]);
-  if (!ready) return null;
+  if (!ready)
+    return (
+      <div className="signin" role="status">
+        <Logo />
+      </div>
+    );
   if (session && !session.must_change) return <Workspace session={session} accept={accept} />;
   return (
     <div className="signin">

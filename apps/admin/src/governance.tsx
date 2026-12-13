@@ -603,11 +603,29 @@ export function Health() {
         <>
           <Panel name="运行实例" note={'检查时间 ' + display(d.checked_at) + ' · 即时指标'}>
             {d.instances.length ? (
-              <DataTable
-                rows={d.instances}
-                cols="name role live ready revision"
-                open={(r) => select(r.name)}
-              />
+              <>
+                <div className="summary-strip">
+                  <div>
+                    <small>实例总数</small>
+                    <strong>{d.instances.length}</strong>
+                  </div>
+                  <div>
+                    <small>存活实例</small>
+                    <strong>{d.instances.filter((r: Row) => r.live).length}</strong>
+                  </div>
+                  <div>
+                    <small>已就绪</small>
+                    <strong>
+                      {d.instances.filter((r: Row) => r.ready).length} / {d.instances.length}
+                    </strong>
+                  </div>
+                </div>
+                <DataTable
+                  rows={d.instances}
+                  cols="name role live ready revision"
+                  open={(r) => select(r.name)}
+                />
+              </>
             ) : (
               <Empty text="尚未配置实例探针" />
             )}

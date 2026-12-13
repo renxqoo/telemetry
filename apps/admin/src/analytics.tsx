@@ -117,12 +117,28 @@ export function Analytics() {
   const tab = tabs.includes(filters.tab) ? filters.tab : tabs[0];
   return (
     <>
-      <div className="tabs">
-        {tabs.map((t) => (
-          <button key={t} aria-pressed={tab === t} onClick={() => go('analytics', { tab: t })}>
-            {titles[t]}
-          </button>
-        ))}
+      <div className="analysis-tools">
+        {[
+          ['基础分析', 'query', 'timeseries', 'top', 'breakdown', 'distribution', 'interval'],
+          ['用户行为', 'funnel', 'retention', 'path', 'sessions', 'heatmap', 'sequence'],
+          ['进阶分析', 'lifecycle', 'attribution', 'metric', 'audience', 'governance', 'sql'],
+        ].map(([label, ...items]) => {
+          const allowed = items.filter((t) => tabs.includes(t));
+          return allowed.length ? (
+            <div role="group" aria-label={label} className="tabs" key={label}>
+              <small>{label}</small>
+              {allowed.map((t) => (
+                <button
+                  key={t}
+                  aria-pressed={tab === t}
+                  onClick={() => go('analytics', { tab: t })}
+                >
+                  {titles[t]}
+                </button>
+              ))}
+            </div>
+          ) : null;
+        })}
       </div>
       <Result value={catalog}>{(d) => <Workbench key={tab} tab={tab} catalog={d} />}</Result>
     </>
@@ -147,6 +163,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     [error, fail] = useState<unknown>(),
     [busy, wait] = useState(false),
     [json, mode] = useState(false);
+  const [invalid, markInvalid] = useState(false);
   const [job, save] = useState({ save_as: '', interval_seconds: '' });
   const [executed, remember] = useState<Row>();
   const asyncCapable = ['query', 'funnel', 'path', 'model', 'audience', 'governance'].includes(
@@ -245,7 +262,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         }
         tools={
           !sql && (
-            <Button variant="outline" onClick={() => mode(!json)}>
+            <Button variant="outline" disabled={invalid} onClick={() => mode(!json)}>
               {json ? '切换表单' : '高级模式'}
             </Button>
           )
@@ -259,12 +276,13 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
             onChange={(e) => set({ ...value, sql: e.target.value })}
           />
         ) : json ? (
-          <JsonInput value={value} set={set} />
+          <JsonInput value={value} set={set} onInvalid={markInvalid} />
         ) : (
           <Fields value={value} set={set} choices={choices} parent={tab} />
         )}
         <div className="row">
-          <Button disabled={busy} onClick={() => void run()}>
+          {invalid && <Failure error="JSON 格式无效，请修正后再执行" />}
+          <Button disabled={busy || invalid} onClick={() => void run()}>
             {busy ? '执行中' : '执行查询'}
           </Button>
           {sql && can('export:csv') && (
@@ -287,7 +305,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
                 value={job.interval_seconds}
                 onChange={(e) => save({ ...job, interval_seconds: e.target.value })}
               />
-              <Button variant="outline" disabled={busy} onClick={() => void run('job')}>
+              <Button variant="outline" disabled={busy || invalid} onClick={() => void run('job')}>
                 后台执行
               </Button>
             </>

@@ -15,7 +15,7 @@ import { encode, pick, type Row } from './model';
 import { useQuery } from '@tanstack/react-query';
 
 export function Replays() {
-  const { scope, filters, service, go, can } = useApp();
+  const { scope, filters, service, go, can, project, select } = useApp();
   const { error_id, id } = filters;
   const locate = useData('replays/locate', { ...scope, error_id }, !!error_id && !!service);
   const items = useData(
@@ -23,7 +23,19 @@ export function Replays() {
     { ...scope, ...pick(filters, 'user_id session_id account_id after') },
     !!service && !error_id && !id,
   );
-  if (!service) return <Empty text="请在顶部指定回放服务" />;
+  if (!service)
+    return (
+      <Panel name="选择回放服务" note="选择服务后可按用户、会话或异常定位。">
+        <div className="row">
+          {project.services.map((s) => (
+            <Button key={s} variant="outline" onClick={() => select(s)}>
+              {s}
+            </Button>
+          ))}
+        </div>
+        {!project.services.length && <Empty text="当前项目没有可用服务" />}
+      </Panel>
+    );
   if (id) return <Player id={id} offset={Number(filters.offset ?? 0)} />;
   return (
     <>
@@ -66,6 +78,14 @@ export function Replays() {
       </Panel>
       {can('delete:replays') && <small>打开具体录制可按权限删除。</small>}
     </>
+  );
+}
+function elapsed(ms: number) {
+  const seconds = Math.floor(ms / 1000);
+  return (
+    [Math.floor(seconds / 60), seconds % 60].map((v) => String(v).padStart(2, '0')).join(':') +
+    '.' +
+    Math.floor((ms % 1000) / 100)
   );
 }
 function Player({ id, offset }: { id: string; offset: number }) {
@@ -164,11 +184,21 @@ function Player({ id, offset }: { id: string; offset: number }) {
               type="range"
               min={0}
               max={end}
-              value={position}
+              value={Math.min(position, end)}
+              aria-valuetext={elapsed(Math.min(position, end))}
               onChange={(e) => seek(Number(e.target.value))}
             />
             <div className="row">
               <Button
+                variant="outline"
+                size="sm"
+                disabled={!position}
+                onClick={() => seek(Math.max(0, Math.min(position, end) - 5000))}
+              >
+                后退 5 秒
+              </Button>
+              <Button
+                disabled={!end}
                 onClick={() => {
                   if (position >= end) seek(0);
                   play(!playing);
@@ -176,8 +206,18 @@ function Player({ id, offset }: { id: string; offset: number }) {
               >
                 {playing ? '暂停' : '播放'}
               </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={position >= end}
+                onClick={() => seek(Math.min(end, position + 5000))}
+              >
+                前进 5 秒
+              </Button>
               <Choice value={speed} options={['0.5', '1', '2', '4']} label="倍速" onChange={set} />
-              {position} / {end} ms
+              <small title={`${Math.min(position, end)} / ${end} ms`}>
+                {elapsed(Math.min(position, end))} / {elapsed(end)}
+              </small>
               {can('delete:replays') && (
                 <Button
                   variant="destructive"

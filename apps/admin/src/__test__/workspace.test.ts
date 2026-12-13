@@ -22,9 +22,18 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('登录管理台').click();
   await expect.element(byText('服务概况')).toBeVisible();
   await button('对比前期').first().click();
-  await button('表格').first().click();
+  await button('放大图表').first().click();
+  const enlarged = page.getByRole('dialog');
+  await enlarged.getByRole('button', { name: '表格', exact: true }).click();
+  await expect.element(enlarged.getByText('前期 普通事件', { exact: true })).toBeVisible();
+  await enlarged.getByRole('button', { name: '收起图表' }).click();
   await expect.element(byText('开始').first()).toBeVisible();
   await button('图表').first().click();
+  await button('表格').first().click();
+  await page.getByRole('row').nth(1).getByRole('button').first().click();
+  await button('恢复时间范围').click();
+  await expect.element(page.getByLabelText('时间范围', { exact: true })).toHaveValue('近 1 小时');
+  await expect.element(button('表格').first()).toBeVisible();
   await button('仅看错误').click();
   await expect.element(button('查看全部')).toBeVisible();
   await open('服务监控', '操作排行');
@@ -34,10 +43,13 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('预览变更').click();
   await button('确认提交').click();
   await expect
-    .element(page.getByRole('cell', { name: 'resolved', exact: true }).first())
+    .element(page.getByRole('cell', { name: '已解决', exact: true }).first())
     .toBeVisible();
   await button('返回列表').click();
   await button('状态队列').click();
+  await expect.element(byText('回归次数')).toBeVisible();
+  await page.getByLabelText('状态', { exact: true }).selectOptions('resolved');
+  await button('查询').click();
   await expect.element(byText('回归次数')).toBeVisible();
   await open('链路性能', '耗时分布');
   await open('服务依赖', '服务依赖图');
@@ -58,6 +70,14 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('确认提交').click();
   await button('Operations').click();
   await expect.element(button('编辑布局')).toBeVisible();
+  await button('表格').first().click();
+  const bucket = page.getByRole('table').nth(1).getByRole('row').nth(1);
+  await bucket.getByRole('button').first().click();
+  await expect.element(button('恢复时间范围')).toBeVisible();
+  await expect.element(button('表格').first(), { timeout: 1200 }).toBeVisible();
+  await button('表格').first().click();
+  expect(page.getByRole('table').nth(1).getByRole('row').elements()).toHaveLength(2);
+  await button('恢复时间范围').click();
   await open('告警规则', '新建规则');
   await button('新建规则').click();
   await page.getByLabelText('名称', { exact: true }).fill('Checkout alert');
@@ -92,8 +112,8 @@ it('moves from monitored signals to investigation and checks the authorized mana
     await expect.element(byText('查询结果')).toBeVisible();
   }
   await open('任务中心', '个人任务');
-  await open('会话回放', '请在顶部指定回放服务');
-  await page.getByLabelText('服务', { exact: true }).selectOptions('web');
+  await open('会话回放', '选择回放服务');
+  await button('web').click();
   await expect.element(byText('回放 ID')).toBeVisible();
   await page.getByRole('row').nth(1).click();
   await expect.element(button('播放')).toBeVisible();
@@ -174,7 +194,12 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await expect.element(button('配置页面事件'), { timeout: 1500 }).toBeVisible();
   await button('配置页面事件').click();
   await expect.element(field('访问 1')).toHaveValue('page_view');
+  await field('访问 1').fill('checkout_view');
   await dialog.getByRole('button', { name: 'Close' }).click();
+  await button('继续编辑').click();
+  await expect.element(field('访问 1')).toHaveValue('checkout_view');
+  await dialog.getByRole('button', { name: 'Close' }).click();
+  await button('放弃更改').click();
   await button('smoke_event').click();
   await button('分析此事件').click();
   await expect.element(page.getByLabelText('事件名', { exact: true })).toHaveValue('smoke_event');

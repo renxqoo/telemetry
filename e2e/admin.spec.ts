@@ -35,11 +35,36 @@ test('operators can inspect populated dashboards, open project policy settings a
     await page.goto(origin + '/admin/');
     await page.getByLabel('账号', { exact: true }).fill(login);
     await page.getByLabel('密码', { exact: true }).fill(password);
+    await page.getByRole('button', { name: '显示密码', exact: true }).click();
+    await expect(page.getByLabel('密码', { exact: true })).toHaveAttribute('type', 'text');
+    await page.getByRole('button', { name: '隐藏密码', exact: true }).click();
+    await expect(page.getByLabel('密码', { exact: true })).toHaveAttribute('type', 'password');
     await page.getByText('登录管理台', { exact: true }).click();
     const nav = (text: string) =>
       page.locator('nav').getByRole('button', { name: text, exact: true }).click();
     await expect(page.locator('.kpi').first()).toContainText('480');
     await expect(page.locator('.trend svg.recharts-surface').first()).toBeVisible();
+    await page.getByRole('button', { name: '折叠侧栏' }).click();
+    await expect(page.getByRole('button', { name: '展开侧栏' })).toBeVisible();
+    await page.getByRole('button', { name: '展开侧栏' }).click();
+    await page.clock.install();
+    await page.getByLabel('自动刷新', { exact: true }).selectOption('15 秒');
+    await page.getByRole('button', { name: '放大图表' }).first().click();
+    await expect(page.getByRole('dialog').locator('.recharts-surface').first()).toBeVisible();
+    await page.clock.fastForward(16000);
+    await expect(page.getByRole('dialog')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await page.getByRole('button', { name: '个人安全' }).click();
+    const current = page.getByLabel('当前密码', { exact: true });
+    await current.fill('not-submitted');
+    await page.getByRole('button', { name: '切换主题' }).click();
+    await expect(current).toHaveValue('not-submitted');
+    await nav('监控总览');
+    await page.getByLabel('自动刷新', { exact: true }).selectOption('30 秒');
+    await page.getByRole('button', { name: '复制脱敏链接' }).click();
+    await expect(page.getByLabel('自动刷新', { exact: true })).toHaveValue('30 秒');
+    await page.getByLabel('自动刷新', { exact: true }).selectOption('暂停刷新');
     await nav('项目策略');
     await expect(page.getByRole('button', { name: '基础设置' })).toBeVisible();
     await nav('错误中心');
@@ -51,11 +76,16 @@ test('operators can inspect populated dashboards, open project policy settings a
     await nav('自定义看板');
     await page.getByText('新建看板').click();
     await page.getByLabel('名称', { exact: true }).fill('Core metrics');
+    await page.goBack();
+    await expect(page).toHaveURL(/#boards$/);
+    await expect(page.getByRole('button', { name: '继续编辑' })).toBeVisible();
+    await page.getByRole('button', { name: '继续编辑' }).click();
+    await expect(page.getByLabel('名称', { exact: true })).toHaveValue('Core metrics');
     await page.getByText('预览变更').click();
     const copied = page.getByRole('button', { name: '复制' }).first();
     await copied.click();
     await expect(page.getByRole('button', { name: '确认提交' })).toBeEnabled();
-    await page.getByText('确认提交').click();
+    await page.getByRole('button', { name: '确认提交', exact: true }).click();
     await page.getByText('Core metrics', { exact: true }).click();
     await expect(page.locator('.trend')).toBeVisible();
     await nav('事件分析');
@@ -65,7 +95,27 @@ test('operators can inspect populated dashboards, open project policy settings a
     await page.getByRole('button', { name: '下页' }).click();
     await expect(page.locator('.pager')).toContainText('第 2 页');
     await nav('监控总览');
+    const destinations = await page.locator('nav button').allTextContents();
+    expect(destinations).toHaveLength(25);
     await page.setViewportSize({ width: 390, height: 840 });
+    const menu = page.getByLabel('菜单', { exact: true });
+    await menu.click();
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeFocused();
+    for (const label of [...destinations, '个人安全']) {
+      await menu.click();
+      if (label === '个人安全')
+        await page.getByRole('button', { name: label, exact: true }).click();
+      else await nav(label);
+      await expect(page.locator('h1')).toHaveText(label);
+      await expect(page.locator('nav')).toBeHidden();
+      await expect(page.locator('article .animate-spin')).toHaveCount(0);
+      await expect(page.locator('article [role=alert]')).toHaveCount(0);
+      const overflow = await page
+        .locator('article')
+        .evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(overflow, label).toBeLessThanOrEqual(1);
+    }
     await expect(page.getByLabel('菜单', { exact: true })).toBeVisible();
     await expect
       .poll(() => page.evaluate(() => document.documentElement.scrollWidth))

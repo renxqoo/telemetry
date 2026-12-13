@@ -25,7 +25,12 @@ function Kpis({ data }: { data: Row }) {
       ]
         .filter(({ metric }) => metric in data.totals)
         .map(({ metric, page, Icon }) => (
-          <button className="kpi" key={metric} onClick={() => go(page)}>
+          <button
+            className="kpi"
+            title={'查看' + title(metric) + '明细'}
+            key={metric}
+            onClick={() => go(page)}
+          >
             <div className="row">
               <span className="tile" style={{ color: color(metric) }}>
                 <Icon size={16} />
@@ -38,7 +43,14 @@ function Kpis({ data }: { data: Row }) {
               <Spark rows={data.series} metric={metric} />
             </div>
             <small>
-              较前一时段　{percent(data.totals[metric], data.previous?.[metric])}
+              {data.previous?.[metric] && data.totals[metric] != null ? (
+                <>
+                  {'较前期 '}
+                  <b>{percent(data.totals[metric], data.previous[metric])}</b>
+                </>
+              ) : (
+                '暂无可比基线'
+              )}
               {metric === 'p95_ms' ? ' · 估算' : ''}
             </small>
           </button>
@@ -211,7 +223,12 @@ export function Dependencies() {
               >
                 <b>{r.caller}</b>
                 <span>
-                  {r.span_count} 次调用 · {r.span_error_count} 失败
+                  {display(r.span_count)} 次调用 · {display(r.span_error_count)} 失败
+                  {r.span_count > 0 && (
+                    <small>
+                      失败率 {display(r.span_error_count / r.span_count, 'failed_rate')}
+                    </small>
+                  )}
                   <i
                     style={{
                       height: Math.min(12, 1 + Math.log2(r.span_count)),

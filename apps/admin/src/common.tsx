@@ -1,7 +1,14 @@
 import { createContext, useContext, useState, type ReactNode } from 'react';
 import { QueryClient, useQuery } from '@tanstack/react-query';
-import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
+import { getCoreRowModel, getSortedRowModel, useReactTable } from '@tanstack/react-table';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Search,
+  SlidersHorizontal,
+  X,
+  RotateCcw,
   ChevronRight,
   ChevronLeft,
   LoaderCircle,
@@ -96,6 +103,9 @@ export interface Workspace {
   can: (...keys: string[]) => boolean;
   go: (page: string, filters?: Row) => void;
   focus: (range: Range) => void;
+  zoom: (range: Range) => void;
+  notify: (message: string) => void;
+  guard: { current: ((event: PopStateEvent) => void) | null };
   select: (service: string) => void;
   refresh: () => void;
   profile: () => Promise<void>;
@@ -194,13 +204,24 @@ export function Result({
   value,
   children,
 }: {
-  value: { isLoading: boolean; error: unknown; data?: Row };
+  value: { isLoading: boolean; error: unknown; data?: Row; refetch?: () => Promise<unknown> };
   children: (v: Row) => ReactNode;
 }) {
-  if (value.error) return <Failure error={value.error} />;
+  if (value.error)
+    return (
+      <div className="row">
+        <Failure error={value.error} />
+        {value.refetch && (
+          <Button type="button" size="sm" variant="outline" onClick={() => void value.refetch?.()}>
+            <RotateCcw />
+            重试
+          </Button>
+        )}
+      </div>
+    );
   if (value.isLoading)
     return (
-      <div className="empty">
+      <div className="empty loading" role="status">
         <LoaderCircle className="animate-spin" />
         读取中
       </div>
@@ -212,6 +233,40 @@ export function Result({
       {children(value.data)}
     </>
   );
+}
+const statusLabels = new Map(
+  Object.entries({
+    open: '待处理',
+    resolved: '已解决',
+    ignored: '已忽略',
+    sent: '已发送',
+    failed: '失败',
+    pending: '等待中',
+    suppressed: '已抑制',
+    running: '运行中',
+    succeeded: '成功',
+    cancelled: '已取消',
+    queued: '排队中',
+    active: '有效',
+    disabled: '已禁用',
+    expired: '已过期',
+    revoked: '已撤销',
+  }),
+);
+function optionName(key: string, v: string) {
+  if (key === 'status' || key === 'state') return statusLabels.get(v) ?? v;
+  if (key === 'sort') return title(v);
+  if (key === 'status_code') return ['0 · 未设置', '1 · 正常', '2 · 错误'][Number(v)] ?? v;
+  if (key === 'source') return v === 'server' ? '服务端' : v === 'browser' ? '浏览器' : v;
+  return v === 'true' ? '是' : v === 'false' ? '否' : v;
+}
+function cellLabel(cell: unknown, key: string) {
+  if (cell && typeof cell === 'object')
+    return Array.isArray(cell) && cell.every((x) => typeof x !== 'object')
+      ? cell.join('、') || '—'
+      : Object.keys(cell).length + ' 项';
+  const value = display(cell, key);
+  return key === 'state' || key === 'status' ? optionName(key, value) : value;
 }
 export function DataTable({
   rows = [],
@@ -229,59 +284,118 @@ export function DataTable({
   const keys = cols
     ? cols.split(' ')
     : Array.from(new Set(rows.slice(0, 30).flatMap((r) => Object.keys(r))));
+  const [search, setSearch] = useState('');
+  const term = search.trim().toLowerCase();
+  const data = term
+    ? rows.filter((r) => keys.some((k) => cellLabel(r[k], k).toLowerCase().includes(term)))
+    : rows;
   const table = useReactTable<Row>({
-    columns: keys.map((k) => ({ id: k, accessorFn: (r) => r[k] })),
-    data: rows,
+    columns: keys.map((k) => ({ id: k, accessorFn: (r) => r[k], sortDescFirst: false })),
+    data,
     getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+    autoResetPageIndex: false,
   });
   if (!rows.length) return <Empty />;
   return (
-    <div className="gridscroll">
-      <table>
-        <thead>
-          <tr>
-            {keys.map((k) => (
-              <th key={k}>{title(k)}</th>
-            ))}
-            {actions && <th>操作</th>}
-          </tr>
-        </thead>
-        <tbody>
-          {table.getRowModel().rows.map(({ id, original: r }) => (
-            <tr key={id} className={open ? 'clickable' : ''} onClick={() => open?.(r)}>
-              {keys.map((k, i) => {
-                const cell = r[k];
-                const v =
-                  cell && typeof cell === 'object'
-                    ? Array.isArray(cell) && cell.every((x) => typeof x !== 'object')
-                      ? cell.join('、') || '—'
-                      : Object.keys(cell).length + ' 项'
-                    : display(cell, k);
-                const item =
-                  format?.(k, r) ??
-                  (['status', 'state', 'level', 'ready', 'enabled'].includes(k) ? (
-                    <span className="badge" data-value={v}>
-                      {v}
-                    </span>
-                  ) : (
-                    v
-                  ));
+    <>
+      {(rows.length > 8 || search) && (
+        <div className="row tabletools">
+          <div className="eventsearch">
+            <Search size={15} />
+            <Input
+              type="search"
+              placeholder="在本页查找"
+              aria-label="在本页查找"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <small>
+            {term ? `匹配 ${data.length} / ${rows.length} 条` : `本页 ${rows.length} 条`}
+          </small>
+        </div>
+      )}
+      <div className="gridscroll">
+        <table>
+          <thead>
+            <tr>
+              {table.getAllLeafColumns().map((column) => {
+                const order = column.getIsSorted();
+                const Icon = order === 'asc' ? ArrowUp : order === 'desc' ? ArrowDown : ArrowUpDown;
                 return (
-                  <td key={k} title={v}>
-                    {open && !i ? <button className="link">{item}</button> : item}
-                  </td>
+                  <th
+                    key={column.id}
+                    scope="col"
+                    aria-sort={
+                      order === 'asc' ? 'ascending' : order === 'desc' ? 'descending' : 'none'
+                    }
+                  >
+                    <button
+                      className="sorter"
+                      type="button"
+                      title="仅排序本页，依次为升序、降序、原始顺序"
+                      aria-label={'按' + title(column.id) + '排序'}
+                      onClick={column.getToggleSortingHandler()}
+                    >
+                      {title(column.id)}
+                      <Icon size={13} />
+                    </button>
+                  </th>
                 );
               })}
-              {actions && (
-                <td onClick={(e) => e.stopPropagation()}>
-                  <div className="row">{actions(r)}</div>
-                </td>
-              )}
+              {actions && <th className="actions">操作</th>}
             </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {table.getRowModel().rows.map(({ id, original: r }) => (
+              <tr key={id} className={open ? 'clickable' : ''} onClick={() => open?.(r)}>
+                {keys.map((k, i) => {
+                  const cell = r[k];
+                  const v = cellLabel(cell, k);
+                  const item =
+                    format?.(k, r) ??
+                    (['status', 'state', 'level', 'ready', 'enabled', 'live'].includes(k) ? (
+                      <span className="badge" data-value={display(cell, k)}>
+                        {v}
+                      </span>
+                    ) : (
+                      v
+                    ));
+                  return (
+                    <td
+                      key={k}
+                      title={typeof cell === 'string' && cell !== v ? v + ' · ' + cell : v}
+                    >
+                      {open && !i ? (
+                        <button type="button" className="link">
+                          {item}
+                        </button>
+                      ) : (
+                        item
+                      )}
+                    </td>
+                  );
+                })}
+                {actions && (
+                  <td className="actions" onClick={(e) => e.stopPropagation()}>
+                    <div className="row">{actions(r)}</div>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!data.length && (
+          <div className="empty">
+            本页没有匹配项
+            <Button type="button" size="sm" variant="outline" onClick={() => setSearch('')}>
+              清空搜索
+            </Button>
+          </div>
+        )}
+      </div>
+    </>
   );
 }
 function RecordValue({ value, field }: { value: unknown; field?: string }) {
@@ -338,12 +452,16 @@ function CopyValue({ text, label }: { text: string; label: string }) {
       type="button"
       size="sm"
       variant="ghost"
-      onClick={() =>
+      onClick={() => {
+        if (!navigator.clipboard) {
+          set(false);
+          return;
+        }
         void navigator.clipboard
           .writeText(text)
           .then(() => set(true))
-          .catch(() => set(false))
-      }
+          .catch(() => set(false));
+      }}
     >
       {copied ? <Check /> : <Copy />}
       {copied ? '已复制' : copied === false ? '复制失败' : label}
@@ -412,19 +530,21 @@ export function Choice({
   onChange,
   label,
   empty,
+  translate = false,
 }: {
   value: string;
   options: readonly string[];
   onChange: (v: string) => void;
   label: string;
   empty?: string;
+  translate?: boolean;
 }) {
   return (
     <select aria-label={label} value={value} onChange={(e) => onChange(e.target.value)}>
       {empty && <option value="">{empty}</option>}
       {options.map((v) => (
         <option key={v} value={v}>
-          {title(v)}
+          {translate ? title(v) : v}
         </option>
       ))}
     </select>
@@ -441,37 +561,103 @@ export function Filters({
   apply: (v: Row) => void;
   choices?: Record<string, string[]>;
 }) {
+  const [more, expand] = useState(false);
+  const [error, fail] = useState('');
+  const keys = fields.split(' ').filter(Boolean);
+  const active = keys.filter((k) => value[k] != null && value[k] !== '');
+  function field(key: string) {
+    return choices[key] ? (
+      <select key={key} name={key} defaultValue={value[key] ?? ''} aria-label={title(key)}>
+        <option value="">全部{title(key)}</option>
+        {choices[key].map((v) => (
+          <option value={v} key={v}>
+            {optionName(key, v)}
+          </option>
+        ))}
+      </select>
+    ) : (
+      <Input
+        key={key}
+        name={key}
+        placeholder={title(key)}
+        aria-label={title(key)}
+        defaultValue={value[key] ?? ''}
+      />
+    );
+  }
   return (
     <form
       key={JSON.stringify(value)}
       className="filters"
       onSubmit={(e) => {
         e.preventDefault();
-        apply(Object.fromEntries([...new FormData(e.currentTarget)].filter(([, v]) => v !== '')));
+        const values = Object.fromEntries(
+          [...new FormData(e.currentTarget)].filter(([, v]) => v !== ''),
+        );
+        if (values.span_id && !values.trace_id) {
+          expand(true);
+          fail('按 Span ID 查询时请同时填写 Trace ID');
+          return;
+        }
+        fail('');
+        apply(values);
       }}
     >
-      {fields.split(' ').map((key) =>
-        choices[key] ? (
-          <select key={key} name={key} defaultValue={value[key]} aria-label={title(key)}>
-            <option value="">全部{title(key)}</option>
-            {choices[key].map((v) => (
-              <option key={v}>{v}</option>
-            ))}
-          </select>
-        ) : (
-          <Input
-            key={key}
-            name={key}
-            placeholder={title(key)}
-            aria-label={title(key)}
-            defaultValue={value[key]}
-          />
-        ),
+      {keys.slice(0, 3).map(field)}
+      {keys.length > 3 && (
+        <Button type="button" variant="outline" aria-expanded={more} onClick={() => expand(!more)}>
+          <SlidersHorizontal />
+          {more ? '收起筛选' : '更多筛选'}
+        </Button>
       )}
-      <Button>查询</Button>
-      <Button type="button" variant="ghost" onClick={() => apply({})}>
+      <Button>
+        <Search />
+        查询
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        onClick={(e) => {
+          e.currentTarget.form?.reset();
+          fail('');
+          expand(false);
+          apply({});
+        }}
+      >
         重置
       </Button>
+      {keys.length > 3 && (
+        <div className="extra" hidden={!more}>
+          {keys.slice(3).map(field)}
+        </div>
+      )}
+      <Failure error={error} />
+      {!!active.length && (
+        <div className="row conditions">
+          {active.map((k) => (
+            <button
+              type="button"
+              key={k}
+              aria-label={'移除' + title(k) + '筛选'}
+              title={String(value[k])}
+              onClick={() =>
+                apply(
+                  Object.fromEntries(
+                    active
+                      .filter((key) => key !== k && !(k === 'trace_id' && key === 'span_id'))
+                      .map((key) => [key, value[key]]),
+                  ),
+                )
+              }
+            >
+              <span>
+                {title(k)} · {choices[k] ? optionName(k, String(value[k])) : String(value[k])}
+              </span>
+              <X size={13} />
+            </button>
+          ))}
+        </div>
+      )}
     </form>
   );
 }

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Activity, ArrowRight, LogOut } from 'lucide-react';
+import { useState, useId, type ComponentProps } from 'react';
+import { Activity, ArrowRight, LogOut, Eye, EyeOff, LoaderCircle } from 'lucide-react';
 import { Button, Panel, Input, Failure, DataTable, requester, useApp } from './common';
 import { display, type Session } from './model';
 export function Logo() {
@@ -11,6 +11,24 @@ export function Logo() {
       <div>
         Telemetry<small>监控管理台</small>
       </div>
+    </div>
+  );
+}
+function Password({ label, ...props }: ComponentProps<'input'> & { label: string }) {
+  const [visible, toggle] = useState(false);
+  const id = useId();
+  return (
+    <div className="password">
+      <label htmlFor={id}>{label}</label>
+      <Input {...props} id={id} type={visible ? 'text' : 'password'} />
+      <button
+        type="button"
+        aria-label={(visible ? '隐藏' : '显示') + label}
+        aria-pressed={visible}
+        onClick={() => toggle(!visible)}
+      >
+        {visible ? <EyeOff size={17} /> : <Eye size={17} />}
+      </button>
     </div>
   );
 }
@@ -55,10 +73,7 @@ export function SignIn({
       }}
     >
       {session ? (
-        <label>
-          当前密码
-          <Input name="current" required type="password" autoComplete="current-password" />
-        </label>
+        <Password name="current" required label="当前密码" autoComplete="current-password" />
       ) : (
         <label>
           账号
@@ -71,28 +86,22 @@ export function SignIn({
           />
         </label>
       )}
-      <label>
-        {session ? '新密码' : '密码'}
-        <Input
-          name="password"
-          required
-          type="password"
-          minLength={session ? 12 : 1}
-          maxLength={256}
-          autoComplete={session ? 'new-password' : 'current-password'}
-          placeholder={session ? '至少 12 个字符' : '请输入密码'}
-        />
-      </label>
+      <Password
+        label={session ? '新密码' : '密码'}
+        name="password"
+        required
+        minLength={session ? 12 : 1}
+        maxLength={256}
+        autoComplete={session ? 'new-password' : 'current-password'}
+        placeholder={session ? '至少 12 个字符' : '请输入密码'}
+      />
       {session && (
-        <label>
-          确认新密码
-          <Input name="repeat" required type="password" autoComplete="new-password" />
-        </label>
+        <Password name="repeat" label="确认新密码" required autoComplete="new-password" />
       )}
       <Failure error={error} />
       <Button disabled={busy}>
         {busy ? '请稍候' : session ? '修改并重新登录' : '登录管理台'}
-        <ArrowRight />
+        {busy ? <LoaderCircle className="animate-spin" /> : <ArrowRight />}
       </Button>
       {session?.must_change && (
         <Button

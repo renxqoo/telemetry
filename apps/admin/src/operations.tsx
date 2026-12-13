@@ -182,7 +182,7 @@ export function Alerts() {
   );
 }
 export function Deliveries() {
-  const { scope, range, go, filters, focus } = useApp();
+  const { scope, range, go, filters, zoom: focus } = useApp();
   const [item, set] = useState<Row>();
   const params = { ...scope, ...range, ...filters };
   const report = useData('monitoring/deliveries', { ...params, step: interval(range) });
@@ -244,6 +244,21 @@ export function Deliveries() {
               ' · 已发送 /（已发送 + 失败）'
             }
           >
+            <div className="summary-strip">
+              {['sent', 'failed', 'pending', 'suppressed'].map((k) => (
+                <button
+                  type="button"
+                  key={k}
+                  aria-pressed={filters.status === k}
+                  onClick={() =>
+                    go('deliveries', { ...filters, status: filters.status === k ? undefined : k })
+                  }
+                >
+                  <small>{title(k)}</small>
+                  <strong>{display(d.totals[k])}</strong>
+                </button>
+              ))}
+            </div>
             <Trend
               keys="sent failed pending suppressed"
               style="bar"
@@ -341,6 +356,7 @@ export function People() {
       {can('read:events') && (
         <Panel name="账号、别名与组织" note="查询账号关系需要当前项目全部服务的权限。">
           <Choice
+            translate
             value={query.action}
             label="查询类型"
             options={Object.keys(actions)}
@@ -437,7 +453,7 @@ export function Jobs() {
                 key={action}
                 onClick={() =>
                   edit({
-                    name: action,
+                    name: ['立即刷新', '失败重试', '取消任务'][i],
                     path: path + '/' + action,
                     query: { environment },
                     danger: i === 2,
@@ -486,11 +502,11 @@ export function Jobs() {
 function BoardView({ board }: { board: Row }) {
   const { project, range, scope } = useApp();
   const d = board.definition;
-  const periodRange = period(d.minutes, Date.parse(range.to));
+  const minutes = (Date.parse(range.to) - Date.parse(range.from)) / 60000;
   const allowed = signals(project);
   const data = useData(
     'monitoring/overview',
-    { ...scope, service: d.service, ...periodRange, step: interval(periodRange), signals: allowed },
+    { ...scope, service: d.service, ...range, step: interval(range), signals: allowed },
     !!allowed && (!d.service || project.services.includes(d.service)),
   );
   if (!allowed || (d.service && !project.services.includes(d.service)))
@@ -507,7 +523,7 @@ function BoardView({ board }: { board: Row }) {
               note={
                 display(r.totals[panel.metric], panel.metric) +
                 ' · ' +
-                d.minutes +
+                display(minutes) +
                 ' 分钟 · ' +
                 (d.service ?? '全部服务')
               }
@@ -525,7 +541,11 @@ function BoardView({ board }: { board: Row }) {
   );
 }
 export function Boards() {
-  const { filters, session, go, service, project, range } = useApp();
+  const { filters, session, go, service, project, range, zoom } = useApp();
+  function boardWindow(minutes: number) {
+    const target = period(minutes, Date.parse(range.to));
+    if (target.from !== range.from) zoom(target);
+  }
   const { editor, edit } = useEditor();
   const data = usePage('boards', {});
   const { id } = filters;
@@ -538,6 +558,10 @@ export function Boards() {
       method: b ? 'PATCH' : 'POST',
       revision: b?.version,
       before: b?.definition,
+      ...(b && {
+        closeOnSave: true,
+        after: (_result: unknown, saved: Row) => boardWindow(saved.minutes),
+      }),
       value: b?.definition ?? {
         name: '',
         service,
@@ -557,6 +581,7 @@ export function Boards() {
             {panels.map((p: Row, i: number) => (
               <div className="row" key={i}>
                 <Choice
+                  translate
                   label="指标"
                   options={[
                     'event_count',
@@ -637,7 +662,10 @@ export function Boards() {
               <DataTable
                 rows={d.items.map((b: Row) => ({ ...b, ...b.definition }))}
                 cols="name visibility minutes version updated_at"
-                open={(r) => go('boards', { id: r.id })}
+                open={(r) => {
+                  go('boards', { id: r.id });
+                  boardWindow(r.minutes);
+                }}
               />
               {data.pager}
             </>
@@ -648,6 +676,17 @@ export function Boards() {
         <Result value={board}>
           {(d) => (
             <>
+              <div className="between">
+                <h2>{d.definition.name}</h2>
+                <div className="row">
+                  <Button variant="outline" onClick={() => boardWindow(d.definition.minutes)}>
+                    看板默认时长 · {d.definition.minutes} 分钟
+                  </Button>
+                  <Button variant="ghost" onClick={() => go('boards')}>
+                    返回看板列表
+                  </Button>
+                </div>
+              </div>
               {d.owner === 'member:' + session.id && (
                 <div className="row">
                   <Button variant="outline" onClick={() => form(d)}>

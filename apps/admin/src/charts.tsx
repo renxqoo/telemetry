@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useState, useRef } from 'react';
 import {
   Area,
   Bar,
@@ -11,7 +11,15 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowUpRight } from 'lucide-react';
+import {
+  ArrowUpRight,
+  Maximize2,
+  Minimize2,
+  Table2,
+  ChartNoAxesCombined,
+  GitCompareArrows,
+} from 'lucide-react';
+import { Dialog, DialogContent, DialogTitle, DialogDescription } from './components/ui/dialog';
 import { display, title, type Row } from './model';
 import { Empty, useApp, DataTable } from './common';
 
@@ -20,7 +28,7 @@ export function color(key: string, i = 0) {
   const fixed: Record<string, string> = {
     event_count: '#386be7',
     error_count: '#ed5960',
-    span_count: '#3593dc',
+    span_count: '#09a79c',
     span_error_count: '#ec596d',
     p95_ms: '#8659dc',
     affected_users: '#079d88',
@@ -56,7 +64,9 @@ export function Trend({
   zoom?: boolean;
   previous?: Row[];
 }) {
-  const { focus } = useApp();
+  const { zoom: focus } = useApp();
+  const [expanded, expand] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const [start, setStart] = useState<number>(),
     [end, setEnd] = useState<number>();
   const [hidden, toggle] = useState<string[]>([]);
@@ -65,11 +75,15 @@ export function Trend({
   const id = useId().replaceAll(':', '');
   const metrics = keys.split(' ').filter(Boolean);
   if (!rows?.length || !metrics.length) return <Empty />;
+  const visible = metrics.filter((k) => !hidden.includes(k));
+  const shown = visible.length ? visible : metrics;
+  const chartHeight = expanded ? Math.max(280, Math.round(window.innerHeight * 0.61)) : height;
+  const comparing = previous && previous.length > 0 && compare;
   const time = x === 'from' && rows[0].to;
   const format = (v: any) =>
     time
       ? new Date(v).toLocaleString('zh-CN', {
-          ...(rows.length > 72 && Date.parse(rows[0].to) - Date.parse(rows[0].from) >= 3600000
+          ...(Date.parse(rows[rows.length - 1].to) - Date.parse(rows[0].from) >= 86400000
             ? { month: 'numeric', day: 'numeric' }
             : {}),
           hour: '2-digit',
@@ -77,9 +91,9 @@ export function Trend({
           hour12: false,
         })
       : display(v);
-  const canZoom = zoom && time;
+  const canZoom = zoom && time && rows.length > 1;
   const endSelection = (i: number) => {
-    if (start !== undefined && rows[i]) {
+    if (start !== undefined && rows[start] && rows[i]) {
       const a = rows[Math.min(start, i)],
         b = rows[Math.max(start, i)];
       if (start !== i || !choose) focus({ from: a.from, to: b.to });
@@ -87,49 +101,92 @@ export function Trend({
     setStart(undefined);
     setEnd(undefined);
   };
-  return (
+  const body = (
     <div className="trend">
       <div className="legend">
         {metrics.map((key, i) => (
           <button
+            type="button"
             key={key}
-            aria-pressed={!hidden.includes(key)}
+            aria-pressed={shown.includes(key)}
+            disabled={shown.length === 1 && shown.includes(key)}
+            title={
+              shown.includes(key)
+                ? shown.length === 1
+                  ? '至少保留一项指标'
+                  : '隐藏该指标'
+                : '显示该指标'
+            }
             onClick={() =>
-              toggle(hidden.includes(key) ? hidden.filter((v) => v !== key) : hidden.concat(key))
+              toggle(
+                shown.includes(key)
+                  ? metrics.filter((k) => !shown.includes(k) || k === key)
+                  : metrics.filter((k) => !shown.includes(k) && k !== key),
+              )
             }
           >
             <i style={{ background: color(key, i) }} />
             {title(key)}
           </button>
         ))}
-        {previous && (
-          <button aria-pressed={compare} onClick={() => setCompare(!compare)}>
-            对比前期
+        <div className="plot-tools">
+          {!!previous?.length && (
+            <button
+              type="button"
+              aria-pressed={compare}
+              onClick={() => setCompare(!compare)}
+              title="虚线代表前一个等长时段"
+            >
+              <GitCompareArrows size={14} />
+              对比前期
+            </button>
+          )}
+          <button type="button" onClick={() => view(!table)}>
+            {table ? <ChartNoAxesCombined size={14} /> : <Table2 size={14} />}
+            {table ? '图表' : '表格'}
           </button>
-        )}
-        <button onClick={() => view(!table)}>{table ? '图表' : '表格'}</button>
-        {canZoom && !table && <small>拖选放大</small>}
+          <button
+            type="button"
+            ref={expanded ? undefined : trigger}
+            onClick={() => expand(!expanded)}
+            aria-label={expanded ? '收起图表' : '放大图表'}
+            title={expanded ? '收起图表' : '放大图表'}
+          >
+            {expanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
+        </div>
       </div>
       {table ? (
         <DataTable
-          rows={rows}
-          cols={x + ' ' + keys}
+          rows={
+            comparing
+              ? rows.map((r, i) => ({
+                  ...r,
+                  ...Object.fromEntries(
+                    [x, ...shown].map((k) => ['previous.' + k, previous[i]?.[k]]),
+                  ),
+                }))
+              : rows
+          }
+          cols={[
+            x,
+            ...(comparing ? ['previous.' + x] : []),
+            ...shown.flatMap((k) => (comparing ? [k, 'previous.' + k] : [k])),
+          ].join(' ')}
           open={canZoom ? (r) => focus({ from: r.from, to: r.to }) : undefined}
         />
       ) : (
-        <div style={{ height }}>
+        <div style={{ height: chartHeight }}>
           <ResponsiveContainer
             width="100%"
             height="100%"
             minWidth={0}
-            minHeight={height}
-            initialDimension={{ width: 360, height }}
+            minHeight={chartHeight}
+            initialDimension={{ width: 360, height: chartHeight }}
           >
             <ComposedChart
-              syncId={time ? 'window' : undefined}
-              data={
-                previous && compare ? rows.map((r, i) => ({ ...r, previous: previous[i] })) : rows
-              }
+              syncId={time && !expanded ? 'window' : undefined}
+              data={comparing ? rows.map((r, i) => ({ ...r, previous: previous[i] })) : rows}
               margin={{ top: 12, right: 12, bottom: 0, left: -16 }}
               onMouseDown={(e) => {
                 if (canZoom && e.activeTooltipIndex != null) setStart(Number(e.activeTooltipIndex));
@@ -138,7 +195,10 @@ export function Trend({
                 if (start !== undefined) setEnd(Number(e.activeTooltipIndex));
               }}
               onMouseUp={(e) => endSelection(Number(e.activeTooltipIndex))}
-              onMouseLeave={() => setStart(undefined)}
+              onMouseLeave={() => {
+                setStart(undefined);
+                setEnd(undefined);
+              }}
               onClick={(e) => {
                 const row = rows[Number(e.activeTooltipIndex)];
                 if (row && choose && style !== 'bar') choose(row);
@@ -171,10 +231,16 @@ export function Trend({
                 tickFormatter={(v) => Intl.NumberFormat('en', { notation: 'compact' }).format(v)}
               />
               <Tooltip
-                labelFormatter={format}
+                labelFormatter={(v) => (time ? display(v) : format(v))}
+                cursor={
+                  style === 'bar'
+                    ? { fill: 'var(--tone)' }
+                    : { stroke: 'var(--muted-foreground)', strokeDasharray: '3 4' }
+                }
                 formatter={(v, k) => [display(v, String(k)), title(String(k))]}
                 contentStyle={{
                   borderRadius: 10,
+                  boxShadow: '0 8px 28px #132d5017',
                   background: 'var(--card)',
                   borderColor: 'var(--border)',
                   fontSize: 12,
@@ -183,11 +249,11 @@ export function Trend({
               {metrics.map((key, i) => {
                 const props = {
                   dataKey: key,
-                  hide: hidden.includes(key),
+                  hide: !shown.includes(key),
                   isAnimationActive: false,
                   stroke: color(key, i),
                   strokeWidth: 2,
-                  dot: false,
+                  dot: rows.length === 1,
                 };
                 return style === 'bar' ? (
                   <Bar
@@ -205,19 +271,18 @@ export function Trend({
                   <Area key={key} {...props} fill={`url(#${id + i})`} />
                 );
               })}
-              {previous &&
-                compare &&
+              {comparing &&
                 metrics.map((k, i) => (
                   <Line
                     key={'previous-' + k}
                     dataKey={'previous.' + k}
                     isAnimationActive={false}
-                    hide={hidden.includes(k)}
+                    hide={!shown.includes(k)}
                     stroke={color(k, i)}
                     strokeWidth={1.5}
                     strokeOpacity={0.7}
                     strokeDasharray="4 4"
-                    dot={false}
+                    dot={rows.length === 1}
                   />
                 ))}
               {start !== undefined && end !== undefined && rows[start] && rows[end] && (
@@ -232,31 +297,63 @@ export function Trend({
           </ResponsiveContainer>
         </div>
       )}
+      {!table && (canZoom || comparing) && (
+        <small className="plot-note">
+          {comparing && '虚线为前期数据'}
+          {comparing && canZoom && ' · '}
+          {canZoom && '拖选时间段放大'}
+        </small>
+      )}
     </div>
+  );
+  return expanded ? (
+    <Dialog open onOpenChange={expand}>
+      <DialogContent
+        showCloseButton={false}
+        className="expanded-chart"
+        onCloseAutoFocus={(e) => {
+          e.preventDefault();
+          trigger.current?.focus({ preventScroll: true });
+        }}
+      >
+        <DialogTitle>{metrics.map(title).join(' · ')}</DialogTitle>
+        <DialogDescription>
+          {time ? display(rows[0].from) + ' – ' + display(rows[rows.length - 1].to) + ' · ' : ''}按
+          Esc 退出放大
+        </DialogDescription>
+        {body}
+      </DialogContent>
+    </Dialog>
+  ) : (
+    body
   );
 }
 export function Spark({ rows, metric }: { rows: Row[]; metric: string }) {
+  const id = useId();
   const nums = rows.map((row) => row[metric]);
   if (!nums.some((v) => v != null)) return null;
   const max = Math.max(...nums, 1);
+  const path = nums
+    .map((v, i) =>
+      v == null
+        ? ''
+        : (i && nums[i - 1] != null ? 'L' : 'M') +
+          (1 + (84 * i) / Math.max(1, nums.length - 1)) +
+          ',' +
+          (36 - (v / max) * 33),
+    )
+    .join(' ');
   return (
     <svg width="86" height="38" viewBox="0 0 86 38" aria-hidden="true">
-      <path
-        fill="none"
-        stroke={color(metric)}
-        strokeWidth="1.8"
-        strokeLinejoin="round"
-        d={nums
-          .map((v, i) =>
-            v == null
-              ? ''
-              : (i && nums[i - 1] != null ? 'L' : 'M') +
-                (1 + (84 * i) / Math.max(1, nums.length - 1)) +
-                ',' +
-                (36 - (v / max) * 33),
-          )
-          .join(' ')}
-      />
+      <defs>
+        <linearGradient id={id} x1="0" x2="0" y1="0" y2="1">
+          <stop offset="0" stopColor={color(metric)} stopOpacity=".26" />
+          <stop offset="1" stopColor={color(metric)} stopOpacity=".015" />
+        </linearGradient>
+      </defs>
+      {nums.every((v) => v != null) && <path fill={`url(#${id})`} d={path + ' L85,38 L1,38 Z'} />}
+      {nums.length === 1 && <circle cx={43} cy={19} r={3} fill={color(metric)} />}
+      <path fill="none" stroke={color(metric)} strokeWidth="1.8" strokeLinejoin="round" d={path} />
     </svg>
   );
 }
@@ -277,7 +374,8 @@ export function Ranking({
     <div className="ranking">
       {rows.map((r, i) => (
         <button disabled={!open} key={i} onClick={() => open?.(r)}>
-          <span>{display(r[label])}</span>
+          <small>{String(i + 1).padStart(2, '0')}</small>
+          <span title={display(r[label])}>{display(r[label])}</span>
           <b>{display(r[metric])}</b>
           {open && <ArrowUpRight size={14} />}
           <i

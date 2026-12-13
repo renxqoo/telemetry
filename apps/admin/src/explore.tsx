@@ -110,7 +110,7 @@ export function EventDetail({ row, close }: { row: Row; close: () => void }) {
   );
 }
 export function Explore() {
-  const { scope, range, filters, page, go, focus, pause } = useApp();
+  const { scope, range, filters, page, go, zoom: focus, pause } = useApp();
   const logs = page === 'logs',
     error = page === 'errors';
   const [item, select] = useState<Row>();
@@ -196,31 +196,39 @@ export function Explore() {
 }
 export function Issues() {
   const { scope, range, filters, go, environment, can } = useApp();
-  const [tab, set] = useState(can('read:errors') ? '窗口影响' : '状态队列');
-  const queue = tab === '状态队列';
+  const queue = !can('read:errors') || filters.tab === '状态队列';
+  const tab = queue ? '状态队列' : '窗口影响';
+  const shared = pick(filters, 'release code status');
+  const browse = (v: Row) => go('issues', { ...v, tab });
   const fp = filters.fingerprint;
   const list = usePage(queue ? 'issues' : 'monitoring/issues', {
     ...scope,
     ...range,
-    ...(queue ? pick(filters, 'release code status') : { ...filters, step: interval(range) }),
+    ...(queue ? shared : { ...shared, fingerprint: fp, step: interval(range) }),
   });
   const detail = useData('issues/' + encode(fp), { environment }, !!fp);
   const [item, choose] = useState<Row>();
   const { editor, edit } = useEditor();
   return (
     <>
-      {can('read:errors') && <Tabs values={['窗口影响', '状态队列']} current={tab} change={set} />}
+      {can('read:errors') && (
+        <Tabs
+          values={['窗口影响', '状态队列']}
+          current={tab}
+          change={(next) => go('issues', { ...shared, tab: next })}
+        />
+      )}
       <Filters
         fields={(queue ? '' : 'fingerprint ') + 'release code status'}
         choices={{ status: ['open', 'resolved', 'ignored'] }}
         value={filters}
-        apply={(v) => go('issues', v)}
+        apply={browse}
       />
       {fp && (
         <Panel
           name="错误详情"
           tools={
-            <Button variant="outline" onClick={() => go('issues')}>
+            <Button variant="outline" onClick={() => browse(shared)}>
               返回列表
             </Button>
           }
@@ -301,7 +309,7 @@ export function Issues() {
                     ? 'error_type service status last_release regression_count last_seen_at'
                     : 'name service code status error_count affected_users last_seen_at'
                 }
-                open={(r) => go('issues', { fingerprint: r.fingerprint })}
+                open={(r) => browse({ ...shared, fingerprint: r.fingerprint })}
               />
               {list.pager}
             </Panel>
@@ -333,6 +341,9 @@ function Waterfall({ rows }: { rows: Row[] }) {
             onChange={(e) => zoom(Number(e.target.value))}
           />
         </label>
+        <Button size="sm" variant="ghost" disabled={scale === 1} onClick={() => zoom(1)}>
+          还原缩放
+        </Button>
         <small>{display(width / 1e6)} ms · 仅授权片段，完整性未知</small>
       </div>
       <div className="gridscroll">
@@ -340,7 +351,12 @@ function Waterfall({ rows }: { rows: Row[] }) {
           {[...rows]
             .sort((a, b) => Number(a.start_time_unix_nano) - Number(b.start_time_unix_nano))
             .map((r, i) => (
-              <button className="water" key={i} onClick={() => set(r)}>
+              <button
+                className="water"
+                key={i}
+                aria-pressed={span === r}
+                onClick={() => set(span === r ? undefined : r)}
+              >
                 <span>
                   {r.parent_span_id ? '↳ ' : ''}
                   {r.service} · {r.name}
