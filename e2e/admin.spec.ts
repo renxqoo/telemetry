@@ -335,9 +335,16 @@ test('builds a private event board, exports full-window counts and enters presen
   await expect(page.getByLabel('事件名', { exact: true })).toHaveValue('smoke_event');
 });
 
-test('guides service onboarding, separates read access, and inspects the live event feed', async ({
+test('keeps onboarding editable when a proxy weakens project ETags, separates read access, and inspects the live event feed', async ({
   adminPage: page,
 }) => {
+  await page.route('**/v1/admin/projects/*', async (route) => {
+    if (route.request().method() !== 'GET') return route.continue();
+    const response = await route.fetch();
+    const headers = response.headers();
+    if (headers.etag) headers.etag = 'W/' + headers.etag;
+    await route.fulfill({ response, headers });
+  });
   const click = (name: string) => page.getByRole('button', { name, exact: true }).click();
   const nav = (name: string) => navigate(page, name);
   await nav('接入中心');

@@ -359,14 +359,22 @@ it('requires a password change, rechecks grants, rejects stale config writes and
     const url = origin + '/v1/admin/projects/' + projectId;
     const detail = await fetch(url, { headers: admin.headers });
     expect(detail.headers.get('etag')).toBe('"1"');
+    const project = await detail.json();
+    expect(project.revision).toBe(1);
     const change = () =>
       fetch(url, {
         method: 'PATCH',
-        headers: { ...admin.headers, 'if-match': '"1"' },
+        headers: { ...admin.headers, 'if-match': '"' + project.revision + '"' },
         body: JSON.stringify({ name: 'New workspace' }),
       });
     expect((await change()).status).toBe(200);
     expect((await change()).status).toBe(409);
+    const current = await fetch(url, { headers: admin.headers });
+    expect(await current.json()).toMatchObject({ name: 'New workspace', revision: 2 });
+    for (const path of ['settings', 'projects']) {
+      const result = await fetch(origin + '/v1/admin/' + path, { headers: admin.headers });
+      expect((await result.json()).revision).toBe(2);
+    }
     const data = {
       grants: [
         {

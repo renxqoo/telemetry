@@ -102,7 +102,8 @@ export TELEMETRY_CONSOLE_PROBES='[{"name":"Query","role":"query","url":"http://1
 
 - `GET /v1/events` 支持 `kind=event`，在服务端按普通事件分页。
 - `GET /v1/alerts/deliveries` 增加时间、服务、通道、状态、测试、outbox_id 和游标筛选。没有更多结果时省略 `next_cursor`。
-- 人员会话访问 `/v1/admin/` 下的控制接口时，成功响应带 ETag。写请求必须提交打开表单时的 `If-Match`，配置版本冲突时重新读取并核对差异，避免盲目重试。
+- `GET /v1/admin/settings`、`GET /v1/admin/projects` 和 `GET /v1/admin/projects/:id` 在 JSON 顶层返回本次读取的全局配置版本 `revision`。管理台只使用响应体中的正安全整数版本，版本缺失或无效时阻止编辑。人员会话的控制接口仍返回 ETag，代理对该响应头的改写或移除不影响编辑。
+- 管理台写入配置时，将打开表单时的 `revision` 用双引号包裹后作为 `If-Match` 提交。服务端拒绝缺失或过期的版本。收到 409 后重新读取并核对差异，避免盲目重试。
 - `POST /v1/admin/projects` 和 `PATCH /v1/admin/projects/:id` 支持 `trace_policy`。保留独立 CLI 和服务端调用方式。
 
 ## BI 分析

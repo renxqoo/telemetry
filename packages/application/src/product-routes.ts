@@ -2474,6 +2474,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!found) throw new HttpError('not_found');
     return jsonResponse({
       ...found,
+      revision: configuration.revision,
       ...(staffFor(c.req.raw)
         ? { collector_origin: new URL(configuration.endpoints[0]!).origin }
         : {}),

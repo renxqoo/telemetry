@@ -45,23 +45,41 @@ it('does not substitute zero for missing telemetry or a missing comparison basel
   expect(percent(75, 100)).toBe('-25.0%');
   expect(duration({ duration_ns: '5250000' })).toBe(5.25);
 });
-it('uses the revision from the specific configuration response and refuses unversioned edits', async () => {
-  const transport = vi
-    .fn()
-    .mockResolvedValueOnce(Response.json({ name: 'current' }, { headers: { etag: '"7"' } }))
-    .mockResolvedValueOnce(Response.json({}))
-    .mockResolvedValueOnce(Response.json({ name: 'stale' }));
-  vi.stubGlobal('fetch', transport);
-  try {
-    const issue = requester();
-    const project = await issue('admin/projects/id');
-    await issue('admin/projects/id', {}, 'PATCH', { name: 'next' }, project.revision);
-    expect(transport.mock.calls[1]![1].headers['if-match']).toBe('"7"');
-    await expect(issue('admin/projects/id')).rejects.toThrow('配置版本');
-  } finally {
-    vi.unstubAllGlobals();
-  }
-});
+it.each(['W/"7"', undefined, '"6"'])(
+  'keeps configuration editable when a proxy changes the ETag to %s',
+  async (etag) => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ name: 'current', revision: 7 }, { headers: etag ? { etag } : {} }),
+      )
+      .mockResolvedValueOnce(Response.json({}));
+    vi.stubGlobal('fetch', transport);
+    try {
+      const issue = requester();
+      const project = await issue('admin/projects/id');
+      await issue('admin/projects/id', {}, 'PATCH', { name: 'next' }, project.revision);
+      expect(transport.mock.calls[1]![1].headers['if-match']).toBe('"7"');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+it.each([undefined, null, 0, -1, 1.5, '7', Number.MAX_SAFE_INTEGER + 1])(
+  'refuses edits when the JSON configuration revision is %s even with a valid ETag',
+  async (revision) => {
+    const transport = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ revision }, { headers: { etag: '"7"' } }));
+    vi.stubGlobal('fetch', transport);
+    try {
+      const issue = requester();
+      await expect(issue('admin/projects/id')).rejects.toThrow('配置版本');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
 it('refuses to expand a shared link when the recipient lacks its service', () => {
   const allowed = {
     id: 'a',

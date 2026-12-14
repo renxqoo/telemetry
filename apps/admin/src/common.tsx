@@ -85,9 +85,8 @@ export function requester(session?: Session, project?: string, expired?: () => v
       );
     }
     if (method === 'GET' && path.startsWith('admin/')) {
-      const tag = res.headers.get('etag');
-      if (!tag || !/^"[1-9][0-9]*"$/.test(tag)) throw new Error('未获得配置版本，请刷新后重试');
-      result.revision = Number(tag.slice(1, -1));
+      if (!Number.isSafeInteger(result?.revision) || result.revision < 1)
+        throw new Error('未获得配置版本，请刷新后重试');
     }
     return result;
   };
