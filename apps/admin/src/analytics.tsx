@@ -494,6 +494,32 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     </>
   );
 }
+function Timeseries({ data, config }: { data: Row; config: Row }) {
+  const { can } = useApp();
+  const events = can('read:events');
+  const errors = can('read:errors') && !config.tag && !config.segment && !config.snapshot_id;
+  const keys = [
+    ...(events ? ['event_count', 'unique_users'] : []),
+    ...(errors ? ['error_count'] : []),
+  ];
+  const start = Date.parse(data.range.from);
+  const end = Date.parse(data.range.to);
+  const step = data.granularity === 'day' ? 86400000 : 3600000;
+  const byTime = new Map<number, Row>(data.points.map((p: Row) => [Date.parse(p.bucket), p]));
+  const idle = Object.fromEntries(keys.map((key) => [key, data.partial ? null : 0]));
+  if (events && errors) keys.push('error_rate');
+  const rows: Row[] = [];
+  for (let bucket = Math.floor(start / step) * step; bucket < end; bucket += step) {
+    const point = byTime.get(bucket) ?? idle;
+    rows.push({
+      ...point,
+      error_rate: point.event_count || point.error_count ? point.error_rate : null,
+      from: new Date(Math.max(bucket, start)).toISOString(),
+      to: new Date(Math.min(bucket + step, end)).toISOString(),
+    });
+  }
+  return <Trend rows={rows} keys={keys.join(' ')} zoom={false} />;
+}
 export function Visual({
   config,
   data: d,
@@ -594,14 +620,13 @@ export function Visual({
         />
       ) : (
         <>
-          {x && metric && rows.length > 1 && tab !== 'sql' && (
-            <Trend
-              rows={rows}
-              keys={metric}
-              x={x}
-              style={tab === 'timeseries' ? 'area' : 'bar'}
-              zoom={false}
-            />
+          {tab === 'timeseries' && rows.length > 0 ? (
+            <Timeseries data={d} config={config} />
+          ) : (
+            x &&
+            metric &&
+            rows.length > 1 &&
+            tab !== 'sql' && <Trend rows={rows} keys={metric} x={x} style="bar" zoom={false} />
           )}
           {Array.isArray(rows) && rows.length ? (
             <DataTable rows={rows} />

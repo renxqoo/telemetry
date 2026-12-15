@@ -83,6 +83,7 @@ export function timeline(
   const start = Date.parse(range.from),
     end = Date.parse(range.to);
   const byTime = new Map(rows.map((r) => [Date.parse(r.bucket), r]));
+  const idle = !period.partial && [...basic, 'distinct_count', 'sum'].includes(metric) ? 0 : null;
   const date = new Date(start);
   if (grain === 'day') date.setHours(0, 0, 0, 0);
   else
@@ -101,11 +102,7 @@ export function timeline(
     points.push({
       from: new Date(Math.max(start, bucket)).toISOString(),
       to: new Date(Math.min(end, date.getTime())).toISOString(),
-      [metrics[metric]]: row
-        ? metricValue(row, metric)
-        : !period.partial && ['count', 'unique_users', 'distinct_count'].includes(metric)
-          ? 0
-          : null,
+      [metrics[metric]]: row ? metricValue(row, metric) : idle,
     });
   }
   return points;

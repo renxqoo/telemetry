@@ -10,6 +10,7 @@ import {
   Tooltip,
   XAxis,
   YAxis,
+  type DotItemDotProps,
 } from 'recharts';
 import {
   ArrowUpRight,
@@ -48,6 +49,22 @@ export function color(key: string, i = 0) {
   };
   return fixed[key] ?? palette[i % palette.length];
 }
+function isolatedDot({ cx, cy, points, index, stroke, strokeDasharray }: DotItemDotProps) {
+  if (cx == null || cy == null || points[index - 1]?.y != null || points[index + 1]?.y != null)
+    return null;
+  return (
+    <circle cx={cx} cy={cy} r={3} stroke={stroke} fill={strokeDasharray ? 'var(--card)' : stroke} />
+  );
+}
+function dots(rows: Row[], key: string) {
+  return (rows.length === 1 || rows.some((r) => r[key] == null)) && isolatedDot;
+}
+const compactTicks = Intl.NumberFormat('en', { notation: 'compact' });
+const percentTicks = Intl.NumberFormat('en', { style: 'percent', maximumSignificantDigits: 3 });
+const rateDomain = [0, (max: number) => max || 1] as const;
+function isRate(key: string) {
+  return key.endsWith('_rate');
+}
 export function Trend({
   rows,
   keys,
@@ -85,8 +102,13 @@ export function Trend({
   if (!rows?.length || !metrics.length) return <Empty />;
   const visible = metrics.filter((k) => !hidden.includes(k));
   const shown = visible.length ? visible : metrics;
+  const ratesOnly = shown.every(isRate);
+  const mixed = !ratesOnly && shown.some(isRate);
+  const axis = (key: string) => (mixed && isRate(key) ? 1 : 0);
   const chartHeight = expanded ? Math.max(280, Math.round(window.innerHeight * 0.61)) : height;
   const comparing = previous && previous.length > 0 && compare;
+  const hasValue = (row: Row) => shown.some((key) => Number.isFinite(row[key]));
+  const hasData = rows.some(hasValue) || (comparing && previous.some(hasValue));
   const time = x === 'from' && rows[0].to;
   const aligned =
     comparing && previous.length > rows.length
@@ -139,6 +161,7 @@ export function Trend({
           >
             <i style={{ background: color(key, i) }} />
             {label(key)}
+            {axis(key) === 1 && '（右轴）'}
           </button>
         ))}
         <div className="plot-tools">
@@ -188,6 +211,8 @@ export function Trend({
           ].join(' ')}
           open={canZoom ? (r) => r.to && focus({ from: r.from, to: r.to }) : undefined}
         />
+      ) : !hasData ? (
+        <Empty />
       ) : (
         <div style={{ height: chartHeight }}>
           <ResponsiveContainer
@@ -200,7 +225,7 @@ export function Trend({
             <ComposedChart
               syncId={time && !expanded ? 'window' : undefined}
               data={comparing ? aligned.map((r, i) => ({ ...r, previous: previous[i] })) : rows}
-              margin={{ top: 12, right: 12, bottom: 0, left: -16 }}
+              margin={{ top: 12, right: 12, bottom: 0, left: ratesOnly ? 0 : -16 }}
               onMouseDown={(e) => {
                 if (canZoom && e.activeTooltipIndex != null) setStart(Number(e.activeTooltipIndex));
               }}
@@ -235,14 +260,20 @@ export function Trend({
                 tickFormatter={format}
                 fontSize={11}
               />
-              <YAxis
-                axisLine={false}
-                tickLine={false}
-                tickMargin={6}
-                fontSize={11}
-                width={62}
-                tickFormatter={(v) => Intl.NumberFormat('en', { notation: 'compact' }).format(v)}
-              />
+              {(mixed ? [false, true] : [ratesOnly]).map((rate, i) => (
+                <YAxis
+                  key={i}
+                  yAxisId={i}
+                  domain={rate ? rateDomain : undefined}
+                  orientation={i ? 'right' : 'left'}
+                  axisLine={false}
+                  tickLine={false}
+                  tickMargin={6}
+                  fontSize={11}
+                  width={62}
+                  tickFormatter={(v) => (rate ? percentTicks : compactTicks).format(v)}
+                />
+              ))}
               <Tooltip
                 labelFormatter={(v) => (time ? display(v) : format(v))}
                 cursor={
@@ -262,23 +293,25 @@ export function Trend({
               {metrics.map((key, i) => {
                 const props = {
                   dataKey: key,
+                  yAxisId: axis(key),
                   hide: !shown.includes(key),
                   isAnimationActive: false,
                   stroke: color(key, i),
                   strokeWidth: 2,
-                  dot: rows.length === 1,
+                  dot: dots(rows, key),
                 };
                 return style === 'bar' ? (
                   <Bar
                     key={key}
                     dataKey={key}
+                    yAxisId={props.yAxisId}
                     hide={props.hide}
                     isAnimationActive={false}
                     fill={color(key, i)}
                     stackId="a"
                     onClick={(_, index) => choose?.(rows[index], key)}
                   />
-                ) : style === 'line' ? (
+                ) : style === 'line' || props.yAxisId === 1 ? (
                   <Line key={key} {...props} />
                 ) : (
                   <Area key={key} {...props} fill={`url(#${id + i})`} />
@@ -289,13 +322,14 @@ export function Trend({
                   <Line
                     key={'previous-' + k}
                     dataKey={'previous.' + k}
+                    yAxisId={axis(k)}
                     isAnimationActive={false}
                     hide={!shown.includes(k)}
                     stroke={color(k, i)}
                     strokeWidth={1.5}
                     strokeOpacity={0.7}
                     strokeDasharray="4 4"
-                    dot={previous.length === 1}
+                    dot={dots(previous, k)}
                   />
                 ))}
               {start !== undefined && end !== undefined && rows[start] && rows[end] && (
@@ -310,7 +344,7 @@ export function Trend({
           </ResponsiveContainer>
         </div>
       )}
-      {!table && (canZoom || comparing) && (
+      {!table && hasData && (canZoom || comparing) && (
         <small className="plot-note">
           {comparing && '虚线为前期数据'}
           {comparing && canZoom && ' · '}
@@ -344,17 +378,18 @@ export function Trend({
 export function Spark({ rows, metric }: { rows: Row[]; metric: string }) {
   const id = useId();
   const nums = rows.map((row) => row[metric]);
-  if (!nums.some((v) => v != null)) return null;
-  const max = Math.max(...nums, 1);
-  const path = nums
-    .map((v, i) =>
-      v == null
-        ? ''
-        : (i && nums[i - 1] != null ? 'L' : 'M') +
-          (1 + (84 * i) / Math.max(1, nums.length - 1)) +
-          ',' +
-          (36 - (v / max) * 33),
-    )
+  const values = nums.filter(Number.isFinite);
+  if (!values.length) return null;
+  const min = Math.min(0, ...values);
+  const span = Math.max(0, ...values) - min || 1;
+  const y = (v: number) => 35 - ((v - min) / span) * 32;
+  const points = nums.map((v, i) =>
+    Number.isFinite(v)
+      ? { x: nums.length === 1 ? 43 : 3 + (80 * i) / (nums.length - 1), y: y(v) }
+      : null,
+  );
+  const path = points
+    .map((p, i) => (p ? (points[i - 1] ? 'L' : 'M') + p.x + ',' + p.y : ''))
     .join(' ');
   return (
     <svg width="86" height="38" viewBox="0 0 86 38" aria-hidden="true">
@@ -364,8 +399,14 @@ export function Spark({ rows, metric }: { rows: Row[]; metric: string }) {
           <stop offset="1" stopColor={color(metric)} stopOpacity=".015" />
         </linearGradient>
       </defs>
-      {nums.every((v) => v != null) && <path fill={`url(#${id})`} d={path + ' L85,38 L1,38 Z'} />}
-      {nums.length === 1 && <circle cx={43} cy={19} r={3} fill={color(metric)} />}
+      {values.length > 1 && values.length === nums.length && (
+        <path fill={`url(#${id})`} d={path + ' L83,' + y(0) + ' L3,' + y(0) + ' Z'} />
+      )}
+      {points.map((p, i) =>
+        p && !points[i - 1] && !points[i + 1] ? (
+          <circle key={i} cx={p.x} cy={p.y} r={2.5} fill={color(metric)} />
+        ) : null,
+      )}
       <path fill="none" stroke={color(metric)} strokeWidth="1.8" strokeLinejoin="round" d={path} />
     </svg>
   );

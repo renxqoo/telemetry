@@ -5,7 +5,8 @@ import { Inbox, JobReport } from '../report-inbox';
 import { QualityReport } from '../quality-report';
 import { Context } from '../common';
 import { Boards } from '../boards';
-import { Trend } from '../charts';
+import { Spark, Trend } from '../charts';
+import { Visual } from '../analytics';
 import { EventReport } from '../bi-workbench';
 import { QueryClientProvider, QueryClient } from '@tanstack/react-query';
 import type { ContextType, ReactNode } from 'react';
@@ -113,6 +114,186 @@ it('keeps comparison off when reopening an event report without a comparison', a
 });
 
 const range = { from: '2026-12-11T10:00:00Z', to: '2026-12-11T10:03:00Z' };
+it('shows idle minutes as zero between per-user peaks in the overview and comparison', async () => {
+  const prior = { from: '2026-12-11T09:57:00Z', to: range.from };
+  const context = reportContext([['order', 10]], [['order', 4]]);
+  await withScreen(
+    <EventReport home catalog={{}} />,
+    async (root) => {
+      await expect.element(page.getByText('人均次数趋势')).toBeVisible();
+      const line = root.querySelector<SVGPathElement>('.bi-kpi[aria-pressed="true"] path[stroke]')!;
+      expect(line.getTotalLength()).toBeGreaterThan(line.getBBox().width);
+      await page.getByRole('button', { name: '表格', exact: true }).click();
+      await expect
+        .poll(() =>
+          Array.from(root.querySelectorAll('.trend tbody tr'), (row) =>
+            Array.from(row.querySelectorAll('td'), (cell) => cell.textContent).slice(-2),
+          ),
+        )
+        .toEqual([
+          ['2', '0'],
+          ['0', '4'],
+          ['3', '0'],
+        ]);
+    },
+    {
+      ...context,
+      range,
+      filters: { metric: 'avg_per_user' },
+      request: async (
+        path: string,
+        args: unknown,
+        method: string,
+        body: Record<string, unknown>,
+      ) =>
+        body.granularity
+          ? {
+              range,
+              rows: [
+                { bucket: range.from, event_count: 4, unique_users: 2 },
+                { bucket: '2026-12-11T10:02:00Z', event_count: 6, unique_users: 2 },
+              ],
+              previous_period: {
+                range: prior,
+                rows: [{ bucket: '2026-12-11T09:58:00Z', event_count: 4, unique_users: 1 }],
+              },
+            }
+          : context.request(path, args, method, body),
+    },
+  );
+});
+it('keeps isolated samples visible on both curves without connecting unknown latency to zero', async () => {
+  await withScreen(
+    <Trend
+      keys="p95_ms"
+      comparisonLabel="上一时段"
+      rows={[null, 6, null].map((p95_ms, from) => ({ from, p95_ms }))}
+      previous={[0, null, null].map((p95_ms, from) => ({ from, p95_ms }))}
+    />,
+    async (root) => {
+      const samples = () => root.querySelectorAll('.trend .recharts-surface circle[cy]');
+      await expect.poll(() => samples().length, { timeout: 1200 }).toBe(2);
+      const markers = Array.from(samples(), (c) => c.getBoundingClientRect());
+      markers.sort((a, b) => a.x - b.x);
+      expect(markers[0].y).toBeGreaterThan(markers[1].y);
+    },
+  );
+});
+it('shows an empty message for unavailable samples and keeps the trend table accessible', async () => {
+  await withScreen(<Trend rows={[{ from: 'a', p95_ms: null }]} keys="p95_ms" />, async () => {
+    await expect.element(page.getByText('当前范围暂无数据'), { timeout: 1200 }).toBeVisible();
+    await page.getByRole('button', { name: '表格' }).click();
+    await expect.element(page.getByRole('cell', { name: '—' })).toBeVisible();
+  });
+});
+it('keeps negative values and isolated zeros inside the sparkline', async () => {
+  await withScreen(
+    <Spark metric="sum" rows={[-8, 4, null, 0].map((sum) => ({ sum }))} />,
+    async (root) => {
+      const plot = root.querySelector('svg')!;
+      const line = plot.querySelector('path')!.getBBox();
+      expect(line.y + line.height).toBeLessThanOrEqual(plot.viewBox.baseVal.height);
+      const marker = plot.querySelector('circle')!;
+      expect(marker.cy.baseVal.value).toBeGreaterThan(line.y);
+      expect(marker.cy.baseVal.value).toBeLessThan(line.y + line.height);
+    },
+  );
+});
+it('shows a single active UTC hour in context instead of omitting the trend in more analysis', async () => {
+  const data = {
+    range: { from: '2026-12-11T09:35:00Z', to: '2026-12-11T11:12:00Z' },
+    granularity: 'hour',
+    points: [
+      { bucket: range.from, event_count: 0, error_count: 1, error_rate: 1, unique_users: 0 },
+    ],
+  };
+  await withScreen(
+    <Visual tab="timeseries" data={data} labels={{}} config={{}} drill={() => {}} />,
+    async (root) => {
+      await expect
+        .element(page.getByRole('button', { name: '表格' }), { timeout: 1200 })
+        .toBeVisible();
+      await page.getByRole('button', { name: '表格' }).click();
+      await expect
+        .poll(() =>
+          Array.from(
+            root.querySelectorAll('.trend tbody tr'),
+            (row) => row.querySelector('td:last-child')?.textContent,
+          ),
+        )
+        .toEqual(['0', '1', '0']);
+      expect(root.querySelector('.trend')?.textContent).not.toContain('普通事件');
+      expect(root.querySelector('.trend')?.textContent).not.toContain('错误记录占比');
+    },
+  );
+});
+it('keeps a zero error rate visible without showing percentages above 100%', async () => {
+  await withScreen(
+    <Trend
+      rows={[
+        { from: 'a', error_rate: 0 },
+        { from: 'b', error_rate: 0 },
+      ]}
+      keys="error_rate"
+    />,
+    async (root) => {
+      const ticks = () =>
+        Array.from(root.querySelectorAll('.trend svg text'))
+          .map((tick) => tick.textContent)
+          .filter((label) => label.endsWith('%'))
+          .map(parseFloat);
+      await expect.poll(() => ticks().length).toBeGreaterThan(1);
+      expect(ticks()).toContain(0);
+      expect(Math.max(...ticks())).toBeLessThanOrEqual(100);
+    },
+  );
+});
+it('plots error ratios on a percentage scale instead of compressing them against large counts', async () => {
+  const data = {
+    range: { from: '2026-12-10T23:30:00Z', to: '2026-12-13T00:00:00Z' },
+    granularity: 'day',
+    points: [
+      {
+        bucket: '2026-12-11T00:00:00Z',
+        event_count: 700,
+        error_count: 100,
+        error_rate: 0.125,
+        unique_users: 30,
+      },
+      {
+        bucket: '2026-12-12T00:00:00Z',
+        event_count: 400,
+        error_count: 400,
+        error_rate: 0.5,
+        unique_users: 10,
+      },
+    ],
+  };
+  await withScreen(
+    <Visual tab="timeseries" data={data} labels={{}} config={{}} drill={() => {}} />,
+    async (root) => {
+      await expect
+        .poll(() => root.querySelector('.trend svg.recharts-surface')?.textContent, {
+          timeout: 1200,
+        })
+        .toContain('%');
+      await page.getByRole('button', { name: '表格' }).click();
+      await expect
+        .poll(() =>
+          Array.from(root.querySelectorAll('.trend tbody tr'), (row) =>
+            Array.from(row.querySelectorAll('td'), (cell) => cell.textContent).slice(1),
+          ),
+        )
+        .toEqual([
+          ['0', '0', '0', '—'],
+          ['700', '30', '100', '12.50%'],
+          ['400', '10', '400', '50.00%'],
+        ]);
+      expect(root.querySelectorAll(':scope > .gridscroll tbody tr')).toHaveLength(2);
+    },
+    { can: () => true },
+  );
+});
 const result = {
   range,
   granularity: 'minute',
