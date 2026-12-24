@@ -3,6 +3,12 @@ import { parseDsn } from '../../protocol/src/index.js';
 import { forwardLogs, registerClientResolver, resolveInternalClient } from './adapters.js';
 import { createServerClient } from './server-client.js';
 import {
+  buildLlmInitialAttributes,
+  recordLlmUsage,
+  type LlmSpanOptions,
+  type LlmSpanUsage,
+} from './tracing/llm.js';
+import {
   createTracer,
   extractTraceContext,
   injectTraceContext,
@@ -55,7 +61,8 @@ export type {
   SuperProperties,
   TrackProperties,
 } from './types.js';
-export { extractTraceContext, injectTraceContext };
+export { extractTraceContext, injectTraceContext, recordLlmUsage };
+export type { LlmSpanOptions, LlmSpanUsage };
 export type {
   Attributes,
   SpanContext,
@@ -107,6 +114,11 @@ export interface UnifiedTelemetry extends LogMethods {
   profileUnset(this: void, userId: string, keys: readonly string[]): Promise<boolean>;
   startSpan(this: void, options: StartSpanOptions): SpanHandle;
   withSpan<T>(this: void, options: StartSpanOptions, callback: (span: SpanHandle) => T): T;
+  withLlmSpan<T>(
+    this: void,
+    options: LlmSpanOptions,
+    callback: (span: SpanHandle, recordUsage: (usage: LlmSpanUsage) => void) => T,
+  ): T;
   withStreamSpan: Tracer['withStreamSpan'];
   currentContext(this: void): SpanContext | undefined;
   extractTraceContext: typeof extractTraceContext;
@@ -227,6 +239,21 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
       if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
       if (!eventClient.isEnabled()) return callback(disabledSpanHandle);
       return tracer.withSpan(spanOptions, callback);
+    },
+    withLlmSpan(llmOptions, callback) {
+      const spanOptions: StartSpanOptions = {
+        name: llmOptions.name ?? `llm.${llmOptions.provider}`,
+        kind: 3,
+        parent: llmOptions.parent,
+        attributes: buildLlmInitialAttributes(llmOptions),
+      };
+      if (traceDryRun && options.enableTracing !== false)
+        return callback(disabledSpanHandle, () => {});
+      if (!tracer) throw new Error('Tracing is disabled on this telemetry instance');
+      if (!eventClient.isEnabled()) return callback(disabledSpanHandle, () => {});
+      return tracer.withSpan(spanOptions, (span) =>
+        callback(span, (usage) => recordLlmUsage(span, usage)),
+      );
     },
     async withStreamSpan(spanOptions, callback) {
       if (!tracer || !eventClient.isEnabled()) return callback(disabledSpanHandle);

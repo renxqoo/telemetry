@@ -725,6 +725,7 @@ function cloneConfigMutable(configuration: Configuration): Record<string, any> {
 }
 
 import { registerMonitoring, deliveryList } from './monitoring-routes.js';
+import { registerLlmRoutes } from './llm-routes.js';
 import { parse as consoleParse, search, pageFor } from './console-page.js';
 export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   const { app, store, config } = runtime;
@@ -926,6 +927,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   }
 
   registerMonitoring(runtime, authorizeAny, buildAlertAccess, runHeavyAnalytics);
+  registerLlmRoutes(runtime, authorizeAny, buildAlertAccess, runHeavyAnalytics);
   registerAccountRoutes(runtime, authorizeAdmin, authorizeAny, buildProductAccess);
   registerReplayRoutes(runtime, (request, environment, service, permission, additional) => {
     const { configuration, identity } = authorizeAny(request, [permission]);

@@ -1129,6 +1129,10 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
           'WITH doomed AS (SELECT ctid FROM telemetry.trace_rollups_hourly WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_rollups_hourly r USING doomed d WHERE r.ctid=d.ctid',
           [now, batchSize],
         );
+        const removedLlmRollups = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.llm_rollups_hourly WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.llm_rollups_hourly r USING doomed d WHERE r.ctid=d.ctid',
+          [now, batchSize],
+        );
         const removedDau = await client.query(
           'WITH doomed AS (SELECT ctid FROM telemetry.daily_active_users WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.daily_active_users u USING doomed d WHERE u.ctid=d.ctid',
           [now, batchSize],
@@ -1144,6 +1148,7 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
         const rollupsCount =
           (removedEventRollups.rowCount ?? 0) +
           (removedTraceRollups.rowCount ?? 0) +
+          (removedLlmRollups.rowCount ?? 0) +
           (removedDau.rowCount ?? 0) +
           (removedHau.rowCount ?? 0) +
           (removedRejections.rowCount ?? 0);

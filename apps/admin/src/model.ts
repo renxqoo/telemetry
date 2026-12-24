@@ -49,15 +49,36 @@ export function display(value: unknown, key = '') {
   if (value === null || value === undefined || value === '') return '—';
   if (typeof value === 'boolean') return value ? '是' : '否';
   if (typeof value === 'number')
-    return key.endsWith('_rate')
-      ? (value * 100).toFixed(2) + '%'
-      : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+    return key === 'cost_micro_usd'
+      ? '$' + (value / 1_000_000).toFixed(6)
+      : key.endsWith('_rate')
+        ? (value * 100).toFixed(2) + '%'
+        : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
   if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:/.test(value))
     return new Date(value).toLocaleString('zh-CN', { hour12: false });
   return typeof value === 'string' ? value : (JSON.stringify(value) ?? '—');
 }
 export const labels: Record<string, string> = {
   can_audit: '审计读取',
+  provider: '供应商',
+  model: '模型',
+  api_key_id: 'API Key ID',
+  request_count: '调用次数',
+  fallback_count: '降级次数',
+  fallback_from: '原模型',
+  input_tokens: '输入 Token',
+  cached_input_tokens: '缓存 Token',
+  output_tokens: '输出 Token',
+  reasoning_tokens: '推理 Token',
+  total_tokens: '总 Token',
+  cost_micro_usd: '费用 / USD',
+  p50_ttft_ms: 'P50 TTFT / ms',
+  p95_ttft_ms: 'P95 TTFT / ms',
+  p99_ttft_ms: 'P99 TTFT / ms',
+  p50_duration_ms: 'P50 总耗时 / ms',
+  p95_duration_ms: 'P95 总耗时 / ms',
+  p99_duration_ms: 'P99 总耗时 / ms',
+  avg_tps: '平均 TPS',
   revision: '配置版本',
   failed_rate: 'Span 失败率',
   min_duration_ns: '最短耗时 / ns',

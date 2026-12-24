@@ -7,6 +7,7 @@ import type {
 } from '../../storage-contract/src/console.js';
 import { setScopeSql, type ProductStoreRuntime } from './product.js';
 import { monitorReport } from './monitoring.js';
+import { llmReport } from './llm.js';
 
 export type Execute = (sql: string, values?: unknown[]) => Promise<Record<string, any>[]>;
 const fields = 'id,login,display_name,platform,can_audit,grants,disabled,version,must_change';
@@ -364,6 +365,24 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
           return data;
         },
         input.signals.every((k) => k === 'span') ? 'trace_spans' : 'telemetry_events',
+      );
+    },
+    llmReport(type, input, access, op) {
+      return run(
+        op,
+        async (exec) => {
+          const scope = setScopeSql(access, ['span']);
+          await exec(scope.sql, scope.params);
+          const data = await llmReport(exec, type, input, access);
+          await record(
+            exec,
+            { actor: access.actorKeyId, days: access.auditRetentionDays },
+            'llm:' + type,
+            access.projectId,
+          );
+          return data;
+        },
+        'trace_spans',
       );
     },
   };

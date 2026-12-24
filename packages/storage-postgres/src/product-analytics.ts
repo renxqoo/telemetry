@@ -252,7 +252,7 @@ const baseAllowedSqlRelations = new Set([
 ]);
 
 const errorSqlRelations = new Set(['error_issues', 'issue_shards']);
-const traceSqlRelations = new Set(['trace_spans', 'trace_rollups_hourly']);
+const traceSqlRelations = new Set(['trace_spans', 'trace_rollups_hourly', 'llm_rollups_hourly']);
 
 const sqlNonFunctionKeywords = new Set([
   'select',

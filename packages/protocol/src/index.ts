@@ -24,6 +24,18 @@ import type {
 
 export * from './types.js';
 export {
+  computeLlmCostMicroUsd,
+  computeLlmTps,
+  llmAttributeKeys,
+  llmContentKeys,
+  selectLlmModelPrice,
+  validateAndEnrichLlmSpan,
+  type LlmModelPrice,
+  type LlmPolicy,
+  type LlmSpanValidationResult,
+  type LlmTokenUsage,
+} from './llm.js';
+export {
   clipUtf8,
   isSensitiveKey,
   redactProperties,

@@ -232,31 +232,59 @@ export async function verifyDatabaseTruth(
       llmRollupMismatches = toCount(
         (
           await client.query(
-            `WITH raw AS (
+            `WITH parsed AS (
               SELECT project_id, environment, date_trunc('hour', received_at, 'UTC') AS bucket_hour,
-                     service,
-                     COALESCE(safe_payload->'attributes'->'llm.provider'->>'value', '') AS provider,
-                     COALESCE(safe_payload->'attributes'->'llm.response_model'->>'value', safe_payload->'attributes'->'llm.model'->>'value', '') AS model,
-                     COALESCE(safe_payload->'attributes'->'llm.api_key_id'->>'value', '') AS api_key_id,
+                     service, status_code,
+                     COALESCE((SELECT a->'value'->>'value' FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.provider' LIMIT 1), '') AS provider,
+                     COALESCE(
+                       (SELECT a->'value'->>'value' FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.response_model' LIMIT 1),
+                       (SELECT a->'value'->>'value' FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.model' LIMIT 1),
+                       (SELECT a->'value'->>'value' FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.request_model' LIMIT 1),
+                       ''
+                     ) AS model,
+                     COALESCE((SELECT a->'value'->>'value' FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.api_key_id' LIMIT 1), '') AS api_key_id,
+                     COALESCE((SELECT a->'value'->>'value' FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.fallback_from' LIMIT 1), '') AS fallback_from,
+                     COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.input_tokens' LIMIT 1), 0) AS input_tokens,
+                     COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.cached_input_tokens' LIMIT 1), 0) AS cached_input_tokens,
+                     COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.output_tokens' LIMIT 1), 0) AS output_tokens,
+                     COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.reasoning_tokens' LIMIT 1), 0) AS reasoning_tokens,
+                     COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.total_tokens' LIMIT 1), 0) AS total_tokens,
+                     COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.cost_micro_usd' LIMIT 1), 0) AS cost_micro_usd,
+                     COALESCE(
+                       (SELECT (a->'value'->>'value')::double precision FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='llm.ttft_ms' LIMIT 1),
+                       (SELECT (a->'value'->>'value')::double precision FROM jsonb_array_elements(safe_payload->'attributes') a WHERE a->>'key'='stream.first_chunk_ms' LIMIT 1)
+                     ) AS ttft_ms
+              FROM telemetry.trace_spans
+              WHERE retain_until > transaction_timestamp() ${filter}
+            ), raw AS (
+              SELECT project_id, environment, bucket_hour, service, provider, model, api_key_id,
                      count(*)::bigint AS request_count,
                      count(*) FILTER (WHERE status_code = 2)::bigint AS error_count,
-                     COALESCE(sum((safe_payload->'attributes'->'llm.input_tokens'->>'value')::bigint), 0)::bigint AS input_tokens,
-                     COALESCE(sum((safe_payload->'attributes'->'llm.output_tokens'->>'value')::bigint), 0)::bigint AS output_tokens,
-                     COALESCE(sum((safe_payload->'attributes'->'llm.total_tokens'->>'value')::bigint), 0)::bigint AS total_tokens,
-                     COALESCE(sum((safe_payload->'attributes'->'llm.cost_micro_usd'->>'value')::bigint), 0)::bigint AS cost_micro_usd
-              FROM telemetry.trace_spans
-              WHERE retain_until > transaction_timestamp()
-                AND safe_payload->'attributes' ? 'llm.provider'
-                ${filter}
+                     count(*) FILTER (WHERE fallback_from <> '')::bigint AS fallback_count,
+                     sum(input_tokens)::bigint AS input_tokens,
+                     sum(cached_input_tokens)::bigint AS cached_input_tokens,
+                     sum(output_tokens)::bigint AS output_tokens,
+                     sum(reasoning_tokens)::bigint AS reasoning_tokens,
+                     sum(total_tokens)::bigint AS total_tokens,
+                     sum(cost_micro_usd)::bigint AS cost_micro_usd,
+                     count(*) FILTER (WHERE ttft_ms IS NOT NULL)::bigint AS ttft_count
+              FROM parsed
+              WHERE provider <> ''
               GROUP BY 1,2,3,4,5,6,7
             ), rolled AS (
               SELECT project_id, environment, bucket_hour, service, provider, model, api_key_id,
                      sum(request_count)::bigint AS request_count,
                      sum(error_count)::bigint AS error_count,
+                     sum(fallback_count)::bigint AS fallback_count,
                      sum(input_tokens)::bigint AS input_tokens,
+                     sum(cached_input_tokens)::bigint AS cached_input_tokens,
                      sum(output_tokens)::bigint AS output_tokens,
+                     sum(reasoning_tokens)::bigint AS reasoning_tokens,
                      sum(total_tokens)::bigint AS total_tokens,
-                     sum(cost_micro_usd)::bigint AS cost_micro_usd
+                     sum(cost_micro_usd)::bigint AS cost_micro_usd,
+                     sum(ttft_count)::bigint AS ttft_count,
+                     COALESCE(sum((SELECT sum(v) FROM unnest(ttft_buckets) AS v)), 0)::bigint AS ttft_hist_total,
+                     COALESCE(sum((SELECT sum(v) FROM unnest(duration_buckets) AS v)), 0)::bigint AS dur_hist_total
               FROM telemetry.llm_rollups_hourly
               WHERE retain_until > transaction_timestamp() ${filter}
               GROUP BY 1,2,3,4,5,6,7
@@ -266,10 +294,16 @@ export async function verifyDatabaseTruth(
               USING (project_id, environment, bucket_hour, service, provider, model, api_key_id)
             WHERE COALESCE(raw.request_count, 0) <> COALESCE(rolled.request_count, 0)
                OR COALESCE(raw.error_count, 0) <> COALESCE(rolled.error_count, 0)
+               OR COALESCE(raw.fallback_count, 0) <> COALESCE(rolled.fallback_count, 0)
                OR COALESCE(raw.input_tokens, 0) <> COALESCE(rolled.input_tokens, 0)
+               OR COALESCE(raw.cached_input_tokens, 0) <> COALESCE(rolled.cached_input_tokens, 0)
                OR COALESCE(raw.output_tokens, 0) <> COALESCE(rolled.output_tokens, 0)
+               OR COALESCE(raw.reasoning_tokens, 0) <> COALESCE(rolled.reasoning_tokens, 0)
                OR COALESCE(raw.total_tokens, 0) <> COALESCE(rolled.total_tokens, 0)
-               OR COALESCE(raw.cost_micro_usd, 0) <> COALESCE(rolled.cost_micro_usd, 0)`,
+               OR COALESCE(raw.cost_micro_usd, 0) <> COALESCE(rolled.cost_micro_usd, 0)
+               OR COALESCE(raw.ttft_count, 0) <> COALESCE(rolled.ttft_count, 0)
+               OR COALESCE(rolled.ttft_hist_total, 0) <> COALESCE(rolled.ttft_count, 0)
+               OR COALESCE(rolled.dur_hist_total, 0) <> COALESCE(rolled.request_count, 0)`,
             params,
           )
         ).rows[0]!.mismatches,

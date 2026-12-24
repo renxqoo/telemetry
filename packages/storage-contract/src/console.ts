@@ -100,6 +100,16 @@ export type Report =
   | 'dependencies'
   | 'facets'
   | 'deliveries';
+export type LlmReportKind = 'overview' | 'models' | 'keys' | 'fallbacks';
+export interface LlmQuery extends Listing {
+  from: string;
+  to: string;
+  step: '1m' | '5m' | '1h';
+  service?: string;
+  provider?: string;
+  model?: string;
+  api_key_id?: string;
+}
 export interface ConnectionUsage {
   services: { service: string; kind: string; count: number; last_at: string }[];
   receipts: {
@@ -189,6 +199,12 @@ export interface ConsoleStore {
   report(
     report: Report,
     input: MonitorQuery,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<Record<string, unknown>>;
+  llmReport?(
+    report: LlmReportKind,
+    input: LlmQuery,
     access: ProductAccess,
     op: OperationOptions,
   ): Promise<Record<string, unknown>>;
