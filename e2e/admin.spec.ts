@@ -27,6 +27,7 @@ const destinations: Record<string, string[]> = {
     '服务监控',
     '错误中心',
     '链路性能',
+    'AI 观测',
     '服务依赖',
     '日志检索',
     '异常样本',
