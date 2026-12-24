@@ -22,6 +22,7 @@
     "test:integration": "bun run scripts/integration.ts",
     "test:e2e": "bun --bun playwright test",
     "test:admin": "bun --no-env-file tests/support/admin-vitest.ts",
+    "test:truth": "bun run scripts/verify-truth.ts",
     "test": "bun run test:integration && bun run test:admin && bun run test:e2e",
     "collector": "bun run apps/collector/src/main.ts",
     "query": "bun run apps/query-api/src/main.ts",

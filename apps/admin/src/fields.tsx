@@ -116,6 +116,12 @@ const optionNames: Record<string, string> = {
   active: '正常',
   deprecated: '弃用',
   retired: '停用',
+  frequency: '频次分布',
+  property: '属性分布',
+  ordered: '按序发生',
+  first: '首次',
+  last: '末次',
+  linear: '线性分配',
 };
 const traceMaps = ['resource', 'scope', 'span', 'event', 'link', 'children'];
 function nestedChange(parent: string, v: Row, key: string, next: any) {
@@ -222,6 +228,7 @@ function Scalar({
   translate = false,
   typed = false,
   required = false,
+  placeholder,
 }: {
   name: string;
   value: any;
@@ -231,6 +238,7 @@ function Scalar({
   translate?: boolean;
   typed?: boolean;
   required?: boolean;
+  placeholder?: string;
 }) {
   const listId = useId();
   const number = typeof value === 'number';
@@ -296,6 +304,7 @@ function Scalar({
           aria-label={name}
           type={number ? 'number' : 'text'}
           required={required || number}
+          placeholder={placeholder}
           step="any"
           value={Number.isNaN(value) ? '' : (value ?? '')}
           onChange={(e) => set(number ? e.target.valueAsNumber : e.target.value)}
@@ -533,6 +542,8 @@ export function Fields({
                 'anchor_event',
                 'cohort_event',
                 'return_event',
+                'touch_event',
+                'conversion_event',
               ].includes(key)
             }
             translate={[
@@ -546,9 +557,14 @@ export function Fields({
               'time_field',
               'compare',
               'metric',
+              'mode',
+              'method',
             ].includes(key)}
             set={(next) => change(nullable && next === '' ? null : next)}
             typed={typed || (key === 'value' && ['filters', 'tags'].includes(parent))}
+            placeholder={
+              parent === 'heatmap' && key === 'page_id' ? '例如 home 或 checkout_page' : undefined
+            }
           />
         );
         return (

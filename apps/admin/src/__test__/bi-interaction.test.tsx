@@ -6,7 +6,8 @@ import { QualityReport } from '../quality-report';
 import { Context } from '../common';
 import { Boards } from '../boards';
 import { Spark, Trend } from '../charts';
-import { Visual } from '../analytics';
+import { Analytics, Visual } from '../analytics';
+import { EventDetail } from '../explore';
 import { EventReport } from '../bi-workbench';
 import { QueryClientProvider, QueryClient } from '@tanstack/react-query';
 import type { ContextType, ReactNode } from 'react';
@@ -714,6 +715,392 @@ it('keeps expired minutes blank on the main trend and group trend', async () => 
         partial: true,
         rows: body.group_by ? rows : [rows[0]],
       }),
+    },
+  );
+});
+
+it('regression: blocks invalid or missing heatmap page_id and grid bounds before requesting /v1/analytics/heatmap', async () => {
+  const calls: Array<{ path: string; query: unknown }> = [];
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const execute = page.getByRole('button', { name: '执行查询', exact: true });
+      const pageId = page.getByLabelText('页面标识', { exact: true });
+      await expect.element(execute).toBeDisabled();
+      await expect
+        .element(page.getByText('请输入页面标识，以字母开头，仅含字母、数字、下划线、点或短横线'))
+        .toBeVisible();
+      expect(page.getByRole('alert').elements()).toHaveLength(0);
+      expect(calls).toEqual([]);
+      await pageId.fill('/home');
+      await expect.element(execute).toBeDisabled();
+      await expect
+        .element(page.getByRole('alert'))
+        .toHaveTextContent(
+          '页面标识须以字母开头，长度 1 至 64，仅含字母、数字、下划线、点或短横线',
+        );
+      await pageId.fill('checkout_page');
+      await expect.element(execute).toBeEnabled();
+      const columns = page.getByLabelText('列数', { exact: true });
+      await columns.fill('0');
+      await expect.element(execute).toBeDisabled();
+      await expect
+        .element(page.getByRole('alert'))
+        .toHaveTextContent('列数与行数需为 1 至 100 之间的整数');
+      await columns.fill('12');
+      await expect.element(execute).toBeEnabled();
+      await execute.click();
+      await expect.element(page.getByText('查询结果', { exact: true })).toBeVisible();
+      expect(calls).toEqual([
+        {
+          path: 'analytics/heatmap',
+          query: expect.objectContaining({ page_id: 'checkout_page', columns: 12, rows: 8 }),
+        },
+      ]);
+    },
+    {
+      page: 'models',
+      filters: { tab: 'heatmap' },
+      environment: 'production',
+      scope: { environment: 'production', service: 'web' },
+      can: () => true,
+      go: () => {},
+      request: async (path: string, query: unknown) => {
+        if (path === 'analytics/catalog') return { events: { page_viewed: {} } };
+        calls.push({ path, query });
+        return { columns: 12, rows: 8, cells: [{ x: 0, y: 0, clicks: 3 }] };
+      },
+    },
+  );
+});
+
+it('regression: blocks empty or whitespace SQL queries on execute and CSV export while hinting available tables', async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const input = page.getByLabelText('只读 SQL', { exact: true });
+      const execute = page.getByRole('button', { name: '执行查询', exact: true });
+      const exportCsv = page.getByRole('button', { name: '导出 CSV', exact: true });
+      await expect.element(input).toBeVisible();
+      expect(input.element().getAttribute('placeholder')).toContain('telemetry_events');
+      await expect.element(page.getByText(/telemetry_events.*trace_spans/)).toBeVisible();
+      await expect.element(execute).toBeDisabled();
+      await expect.element(exportCsv).toBeDisabled();
+      expect(page.getByRole('alert').elements()).toHaveLength(0);
+      await input.fill('   \n  ');
+      await expect.element(execute).toBeDisabled();
+      await expect.element(exportCsv).toBeDisabled();
+      expect(page.getByRole('alert').elements()).toHaveLength(0);
+      expect(calls).toEqual([]);
+      await input.fill('SELECT count(*) AS total FROM telemetry_events');
+      await expect.element(execute).toBeEnabled();
+      await expect.element(exportCsv).toBeEnabled();
+      await execute.click();
+      await expect.element(page.getByText('查询结果', { exact: true })).toBeVisible();
+      expect(calls).toEqual([
+        {
+          path: 'analytics/sql',
+          body: expect.objectContaining({
+            sql: 'SELECT count(*) AS total FROM telemetry_events',
+            environment: 'production',
+          }),
+        },
+      ]);
+    },
+    {
+      page: 'sql',
+      filters: {},
+      environment: 'production',
+      scope: { environment: 'production' },
+      can: () => true,
+      go: () => {},
+      request: async (path: string, _query: unknown, _method: string, body: unknown) => {
+        if (path === 'analytics/catalog') return { events: {} };
+        calls.push({ path, body });
+        return { columns: ['total'], rows: [{ total: 42 }], truncated: false };
+      },
+    },
+  );
+});
+
+it('regression: shows an explicit empty-stack note instead of a misleading no-data table when an error has no stack frames', async () => {
+  await withScreen(
+    <div>
+      <EventDetail
+        row={{
+          id: 'err-no-frames',
+          kind: 'error',
+          source: 'browser',
+          service: 'web',
+          name: 'runtime.error',
+          received_at: '2026-12-21T14:46:24.082Z',
+        }}
+        close={() => {}}
+      />
+    </div>,
+    async () => {
+      await expect
+        .element(page.getByText('ResourceError · script_load'), { timeout: 2000 })
+        .toBeVisible();
+      await expect
+        .element(page.getByText('Script failed to load').first(), { timeout: 2000 })
+        .toBeVisible();
+      await expect.element(page.getByText('该错误未附带堆栈帧'), { timeout: 1000 }).toBeVisible();
+      await expect
+        .element(page.getByText('当前范围暂无数据'), { timeout: 1000 })
+        .not.toBeInTheDocument();
+    },
+    {
+      environment: 'production',
+      can: () => true,
+      go: () => {},
+      select: () => {},
+      request: async () => ({
+        id: 'err-no-frames',
+        kind: 'error',
+        source: 'browser',
+        service: 'web',
+        context: { route: '/' },
+        error: {
+          type: 'ResourceError',
+          code: 'script_load',
+          safe_message: 'Script failed to load',
+          frames: [],
+        },
+      }),
+    },
+  );
+  await withScreen(
+    <div>
+      <EventDetail
+        row={{
+          id: 'err-with-frames',
+          kind: 'error',
+          source: 'browser',
+          service: 'web',
+          name: 'runtime.error',
+          received_at: '2026-12-21T14:46:24.082Z',
+        }}
+        close={() => {}}
+      />
+    </div>,
+    async () => {
+      await expect
+        .element(page.getByRole('cell', { name: '/_next/static/chunks/app.js' }), { timeout: 2000 })
+        .toBeVisible();
+      await expect
+        .element(page.getByText('该错误未附带堆栈帧'), { timeout: 1000 })
+        .not.toBeInTheDocument();
+    },
+    {
+      environment: 'production',
+      can: () => true,
+      go: () => {},
+      select: () => {},
+      request: async () => ({
+        id: 'err-with-frames',
+        kind: 'error',
+        source: 'browser',
+        service: 'web',
+        context: { route: '/' },
+        error: {
+          type: 'TypeError',
+          code: 'window_error',
+          safe_message: 'Uncaught browser exception',
+          frames: [{ file: '/_next/static/chunks/app.js', line: 42 }],
+        },
+      }),
+    },
+  );
+});
+
+it('regression: distribution constrains mode to dropdown values and blocks empty event_name or property mode without property', async () => {
+  const calls: Array<{ path: string; body: unknown }> = [];
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const execute = page.getByRole('button', { name: '执行查询', exact: true });
+      const eventInput = page.getByLabelText('事件名', { exact: true });
+      const modeSelect = page.getByLabelText('模式', { exact: true });
+      const propertyInput = page.getByLabelText('属性', { exact: true });
+      await expect.element(modeSelect).toBeVisible();
+      expect(modeSelect.element().tagName).toBe('SELECT');
+      await eventInput.fill('');
+      await expect.element(execute).toBeDisabled();
+      await expect.element(page.getByText('请选择事件名', { exact: true })).toBeVisible();
+      await eventInput.fill('page_viewed');
+      await modeSelect.selectOptions('property');
+      await expect.element(execute).toBeDisabled();
+      await expect.element(page.getByRole('alert')).toHaveTextContent('按属性分布时请填写属性名');
+      expect(calls).toEqual([]);
+      await propertyInput.fill('prop.duration_ms');
+      await expect.element(execute).toBeEnabled();
+      await execute.click();
+      await expect.element(page.getByText('查询结果', { exact: true })).toBeVisible();
+      expect(calls).toEqual([
+        {
+          path: 'analytics/distribution',
+          body: expect.objectContaining({
+            event_name: 'page_viewed',
+            mode: 'property',
+            property: 'prop.duration_ms',
+          }),
+        },
+      ]);
+    },
+    {
+      page: 'models',
+      filters: { tab: 'distribution' },
+      environment: 'production',
+      scope: { environment: 'production' },
+      can: () => true,
+      go: () => {},
+      request: async (path: string, _query: unknown, _method: string, body: unknown) => {
+        if (path === 'analytics/catalog') return { events: { page_viewed: {} } };
+        calls.push({ path, body });
+        return { buckets: [{ label: '0-10', count: 5 }] };
+      },
+    },
+  );
+});
+
+it('regression: sessions constrains group_by and source to backend-accepted dropdown options', async () => {
+  const calls: Array<{ path: string; query: unknown }> = [];
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const groupBy = page.getByLabelText('分组字段', { exact: true });
+      const source = page.getByLabelText('来源', { exact: true });
+      await expect.element(groupBy).toBeVisible();
+      expect(groupBy.element().tagName).toBe('SELECT');
+      expect(source.element().tagName).toBe('SELECT');
+      await groupBy.selectOptions('utm_source');
+      await source.selectOptions('browser');
+      await page.getByRole('button', { name: '执行查询', exact: true }).click();
+      await expect.element(page.getByText('查询结果', { exact: true })).toBeVisible();
+      expect(calls).toEqual([
+        {
+          path: 'analytics/sessions',
+          query: expect.objectContaining({ group_by: 'utm_source', source: 'browser' }),
+        },
+      ]);
+    },
+    {
+      page: 'models',
+      filters: { tab: 'sessions' },
+      environment: 'production',
+      scope: { environment: 'production' },
+      can: () => true,
+      go: () => {},
+      request: async (path: string, query: unknown) => {
+        if (path === 'analytics/catalog') return { events: { page_viewed: {} } };
+        calls.push({ path, query });
+        return { groups: [{ key: 'google', sessions: 12 }] };
+      },
+    },
+  );
+});
+
+it('regression: interval, sequence, and attribution block incomplete event inputs and offer dropdown or event suggestions', async () => {
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const execute = page.getByRole('button', { name: '执行查询', exact: true });
+      await expect.element(execute).toBeDisabled();
+      await expect
+        .element(page.getByText('请选择开始事件和结束事件', { exact: true }))
+        .toBeVisible();
+      await page.getByLabelText('结束事件', { exact: true }).fill('checkout_started');
+      await expect.element(execute).toBeEnabled();
+    },
+    {
+      page: 'models',
+      filters: { tab: 'interval' },
+      environment: 'production',
+      scope: { environment: 'production' },
+      can: () => true,
+      go: () => {},
+      request: async () => ({ events: { page_viewed: {} } }),
+    },
+  );
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const execute = page.getByRole('button', { name: '执行查询', exact: true });
+      const modeSelect = page.getByLabelText('模式', { exact: true });
+      await expect.element(modeSelect).toBeVisible();
+      expect(modeSelect.element().tagName).toBe('SELECT');
+      await expect.element(execute).toBeDisabled();
+      await expect
+        .element(page.getByText('请填写 2 至 8 个非空步骤事件', { exact: true }))
+        .toBeVisible();
+      await page.getByLabelText('步骤 2', { exact: true }).fill('checkout_started');
+      await modeSelect.selectOptions('strict');
+      await expect.element(execute).toBeEnabled();
+    },
+    {
+      page: 'models',
+      filters: { tab: 'sequence' },
+      environment: 'production',
+      scope: { environment: 'production' },
+      can: () => true,
+      go: () => {},
+      request: async () => ({ events: { page_viewed: {} } }),
+    },
+  );
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const execute = page.getByRole('button', { name: '执行查询', exact: true });
+      const touch = page.getByLabelText('触达事件', { exact: true });
+      const conversion = page.getByLabelText('转化事件', { exact: true });
+      await expect.element(touch).toBeVisible();
+      expect(touch.element().getAttribute('list')).toBeTruthy();
+      expect(conversion.element().getAttribute('list')).toBeTruthy();
+      await expect.element(execute).toBeDisabled();
+      await expect
+        .element(page.getByText('请选择触达事件和转化事件', { exact: true }))
+        .toBeVisible();
+      await conversion.fill('checkout_started');
+      await expect.element(execute).toBeEnabled();
+    },
+    {
+      page: 'models',
+      filters: { tab: 'attribution' },
+      environment: 'production',
+      scope: { environment: 'production' },
+      can: () => true,
+      go: () => {},
+      request: async () => ({ events: { page_viewed: {} } }),
+    },
+  );
+});
+
+it('regression: custom metric blocks execution and saving when a numeric aggregation lacks a property or an event is empty', async () => {
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const execute = page.getByRole('button', { name: '执行查询', exact: true });
+      const save = page.getByRole('button', { name: '保存报告', exact: true });
+      await expect.element(execute).toBeEnabled();
+      await expect.element(save).toBeEnabled();
+      await page.getByLabelText('第 1 项 指标', { exact: true }).selectOptions('sum');
+      await expect.element(execute).toBeDisabled();
+      await expect.element(save).toBeDisabled();
+      await expect.element(page.getByRole('alert')).toHaveTextContent('汇总与分位指标须填写属性名');
+      await page.getByLabelText('第 1 项 属性', { exact: true }).fill('prop.amount');
+      await expect.element(execute).toBeEnabled();
+      await expect.element(save).toBeEnabled();
+    },
+    {
+      page: 'metric',
+      filters: {},
+      environment: 'production',
+      scope: { environment: 'production' },
+      can: () => true,
+      go: () => {},
+      request: async () => ({ events: { page_viewed: {} } }),
     },
   );
 });

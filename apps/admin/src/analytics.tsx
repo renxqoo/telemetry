@@ -56,6 +56,96 @@ const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const cohort = { tag: '', segment: '' };
 const time = { time_zone: timezone, time_field: 'received_at' };
 const models = ['lifecycle', 'sequence', 'attribution', 'metric'];
+const heatmapPageId = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const sessionGroups = [
+  'platform',
+  'device_type',
+  'os',
+  'browser',
+  'utm_source',
+  'release',
+  'country',
+  'region',
+];
+const formulaMetrics = ['count', 'unique_users', 'sum', 'avg', 'min', 'max'];
+const nonEmpty = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+function metricIssue(value: Row): { error?: string; hint?: string } {
+  const terms = value.terms;
+  if (!Array.isArray(terms) || terms.length < 1 || terms.length > 8)
+    return { error: '组合指标需包含 1 至 8 个指标项' };
+  for (const term of terms) {
+    if (!term || !Array.isArray(term.events) || term.events.length < 1 || term.events.length > 32)
+      return { error: '请为每个指标项选择至少一个事件' };
+    if (term.events.some((event: unknown) => !nonEmpty(event)))
+      return { hint: '请为每个指标项选择至少一个事件' };
+    if (!formulaMetrics.includes(term.metric)) return { error: '请选择有效的指标类型' };
+    if (!['count', 'unique_users'].includes(term.metric) && !nonEmpty(term.property))
+      return { error: '汇总与分位指标须填写属性名' };
+  }
+  return {};
+}
+function workbenchValidation(
+  tab: string,
+  value: Row,
+  malformed: boolean,
+): { error?: string; hint?: string } {
+  if (Object.hasOwn(behaviorTitles, tab)) {
+    const issue = malformed ? '' : behaviorIssue(tab, value);
+    return issue ? { error: issue } : {};
+  }
+  const validInt = (n: unknown, min: number, max: number) =>
+    typeof n === 'number' && Number.isInteger(n) && n >= min && n <= max;
+  if (tab === 'top') {
+    if (!validInt(value.limit, 1, 100)) return { error: '条数需为 1 至 100 之间的整数' };
+  }
+  if (tab === 'distribution') {
+    if (!nonEmpty(value.event_name)) return { hint: '请选择事件名' };
+    if (!['frequency', 'property'].includes(value.mode))
+      return { error: '模式仅支持频次分布或属性分布' };
+    if (value.mode === 'property' && !nonEmpty(value.property))
+      return { error: '按属性分布时请填写属性名' };
+  }
+  if (tab === 'interval') {
+    if (!nonEmpty(value.start_event) || !nonEmpty(value.end_event))
+      return { hint: '请选择开始事件和结束事件' };
+  }
+  if (tab === 'sessions') {
+    if (value.group_by && !sessionGroups.includes(value.group_by))
+      return { error: '请选择有效的会话分组字段' };
+    if (value.source && !['browser', 'server'].includes(value.source))
+      return { error: '来源仅支持浏览器或服务端' };
+  }
+  if (tab === 'heatmap') {
+    if (!nonEmpty(value.service)) return { error: '请选择服务' };
+    const pageId = typeof value.page_id === 'string' ? value.page_id : '';
+    if (!pageId.trim())
+      return { hint: '请输入页面标识，以字母开头，仅含字母、数字、下划线、点或短横线' };
+    if (!heatmapPageId.test(pageId))
+      return { error: '页面标识须以字母开头，长度 1 至 64，仅含字母、数字、下划线、点或短横线' };
+    if (!validInt(value.columns, 1, 100) || !validInt(value.rows, 1, 100))
+      return { error: '列数与行数需为 1 至 100 之间的整数' };
+  }
+  if (tab === 'sequence') {
+    if (!Array.isArray(value.steps) || value.steps.length < 2 || value.steps.length > 8)
+      return { error: '请填写 2 至 8 个非空步骤事件' };
+    if (value.steps.some((step: unknown) => !nonEmpty(step)))
+      return { hint: '请填写 2 至 8 个非空步骤事件' };
+    if (!['ordered', 'strict'].includes(value.mode))
+      return { error: '模式仅支持按序发生或连续紧邻' };
+  }
+  if (tab === 'attribution') {
+    if (!nonEmpty(value.touch_event) || !nonEmpty(value.conversion_event))
+      return { hint: '请选择触达事件和转化事件' };
+    if (!nonEmpty(value.channel)) return { error: '请填写渠道字段' };
+  }
+  if (tab === 'metric') return metricIssue(value);
+  if (tab === 'sql') {
+    const query = typeof value.sql === 'string' ? value.sql.trim() : '';
+    if (!query) return { hint: '请输入只读 SELECT 或 WITH 查询语句' };
+    if (query.length > 8192) return { error: 'SQL 语句长度不能超过 8,192 个字符' };
+  }
+  return {};
+}
 function definitions(event: string, second: string, service: string) {
   const configs: Record<string, Row> = {
     timeseries: { granularity: 'hour', event_name: '', ...cohort },
@@ -195,17 +285,47 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
   const asyncCapable = ['funnel', 'retention', 'path', 'model', 'audience', 'governance'].includes(
     endpoint,
   );
+  const topKinds = (
+    [
+      ['events', 'read:events'],
+      ['errors', 'read:errors'],
+      ['spans', 'read:traces'],
+    ] as const
+  )
+    .filter(([, perm]) => can(perm))
+    .map(([k]) => k);
+  const breakdownKinds = (
+    [
+      ['event', 'read:events'],
+      ['error', 'read:errors'],
+    ] as const
+  )
+    .filter(([, perm]) => can(perm))
+    .map(([k]) => k);
   const choices = {
-    event_name: ['', ...names],
+    event_name: tab === 'distribution' ? names : ['', ...names],
     cohort_event: names,
     return_event: names,
     start_event: names,
     end_event: names,
     anchor_event: names,
+    touch_event: names,
+    conversion_event: names,
     service: project.services,
+    source: ['', 'browser', 'server'],
+    group_by: sessionGroups,
+    ...(tab === 'distribution' && { mode: ['frequency', 'property'] }),
+    ...(tab === 'sequence' && { mode: ['ordered', 'strict'] }),
     metric,
     granularity: tab === 'retention' ? ['day', 'week', 'month'] : ['hour', 'day'],
-    kind: tab === 'top' ? ['events', 'errors', 'spans'] : ['event', 'error'],
+    kind:
+      tab === 'top'
+        ? topKinds.length
+          ? topKinds
+          : ['events', 'errors', 'spans']
+        : breakdownKinds.length
+          ? breakdownKinds
+          : ['event', 'error'],
     compare: ['', 'previous_period', 'previous_week', 'previous_month', 'previous_year'],
     time_field: ['received_at', 'occurred_at'],
     dimension: [
@@ -248,8 +368,16 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
       value.session_gap_seconds > 86400);
   const missingAccess =
     !project.can_analyze_audiences && !!(value.segment || value.tag || value.snapshot_id);
-  const issue = behavior && !malformed ? behaviorIssue(tab, value) : '';
-  const blocked = invalid || malformed || wrongGap || missingAccess || !!issue;
+  const validation = workbenchValidation(tab, value, malformed);
+  const issue = validation.error ?? '';
+  const hint = validation.hint ?? '';
+  const blocked = invalid || malformed || wrongGap || missingAccess || !!issue || !!hint;
+  const sqlTables = [
+    'telemetry_events',
+    'event_rollups_hourly',
+    ...(can('read:errors') ? ['error_issues'] : []),
+    ...(can('read:traces') ? ['trace_spans'] : []),
+  ].join('、');
   const [folded, fold] = useState(false);
   const [submitted, saveInput] = useState('');
   const matching = !invalid && !malformed && submitted === JSON.stringify(input());
@@ -278,7 +406,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     return () => abort.abort();
   }, [filters.drill]);
   async function run(kind = 'now', drill?: Row) {
-    if (busy) return;
+    if (busy || blocked) return;
     wait(true);
     fail(undefined);
     try {
@@ -335,12 +463,14 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
                   } as Record<string, string>
                 )[tab]
               : sql
-                ? '仅执行授权数据的只读查询。导出将重新执行当前语句。'
-                : inspection
-                  ? '检查当前与上一时段的合规率和异常变化。每期最多 5,000 条，超限请缩短时间范围或选择服务。'
-                  : customMetric
-                    ? '拖入指标、选择事件，计算自定义指标并保存统计口径。'
-                    : '选择事件和指标，可直接添加筛选条件与分组。'
+                ? '仅执行授权数据的只读查询，可用表包括 ' + sqlTables + '。导出将重新执行当前语句。'
+                : tab === 'heatmap'
+                  ? '按页面标识聚合点击坐标网格；页面标识须以字母开头，仅含字母、数字、下划线、点或短横线。'
+                  : inspection
+                    ? '检查当前与上一时段的合规率和异常变化。每期最多 5,000 条，超限请缩短时间范围或选择服务。'
+                    : customMetric
+                      ? '拖入指标、选择事件，计算自定义指标并保存统计口径。'
+                      : '选择事件和指标，可直接添加筛选条件与分组。'
         }
         tools={
           compactView ? (
@@ -360,6 +490,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           <textarea
             rows={6}
             aria-label="只读 SQL"
+            placeholder="例如：SELECT event_name, count(*) AS total FROM telemetry_events GROUP BY 1 ORDER BY 2 DESC"
             value={value.sql}
             onChange={(e) => set({ ...value, sql: e.target.value })}
           />
@@ -393,12 +524,13 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
             <Failure error="分群分析需要全部服务及标签依赖权限，请移除分群或申请授权" />
           )}
           {issue && <Failure error={issue} />}
+          {!issue && hint && <small>{hint}</small>}
           {wrongGap && <Failure error="会话间隔需在 1 分钟至 1 天之间，精确到秒" />}
           <Button disabled={busy || blocked} onClick={() => void run()}>
             {busy ? '执行中' : '执行查询'}
           </Button>
           {sql && can('export:csv') && (
-            <Button disabled={busy} variant="outline" onClick={() => void run('csv')}>
+            <Button disabled={busy || blocked} variant="outline" onClick={() => void run('csv')}>
               导出 CSV
             </Button>
           )}
@@ -416,7 +548,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           )}
           {reusable && (
             <SavePanel
-              disabled={busy || invalid}
+              disabled={busy || blocked}
               panel={{
                 metric: 'formula',
                 title: filters.title ?? '组合指标',
