@@ -274,7 +274,7 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_deliveries (
  project_id text NOT NULL,
  environment text NOT NULL,
  dedupe_key text NOT NULL,
- channel_type text NOT NULL CHECK (channel_type IN ('webhook','feishu','dingtalk','slack')),
+ channel_type text NOT NULL CHECK (channel_type IN ('webhook','feishu','dingtalk','slack','email')),
  status text NOT NULL CHECK (status IN ('pending','sent','failed','suppressed')),
  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
  last_http_status integer,
@@ -289,6 +289,13 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_deliveries (
 );
 ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS service text,
  ADD COLUMN IF NOT EXISTS correlation_digest text;
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.alert_deliveries'::regclass
+ AND conname='alert_deliveries_channel_type_check' AND pg_get_constraintdef(oid) LIKE '%email%') THEN
+   ALTER TABLE telemetry.alert_deliveries DROP CONSTRAINT IF EXISTS alert_deliveries_channel_type_check,
+   ADD CONSTRAINT alert_deliveries_channel_type_check CHECK (channel_type IN ('webhook','feishu','dingtalk','slack','email'));
+ END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS alert_delivery_group_recent ON telemetry.alert_deliveries
  (project_id,environment,correlation_digest,sent_at DESC) WHERE status='sent' AND correlation_digest IS NOT NULL;
 ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS outbox_id uuid;

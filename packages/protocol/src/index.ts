@@ -36,6 +36,14 @@ export {
   type LlmTokenUsage,
 } from './llm.js';
 export {
+  decodeOtlpLogsJson,
+  decodeOtlpMetricsJson,
+  mapOtlpSeverity,
+  type DecodedMetricPoint,
+  type DecodedOtlpLogGroup,
+  type OtlpMetricKind,
+} from './otlp.js';
+export {
   clipUtf8,
   isSensitiveKey,
   redactProperties,

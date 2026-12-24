@@ -187,6 +187,7 @@ export interface TelemetryStore {
   };
   issues?: IssueStore;
   alerts?: AlertStore;
+  metrics?: MetricsStore;
   analytics?: AnalyticsStore;
   sourcemaps?: SourceMapStore;
   control?: ControlStore;
@@ -945,4 +946,80 @@ export interface ControlStore {
     target: string,
     options: OperationOptions,
   ): Promise<ControlSnapshot>;
+}
+
+export interface MetricBatchPoint {
+  point_id: string;
+  service: string;
+  metric_name: string;
+  metric_kind: 'sum' | 'gauge' | 'histogram';
+  unit: string;
+  time_ns: string;
+  value_double: number;
+  count: number;
+  sum_value: number;
+  bucket_counts: number[];
+  explicit_bounds: number[];
+  attributes: Properties;
+  digest: string;
+}
+
+export interface CanonicalMetricBatch {
+  projectId: string;
+  environment: string;
+  allowedServices: string[];
+  retentionDays: number;
+  receiptDays: number;
+  points: MetricBatchPoint[];
+}
+
+export interface MetricAppendResult {
+  stored: number;
+  duplicates: number;
+  conflicts: number;
+}
+
+export interface MetricQueryInput {
+  from: string;
+  to: string;
+  service?: string;
+  metric_name?: string;
+  metric_kind?: 'sum' | 'gauge' | 'histogram';
+  limit: number;
+}
+
+export interface MetricQueryResult {
+  totals: {
+    point_count: number;
+    sample_count: number;
+    sum: number;
+    min: number | null;
+    max: number | null;
+    avg: number | null;
+  };
+  items: {
+    point_id: string;
+    service: string;
+    metric_name: string;
+    metric_kind: 'sum' | 'gauge' | 'histogram';
+    unit: string;
+    time_ns: string;
+    received_at: string;
+    value_double: number;
+    count: number;
+    sum_value: number;
+    attributes: Properties;
+  }[];
+}
+
+export interface MetricsStore {
+  appendMetrics(
+    batch: CanonicalMetricBatch,
+    options: OperationOptions,
+  ): Promise<MetricAppendResult>;
+  queryMetrics(
+    input: MetricQueryInput,
+    access: ProductAccess,
+    options: OperationOptions,
+  ): Promise<MetricQueryResult>;
 }

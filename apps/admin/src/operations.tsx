@@ -224,7 +224,7 @@ export function Deliveries() {
         choices={{
           status: ['pending', 'sent', 'failed', 'suppressed'],
           is_test: ['true', 'false'],
-          channel_type: ['webhook', 'feishu', 'dingtalk', 'slack'],
+          channel_type: ['webhook', 'feishu', 'dingtalk', 'slack', 'email'],
         }}
       />
       {waiting && (

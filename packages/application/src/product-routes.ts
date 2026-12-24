@@ -83,13 +83,13 @@ export interface ProductRoutesRuntime {
 }
 
 const alertChannelSchema = z.strictObject({
-  type: z.enum(['webhook', 'feishu', 'dingtalk', 'slack']),
+  type: z.enum(['webhook', 'feishu', 'dingtalk', 'slack', 'email']),
   url: z.string().min(1).max(2048),
   secret: z.string().min(1).max(256).optional(),
 });
 
 const alertChannelUpdateSchema = z.strictObject({
-  type: z.enum(['webhook', 'feishu', 'dingtalk', 'slack']),
+  type: z.enum(['webhook', 'feishu', 'dingtalk', 'slack', 'email']),
   url: z.string().min(1).max(2048),
   secret: z.string().max(256).nullable().optional(),
 });
@@ -2115,7 +2115,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       runtime.allowPrivateWebhooks === true && configuration.profile === 'development';
     for (const ch of body.channels) {
       try {
-        validateAlertChannelUrl(ch.url, allowPrivate);
+        validateAlertChannelUrl(ch.url, allowPrivate, ch.type);
       } catch {
         throw new HttpError('invalid_request');
       }
@@ -2168,7 +2168,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         runtime.allowPrivateWebhooks === true && configuration.profile === 'development';
       for (const ch of body.channels) {
         try {
-          validateAlertChannelUrl(ch.url, allowPrivate);
+          validateAlertChannelUrl(ch.url, allowPrivate, ch.type);
         } catch {
           throw new HttpError('invalid_request');
         }

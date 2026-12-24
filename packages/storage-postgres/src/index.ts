@@ -7,6 +7,7 @@ import { createTraceStore } from './traces.js';
 import { identityEpochSql } from './product-schema.js';
 import { applyAutoProfiles } from './auto-profiles.js';
 import { createReplayStore } from './replays.js';
+import { createMetricsStore } from './metrics.js';
 import { createAccountStore } from './accounts.js';
 import { createConsoleStore } from './console.js';
 import { createProductStores } from './product.js';
@@ -939,6 +940,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     console: options.role === 'query' ? createConsoleStore(productRuntime) : undefined,
     accounts: createAccountStore(productRuntime),
     replays: createReplayStore(productRuntime),
+    metrics: createMetricsStore(productRuntime),
     writeConcurrency: settings.maxConnections,
     capabilities: {
       driver: 'postgresql',
