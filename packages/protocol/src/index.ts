@@ -36,6 +36,11 @@ export {
   type LlmTokenUsage,
 } from './llm.js';
 export {
+  allowedSqlRelations,
+  sqlRelationCatalog,
+  type SqlRelationDescriptor,
+} from './sql-schema.js';
+export {
   decodeOtlpLogsJson,
   decodeOtlpMetricsJson,
   mapOtlpSeverity,

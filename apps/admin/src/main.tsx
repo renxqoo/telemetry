@@ -79,6 +79,7 @@ import {
   type Row,
   type Session,
 } from './model';
+import { t, toggleLocale, useLocale } from './i18n';
 import { SignIn, Logo, Account } from './auth';
 import { Overview, Dependencies } from './dashboard';
 import { Explore, Issues, Traces } from './explore';
@@ -840,6 +841,15 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                     )}
                   </>
                 )}
+                <Button
+                  variant="outline"
+                  aria-label={t('action.language')}
+                  title={t('action.language')}
+                  size="sm"
+                  onClick={() => toggleLocale()}
+                >
+                  {useLocale() === 'zh-CN' ? 'EN' : '中文'}
+                </Button>
                 <Button
                   variant="outline"
                   aria-label="刷新数据"

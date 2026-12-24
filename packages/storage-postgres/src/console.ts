@@ -385,5 +385,228 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
         'trace_spans',
       );
     },
+    getTotp(memberId, op) {
+      return run(op, async (exec) => {
+        const rows = await exec(
+          `SELECT member_id, secret, enabled, recovery_hashes, last_used_step FROM telemetry.console_totp WHERE member_id=$1::uuid`,
+          [memberId],
+        );
+        const row = rows[0];
+        if (!row) return null;
+        return {
+          member_id: String(row.member_id),
+          secret: String(row.secret),
+          enabled: Boolean(row.enabled),
+          recovery_hashes: Array.isArray(row.recovery_hashes)
+            ? row.recovery_hashes.map(String)
+            : [],
+          last_used_step: row.last_used_step == null ? null : Number(row.last_used_step),
+        };
+      });
+    },
+    saveTotp(memberId, input, staff, op) {
+      return run(op, async (exec) => {
+        await exec(
+          `INSERT INTO telemetry.console_totp(member_id, secret, enabled, recovery_hashes, last_used_step)
+           VALUES($1::uuid, $2, $3, $4::text[], NULL)
+           ON CONFLICT (member_id) DO UPDATE SET secret=EXCLUDED.secret, enabled=EXCLUDED.enabled, recovery_hashes=EXCLUDED.recovery_hashes`,
+          [memberId, input.secret, input.enabled, input.recovery_hashes],
+        );
+        await record(exec, staff, input.enabled ? 'totp:enable' : 'totp:setup', null);
+      });
+    },
+    consumeTotpStep(memberId, step, op) {
+      return run(op, async (exec) => {
+        const rows = await exec(
+          `UPDATE telemetry.console_totp
+           SET last_used_step=$2::bigint
+           WHERE member_id=$1::uuid AND enabled AND (last_used_step IS NULL OR last_used_step < $2::bigint)
+           RETURNING member_id`,
+          [memberId, step],
+        );
+        return rows.length === 1;
+      });
+    },
+    consumeRecoveryHash(memberId, hash, op) {
+      return run(op, async (exec) => {
+        const rows = await exec(
+          `UPDATE telemetry.console_totp
+           SET recovery_hashes = array_remove(recovery_hashes, $2::text)
+           WHERE member_id=$1::uuid AND enabled AND $2::text = ANY(recovery_hashes)
+           RETURNING member_id`,
+          [memberId, hash],
+        );
+        return rows.length === 1;
+      });
+    },
+    disableTotp(memberId, staff, op) {
+      return run(op, async (exec) => {
+        await exec(`DELETE FROM telemetry.console_totp WHERE member_id=$1::uuid`, [memberId]);
+        await exec(`DELETE FROM telemetry.console_sessions WHERE member_id=$1::uuid`, [memberId]);
+        await record(exec, staff, 'totp:disable', null);
+      });
+    },
+    saveOidcState(input, op) {
+      return run(op, async (exec) => {
+        await exec(
+          `INSERT INTO telemetry.console_oidc_states(state_hash, provider, nonce, code_verifier, redirect_uri, expires_at, consumed)
+           VALUES($1, $2, $3, $4, $5, $6::timestamptz, false)`,
+          [
+            input.state_hash,
+            input.provider,
+            input.nonce,
+            input.code_verifier,
+            input.redirect_uri,
+            input.expires_at,
+          ],
+        );
+      });
+    },
+    consumeOidcState(stateHash, nonce, op) {
+      return run(op, async (exec) => {
+        const rows = await exec(
+          `UPDATE telemetry.console_oidc_states
+           SET consumed=true
+           WHERE state_hash=$1 AND nonce=$2 AND NOT consumed AND expires_at > clock_timestamp()
+           RETURNING state_hash, provider, nonce, code_verifier, redirect_uri, expires_at`,
+          [stateHash, nonce],
+        );
+        const row = rows[0];
+        if (!row) return null;
+        return {
+          state_hash: String(row.state_hash),
+          provider: String(row.provider),
+          nonce: String(row.nonce),
+          code_verifier: String(row.code_verifier),
+          redirect_uri: String(row.redirect_uri),
+          expires_at: new Date(row.expires_at).toISOString(),
+        };
+      });
+    },
+    linkIdentity(provider, subject, memberId, staff, op) {
+      return run(op, async (exec) => {
+        await exec(
+          `INSERT INTO telemetry.console_identities(provider, subject, member_id)
+           VALUES($1, $2, $3::uuid)
+           ON CONFLICT (provider, subject) DO UPDATE SET member_id=EXCLUDED.member_id`,
+          [provider, subject, memberId],
+        );
+        await record(exec, staff, 'oidc:link', null);
+      });
+    },
+    findMemberByIdentity(provider, subject, op) {
+      return run(op, async (exec) => {
+        const rows = await exec(
+          `SELECT ${fields} FROM telemetry.console_members m
+           JOIN telemetry.console_identities i ON i.member_id = m.id
+           WHERE i.provider=$1 AND i.subject=$2 AND NOT m.disabled`,
+          [provider, subject],
+        );
+        return (rows[0] as Member) ?? null;
+      });
+    },
+    recordHealthSamples(samples, retentionDays, op) {
+      return run(op, async (exec) => {
+        let count = 0;
+        for (const sample of samples) {
+          await exec(
+            `INSERT INTO telemetry.platform_metrics_samples
+              (probe_name, role, sampled_at, live, ready, revision, metrics, retain_until)
+             VALUES($1, $2, $3::timestamptz, $4, $5, $6, $7::jsonb, $3::timestamptz + $8::int * interval '24 hours')`,
+            [
+              sample.probe_name,
+              sample.role,
+              sample.sampled_at,
+              sample.live,
+              sample.ready,
+              sample.revision,
+              JSON.stringify(sample.metrics),
+              retentionDays,
+            ],
+          );
+          count += 1;
+        }
+        return count;
+      });
+    },
+    listHealthSamples(input, op) {
+      return run(op, async (exec) => {
+        const params: unknown[] = [];
+        const add = (v: unknown) => {
+          params.push(v);
+          return '$' + params.length;
+        };
+        const where = ['retain_until > transaction_timestamp()'];
+        if (input.probe_name) where.push('probe_name=' + add(input.probe_name));
+        if (input.from) where.push('sampled_at>=' + add(input.from) + '::timestamptz');
+        if (input.to) where.push('sampled_at<' + add(input.to) + '::timestamptz');
+        const lim = add(input.limit);
+        const rows = await exec(
+          `SELECT id, probe_name, role, sampled_at, live, ready, revision, metrics
+           FROM telemetry.platform_metrics_samples
+           WHERE ${where.join(' AND ')}
+           ORDER BY sampled_at DESC, id DESC
+           LIMIT ${lim}`,
+          params,
+        );
+        return rows.map((r) => ({
+          id: String(r.id),
+          probe_name: String(r.probe_name),
+          role: r.role as 'collector' | 'query' | 'worker',
+          sampled_at: new Date(r.sampled_at).toISOString(),
+          live: Boolean(r.live),
+          ready: Boolean(r.ready),
+          revision: r.revision == null ? null : Number(r.revision),
+          metrics: Array.isArray(r.metrics) ? r.metrics : [],
+        }));
+      });
+    },
+    onboardingStatus(access, op) {
+      return run(
+        op,
+        async (exec) => {
+          await exec('LOCK TABLE ONLY telemetry.trace_spans IN ACCESS SHARE MODE');
+          const scope = setScopeSql(access, ['event', 'error', 'log', 'span']);
+          await exec(scope.sql, scope.params);
+          const rows = await exec(
+            `WITH first_ev AS (
+              SELECT event_id AS id, kind, received_at
+              FROM telemetry.telemetry_events
+              WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
+                AND retain_until > transaction_timestamp()
+              ORDER BY received_at ASC, event_id ASC
+              LIMIT 1
+            ), first_sp AS (
+              SELECT trace_id || ':' || span_id AS id, 'span'::text AS kind, received_at
+              FROM telemetry.trace_spans
+              WHERE project_id=$1 AND environment=$2 AND service=ANY($3::text[])
+                AND retain_until > transaction_timestamp()
+              ORDER BY received_at ASC, trace_id ASC, span_id ASC
+              LIMIT 1
+            ), combined AS (
+              SELECT * FROM first_ev UNION ALL SELECT * FROM first_sp
+            )
+            SELECT id, kind, received_at FROM combined ORDER BY received_at ASC, id ASC LIMIT 1`,
+            [access.projectId, access.environment, access.allowedServices],
+          );
+          const first = rows[0];
+          if (!first) {
+            return {
+              verified: false,
+              first_signal_id: null,
+              first_signal_kind: null,
+              first_received_at: null,
+            };
+          }
+          return {
+            verified: true,
+            first_signal_id: String(first.id),
+            first_signal_kind: String(first.kind),
+            first_received_at: new Date(first.received_at).toISOString(),
+          };
+        },
+        'telemetry_events',
+      );
+    },
   };
 }

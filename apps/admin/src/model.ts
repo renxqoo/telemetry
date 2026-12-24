@@ -1,3 +1,5 @@
+import { getLocale } from './i18n';
+import { enColumnLabels } from './i18n/messages';
 export type Row = Record<string, any>;
 export interface Project {
   id: string;
@@ -45,17 +47,18 @@ export function pick(value: Row, keys: string) {
       .map((k) => [k, value[k]]),
   );
 }
-export function display(value: unknown, key = '') {
+export function display(value: unknown, key = '', locale = getLocale()) {
   if (value === null || value === undefined || value === '') return '—';
-  if (typeof value === 'boolean') return value ? '是' : '否';
+  if (typeof value === 'boolean')
+    return locale === 'en-US' ? (value ? 'Yes' : 'No') : value ? '是' : '否';
   if (typeof value === 'number')
     return key === 'cost_micro_usd'
       ? '$' + (value / 1_000_000).toFixed(6)
       : key.endsWith('_rate')
         ? (value * 100).toFixed(2) + '%'
-        : value.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+        : value.toLocaleString(locale, { maximumFractionDigits: 2 });
   if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:/.test(value))
-    return new Date(value).toLocaleString('zh-CN', { hour12: false });
+    return new Date(value).toLocaleString(locale, { hour12: false });
   return typeof value === 'string' ? value : (JSON.stringify(value) ?? '—');
 }
 export const labels: Record<string, string> = {
@@ -352,12 +355,14 @@ export const labels: Record<string, string> = {
   target: '目标',
   resolved_in_release: '解决版本',
 };
-export const title = (key: string): string =>
+export const title = (key: string, locale = getLocale()): string =>
   key.startsWith('previous.')
-    ? '前期 ' + title(key.slice(9))
-    : Object.hasOwn(labels, key)
-      ? labels[key]!
-      : key;
+    ? (locale === 'en-US' ? 'Previous ' : '前期 ') + title(key.slice(9), locale)
+    : locale === 'en-US' && Object.hasOwn(enColumnLabels, key)
+      ? enColumnLabels[key]!
+      : Object.hasOwn(labels, key)
+        ? labels[key]!
+        : key;
 export function signals(p: Project) {
   return [
     ['event', 'read:events'],
