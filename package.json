@@ -19,6 +19,7 @@
     "start": "bun --bun next start apps/smoke --hostname 127.0.0.1 --port 4318",
     "test:unit": "bun --bun vitest run --coverage",
     "test:go": "go test -C sdk/go -race -cover ./...",
+    "test:python": "python3 -m unittest discover -s sdk/python/tests -v",
     "test:integration": "bun run scripts/integration.ts",
     "test:e2e": "bun --bun playwright test",
     "test:admin": "bun --no-env-file tests/support/admin-vitest.ts",
