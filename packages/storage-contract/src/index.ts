@@ -1012,6 +1012,14 @@ export interface MetricQueryResult {
   }[];
 }
 
+export {
+  compareCanonicalValues,
+  verifyDualEngineEquivalence,
+  type AnalyticsEngineDriver,
+  type EquivalenceDiff,
+  type EquivalenceQueryCase,
+  type EquivalenceReport,
+} from './analytics-equivalence.js';
 export interface MetricsStore {
   appendMetrics(
     batch: CanonicalMetricBatch,
