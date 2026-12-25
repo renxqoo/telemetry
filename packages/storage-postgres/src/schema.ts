@@ -6,6 +6,7 @@ import { tierPlan, movePartition, validateTiers } from './tiers.js';
 import { consoleSchema } from './console-schema.js';
 import { jobsSchema } from './jobs-schema.js';
 import { traceSchema } from './trace-schema.js';
+import { metricsSchema } from './metrics-schema.js';
 import { identityEpochSql, productSchema } from './product-schema.js';
 import { StoreError } from '../../storage-contract/src/index.js';
 import {
@@ -767,6 +768,7 @@ GRANT SELECT ON telemetry.ingest_receipts, telemetry.telemetry_events TO telemet
 GRANT SELECT ON telemetry.telemetry_events TO telemetry_sql_reader;
 GRANT INSERT ON telemetry.query_audit TO telemetry_query;
 ${traceSchema}
+${metricsSchema}
 ${jobsSchema}
 ${accountSchema}
 ${productSchema}
@@ -1129,6 +1131,10 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
           'WITH doomed AS (SELECT ctid FROM telemetry.trace_rollups_hourly WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.trace_rollups_hourly r USING doomed d WHERE r.ctid=d.ctid',
           [now, batchSize],
         );
+        const removedLlmRollups = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.llm_rollups_hourly WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.llm_rollups_hourly r USING doomed d WHERE r.ctid=d.ctid',
+          [now, batchSize],
+        );
         const removedDau = await client.query(
           'WITH doomed AS (SELECT ctid FROM telemetry.daily_active_users WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.daily_active_users u USING doomed d WHERE u.ctid=d.ctid',
           [now, batchSize],
@@ -1141,12 +1147,23 @@ SELECT (SELECT count(*)::int FROM scheduled) AS scheduled, count(*)::int AS dele
           'WITH doomed AS (SELECT ctid FROM telemetry.ingest_rejections WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.ingest_rejections r USING doomed d WHERE r.ctid=d.ctid',
           [now, batchSize],
         );
+        const removedMetricPoints = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.metric_points WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.metric_points r USING doomed d WHERE r.ctid=d.ctid',
+          [now, batchSize],
+        );
+        const removedMetricReceipts = await client.query(
+          'WITH doomed AS (SELECT ctid FROM telemetry.metric_receipts WHERE tombstone_until<=$1 LIMIT $2) DELETE FROM telemetry.metric_receipts r USING doomed d WHERE r.ctid=d.ctid',
+          [now, batchSize],
+        );
         const rollupsCount =
           (removedEventRollups.rowCount ?? 0) +
           (removedTraceRollups.rowCount ?? 0) +
+          (removedLlmRollups.rowCount ?? 0) +
           (removedDau.rowCount ?? 0) +
           (removedHau.rowCount ?? 0) +
-          (removedRejections.rowCount ?? 0);
+          (removedRejections.rowCount ?? 0) +
+          (removedMetricPoints.rowCount ?? 0) +
+          (removedMetricReceipts.rowCount ?? 0);
         result.rollupsDeleted = (result.rollupsDeleted ?? 0) + rollupsCount;
         const removedMaps = await client.query(
           'WITH doomed AS (SELECT ctid FROM telemetry.source_maps WHERE retain_until<=$1 LIMIT $2) DELETE FROM telemetry.source_maps m USING doomed d WHERE m.ctid=d.ctid',

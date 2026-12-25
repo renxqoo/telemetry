@@ -16,7 +16,7 @@ export type AlertRuleKind =
   | 'behavior_anomaly'
   | 'audience_change'
   | 'data_quality';
-export type AlertChannelType = 'webhook' | 'feishu' | 'dingtalk' | 'slack';
+export type AlertChannelType = 'webhook' | 'feishu' | 'dingtalk' | 'slack' | 'email';
 export type AlertRuleSource = Source | 'all';
 export type AlertDeliveryStatus = 'pending' | 'sent' | 'failed' | 'suppressed';
 export type AnalyticsGranularity = 'hour' | 'day';

@@ -98,7 +98,11 @@ export function EventDetail({ row, close }: { row: Row; close: () => void }) {
                   {r.error.type} · {r.error.code}
                 </h2>
                 <p>{r.error.safe_message}</p>
-                <DataTable rows={r.error.frames} />
+                {Array.isArray(r.error.frames) && r.error.frames.length > 0 ? (
+                  <DataTable rows={r.error.frames} />
+                ) : (
+                  <small>该错误未附带堆栈帧</small>
+                )}
               </>
             )}
             <Raw label="上下文" value={r.context ?? {}} expanded />

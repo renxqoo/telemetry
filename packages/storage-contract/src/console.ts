@@ -100,6 +100,46 @@ export type Report =
   | 'dependencies'
   | 'facets'
   | 'deliveries';
+export type LlmReportKind = 'overview' | 'models' | 'keys' | 'fallbacks';
+export interface LlmQuery extends Listing {
+  from: string;
+  to: string;
+  step: '1m' | '5m' | '1h';
+  service?: string;
+  provider?: string;
+  model?: string;
+  api_key_id?: string;
+}
+export interface TotpRecord {
+  member_id: string;
+  secret: string;
+  enabled: boolean;
+  recovery_hashes: string[];
+  last_used_step: number | null;
+}
+export interface OidcStateRecord {
+  state_hash: string;
+  provider: string;
+  nonce: string;
+  code_verifier: string;
+  redirect_uri: string;
+  expires_at: string;
+}
+export interface HealthSampleInput {
+  probe_name: string;
+  role: 'collector' | 'query' | 'worker';
+  sampled_at: string;
+  live: boolean;
+  ready: boolean;
+  revision: number | null;
+  metrics: { metric: string; labels: string; value: number }[];
+}
+export interface OnboardingStatus {
+  verified: boolean;
+  first_signal_id: string | null;
+  first_signal_kind: string | null;
+  first_received_at: string | null;
+}
 export interface ConnectionUsage {
   services: { service: string; kind: string; count: number; last_at: string }[];
   receipts: {
@@ -192,4 +232,48 @@ export interface ConsoleStore {
     access: ProductAccess,
     op: OperationOptions,
   ): Promise<Record<string, unknown>>;
+  llmReport?(
+    report: LlmReportKind,
+    input: LlmQuery,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<Record<string, unknown>>;
+  getTotp?(memberId: string, op: OperationOptions): Promise<TotpRecord | null>;
+  saveTotp?(
+    memberId: string,
+    input: { secret: string; enabled: boolean; recovery_hashes: string[] },
+    staff: StaffRequest,
+    op: OperationOptions,
+  ): Promise<void>;
+  consumeTotpStep?(memberId: string, step: number, op: OperationOptions): Promise<boolean>;
+  consumeRecoveryHash?(memberId: string, hash: string, op: OperationOptions): Promise<boolean>;
+  disableTotp?(memberId: string, staff: StaffRequest, op: OperationOptions): Promise<void>;
+  saveOidcState?(input: OidcStateRecord, op: OperationOptions): Promise<void>;
+  consumeOidcState?(
+    stateHash: string,
+    nonce: string,
+    op: OperationOptions,
+  ): Promise<OidcStateRecord | null>;
+  linkIdentity?(
+    provider: string,
+    subject: string,
+    memberId: string,
+    staff: StaffRequest,
+    op: OperationOptions,
+  ): Promise<void>;
+  findMemberByIdentity?(
+    provider: string,
+    subject: string,
+    op: OperationOptions,
+  ): Promise<Member | null>;
+  recordHealthSamples?(
+    samples: HealthSampleInput[],
+    retentionDays: number,
+    op: OperationOptions,
+  ): Promise<number>;
+  listHealthSamples?(
+    input: { probe_name?: string; from?: string; to?: string; limit: number },
+    op: OperationOptions,
+  ): Promise<(HealthSampleInput & { id: string })[]>;
+  onboardingStatus?(access: ProductAccess, op: OperationOptions): Promise<OnboardingStatus>;
 }

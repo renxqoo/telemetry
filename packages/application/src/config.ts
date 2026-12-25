@@ -195,6 +195,30 @@ const project = z.strictObject({
   ),
   service_accounts: z.array(account),
   trace_policy: tracePolicySchema as z.ZodType<TracePolicy>,
+  llm_policy: z
+    .strictObject({
+      capture_content: z.boolean().default(false),
+      content_retention_days: retentionDays.optional(),
+      prices: z
+        .array(
+          z.strictObject({
+            provider: z.string().min(1).max(64),
+            model: z.string().min(1).max(128),
+            input_micro_usd_per_1m: z.union([z.number().int().min(0), z.string().regex(/^\d+$/)]),
+            cached_input_micro_usd_per_1m: z
+              .union([z.number().int().min(0), z.string().regex(/^\d+$/)])
+              .default(0),
+            output_micro_usd_per_1m: z.union([z.number().int().min(0), z.string().regex(/^\d+$/)]),
+            reasoning_micro_usd_per_1m: z
+              .union([z.number().int().min(0), z.string().regex(/^\d+$/)])
+              .default(0),
+            effective_from: instant,
+          }),
+        )
+        .max(512)
+        .default([]),
+    })
+    .optional(),
   trace_quota: z
     .strictObject({
       spans_per_second: z.number().positive().finite(),

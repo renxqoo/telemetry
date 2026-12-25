@@ -122,6 +122,17 @@ func main() {
   ${event ? `tel.Track(ctx, ${name}, ${goProps}, nil)` : log ? `tel.Log(ctx, telemetry.LogLevelInfo, ${name}, ${goProps}, nil)` : 'if err := tel.WithSpan(ctx, telemetry.StartSpanOptions{Name: "connection_check", Kind: 2}, func(context.Context, *telemetry.Span) error { return nil }); err != nil { panic(err) }'}
 }`;
   }
+  if (platform === 'Python') {
+    const pyOpts = single
+      ? 'dsn=os.environ["TELEMETRY_SERVER_DSN"]'
+      : `endpoint=${endpoint}, write_token=os.environ["TELEMETRY_WRITE_TOKEN"], environment=${envId}, service=${svc}`;
+    return `import os
+from oneaster_telemetry import Telemetry, TelemetryOptions
+
+tel = Telemetry(TelemetryOptions(${pyOpts}))
+${event ? `tel.track(${name}, ${properties})` : log ? `tel.log("INFO", ${name}, ${properties})` : 'with tel.with_span("connection_check", kind=2):\n    pass'}
+tel.close()`;
+  }
   if (platform === 'HTTP API') {
     if (!event && !log)
       return (

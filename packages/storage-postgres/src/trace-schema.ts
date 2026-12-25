@@ -189,6 +189,10 @@ BEGIN
    p_project_id,p_environment,v_now,v_retain,
    p_span_ids,p_services,p_names,p_status_codes,p_duration_ns
   );
+  PERFORM telemetry.record_llm_rollups(
+   p_project_id,p_environment,v_now,v_retain,
+   p_services,p_status_codes,p_duration_ns,p_payloads
+  );
   PERFORM telemetry.assert_safe_session(p_require_ha);
   RETURN true;
  END IF;

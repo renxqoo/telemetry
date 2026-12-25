@@ -133,6 +133,37 @@ CREATE INDEX IF NOT EXISTS trace_rollups_bucket_idx ON telemetry.trace_rollups_h
  (project_id, environment, bucket_hour, service);
 CREATE INDEX IF NOT EXISTS trace_rollups_retain_idx ON telemetry.trace_rollups_hourly USING brin (retain_until);
 
+CREATE TABLE IF NOT EXISTS telemetry.llm_rollups_hourly (
+ project_id text NOT NULL,
+ environment text NOT NULL,
+ bucket_hour timestamptz NOT NULL,
+ service text NOT NULL,
+ provider text NOT NULL,
+ model text NOT NULL,
+ api_key_id text NOT NULL,
+ shard_id smallint NOT NULL CHECK (shard_id >= 0 AND shard_id < 16),
+ request_count bigint NOT NULL DEFAULT 0 CHECK (request_count >= 0),
+ error_count bigint NOT NULL DEFAULT 0 CHECK (error_count >= 0),
+ fallback_count bigint NOT NULL DEFAULT 0 CHECK (fallback_count >= 0),
+ input_tokens bigint NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+ cached_input_tokens bigint NOT NULL DEFAULT 0 CHECK (cached_input_tokens >= 0),
+ output_tokens bigint NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+ reasoning_tokens bigint NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0),
+ total_tokens bigint NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+ cost_micro_usd bigint NOT NULL DEFAULT 0 CHECK (cost_micro_usd >= 0),
+ ttft_count bigint NOT NULL DEFAULT 0 CHECK (ttft_count >= 0),
+ ttft_buckets bigint[] NOT NULL CHECK (array_length(ttft_buckets,1) = 12),
+ ttft_max_ms double precision NOT NULL DEFAULT 0,
+ duration_buckets bigint[] NOT NULL CHECK (array_length(duration_buckets,1) = 12),
+ duration_max_ns numeric(20,0) NOT NULL DEFAULT 0,
+ retain_until timestamptz NOT NULL,
+ first_expiry timestamptz,
+ PRIMARY KEY (project_id, environment, bucket_hour, service, provider, model, api_key_id, shard_id)
+);
+CREATE INDEX IF NOT EXISTS llm_rollups_bucket_idx ON telemetry.llm_rollups_hourly
+ (project_id, environment, bucket_hour, service, provider, model);
+CREATE INDEX IF NOT EXISTS llm_rollups_retain_idx ON telemetry.llm_rollups_hourly USING brin (retain_until);
+
 CREATE TABLE IF NOT EXISTS telemetry.daily_active_users (
  project_id text NOT NULL,
  environment text NOT NULL,
@@ -243,7 +274,7 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_deliveries (
  project_id text NOT NULL,
  environment text NOT NULL,
  dedupe_key text NOT NULL,
- channel_type text NOT NULL CHECK (channel_type IN ('webhook','feishu','dingtalk','slack')),
+ channel_type text NOT NULL CHECK (channel_type IN ('webhook','feishu','dingtalk','slack','email')),
  status text NOT NULL CHECK (status IN ('pending','sent','failed','suppressed')),
  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
  last_http_status integer,
@@ -258,6 +289,13 @@ CREATE TABLE IF NOT EXISTS telemetry.alert_deliveries (
 );
 ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS service text,
  ADD COLUMN IF NOT EXISTS correlation_digest text;
+DO $$ BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='telemetry.alert_deliveries'::regclass
+ AND conname='alert_deliveries_channel_type_check' AND pg_get_constraintdef(oid) LIKE '%email%') THEN
+   ALTER TABLE telemetry.alert_deliveries DROP CONSTRAINT IF EXISTS alert_deliveries_channel_type_check,
+   ADD CONSTRAINT alert_deliveries_channel_type_check CHECK (channel_type IN ('webhook','feishu','dingtalk','slack','email'));
+ END IF;
+END $$;
 CREATE INDEX IF NOT EXISTS alert_delivery_group_recent ON telemetry.alert_deliveries
  (project_id,environment,correlation_digest,sent_at DESC) WHERE status='sent' AND correlation_digest IS NOT NULL;
 ALTER TABLE telemetry.alert_deliveries ADD COLUMN IF NOT EXISTS outbox_id uuid;
@@ -444,7 +482,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
 
  DO $$ DECLARE relation text; BEGIN
  FOREACH relation IN ARRAY ARRAY[
-  'event_rollups_hourly','trace_rollups_hourly','issue_shards','identity_links','profile_records'
+  'event_rollups_hourly','trace_rollups_hourly','llm_rollups_hourly','issue_shards','identity_links','profile_records'
  ] LOOP
   IF NOT EXISTS (
    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -457,7 +495,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
 
  FOREACH relation IN ARRAY ARRAY[
   'error_issues','issue_shards','issue_affected_users',
-  'event_rollups_hourly','trace_rollups_hourly','daily_active_users','hourly_active_users',
+  'event_rollups_hourly','trace_rollups_hourly','llm_rollups_hourly','daily_active_users','hourly_active_users',
   'source_maps','alert_rules','alert_outbox','alert_deliveries',
   'control_settings','control_audit','identity_links','identity_history','profile_records','ingest_rejections'
  ] LOOP
@@ -475,7 +513,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
 
  FOREACH relation IN ARRAY ARRAY[
   'error_issues','issue_shards','issue_affected_users',
-  'event_rollups_hourly','trace_rollups_hourly','daily_active_users','hourly_active_users','alert_outbox','ingest_rejections'
+  'event_rollups_hourly','trace_rollups_hourly','llm_rollups_hourly','daily_active_users','hourly_active_users','alert_outbox','ingest_rejections'
  ] LOOP
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='collector_scope') THEN
    EXECUTE format('CREATE POLICY collector_scope ON telemetry.%I TO telemetry_collector USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[])) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]))',relation);
@@ -486,7 +524,7 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
 
  FOREACH relation IN ARRAY ARRAY[
   'error_issues','issue_shards','issue_affected_users',
-  'trace_rollups_hourly','daily_active_users','hourly_active_users','ingest_rejections'
+  'trace_rollups_hourly','llm_rollups_hourly','daily_active_users','hourly_active_users','ingest_rejections'
  ] LOOP
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='query_scope') THEN
    EXECUTE format('CREATE POLICY query_scope ON telemetry.%I TO telemetry_query USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[])) WITH CHECK (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]))',relation);
@@ -527,19 +565,13 @@ CREATE INDEX IF NOT EXISTS ingest_rejections_retain_idx ON telemetry.ingest_reje
    AND retain_until > statement_timestamp());
  END IF;
 
- IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid='telemetry.trace_rollups_hourly'::regclass AND polname='sql_reader_scope') THEN
-  CREATE POLICY sql_reader_scope ON telemetry.trace_rollups_hourly FOR SELECT TO telemetry_sql_reader
-   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
-   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
-   AND 'span'=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
-   AND retain_until > statement_timestamp());
- ELSE
-  ALTER POLICY sql_reader_scope ON telemetry.trace_rollups_hourly
-   USING (project_id=(SELECT current_setting('telemetry.project_id',true)) AND environment=(SELECT current_setting('telemetry.environment',true))
-   AND service=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.services',true),'')::text[],ARRAY[]::text[]))::text[])
-   AND 'span'=ANY((SELECT COALESCE(NULLIF(current_setting('telemetry.kinds',true),'')::text[],ARRAY[]::text[]))::text[])
-   AND retain_until > statement_timestamp());
- END IF;
+ FOREACH relation IN ARRAY ARRAY['trace_rollups_hourly','llm_rollups_hourly'] LOOP
+  IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='sql_reader_scope') THEN
+   EXECUTE format('CREATE POLICY sql_reader_scope ON telemetry.%I FOR SELECT TO telemetry_sql_reader USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]) AND ''span''=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.kinds'',true),'''')::text[],ARRAY[]::text[]))::text[]) AND retain_until > statement_timestamp())',relation);
+  ELSE
+   EXECUTE format('ALTER POLICY sql_reader_scope ON telemetry.%I USING (project_id=(SELECT current_setting(''telemetry.project_id'',true)) AND environment=(SELECT current_setting(''telemetry.environment'',true)) AND service=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.services'',true),'''')::text[],ARRAY[]::text[]))::text[]) AND ''span''=ANY((SELECT COALESCE(NULLIF(current_setting(''telemetry.kinds'',true),'''')::text[],ARRAY[]::text[]))::text[]) AND retain_until > statement_timestamp())',relation);
+  END IF;
+ END LOOP;
 
  FOREACH relation IN ARRAY ARRAY['error_issues','issue_shards'] LOOP
   IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid=format('telemetry.%I',relation)::regclass AND polname='sql_reader_scope') THEN
@@ -949,6 +981,125 @@ BEGIN
   retain_until = GREATEST(telemetry.trace_rollups_hourly.retain_until, EXCLUDED.retain_until);
 END $$;
 
+CREATE OR REPLACE FUNCTION telemetry.record_llm_rollups(
+ p_project_id text,
+ p_environment text,
+ p_now timestamptz,
+ p_retain timestamptz,
+ p_services text[],
+ p_status_codes integer[],
+ p_duration_ns numeric[],
+ p_payloads jsonb[]
+) RETURNS void
+ LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog AS $$
+DECLARE
+ v_bucket timestamptz;
+ v_shard smallint;
+BEGIN
+ v_bucket := date_trunc('hour', p_now AT TIME ZONE 'UTC') AT TIME ZONE 'UTC';
+ v_shard := (abs(pg_backend_pid()) & 15)::smallint;
+ INSERT INTO telemetry.llm_rollups_hourly
+  (project_id,environment,bucket_hour,service,provider,model,api_key_id,shard_id,
+   request_count,error_count,fallback_count,input_tokens,cached_input_tokens,output_tokens,
+   reasoning_tokens,total_tokens,cost_micro_usd,ttft_count,ttft_buckets,ttft_max_ms,
+   duration_buckets,duration_max_ns,retain_until,first_expiry)
+ SELECT p_project_id,p_environment,v_bucket,g.service,g.provider,g.model,g.api_key_id,v_shard,
+        g.req_cnt,g.err_cnt,g.fb_cnt,g.in_tok,g.cached_tok,g.out_tok,g.reason_tok,g.tot_tok,
+        g.cost_usd,g.ttft_cnt,g.ttft_buckets,g.ttft_max,g.dur_buckets,g.dur_max,p_retain,p_retain
+ FROM (
+  WITH parsed AS (
+   SELECT
+    u.service,
+    u.status_code,
+    u.dur,
+    COALESCE((SELECT a->'value'->>'value' FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.provider' LIMIT 1), '') AS provider,
+    COALESCE(
+     (SELECT a->'value'->>'value' FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.response_model' LIMIT 1),
+     (SELECT a->'value'->>'value' FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.model' LIMIT 1),
+     (SELECT a->'value'->>'value' FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.request_model' LIMIT 1),
+     ''
+    ) AS model,
+    COALESCE((SELECT a->'value'->>'value' FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.api_key_id' LIMIT 1), '') AS api_key_id,
+    COALESCE((SELECT a->'value'->>'value' FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.fallback_from' LIMIT 1), '') AS fallback_from,
+    COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.input_tokens' LIMIT 1), 0) AS input_tokens,
+    COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.cached_input_tokens' LIMIT 1), 0) AS cached_input_tokens,
+    COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.output_tokens' LIMIT 1), 0) AS output_tokens,
+    COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.reasoning_tokens' LIMIT 1), 0) AS reasoning_tokens,
+    COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.total_tokens' LIMIT 1), 0) AS total_tokens,
+    COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.cost_micro_usd' LIMIT 1), 0) AS cost_micro_usd,
+    COALESCE(
+     (SELECT (a->'value'->>'value')::double precision FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='llm.ttft_ms' LIMIT 1),
+     (SELECT (a->'value'->>'value')::double precision FROM jsonb_array_elements(u.payload->'attributes') a WHERE a->>'key'='stream.first_chunk_ms' LIMIT 1)
+    ) AS ttft_ms
+   FROM unnest(p_services,p_status_codes,p_duration_ns,p_payloads) AS u(service,status_code,dur,payload)
+  )
+  SELECT
+   service,provider,model,api_key_id,
+   count(*)::bigint AS req_cnt,
+   (count(*) FILTER (WHERE status_code = 2))::bigint AS err_cnt,
+   (count(*) FILTER (WHERE fallback_from <> ''))::bigint AS fb_cnt,
+   sum(input_tokens)::bigint AS in_tok,
+   sum(cached_input_tokens)::bigint AS cached_tok,
+   sum(output_tokens)::bigint AS out_tok,
+   sum(reasoning_tokens)::bigint AS reason_tok,
+   sum(total_tokens)::bigint AS tot_tok,
+   sum(cost_micro_usd)::bigint AS cost_usd,
+   (count(*) FILTER (WHERE ttft_ms IS NOT NULL))::bigint AS ttft_cnt,
+   ARRAY[${traceHistogramCounts('(ttft_ms * 1000000.0)')}] AS ttft_buckets,
+   COALESCE(max(ttft_ms), 0)::double precision AS ttft_max,
+   ARRAY[${traceHistogramCounts('dur')}] AS dur_buckets,
+   max(dur)::numeric(20,0) AS dur_max
+  FROM parsed
+  WHERE provider <> ''
+  GROUP BY service,provider,model,api_key_id
+  ORDER BY service COLLATE "C",provider COLLATE "C",model COLLATE "C",api_key_id COLLATE "C"
+ ) g
+ ON CONFLICT (project_id,environment,bucket_hour,service,provider,model,api_key_id,shard_id)
+ DO UPDATE SET
+  request_count = telemetry.llm_rollups_hourly.request_count + EXCLUDED.request_count,
+  error_count = telemetry.llm_rollups_hourly.error_count + EXCLUDED.error_count,
+  fallback_count = telemetry.llm_rollups_hourly.fallback_count + EXCLUDED.fallback_count,
+  input_tokens = telemetry.llm_rollups_hourly.input_tokens + EXCLUDED.input_tokens,
+  cached_input_tokens = telemetry.llm_rollups_hourly.cached_input_tokens + EXCLUDED.cached_input_tokens,
+  output_tokens = telemetry.llm_rollups_hourly.output_tokens + EXCLUDED.output_tokens,
+  reasoning_tokens = telemetry.llm_rollups_hourly.reasoning_tokens + EXCLUDED.reasoning_tokens,
+  total_tokens = telemetry.llm_rollups_hourly.total_tokens + EXCLUDED.total_tokens,
+  cost_micro_usd = telemetry.llm_rollups_hourly.cost_micro_usd + EXCLUDED.cost_micro_usd,
+  ttft_count = telemetry.llm_rollups_hourly.ttft_count + EXCLUDED.ttft_count,
+  ttft_buckets = ARRAY[
+   telemetry.llm_rollups_hourly.ttft_buckets[1] + EXCLUDED.ttft_buckets[1],
+   telemetry.llm_rollups_hourly.ttft_buckets[2] + EXCLUDED.ttft_buckets[2],
+   telemetry.llm_rollups_hourly.ttft_buckets[3] + EXCLUDED.ttft_buckets[3],
+   telemetry.llm_rollups_hourly.ttft_buckets[4] + EXCLUDED.ttft_buckets[4],
+   telemetry.llm_rollups_hourly.ttft_buckets[5] + EXCLUDED.ttft_buckets[5],
+   telemetry.llm_rollups_hourly.ttft_buckets[6] + EXCLUDED.ttft_buckets[6],
+   telemetry.llm_rollups_hourly.ttft_buckets[7] + EXCLUDED.ttft_buckets[7],
+   telemetry.llm_rollups_hourly.ttft_buckets[8] + EXCLUDED.ttft_buckets[8],
+   telemetry.llm_rollups_hourly.ttft_buckets[9] + EXCLUDED.ttft_buckets[9],
+   telemetry.llm_rollups_hourly.ttft_buckets[10] + EXCLUDED.ttft_buckets[10],
+   telemetry.llm_rollups_hourly.ttft_buckets[11] + EXCLUDED.ttft_buckets[11],
+   telemetry.llm_rollups_hourly.ttft_buckets[12] + EXCLUDED.ttft_buckets[12]
+  ],
+  ttft_max_ms = GREATEST(telemetry.llm_rollups_hourly.ttft_max_ms, EXCLUDED.ttft_max_ms),
+  duration_buckets = ARRAY[
+   telemetry.llm_rollups_hourly.duration_buckets[1] + EXCLUDED.duration_buckets[1],
+   telemetry.llm_rollups_hourly.duration_buckets[2] + EXCLUDED.duration_buckets[2],
+   telemetry.llm_rollups_hourly.duration_buckets[3] + EXCLUDED.duration_buckets[3],
+   telemetry.llm_rollups_hourly.duration_buckets[4] + EXCLUDED.duration_buckets[4],
+   telemetry.llm_rollups_hourly.duration_buckets[5] + EXCLUDED.duration_buckets[5],
+   telemetry.llm_rollups_hourly.duration_buckets[6] + EXCLUDED.duration_buckets[6],
+   telemetry.llm_rollups_hourly.duration_buckets[7] + EXCLUDED.duration_buckets[7],
+   telemetry.llm_rollups_hourly.duration_buckets[8] + EXCLUDED.duration_buckets[8],
+   telemetry.llm_rollups_hourly.duration_buckets[9] + EXCLUDED.duration_buckets[9],
+   telemetry.llm_rollups_hourly.duration_buckets[10] + EXCLUDED.duration_buckets[10],
+   telemetry.llm_rollups_hourly.duration_buckets[11] + EXCLUDED.duration_buckets[11],
+   telemetry.llm_rollups_hourly.duration_buckets[12] + EXCLUDED.duration_buckets[12]
+  ],
+  duration_max_ns = GREATEST(telemetry.llm_rollups_hourly.duration_max_ns, EXCLUDED.duration_max_ns),
+  first_expiry = LEAST(COALESCE(telemetry.llm_rollups_hourly.first_expiry, v_bucket + interval '24 hours'), p_retain),
+  retain_until = GREATEST(telemetry.llm_rollups_hourly.retain_until, EXCLUDED.retain_until);
+END $$;
+
 DROP FUNCTION IF EXISTS telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz);
 DROP FUNCTION IF EXISTS telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean);
 DROP FUNCTION IF EXISTS telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean);
@@ -1263,6 +1414,8 @@ REVOKE ALL ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,tex
 GRANT EXECUTE ON FUNCTION telemetry.record_event_aggregates(text,text,text,text,text,timestamptz,timestamptz,text[],text[],text[],jsonb[],jsonb[],text[]) TO telemetry_collector;
 REVOKE ALL ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.record_trace_rollups(text,text,timestamptz,timestamptz,text[],text[],text[],integer[],numeric[]) TO telemetry_collector;
+REVOKE ALL ON FUNCTION telemetry.record_llm_rollups(text,text,timestamptz,timestamptz,text[],integer[],numeric[],jsonb[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.record_llm_rollups(text,text,timestamptz,timestamptz,text[],integer[],numeric[],jsonb[]) TO telemetry_collector;
 REVOKE ALL ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean,jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.mutate_user_profile_tx(text,text,text,text,jsonb,jsonb,jsonb,text[],timestamptz,boolean,boolean,jsonb) TO telemetry_collector;
 REVOKE ALL ON FUNCTION telemetry.eval_funnel_stream(integer,double precision,integer[],double precision[],text[]) FROM PUBLIC;
@@ -1273,7 +1426,7 @@ REVOKE ALL ON FUNCTION telemetry.eval_path_stream(text,boolean,text,text,integer
 GRANT EXECUTE ON FUNCTION telemetry.eval_path_stream(text,boolean,text,text,integer,double precision,text[],text[],double precision[]) TO telemetry_query;
 
 REVOKE ALL ON telemetry.error_issues,telemetry.issue_shards,telemetry.issue_affected_users,
- telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,
+ telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.llm_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,
  telemetry.source_maps,telemetry.alert_rules,telemetry.alert_outbox,telemetry.alert_deliveries,
  telemetry.control_settings,telemetry.control_audit,telemetry.identity_links,telemetry.identity_history,telemetry.profile_records,telemetry.ingest_rejections FROM PUBLIC;
 
@@ -1367,19 +1520,19 @@ GRANT SELECT ON telemetry.schema_version TO telemetry_worker;
 
 GRANT INSERT ON telemetry.identity_history TO telemetry_collector;
 GRANT SELECT ON telemetry.identity_history TO telemetry_query;
-GRANT SELECT,INSERT,UPDATE ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.identity_links,telemetry.profile_records TO telemetry_collector;
+GRANT SELECT,INSERT,UPDATE ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.llm_rollups_hourly,telemetry.identity_links,telemetry.profile_records TO telemetry_collector;
 GRANT SELECT,INSERT ON telemetry.issue_affected_users,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.alert_outbox,telemetry.ingest_rejections TO telemetry_collector;
 GRANT UPDATE (retain_until) ON telemetry.daily_active_users,telemetry.hourly_active_users TO telemetry_collector;
 GRANT SELECT ON telemetry.control_settings TO telemetry_collector, telemetry_worker;
 
 GRANT SELECT,UPDATE ON telemetry.error_issues TO telemetry_query;
-GRANT SELECT ON telemetry.issue_shards,telemetry.issue_affected_users,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.profile_records,telemetry.ingest_rejections TO telemetry_query;
+GRANT SELECT ON telemetry.issue_shards,telemetry.issue_affected_users,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.llm_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.profile_records,telemetry.ingest_rejections TO telemetry_query;
 GRANT SELECT,INSERT,UPDATE,DELETE ON telemetry.source_maps,telemetry.alert_rules TO telemetry_query;
 GRANT SELECT,INSERT ON telemetry.alert_deliveries,telemetry.alert_outbox TO telemetry_query;
 GRANT SELECT,INSERT,UPDATE ON telemetry.control_settings TO telemetry_query;
 GRANT SELECT,INSERT ON telemetry.control_audit TO telemetry_query;
 
-GRANT SELECT ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.profile_records TO telemetry_sql_reader;
+GRANT SELECT ON telemetry.error_issues,telemetry.issue_shards,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.llm_rollups_hourly,telemetry.daily_active_users,telemetry.hourly_active_users,telemetry.identity_links,telemetry.profile_records TO telemetry_sql_reader;
 
 GRANT SELECT ON telemetry.alert_rules,telemetry.event_rollups_hourly,telemetry.trace_rollups_hourly,telemetry.error_issues,telemetry.issue_shards TO telemetry_worker;
 GRANT SELECT,UPDATE ON telemetry.alert_outbox TO telemetry_worker;

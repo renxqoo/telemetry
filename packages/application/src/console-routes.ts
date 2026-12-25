@@ -2,7 +2,14 @@ import { credentialRef } from './config.js';
 import { reportRetentionDays } from '../../storage-contract/src/analytics-jobs.js';
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { isValidInstant } from '../../protocol/src/index.js';
+import { allowedSqlRelations, isValidInstant } from '../../protocol/src/index.js';
+import {
+  generatePkcePair,
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  verifyTotpCode,
+} from './auth-enterprise.js';
 import { jsonResponse, getRequestRemoteAddress } from './http.js';
 import { HttpError } from './errors.js';
 import { createTokenBucket, sha256Hex } from './security.js';
@@ -226,7 +233,11 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
       .map((v) => v.trim())
       .find((v) => v.startsWith(name + '='))
       ?.slice(name.length + 1);
-    const signing = route === session && request.method === 'POST';
+    const signing =
+      (route === session ||
+        route === '/v1/console/oidc/start' ||
+        route === '/v1/console/oidc/callback') &&
+      request.method === 'POST';
     const leaving = route === session && request.method === 'DELETE';
     if (!raw && !signing && !leaving) return next();
     if (request.headers.has('authorization')) throw new HttpError('forbidden');
@@ -299,7 +310,15 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
     const req = c.req.raw;
     const { configuration } = runtime.context(req);
     const body = parse(
-      z.strictObject({ login: loginName, password: z.string().min(1).max(256) }),
+      z.strictObject({
+        login: loginName,
+        password: z.string().min(1).max(256),
+        totp_code: z
+          .string()
+          .regex(/^\d{6}$/)
+          .optional(),
+        recovery_code: z.string().min(6).max(32).optional(),
+      }),
       await runtime.readJson(req, 4096),
     );
     throttle(configuration, 'login:' + body.login, 1, 1 / 10, 6);
@@ -315,9 +334,42 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
       );
       throw new HttpError('unauthenticated');
     }
+    const { member } = found;
+    if (db.getTotp) {
+      const totp = await runtime.operation(req, (op) => db.getTotp!(member.id, op));
+      if (totp?.enabled) {
+        let mfaOk = false;
+        if (body.totp_code && db.consumeTotpStep) {
+          const check = verifyTotpCode(totp.secret, body.totp_code, runtime.now(), {
+            lastUsedStep: totp.last_used_step,
+          });
+          if (check.valid && check.step !== undefined) {
+            mfaOk = await runtime.operation(
+              req,
+              (op) => db.consumeTotpStep!(member.id, check.step!, op),
+              true,
+            );
+          }
+        } else if (body.recovery_code && db.consumeRecoveryHash) {
+          mfaOk = await runtime.operation(
+            req,
+            (op) => db.consumeRecoveryHash!(member.id, hashRecoveryCode(body.recovery_code!), op),
+            true,
+          );
+        }
+        if (!mfaOk) {
+          await runtime.operation(
+            req,
+            (op) =>
+              db.record({ days, actor: 'member:' + member.id }, 'login:mfa', null, 'denied', op),
+            true,
+          );
+          throw new HttpError('unauthenticated');
+        }
+      }
+    }
     const raw = randomBytes(32).toString('hex');
     const expires = new Date(runtime.now() + 8 * 3600000).toISOString();
-    const { member } = found;
     await runtime.operation(req, (op) => db.login(member, sha256Hex(raw), expires, days, op), true);
     return jsonResponse(
       profile(req, {
@@ -367,7 +419,243 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
   });
   app.get('/v1/console/health', async (c) => {
     requireStaff(c.req.raw, true);
-    return jsonResponse(await runtime.operation(c.req.raw, (op) => health(options, op.signal)));
+    const snapshot = await runtime.operation(c.req.raw, (op) => health(options, op.signal));
+    const recordFlag = new URL(c.req.raw.url).searchParams.get('record') === 'true';
+    if (recordFlag && db.recordHealthSamples) {
+      const days = runtime.context(c.req.raw).configuration.retention.audit_days;
+      await runtime.operation(
+        c.req.raw,
+        (op) =>
+          db.recordHealthSamples!(
+            snapshot.instances.map((inst) => ({
+              probe_name: inst.name,
+              role: inst.role,
+              sampled_at: snapshot.checked_at,
+              live: Boolean(inst.live),
+              ready: Boolean(inst.ready),
+              revision: typeof inst.revision === 'number' ? inst.revision : null,
+              metrics: Array.isArray(inst.metrics) ? inst.metrics : [],
+            })),
+            days,
+            op,
+          ),
+        true,
+      );
+    }
+    return jsonResponse(snapshot);
+  });
+  app.get('/v1/console/health/history', async (c) => {
+    requireStaff(c.req.raw, true);
+    if (!db.listHealthSamples) throw new HttpError('storage_unavailable');
+    const input = parse(
+      z.strictObject({
+        probe_name: filter,
+        from: instant.optional(),
+        to: instant.optional(),
+        limit: z.coerce.number().int().min(1).max(500).default(100),
+      }),
+      search(c.req.raw),
+    );
+    const items = await runtime.operation(c.req.raw, (op) => db.listHealthSamples!(input, op));
+    return jsonResponse({ items });
+  });
+  app.post('/v1/console/totp/setup', async (c) => {
+    const staff = requireStaff(c.req.raw);
+    if (!db.saveTotp) throw new HttpError('storage_unavailable');
+    const secret = generateTotpSecret();
+    const recovery = generateRecoveryCodes(8);
+    await runtime.operation(
+      c.req.raw,
+      (op) =>
+        db.saveTotp!(
+          staff.member.id,
+          { secret, enabled: false, recovery_hashes: recovery.hashes },
+          staff,
+          op,
+        ),
+      true,
+    );
+    const uri = `otpauth://totp/OneAster%20Telemetry:${encodeURIComponent(staff.member.login)}?secret=${secret}&issuer=OneAster%20Telemetry`;
+    return jsonResponse({ secret, otpauth_uri: uri, recovery_codes: recovery.plaintext });
+  });
+  app.post('/v1/console/totp/enable', async (c) => {
+    const req = c.req.raw;
+    const staff = requireStaff(req);
+    if (!db.getTotp || !db.saveTotp || !db.consumeTotpStep)
+      throw new HttpError('storage_unavailable');
+    const body = parse(
+      z.strictObject({ code: z.string().regex(/^\d{6}$/) }),
+      await runtime.readJson(req, 1024),
+    );
+    const existing = await runtime.operation(req, (op) => db.getTotp!(staff.member.id, op));
+    if (!existing) throw new HttpError('invalid_request');
+    const check = verifyTotpCode(existing.secret, body.code, runtime.now());
+    if (!check.valid || check.step === undefined) throw new HttpError('invalid_request');
+    await runtime.operation(
+      req,
+      (op) =>
+        db.saveTotp!(
+          staff.member.id,
+          { secret: existing.secret, enabled: true, recovery_hashes: existing.recovery_hashes },
+          staff,
+          op,
+        ),
+      true,
+    );
+    await runtime.operation(
+      req,
+      (op) => db.consumeTotpStep!(staff.member.id, check.step!, op),
+      true,
+    );
+    return jsonResponse({ enabled: true });
+  });
+  app.post('/v1/console/totp/disable', async (c) => {
+    const req = c.req.raw;
+    const staff = requireStaff(req);
+    if (!db.disableTotp) throw new HttpError('storage_unavailable');
+    await runtime.operation(req, (op) => db.disableTotp!(staff.member.id, staff, op), true);
+    return new Response(null, { status: 204, headers: { 'set-cookie': cookie('') } });
+  });
+  app.post('/v1/console/oidc/start', async (c) => {
+    const req = c.req.raw;
+    if (!options.oidc || !db.saveOidcState) throw new HttpError('forbidden');
+    const state = randomBytes(24).toString('base64url');
+    const nonce = randomBytes(24).toString('base64url');
+    const pkce = generatePkcePair();
+    const expiresAt = new Date(runtime.now() + 10 * 60_000).toISOString();
+    await runtime.operation(
+      req,
+      (op) =>
+        db.saveOidcState!(
+          {
+            state_hash: sha256Hex(state),
+            provider: options.oidc!.provider,
+            nonce,
+            code_verifier: pkce.verifier,
+            redirect_uri: options.oidc!.redirectUri,
+            expires_at: expiresAt,
+          },
+          op,
+        ),
+      true,
+    );
+    const authUrl = new URL(options.oidc.authorizationUrl);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('client_id', options.oidc.clientId);
+    authUrl.searchParams.set('redirect_uri', options.oidc.redirectUri);
+    authUrl.searchParams.set('scope', 'openid profile email');
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('nonce', nonce);
+    authUrl.searchParams.set('code_challenge', pkce.challenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    return jsonResponse({ state, nonce, authorization_url: authUrl.href });
+  });
+  app.post('/v1/console/oidc/callback', async (c) => {
+    const req = c.req.raw;
+    if (!options.oidc || !db.consumeOidcState || !db.findMemberByIdentity)
+      throw new HttpError('forbidden');
+    const body = parse(
+      z.strictObject({
+        state: z.string().min(8).max(256),
+        nonce: z.string().min(8).max(256),
+        code: z.string().min(1).max(1024),
+      }),
+      await runtime.readJson(req, 4096),
+    );
+    const consumed = await runtime.operation(
+      req,
+      (op) => db.consumeOidcState!(sha256Hex(body.state), body.nonce, op),
+      true,
+    );
+    if (!consumed) throw new HttpError('unauthenticated');
+    let identityInfo: { subject: string; nonce: string };
+    try {
+      identityInfo = await options.oidc.exchangeCode({
+        code: body.code,
+        codeVerifier: consumed.code_verifier,
+        nonce: consumed.nonce,
+        redirectUri: consumed.redirect_uri,
+      });
+    } catch {
+      throw new HttpError('unauthenticated');
+    }
+    if (identityInfo.nonce !== consumed.nonce) throw new HttpError('unauthenticated');
+    const member = await runtime.operation(req, (op) =>
+      db.findMemberByIdentity!(consumed.provider, identityInfo.subject, op),
+    );
+    if (!member) throw new HttpError('unauthenticated');
+    const days = runtime.context(req).configuration.retention.audit_days;
+    const raw = randomBytes(32).toString('hex');
+    const expires = new Date(runtime.now() + 8 * 3600000).toISOString();
+    await runtime.operation(req, (op) => db.login(member, sha256Hex(raw), expires, days, op), true);
+    return jsonResponse(
+      profile(req, {
+        member,
+        actor: 'member:' + member.id,
+        project: '',
+        days,
+        expires,
+        csrf: sha256Hex('csrf/' + raw),
+      }),
+      200,
+      { 'set-cookie': cookie(raw) },
+    );
+  });
+  app.post('/v1/console/identities', async (c) => {
+    const req = c.req.raw;
+    const staff = requireStaff(req, true);
+    if (!db.linkIdentity) throw new HttpError('storage_unavailable');
+    const body = parse(
+      z.strictObject({
+        provider: z.string().min(1).max(64),
+        subject: z.string().min(1).max(256),
+        member_id: z.uuid(),
+      }),
+      await runtime.readJson(req, 2048),
+    );
+    await runtime.operation(
+      req,
+      (op) => db.linkIdentity!(body.provider, body.subject, body.member_id, staff, op),
+      true,
+    );
+    return jsonResponse({ linked: true }, 201);
+  });
+  app.get('/v1/projects/:id/onboarding-status', async (c) => {
+    const req = c.req.raw;
+    const staff = requireStaff(req);
+    if (!db.onboardingStatus) throw new HttpError('storage_unavailable');
+    const projectId = parse(z.uuid(), c.req.param('id'));
+    const q = parse(z.strictObject({ environment: z.string().min(1).max(32) }), search(req));
+    const configuration = runtime.context(req).configuration;
+    const identity = staffAccount(configuration, staff.member, projectId);
+    if (!identity || !identity.environments.has(q.environment)) throw new HttpError('forbidden');
+    const status = await runtime.operation(req, (op) =>
+      db.onboardingStatus!(
+        {
+          projectId,
+          environment: q.environment,
+          allowedServices: identity.sortedServices,
+          allowedKinds: ['event', 'error', 'span'],
+          actorKeyId: identity.account.key_id,
+          requestId: 'onboarding',
+          queryDigest: sha256Hex(projectId + ':' + q.environment),
+          auditRetentionDays: configuration.retention.audit_days,
+        },
+        op,
+      ),
+    );
+    return jsonResponse(status);
+  });
+  app.get('/v1/analytics/sql/schema', (c) => {
+    const req = c.req.raw;
+    const staff = requireStaff(req);
+    const identity = staff.identity;
+    if (!identity || !identity.permissions.has('run:sql')) throw new HttpError('forbidden');
+    const relations = allowedSqlRelations({
+      allowErrors: identity.permissions.has('read:errors'),
+      allowTraces: identity.permissions.has('read:traces'),
+    });
+    return jsonResponse({ tables: relations });
   });
   const members = '/v1/console/members';
   app.get(members, async (c) => {

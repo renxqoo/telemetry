@@ -80,6 +80,7 @@ import {
   registerTraceQueries,
   type TraceMetric,
 } from './traces.js';
+import { registerOtlpCollector, registerOtlpQueries } from './otlp-routes.js';
 
 export {
   createMmdbGeoResolver,
@@ -790,6 +791,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
   const instance = runtime(options, 'collector');
   const { app } = instance;
   registerTraceCollector(instance, options.store);
+  registerOtlpCollector(instance, options.store);
   const consumeQuota = createTokenBucket();
   const browserIpBucketCapacity = 10_000;
   const consumeBrowserRequestQuota = createTokenBucket(undefined, browserIpBucketCapacity);
@@ -1303,6 +1305,7 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
       options.console,
     );
   registerTraceQueries(instance, options.store, options.cursorKeys, consumeQueryQuota);
+  registerOtlpQueries(instance, options.store);
   registerProductRoutes({
     app,
     config: options.config,

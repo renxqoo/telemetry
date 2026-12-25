@@ -4,7 +4,7 @@ export const kinds: ConnectionKind[] = ['browser', 'server', 'query'];
 export const kindNames = { browser: '浏览器', server: '服务端', query: 'API 查询' };
 export const platforms = {
   browser: ['JavaScript', 'React', 'Next.js'],
-  server: ['Node.js', 'Bun', 'Go', 'HTTP API'],
+  server: ['Node.js', 'Bun', 'Go', 'Python', 'HTTP API'],
   query: ['HTTP API'],
 };
 export function scopeName(d: Row, field: string, id: string) {

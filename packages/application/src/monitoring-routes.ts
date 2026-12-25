@@ -25,7 +25,7 @@ const shared = {
 };
 const deliveries = {
   rule_id: z.uuid().optional(),
-  channel_type: z.enum(['webhook', 'feishu', 'slack', 'dingtalk']).optional(),
+  channel_type: z.enum(['webhook', 'feishu', 'slack', 'dingtalk', 'email']).optional(),
   status: z.enum(['pending', 'sent', 'failed', 'suppressed']).optional(),
   is_test: z
     .enum(['true', 'false'])

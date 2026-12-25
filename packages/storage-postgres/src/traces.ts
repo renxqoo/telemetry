@@ -387,6 +387,21 @@ export function createTraceStore(runtime: TraceRuntime): {
           ],
           value,
         );
+        await query(
+          connection,
+          `SELECT telemetry.record_llm_rollups($1,$2,$3::timestamptz,$4::timestamptz,$5::text[],$6::int[],$7::numeric[],$8::jsonb[])`,
+          [
+            batch.projectId,
+            batch.environment,
+            new Date(firstFresh.first_received_at).toISOString(),
+            new Date(firstFresh.retain_until).toISOString(),
+            freshCandidates.map((c) => c.service),
+            freshCandidates.map((c) => c.item.payload.status.code),
+            freshCandidates.map((c) => c.item.payload.duration_ns),
+            freshCandidates.map((c) => c.serialized),
+          ],
+          value,
+        );
       }
       if (duplicateAccepted.length) {
         const duplicateTriples = duplicateAccepted.map((c) => ({

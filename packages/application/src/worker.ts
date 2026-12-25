@@ -16,6 +16,7 @@ import {
 } from '../../storage-contract/src/index.js';
 import type { ConfigManager } from './config.js';
 import { isPrivateOrReservedIp, isPrivateTargetHost } from './ip.js';
+import { parseSmtpChannelUrl, sendSmtpAlert } from './smtp.js';
 
 export interface AlertWorkerOptions {
   store: TelemetryStore;
@@ -55,7 +56,19 @@ function createRunSummary(): AlertWorkerRunSummary {
   };
 }
 
-export function validateAlertChannelUrl(raw: string, allowPrivate = false): string {
+export function validateAlertChannelUrl(
+  raw: string,
+  allowPrivate = false,
+  type?: AlertChannel['type'],
+): string {
+  if (type === 'email' || /^smtps?:\/\//i.test(raw)) {
+    const parsed = parseSmtpChannelUrl(raw);
+    if (parsed.protocol !== 'smtps:' && !allowPrivate)
+      throw new Error('Alert email channel requires SMTPS');
+    if (!allowPrivate && isPrivateTargetHost(parsed.host))
+      throw new Error('Private alert webhook targets are forbidden');
+    return new URL(raw).href;
+  }
   let parsed: URL;
   try {
     parsed = new URL(raw);
@@ -321,7 +334,9 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       let lastError: string | undefined;
       if (status !== 'suppressed') {
         try {
-          const validatedUrl = new URL(validateAlertChannelUrl(channel.url, allowPrivate));
+          const validatedUrl = new URL(
+            validateAlertChannelUrl(channel.url, allowPrivate, channel.type),
+          );
           const hostname = validatedUrl.hostname.replace(/^\[|\]$|\.+$/g, '');
           const pin = !allowPrivate && !isIP(hostname);
           let addresses: readonly string[] = [hostname];
@@ -343,45 +358,75 @@ export function createAlertWorker(options: AlertWorkerOptions) {
           ) {
             throw new Error('Private alert webhook targets are forbidden');
           }
-          const formatted = formatAlertPayload(channel, rule, title, summary, details, now());
-          for (let attempt = 1; attempt <= 3; attempt++) {
-            attempts = attempt;
-            const { signal } = op();
-            try {
-              const destination = new URL(formatted.url);
-              const request: RequestInit & {
-                proxy: false;
-                tls?: { serverName?: string; rejectUnauthorized: true };
-              } = {
-                method: 'POST',
-                headers: formatted.headers,
-                body: formatted.body,
+          if (channel.type === 'email') {
+            const smtp = parseSmtpChannelUrl(validatedUrl.href);
+            const emailBody = `${summary}\n\nProject: ${rule.project_id}\nEnvironment: ${rule.environment}\nRule: ${rule.name}\nDetails: ${JSON.stringify(details)}\nTriggered At: ${new Date(now()).toISOString()}`;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              attempts = attempt;
+              const { signal } = op();
+              const res = await sendSmtpAlert({
+                host: smtp.host,
+                connectHost: pin ? addresses[(attempt - 1) % addresses.length] : undefined,
+                port: smtp.port,
+                secure: smtp.protocol === 'smtps:',
+                from: smtp.from,
+                to: smtp.to,
+                subject: title,
+                body: emailBody,
+                authSecret: channel.secret,
                 signal,
-                proxy: false,
-                redirect: 'error',
-              };
-              if (destination.protocol === 'https:') {
-                request.tls = { rejectUnauthorized: true };
-              }
-              if (pin) {
-                const address = addresses[(attempt - 1) % addresses.length]!;
-                destination.hostname = isIP(address) === 6 ? '[' + address + ']' : address;
-                request.headers = { ...formatted.headers, host: validatedUrl.host };
-                request.tls = { serverName: hostname, rejectUnauthorized: true };
-              }
-              const response = await fetcher(destination.href, request);
-              lastStatus = response.status;
-              if (await deliveryConfirmed(channel.type, response, signal)) {
+              });
+              if (res.code > 0) lastStatus = res.code;
+              if (res.ok) {
                 status = 'sent';
                 lastError = undefined;
                 break;
               }
-              lastError = response.ok ? 'delivery_failed' : `HTTP ${response.status}`;
-              if (response.status < 500 && response.status !== 429) break;
-            } catch {
-              lastError = 'delivery_failed';
+              lastError = res.error ?? 'delivery_failed';
+              if (!res.retryable) break;
+              if (attempt < 3) await sleep(attempt * 150, undefined, { signal: op().signal });
             }
-            if (attempt < 3) await sleep(attempt * 150, undefined, { signal: op().signal });
+          } else {
+            const formatted = formatAlertPayload(channel, rule, title, summary, details, now());
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              attempts = attempt;
+              const { signal } = op();
+              try {
+                const destination = new URL(formatted.url);
+                const request: RequestInit & {
+                  proxy: false;
+                  tls?: { serverName?: string; rejectUnauthorized: true };
+                } = {
+                  method: 'POST',
+                  headers: formatted.headers,
+                  body: formatted.body,
+                  signal,
+                  proxy: false,
+                  redirect: 'error',
+                };
+                if (destination.protocol === 'https:') {
+                  request.tls = { rejectUnauthorized: true };
+                }
+                if (pin) {
+                  const address = addresses[(attempt - 1) % addresses.length]!;
+                  destination.hostname = isIP(address) === 6 ? '[' + address + ']' : address;
+                  request.headers = { ...formatted.headers, host: validatedUrl.host };
+                  request.tls = { serverName: hostname, rejectUnauthorized: true };
+                }
+                const response = await fetcher(destination.href, request);
+                lastStatus = response.status;
+                if (await deliveryConfirmed(channel.type, response, signal)) {
+                  status = 'sent';
+                  lastError = undefined;
+                  break;
+                }
+                lastError = response.ok ? 'delivery_failed' : `HTTP ${response.status}`;
+                if (response.status < 500 && response.status !== 429) break;
+              } catch {
+                lastError = 'delivery_failed';
+              }
+              if (attempt < 3) await sleep(attempt * 150, undefined, { signal: op().signal });
+            }
           }
         } catch {
           lastError = 'invalid_destination';

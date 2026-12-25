@@ -1,6 +1,7 @@
 import { accountJoinSql, accountIdSql } from './accounts-sql.js';
 import type { AnalyticsFilter } from '../../protocol/src/types.js';
 import { StoreError } from '../../storage-contract/src/index.js';
+import { sqlRelationCatalog } from '../../protocol/src/sql-schema.js';
 
 export function analyticsActorSql(account: string, device: string, session: string) {
   return `COALESCE('u:' || (${account}), 'd:' || (${device}), 's:' || (${session}))`;
@@ -242,17 +243,16 @@ const forbiddenSqlKeywords = new Set([
   'information_schema',
 ]);
 
-const baseAllowedSqlRelations = new Set([
-  'telemetry_events',
-  'event_rollups_hourly',
-  'daily_active_users',
-  'hourly_active_users',
-  'user_profiles',
-  'identity_links',
-]);
+const baseAllowedSqlRelations = new Set(
+  sqlRelationCatalog.filter((r) => r.scope === 'base').map((r) => r.table),
+);
 
-const errorSqlRelations = new Set(['error_issues', 'issue_shards']);
-const traceSqlRelations = new Set(['trace_spans', 'trace_rollups_hourly']);
+const errorSqlRelations = new Set(
+  sqlRelationCatalog.filter((r) => r.scope === 'error').map((r) => r.table),
+);
+const traceSqlRelations = new Set(
+  sqlRelationCatalog.filter((r) => r.scope === 'trace').map((r) => r.table),
+);
 
 const sqlNonFunctionKeywords = new Set([
   'select',

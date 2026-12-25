@@ -1,0 +1,157 @@
+{
+  "deterministic_event_id": [
+    { "input": "order:2026:0001", "expected": "cf8690b4-f775-4231-be9a-ae76adeb5742" },
+    { "input": "payment:stripe:ch_999", "expected": "0dd91542-0bf5-4426-ab0b-dd605195b6b8" },
+    { "input": "unicode:订单-αβγ", "expected": "871449b5-7f95-4b1d-aa38-94a8e80fa2eb" },
+    { "input": "", "expected": "e3b0c442-98fc-4c14-9afb-f4c8996fb924" }
+  ],
+  "is_sensitive_key": [
+    { "key": "password", "expected": true },
+    { "key": "user_password_hash", "expected": true },
+    { "key": "client_secret", "expected": true },
+    { "key": "authorization", "expected": true },
+    { "key": "api_key", "expected": true },
+    { "key": "api_key_id", "expected": false },
+    { "key": "api_key_prefix", "expected": false },
+    { "key": "token_id", "expected": false },
+    { "key": "token_count", "expected": false },
+    { "key": "password_id", "expected": true },
+    { "key": "private_key_id", "expected": true },
+    { "key": "plan", "expected": false }
+  ],
+  "redact_text": [
+    {
+      "input": "Authorization: Bearer abcdef1234567890",
+      "max_bytes": 256,
+      "expected": "Authorization: Bearer [REDACTED]",
+      "redacted": true
+    },
+    {
+      "input": "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk123456",
+      "max_bytes": 256,
+      "expected": "jwt=[REDACTED_JWT]",
+      "redacted": true
+    },
+    {
+      "input": "key sk-proj1234567890abcd leaked",
+      "max_bytes": 256,
+      "expected": "key [REDACTED_KEY] leaked",
+      "redacted": true
+    },
+    {
+      "input": "contact alice@example.com now",
+      "max_bytes": 256,
+      "expected": "contact [REDACTED_EMAIL] now",
+      "redacted": true
+    },
+    {
+      "input": "card 4111-1111-1111-1111 end",
+      "max_bytes": 256,
+      "expected": "card [REDACTED_CARD]end",
+      "redacted": true
+    },
+    {
+      "input": "card 4111-1111-1111-1112 end",
+      "max_bytes": 256,
+      "expected": "card 4111-1111-1111-1112 end",
+      "redacted": false
+    },
+    {
+      "input": "visit https://example.com/pay?secret=123#frag",
+      "max_bytes": 256,
+      "expected": "visit https://example.com/pay",
+      "redacted": true
+    },
+    {
+      "input": "normal telemetry text",
+      "max_bytes": 256,
+      "expected": "normal telemetry text",
+      "redacted": false
+    }
+  ],
+  "redact_properties": [
+    {
+      "input": {
+        "input_tokens": 1200,
+        "output_tokens": 350,
+        "api_key_id": "key_123",
+        "token": "raw-secret-string",
+        "password": "my-password",
+        "note": "email bob@example.org"
+      },
+      "expected": {
+        "input_tokens": 1200,
+        "output_tokens": 350,
+        "api_key_id": "key_123",
+        "token": "[REDACTED]",
+        "password": "[REDACTED]",
+        "note": "email [REDACTED_EMAIL]"
+      }
+    }
+  ],
+  "parse_dsn": [
+    {
+      "input": "https://key1.secret@telemetry.oneaster.ai/production/api",
+      "valid": true,
+      "expected": {
+        "endpoint": "https://telemetry.oneaster.ai",
+        "credential": "key1.secret",
+        "environment": "production",
+        "service": "api"
+      }
+    },
+    {
+      "input": "http://127.0.0.1:4410/production/api",
+      "valid": false
+    },
+    {
+      "input": "http://tok.sec@127.0.0.1:4410/staging/web",
+      "valid": true,
+      "expected": {
+        "endpoint": "http://127.0.0.1:4410",
+        "credential": "tok.sec",
+        "environment": "staging",
+        "service": "web"
+      }
+    },
+    {
+      "input": "http://tok@telemetry.oneaster.ai/production/api",
+      "valid": false
+    }
+  ],
+  "llm_cost_micro_usd": [
+    {
+      "input_tokens": 1000000,
+      "cached_input_tokens": 400000,
+      "output_tokens": 250000,
+      "reasoning_tokens": 50000,
+      "input_micro_usd_per_1m": 2000000,
+      "cached_input_micro_usd_per_1m": 500000,
+      "output_micro_usd_per_1m": 8000000,
+      "reasoning_micro_usd_per_1m": 8000000,
+      "expected": "3800000"
+    },
+    {
+      "input_tokens": 1,
+      "cached_input_tokens": 1,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "input_micro_usd_per_1m": 2000000,
+      "cached_input_micro_usd_per_1m": 500000,
+      "output_micro_usd_per_1m": 8000000,
+      "reasoning_micro_usd_per_1m": 0,
+      "expected": "1"
+    },
+    {
+      "input_tokens": 0,
+      "cached_input_tokens": 0,
+      "output_tokens": 0,
+      "reasoning_tokens": 0,
+      "input_micro_usd_per_1m": 2000000,
+      "cached_input_micro_usd_per_1m": 500000,
+      "output_micro_usd_per_1m": 8000000,
+      "reasoning_micro_usd_per_1m": 0,
+      "expected": "0"
+    }
+  ]
+}

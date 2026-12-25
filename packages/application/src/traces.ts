@@ -1,7 +1,7 @@
 import { queryAccount } from './staff.js';
 import type { Hono } from 'hono';
 import { canonicalTrace, canonicalTraceSpan } from '../../protocol/src/traces/canonical.js';
-import { isValidInstant, utf8Bytes } from '../../protocol/src/index.js';
+import { isValidInstant, utf8Bytes, validateAndEnrichLlmSpan } from '../../protocol/src/index.js';
 import {
   decodeTraces,
   TraceDecodeError,
@@ -220,7 +220,24 @@ export function registerTraceCollector(runtime: TraceRuntime, store: TelemetrySt
     const spans: CanonicalSpans['spans'] = [];
     for (let i = 0; i < decoded.candidates.length; i += 1) {
       const { service, span } = decoded.candidates[i]!;
-      const { payload, serializedPayload, serializedBytes, droppedTotal } = projectBatchSpan(span);
+      const projected = projectBatchSpan(span);
+      let { payload, serializedPayload, serializedBytes, droppedTotal } = projected;
+      const llmCheck = validateAndEnrichLlmSpan(payload, project.llm_policy);
+      if (!llmCheck.ok) {
+        rejected += 1;
+        reasons.invalid_span += 1;
+        continue;
+      }
+      if (llmCheck.strippedContent > 0) {
+        payload.collector_dropped.llm_content =
+          (payload.collector_dropped.llm_content ?? 0) + llmCheck.strippedContent;
+        droppedTotal += llmCheck.strippedContent;
+      }
+      if (llmCheck.modified) {
+        payload = { ...payload, attributes: llmCheck.attributes };
+        serializedPayload = JSON.stringify(payload);
+        serializedBytes = utf8Bytes(serializedPayload);
+      }
       if (serializedBytes > limits.max_safe_span_bytes) {
         rejected += 1;
         reasons.span_too_large += 1;

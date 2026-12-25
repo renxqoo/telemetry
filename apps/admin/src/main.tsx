@@ -54,6 +54,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
   Users,
   UserRound,
@@ -78,6 +79,7 @@ import {
   type Row,
   type Session,
 } from './model';
+import { t, toggleLocale, useLocale } from './i18n';
 import { SignIn, Logo, Account } from './auth';
 import { Overview, Dependencies } from './dashboard';
 import { Explore, Issues, Traces } from './explore';
@@ -107,6 +109,7 @@ const admin = 'admin:control platform';
 const Segments = lazy(() => import('./segments').then((m) => ({ default: m.Segments })));
 const Pivot = lazy(() => import('./pivot').then((m) => ({ default: m.Pivot })));
 const Library = lazy(() => import('./library').then((m) => ({ default: m.Library })));
+const LlmObservability = lazy(() => import('./llm').then((m) => ({ default: m.LlmObservability })));
 const bi = '数据分析',
   monitor = '应用监控',
   dataSpace = '数据管理',
@@ -160,6 +163,7 @@ const groups: [string, string, Page[]][] = [
       ['services', '服务监控', Boxes, Traces, monitored],
       ['issues', '错误中心', Bug, Issues, 'read:errors manage:issues'],
       ['traces', '链路性能', Workflow, Traces, 'read:traces'],
+      ['llm', 'AI 观测', Sparkles, LlmObservability, 'read:traces'],
       ['dependencies', '服务依赖', Network, Dependencies, 'read:traces'],
       ['logs', '日志检索', FileText, Explore, 'read:logs'],
 
@@ -837,6 +841,15 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                     )}
                   </>
                 )}
+                <Button
+                  variant="outline"
+                  aria-label={t('action.language')}
+                  title={t('action.language')}
+                  size="sm"
+                  onClick={() => toggleLocale()}
+                >
+                  {useLocale() === 'zh-CN' ? 'EN' : '中文'}
+                </Button>
                 <Button
                   variant="outline"
                   aria-label="刷新数据"

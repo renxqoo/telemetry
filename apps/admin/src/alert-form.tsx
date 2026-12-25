@@ -148,6 +148,7 @@ export function AlertForm({
                     <option value="feishu">飞书</option>
                     <option value="slack">Slack</option>
                     <option value="dingtalk">钉钉</option>
+                    <option value="email">邮件 (SMTP)</option>
                   </select>
                   {channels.length > 1 && (
                     <Button

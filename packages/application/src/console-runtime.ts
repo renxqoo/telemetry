@@ -8,11 +8,24 @@ const probe = z.strictObject({
   role: z.enum(['collector', 'query', 'worker']),
   url: z.url({ protocol: /^https?$/ }).refine((v) => new URL(v).origin === v),
 });
+export interface OidcProviderOptions {
+  provider: string;
+  authorizationUrl: string;
+  clientId: string;
+  redirectUri: string;
+  exchangeCode(input: {
+    code: string;
+    codeVerifier: string;
+    nonce: string;
+    redirectUri: string;
+  }): Promise<{ subject: string; nonce: string }>;
+}
 export interface ConsoleOptions {
   origin: string;
   source: 'database' | 'file';
   probes?: z.infer<typeof probe>[];
   bundle?: string;
+  oidc?: OidcProviderOptions;
 }
 export function consoleOptions(
   env: Record<string, string | undefined>,
