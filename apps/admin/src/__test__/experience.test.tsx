@@ -2,8 +2,9 @@ import { useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { it, expect, afterEach } from 'vitest';
 import { page } from 'vitest/browser';
+import { SignIn } from '../auth';
 import { Choice, Filters, DataTable } from '../common';
-import type { Row } from '../model';
+import type { Row, Session } from '../model';
 
 const host = document.createElement('div');
 let unmount: () => void;
@@ -12,6 +13,7 @@ function render(view: ReactNode) {
   const root = createRoot(host);
   root.render(view);
   unmount = () => root.unmount();
+  return root;
 }
 afterEach(() => {
   unmount();
@@ -106,4 +108,30 @@ it('allows clearing a search that has no matches and then opening the original r
   await button('清空搜索').click();
   await button('service-10').click();
   expect(selected).toBe('service-10');
+});
+
+it('首次改密时新密码框不会沿用登录密码或明文显示状态', async () => {
+  const session: Session = {
+    id: 'new-member',
+    login: 'guest',
+    display_name: '访客',
+    must_change: true,
+    csrf: '',
+    platform: false,
+    can_audit: false,
+    projects: [],
+    permissions: [],
+    config_source: 'database',
+    revision: 1,
+    expires_at: new Date(Date.now() + 60000).toISOString(),
+    report_retention_days: 30,
+  };
+  const accept = () => {};
+  const root = render(<SignIn accept={accept} />);
+  await page.getByLabelText('密码', { exact: true }).fill('temporary-password');
+  await button('显示密码').click();
+  root.render(<SignIn session={session} accept={accept} />);
+  const next = page.getByLabelText('新密码', { exact: true });
+  await expect.element(next, { timeout: 800 }).toHaveValue('');
+  await expect.element(next).toHaveAttribute('type', 'password');
 });

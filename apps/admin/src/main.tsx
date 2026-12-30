@@ -116,6 +116,12 @@ const bi = '数据分析',
   monitor = '应用监控',
   dataSpace = '数据管理',
   system = '系统管理';
+const spaceIcons: Record<string, LucideIcon> = {
+  [bi]: ChartNoAxesCombined,
+  [monitor]: Activity,
+  [dataSpace]: Database,
+  [system]: Settings,
+};
 const read = 'read:events';
 const groups: [string, string, Page[]][] = [
   [
@@ -392,19 +398,23 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
         role="group"
         aria-label="工作空间"
       >
-        {spaces.map((space) => (
-          <button
-            key={space}
-            aria-pressed={shownSpace === space}
-            onClick={() => {
-              if (small) chooseSpace(space);
-              else if (space !== currentSpace)
-                go(visible.find(([s, , items]) => s === space && items.length)![2][0][0]);
-            }}
-          >
-            {space}
-          </button>
-        ))}
+        {spaces.map((space) => {
+          const Icon = spaceIcons[space]!;
+          return (
+            <button
+              key={space}
+              aria-pressed={shownSpace === space}
+              onClick={() => {
+                if (small) chooseSpace(space);
+                else if (space !== currentSpace)
+                  go(visible.find(([s, , items]) => s === space && items.length)![2][0][0]);
+              }}
+            >
+              <Icon size={16} />
+              {space}
+            </button>
+          );
+        })}
       </div>
     );
   }
@@ -738,14 +748,15 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
           </header>
           <article data-page={page}>
             <div className="pagehead">
-              <div>
+              <div className="page-title">
                 <h1 tabIndex={-1}>{label}</h1>
                 <small>
+                  {timed && <CalendarDays size={13} />}
                   {timed ? windowLabel(range) : hints[page]}
                   {timed && shortened ? ' · 本页仅展示所选区间最后 ' + maxDays + ' 天' : ''}
                 </small>
               </div>
-              <div className="row">
+              <div className="row scope-controls">
                 {environment &&
                   !(page === 'boards' && filters.id) &&
                   ![
@@ -858,18 +869,20 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                         <Link2 />
                       </Button>
                     )}
-                    {preset !== '自定义' && !analytical && (
-                      <Choice
-                        label="自动刷新"
-                        value={auto}
-                        onChange={tick}
-                        options={['暂停刷新', '15 秒', '30 秒', '60 秒']}
-                      />
-                    )}
                   </>
                 )}
+              </div>
+              <div className="row page-actions">
+                {timed && preset !== '自定义' && !analytical && (
+                  <Choice
+                    label="自动刷新"
+                    value={auto}
+                    onChange={tick}
+                    options={['暂停刷新', '15 秒', '30 秒', '60 秒']}
+                  />
+                )}
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   aria-label={t('action.language')}
                   title={t('action.language')}
                   size="sm"
@@ -878,7 +891,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                   {useLocale() === 'zh-CN' ? 'EN' : '中文'}
                 </Button>
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   aria-label="刷新数据"
                   title="刷新数据"
                   size="icon"
@@ -1083,7 +1096,7 @@ function App() {
   if (session && !session.must_change) return <Workspace session={session} accept={accept} />;
   return (
     <div className="signin">
-      <div>
+      <div className="signin-card">
         <Logo />
         <h1>{session ? '设置新密码' : '登录'}</h1>
         <small>{session ? '首次登录需要修改临时密码。' : '使用管理员分配的成员账号登录。'}</small>

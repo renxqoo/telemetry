@@ -671,7 +671,21 @@ test.describe('产品运营', () => {
     await expect(page.getByText(/整体转化率.*66.67%.*2 \/ 3 人/)).toBeVisible();
     await expect(page.getByText(/整体转化率.*33.33%.*1 \/ 3 人/)).toBeVisible();
     await navigate(page, '漏斗分析');
+    await page.setViewportSize({ width: 390, height: 844 });
     await action('充值到账').click();
+    const payment = page.getByRole('group', { name: '步骤 3', exact: true });
+    const titleEnd = await payment
+      .getByText('选择支付方式', { exact: true })
+      .evaluate((el) => el.getBoundingClientRect().right);
+    const moveStart = await payment
+      .getByRole('button', { name: '上移步骤 3' })
+      .evaluate((el) => el.getBoundingClientRect().left);
+    expect(titleEnd).toBeLessThanOrEqual(moveStart);
+    const step = page.getByRole('group', { name: '步骤 5', exact: true });
+    expect(await step.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    expect(
+      await step.getByLabel('步骤 5 服务').evaluate((el) => el.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(390);
     await expect(page.getByLabel('步骤 5 事件', { exact: true })).toHaveValue('recharge_credited');
     await action('执行查询').click();
     await expect(page.getByText(/整体转化率.*50.00%.*1 \/ 2 人/)).toBeVisible();
@@ -741,4 +755,61 @@ test('服务监控窄屏能对比延迟，查看失败操作后仍只展示失�
   expect(values).toContain('50');
   await page.getByRole('button', { name: '清除耗时' }).click();
   await expect(statuses).toHaveCount(70);
+});
+
+test('漏斗多条件不挤占相邻步骤，窄屏移除条件后仍可按步骤查询', async ({ adminPage: page }) => {
+  await navigate(page, '漏斗分析');
+  const step = page.getByRole('group', { name: '步骤 2', exact: true });
+  const add = step.getByRole('button', { name: '添加筛选条件' });
+  await page.getByLabel('步骤 1 事件', { exact: true }).selectOption('smoke_event');
+  await page.getByLabel('步骤 2 事件', { exact: true }).selectOption('smoke_event');
+  await add.click();
+  await step.getByLabel('字段', { exact: true }).fill('service');
+  await step.getByLabel('值', { exact: true }).fill('web');
+  await add.click();
+  const services = await page
+    .getByLabel(/^步骤 [12] 服务$/)
+    .evaluateAll((fields) => fields.map((field) => field.getBoundingClientRect().left));
+  expect(services).toHaveLength(2);
+  expect(Math.abs(services[0] - services[1])).toBeLessThanOrEqual(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const second = step.getByRole('group', { name: '筛选条件 2' });
+  await second.getByLabel('运算符').selectOption('in');
+  expect(await step.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await second.getByRole('button', { name: '移除筛选条件' }).click();
+  await expect(step.getByLabel('值', { exact: true })).toHaveValue('web');
+  const query = page.waitForRequest(
+    (r) => r.url().endsWith('/v1/analytics/funnel') && r.method() === 'POST',
+  );
+  await page.getByRole('button', { name: '执行查询' }).click();
+  const { steps } = (await query).postDataJSON();
+  expect(steps[0]).not.toHaveProperty('filters');
+  expect(steps[1].filters).toEqual([{ field: 'service', op: 'eq', value: 'web' }]);
+  await expect(page.getByText(/整体转化率/)).toBeVisible();
+});
+
+test('接入中心固定操作列完整显示操作按钮', async ({ adminPage: page }) => {
+  await navigate(page, '接入中心');
+  const action = page
+    .getByRole('cell')
+    .filter({ has: page.getByRole('button', { name: '调试', exact: true }) })
+    .first();
+  await expect(action).toBeVisible();
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    expect(await action.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    for (const name of ['调试', '配置接入']) {
+      const button = action.getByRole('button', { name, exact: true });
+      await expect(button).toBeVisible();
+      expect(
+        await button.evaluate((el) => {
+          const text = document.createRange();
+          text.selectNodeContents(el);
+          return (
+            text.getBoundingClientRect().height <= parseFloat(getComputedStyle(el).lineHeight) + 1
+          );
+        }),
+      ).toBe(true);
+    }
+  }
 });

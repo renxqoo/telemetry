@@ -66,6 +66,7 @@ export function SignIn({
   }
   return (
     <form
+      key={session ? 'change-password' : 'sign-in'}
       className="stack"
       onSubmit={(e) => {
         e.preventDefault();

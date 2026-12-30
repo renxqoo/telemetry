@@ -1,3 +1,4 @@
+import { Braces, Play, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { PathFlow } from './path-flow';
 import { RetentionMatrix, RetentionWindow } from './retention';
 import { useState, useEffect, useRef } from 'react';
@@ -545,6 +546,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           ) : (
             !sql && (
               <Button variant="outline" disabled={invalid} onClick={() => mode(!json)}>
+                {json ? <SlidersHorizontal /> : <Braces />}
                 {json ? '切换表单' : '高级模式'}
               </Button>
             )
@@ -597,7 +599,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           />
         )}
         {tab === 'retention' && !matching && <RetentionWindow config={{ ...value, ...range }} />}
-        <div className="row">
+        <div className="row query-actions">
           {invalid && <Failure error="JSON 格式无效，请修正后再执行" />}
           {missingAccess && (
             <Failure error="分群分析需要全部服务及标签依赖权限，请移除分群或申请授权" />
@@ -606,10 +608,12 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           {!issue && hint && <small>{hint}</small>}
           {wrongGap && <Failure error="会话间隔需在 1 分钟至 1 天之间，精确到秒" />}
           <Button disabled={busy || blocked} onClick={() => void run()}>
+            <Play />
             {busy ? '执行中' : '执行查询'}
           </Button>
           {(behavior || customMetric) && (
             <Button variant="ghost" disabled={busy} onClick={reset}>
+              <RotateCcw />
               重置分析
             </Button>
           )}

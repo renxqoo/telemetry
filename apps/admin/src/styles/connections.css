@@ -242,7 +242,7 @@ article[data-page='debug'] .between > input {
   max-width: min(100%, 320px);
 }
 header select.production-env {
-  background: #fa9c191c;
+  background-color: #fa9c191c;
   color: #be6412;
 }
 .dark header select.production-env {

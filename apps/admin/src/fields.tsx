@@ -43,7 +43,6 @@ const optional: Record<string, Row> = {
   profile_rules: { property: '' },
   virtual_events: { match: {}, compute: [] },
   segments: { all: [], any: [], none: [] },
-  steps: { filters: [] },
   resource_quotas: {
     analytics: { per_second: 1, burst: 10 },
     replay_reads: { per_second: 1, burst: 10 },
@@ -350,14 +349,17 @@ function List({
     return Object.hasOwn(templates, field) ? templates[field] : '';
   }
   const cap = field === 'filters' ? 16 : field === 'group_by' ? 3 : Infinity;
+  const conditions = field === 'filters' && parent === 'steps';
   return (
-    <div className="stack formbox">
-      <div className="between">
-        <strong>
-          {name} · {items.length}
-        </strong>
+    <div className={conditions ? 'filter-list' : 'stack formbox'}>
+      <div className={conditions ? 'row filter-tools' : 'between'}>
+        {!conditions && (
+          <strong>
+            {name} · {items.length}
+          </strong>
+        )}
         <Button
-          variant="outline"
+          variant={conditions ? 'ghost' : 'outline'}
           size="sm"
           type="button"
           disabled={items.length >= cap}
@@ -401,6 +403,18 @@ function List({
             </Button>
           </div>
         );
+        if (conditions && object)
+          return (
+            <div
+              key={index}
+              className="filter-line"
+              role="group"
+              aria-label={name + ' ' + (index + 1)}
+            >
+              <Fields value={value} set={update} parent={field} />
+              {tools}
+            </div>
+          );
         return object ? (
           <div key={index} className="formbox stack">
             <div className="between">
@@ -427,6 +441,17 @@ function List({
           </div>
         );
       })}
+      {conditions && items.length > 1 && (
+        <Button
+          className="clear-filters"
+          type="button"
+          size="sm"
+          variant="ghost"
+          onClick={() => change([])}
+        >
+          清空筛选条件
+        </Button>
+      )}
     </div>
   );
 }
@@ -488,9 +513,10 @@ export function Fields({
           : { type: 'string', nullable: false, required: false };
   const remove = (key: string) =>
     set(Object.fromEntries(Object.entries(value).filter(([k]) => k !== key)));
+  const available = Object.entries(extra).filter(([key]) => !Object.hasOwn(value, key));
   return (
     <div className="fieldgrid">
-      {Object.entries(value).map(([key, v]) => {
+      {Object.entries(parent === 'steps' ? { filters: [], ...value } : value).map(([key, v]) => {
         const name = map || parent === 'userProperties' ? key : labelFor(parent, key);
         const change = (next: any) => set(nestedChange(parent, value, key, next));
         const options = Object.hasOwn(choices, key)
@@ -513,7 +539,11 @@ export function Fields({
           <List
             field={key}
             items={v}
-            change={(items) => (key === 'values' && !items.length ? remove(key) : change(items))}
+            change={(items) =>
+              !items.length && (key === 'values' || (parent === 'steps' && key === 'filters'))
+                ? remove(key)
+                : change(items)
+            }
             name={name}
             parent={parent}
             dataType={value.type}
@@ -614,21 +644,19 @@ export function Fields({
           <PropertyAdd data={value} set={set} initial={adding} />
         </div>
       )}
-      {Object.keys(extra).length > 0 && (
+      {available.length > 0 && (
         <div className="row wide">
-          {Object.entries(extra)
-            .filter(([k]) => !Object.hasOwn(value, k))
-            .map(([k, v]) => (
-              <Button
-                key={k}
-                variant="outline"
-                size="sm"
-                type="button"
-                onClick={() => set({ ...value, [k]: v })}
-              >
-                添加{labelFor(parent, k)}
-              </Button>
-            ))}
+          {available.map(([k, v]) => (
+            <Button
+              key={k}
+              variant="outline"
+              size="sm"
+              type="button"
+              onClick={() => set({ ...value, [k]: v })}
+            >
+              添加{labelFor(parent, k)}
+            </Button>
+          ))}
         </div>
       )}
     </div>

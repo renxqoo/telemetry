@@ -81,3 +81,17 @@ it('rejects non-local plain HTTP origins before submitting a browser key', () =>
       .origins,
   ).toEqual(['http://localhost:3000', 'https://app.example.com']);
 });
+it('步骤筛选只点一次即可编辑，移除最后一项后不会残留空筛选组', async () => {
+  const read = await mount({}, 'steps');
+  await button('添加筛选条件').click();
+  await expect
+    .element(page.getByLabelText('字段', { exact: true }), { timeout: 1200 })
+    .toBeVisible();
+  await page.getByLabelText('字段', { exact: true }).fill('prop.price');
+  await page.getByLabelText('运算符').selectOptions('gte');
+  await page.getByLabelText('值', { exact: true }).fill('12');
+  expect(read().filters).toEqual([{ field: 'prop.price', op: 'gte', value: 12 }]);
+  await button('移除筛选条件').click();
+  expect(read()).not.toHaveProperty('filters');
+  await expect.element(button('添加筛选条件')).toBeVisible();
+});

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { EventPicker, useObservedEvents } from './event-picker';
 import { funnelTemplates, matchEvents } from './funnel-templates';
-import { ArrowUp, Plus, X } from 'lucide-react';
+import { ArrowUp, Plus, Trash2, LayoutTemplate } from 'lucide-react';
 import { Button, DataTable, useApp } from './common';
 import { Fields } from './editor';
 import { eventLabel } from './bi-data';
@@ -18,14 +18,19 @@ export function FunnelSteps({
 }) {
   const { project } = useApp();
   const { observed } = useObservedEvents();
-  const filled = steps.some((step) => Object.values(step).some(Boolean));
+  const filled = steps.some((step) =>
+    Object.values(step).some((v) => (Array.isArray(v) ? v.length > 0 : Boolean(v))),
+  );
   const [scenario, select] = useState('');
   const hints = funnelTemplates[scenario];
 
   return (
     <div className="stack bi-steps">
-      <div className="row">
-        <span>漏斗模板</span>
+      <div className="row funnel-templates">
+        <span>
+          <LayoutTemplate size={15} />
+          漏斗模板
+        </span>
         {Object.entries(funnelTemplates).map(([key, stepsInTemplate]) => (
           <Button
             key={key}
@@ -47,8 +52,8 @@ export function FunnelSteps({
         ))}
         <small>
           {hints
-            ? hints.map((h) => h.title).join(' → ') + ' · 请核对匹配事件，补选空白步骤。'
-            : '仅对空白漏斗预填已登记或已收到的同名事件。'}
+            ? '请核对匹配的事件，并补选空白步骤。'
+            : '空白漏斗可自动匹配已登记或已收到的同名事件。'}
         </small>
       </div>
       {steps.map((step, index) => {
@@ -56,32 +61,36 @@ export function FunnelSteps({
         const update = (value: Row) => set(steps.map((s, i) => (i === index ? value : s)));
         const title = '步骤 ' + (index + 1);
         return (
-          <div key={index} className="formbox">
-            <div className="row">
+          <div key={index} className="funnel-step" role="group" aria-label={title}>
+            <div className="step-title">
               <b>
-                {title}
-                {hints?.[index] && <small> · {hints[index].title}</small>}
+                <span className="sr-only">步骤 </span>
+                {index + 1}
               </b>
-              <EventPicker
-                name={title + ' 事件'}
-                value={name}
-                catalog={catalog}
-                service={service}
-                change={(next) => update({ ...step, name: next })}
-              />
-              <select
-                aria-label={title + ' 服务'}
-                value={service ?? ''}
-                onChange={(e) => update({ ...step, service: e.target.value || undefined })}
-              >
-                <option value="">跟随全局服务</option>
-                {project.services.map((s) => (
-                  <option key={s}>{s}</option>
-                ))}
-              </select>
+              {hints?.[index] && <span>{hints[index].title}</span>}
+            </div>
+            <EventPicker
+              name={title + ' 事件'}
+              value={name}
+              catalog={catalog}
+              service={service}
+              change={(next) => update({ ...step, name: next })}
+            />
+            <select
+              aria-label={title + ' 服务'}
+              value={service ?? ''}
+              onChange={(e) => update({ ...step, service: e.target.value || undefined })}
+            >
+              <option value="">跟随全局服务</option>
+              {project.services.map((s) => (
+                <option key={s}>{s}</option>
+              ))}
+            </select>
+            <div className="step-actions">
               <Button
                 variant="ghost"
                 size="icon"
+                title={'上移' + title}
                 disabled={!index}
                 aria-label={'上移' + title}
                 onClick={() => {
@@ -97,6 +106,7 @@ export function FunnelSteps({
               <Button
                 variant="ghost"
                 size="icon"
+                title={'删除' + title}
                 disabled={steps.length <= 2}
                 aria-label={'删除' + title}
                 onClick={() => {
@@ -104,7 +114,7 @@ export function FunnelSteps({
                   set(steps.filter((_, i) => i !== index));
                 }}
               >
-                <X />
+                <Trash2 />
               </Button>
             </div>
             <Fields
@@ -116,6 +126,7 @@ export function FunnelSteps({
         );
       })}
       <Button
+        className="add-step"
         size="sm"
         variant="outline"
         disabled={steps.length >= 8}

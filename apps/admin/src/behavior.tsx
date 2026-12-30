@@ -1,3 +1,4 @@
+import { Plus } from 'lucide-react';
 import { EventPicker } from './event-picker';
 import { useState } from 'react';
 import { Button, Input, useApp } from './common';
@@ -353,11 +354,13 @@ export function BehaviorForm({
           ) : (
             <div>
               <Button
+                className="global-filter"
                 variant="ghost"
                 size="sm"
                 onClick={() => put('filters')([{ field: 'service', op: 'eq', value: '' }])}
               >
-                + 添加全局筛选
+                <Plus />
+                添加全局筛选
               </Button>
             </div>
           )}

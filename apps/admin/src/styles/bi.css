@@ -49,7 +49,7 @@
 }
 .bi-tabs select {
   border: 0;
-  background: transparent;
+  background-color: transparent;
   font-weight: 550;
 }
 .bi-tabs select option {
@@ -67,6 +67,7 @@
 .bi-picker {
   gap: 0;
   flex: 1 1 168px;
+  align-items: stretch;
   min-width: 0;
   max-width: 360px;
 }
@@ -75,13 +76,20 @@
   max-width: none;
   border-radius: 7px 0 0 7px;
   min-width: 0;
-  font-weight: 580;
+  font-weight: 500;
 }
 .bi-picker button {
-  border: 1px solid var(--border);
+  border: 1px solid var(--input);
   border-left: none;
+  height: auto;
+  color: var(--ink-muted);
+  background: var(--card);
   border-radius: 0 7px 7px 0;
   flex-shrink: 0;
+}
+.bi-picker button:hover {
+  color: var(--blue);
+  background: var(--tone);
 }
 .bi-controls .conditions {
   margin-top: 12px;
@@ -125,7 +133,7 @@
   padding: 17px 20px;
   text-align: left;
   min-width: 0;
-  box-shadow: 0 2px 6px #16345e04;
+  box-shadow: var(--surface-shadow);
   overflow: hidden;
 }
 .bi-kpi:hover,
@@ -477,13 +485,156 @@
     font-size: 11px;
   }
 }
-.bi-steps select {
-  min-width: 0;
-  max-width: 100%;
+.bi-steps {
+  container-type: inline-size;
+  gap: 0;
 }
-.bi-steps .formbox > .row > .bi-picker {
+.funnel-templates {
+  padding-bottom: 16px;
+  gap: 6px;
+}
+.funnel-templates span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-muted);
+  font-size: 13px;
+  margin-right: 6px;
+}
+.funnel-templates small {
+  margin-left: 4px;
+}
+.funnel-templates button {
+  border-radius: 6px;
+  padding-inline: 12px;
+}
+.funnel-templates button[aria-pressed='true'] {
+  background: var(--tone);
+  color: var(--blue);
+  border-color: var(--blue);
+  opacity: 1;
+}
+.funnel-step {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 30px minmax(0, 2.2fr) minmax(160px, 1fr) auto auto;
+  grid-template-areas: 'step event service tools actions';
+  padding: 14px 16px;
+  gap: 12px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+}
+.funnel-templates + .funnel-step {
+  border-radius: 10px 10px 0 0;
+}
+.funnel-step + .funnel-step {
+  border-top: 0;
+}
+.funnel-step:focus-within {
+  background: color-mix(in srgb, var(--tone) 52%, var(--card));
+}
+.step-title {
+  grid-area: step;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 600;
+}
+.step-title b {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  background: var(--card);
+  border: 1px solid color-mix(in srgb, var(--blue) 28%, var(--line));
+  border-radius: 50%;
+  color: var(--blue);
+}
+.funnel-step:where(:has(.step-title > span)) {
+  grid-template-columns: 130px minmax(0, 2.2fr) minmax(160px, 1fr) auto auto;
+}
+.funnel-step .bi-picker {
+  grid-area: event;
   max-width: none;
-  flex: 1 1 230px;
+}
+.funnel-step > select {
+  grid-area: service;
+  min-width: 0;
+}
+.step-actions {
+  grid-area: actions;
+  display: flex;
+  color: var(--ink-muted);
+  justify-self: end;
+  border-left: 1px solid var(--line);
+  padding-left: 8px;
+}
+.step-actions button:last-child:hover,
+.filter-line > .row button:last-child:hover {
+  color: var(--destructive);
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.funnel-step > .fieldgrid,
+.funnel-step > .fieldgrid > .fielditem:has(> .filter-list),
+.funnel-step .filter-list {
+  display: contents;
+}
+.funnel-step .filter-tools {
+  grid-area: tools;
+}
+.funnel-step .filter-line,
+.funnel-step > .fieldgrid > .fielditem {
+  grid-column: 2/-1;
+}
+.bi-steps .add-step {
+  color: var(--blue);
+  border-top: none;
+  border-radius: 0 0 10px 10px;
+  min-height: 40px;
+  box-shadow: none;
+}
+.query-actions {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+.query-actions > .failure {
+  flex-basis: 100%;
+}
+.query-actions [role='status'] {
+  margin-right: auto;
+}
+@container (max-width: 820px) {
+  .bi-steps .funnel-step {
+    grid-template-columns: minmax(0, 1.6fr) minmax(148px, 1fr);
+    grid-template-areas: 'step actions' 'event service' 'tools tools';
+    gap: 8px;
+    padding: 12px;
+  }
+  .funnel-step .filter-line,
+  .funnel-step > .fieldgrid > .fielditem {
+    grid-column: 1/-1;
+  }
+  .step-actions {
+    border: 0;
+  }
+  .funnel-templates small {
+    flex-basis: 100%;
+    margin: 2px 0 0;
+  }
+}
+@container (max-width: 450px) {
+  .bi-steps .funnel-step {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'step actions' 'event event' 'service service' 'tools tools';
+  }
+  .funnel-templates span {
+    width: 100%;
+  }
+  .funnel-templates button {
+    padding-inline: 8px;
+  }
 }
 .bi-funnel {
   display: grid;
@@ -571,7 +722,7 @@
 }
 .event-summary button {
   color: var(--blue);
-  margin-right: -8px;
+  padding-inline: 5px;
 }
 .registration-bar {
   height: 7px;
