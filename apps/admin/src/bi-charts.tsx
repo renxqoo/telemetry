@@ -1,3 +1,4 @@
+import { Geography } from './geography';
 import { ChangeReview } from './change-review';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
@@ -762,6 +763,7 @@ export function BiReport({
                 </Panel>
               )}
             </div>
+            {home && <Geography refreshKey={refreshKey} />}
             <Groups
               query={detail}
               data={groups}

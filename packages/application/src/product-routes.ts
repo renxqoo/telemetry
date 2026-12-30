@@ -1558,6 +1558,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       );
       return jsonResponse({
         items: page.items,
+        geography: page.geography,
         range: { from, to },
         next_cursor: page.nextCursor
           ? activityCursor.encode({ binding, after: page.nextCursor, from, to })

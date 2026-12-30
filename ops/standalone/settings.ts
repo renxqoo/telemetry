@@ -16,6 +16,7 @@ const settings = z
   .strictObject({
     deployment: z.literal('standalone'),
     server: z.strictObject({
+      geoip_db_path: directory.refine((path) => path.endsWith('.mmdb')).optional(),
       collector_port: port,
       query_port: port,
       worker_port: port,

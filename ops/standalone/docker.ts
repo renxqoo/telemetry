@@ -18,6 +18,7 @@ function compose(app: Deployment, args: string[], print = false) {
       join(app.dir, 'env/release.env'),
       '-f',
       join(app.dir, 'compose.yml'),
+      ...(app.config.server.geoip_db_path ? ['-f', join(app.dir, 'env/geoip.compose.json')] : []),
       ...args,
     ],
     {

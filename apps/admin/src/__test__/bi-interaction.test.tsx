@@ -1,3 +1,4 @@
+import { People } from '../operations';
 import { BoardTemplates } from '../board-templates';
 import { Overview } from '../dashboard';
 import { LlmObservability } from '../llm';
@@ -1603,6 +1604,121 @@ it('质量巡检不能把未登记和已登记事件字段不合规混成一个�
       await page.getByRole('button', { name: '只看未登记' }).click();
       expect(root.querySelector('tbody')?.textContent).toContain('other');
       expect(root.querySelector('tbody')?.textContent).not.toContain('order');
+    },
+  );
+});
+
+it('ranks browser users and drills into the selected city without losing parent dimensions', async () => {
+  const original = reportContext([['visit', 80]], []);
+  let selected: unknown, query: unknown;
+  await withScreen(
+    <EventReport home catalog={{ events: {} }} />,
+    async (root) => {
+      await expect.element(page.getByRole('button', { name: '分析地域 中国' })).toBeVisible();
+      expect(root.querySelector('.geo-rank')?.textContent).toContain('7 人');
+      expect(root.textContent).toContain('缺少国家或地区的事件 3 条');
+      await page.getByRole('button', { name: '城市' }).click();
+      await page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' }).click();
+      const browser = { field: 'source', op: 'eq', value: 'browser' };
+      expect(query).toMatchObject({
+        environment: 'test',
+        service: 'web',
+        kind: 'event',
+        metric: 'unique_users',
+        filters: [browser],
+        group_by: ['ctx.country', 'ctx.region', 'ctx.city'],
+      });
+      expect(selected).toMatchObject({
+        metric: 'unique_users',
+        conditions: [
+          browser,
+          { field: 'ctx.country', op: 'eq', value: 'CN' },
+          { field: 'ctx.region', op: 'eq', value: 'GD' },
+          { field: 'ctx.city', op: 'eq', value: 'Shenzhen' },
+        ],
+      });
+    },
+    {
+      ...original,
+      scope: { environment: 'test', service: 'web' },
+      go: (_: string, value: unknown) => {
+        selected = value;
+      },
+      request: async (...args: Parameters<typeof original.request>) => {
+        const body = args[3];
+        if (Array.isArray(body.group_by) && body.group_by[0] === 'ctx.country') {
+          query = body;
+          return {
+            range,
+            rows: [
+              {
+                group: { 'ctx.country': 'CN', 'ctx.region': 'GD', 'ctx.city': 'Shenzhen' },
+                unique_users: 7,
+                event_count: 30,
+              },
+              { group: { 'ctx.country': 'unknown' }, unique_users: 2, event_count: 3 },
+            ],
+          };
+        }
+        return original.request(...args);
+      },
+    },
+  );
+});
+it('explains failed automatic lookups separately from reported and historical countries', async () => {
+  const geography = {
+    browser_events: 10,
+    country: 6,
+    region: 2,
+    city: 1,
+    resolved: 3,
+    attempted: 7,
+    success_rate: 3 / 7,
+    sources: {
+      proxy: 1,
+      mmdb: 2,
+      reported: 2,
+      unmarked: 1,
+      missing_ip: 3,
+      not_configured: 1,
+      no_match: 0,
+      resolver_error: 0,
+    },
+  };
+  await withScreen(<QualityReport data={{ ...archived, geography }} />, async (root) => {
+    expect(root.textContent).toContain('42.86%');
+    expect(root.textContent).toContain('缺少客户端地址 3 条');
+    expect(root.textContent).toContain('业务自报 2 条');
+    expect(root.textContent).toContain('未配置解析库 1 条');
+  });
+});
+it('shows first and latest visits even when the user profile is missing', async () => {
+  await withScreen(
+    <People />,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('中国 / GD / Shenzhen');
+      expect(root.textContent).toContain('首次访问');
+      expect(root.textContent).toContain('最近访问');
+      expect(root.textContent).toContain('地域未知');
+      expect(root.textContent).toContain('该用户尚无画像');
+    },
+    {
+      page: 'people',
+      environment: 'test',
+      filters: { user_id: 'u1' },
+      can: (permission: string) => permission === 'read:events',
+      request: async (path: string) => {
+        if (path.endsWith('/profile')) throw new Error('no profile', { cause: 'not_found' });
+        if (path.endsWith('/timeline'))
+          return {
+            items: [],
+            geography: {
+              first: { occurred_at: range.from, country: 'CN', region: 'GD', city: 'Shenzhen' },
+              latest: { occurred_at: range.to },
+            },
+          };
+        return {};
+      },
     },
   );
 });

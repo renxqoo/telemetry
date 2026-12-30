@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { adminFixture, seedTelemetry } from './admin.js';
 import { buildAdmin } from '../../apps/admin/build.js';
 
-const [directory, mode, port] = process.argv.slice(2);
+const [directory, mode, port, scenario] = process.argv.slice(2);
 if (!directory || !['development', 'production'].includes(mode))
   throw new Error('Expected a test output directory and mode');
 await buildAdmin(directory, mode);
@@ -19,6 +19,15 @@ process.once('SIGINT', () => void stop());
 process.once('SIGTERM', () => void stop());
 try {
   await seedTelemetry(client, projectId, 1200);
+  if (scenario === 'geography') {
+    await client.query(
+      `INSERT INTO telemetry.telemetry_events(project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,policy_version,retain_until)
+    SELECT $1,'test','web','browser',now()-interval '1 minute',gen_random_uuid()::text,'event',now()-n*interval '1 minute','1','web','smoke_event','{}',
+      jsonb_strip_nulls(jsonb_build_object('user_id',uid,'country',country,'region',region,'city',city,'geo_resolution',resolution)),'v1',now()+interval '1 day'
+    FROM (VALUES (4,'geo-reader','CN','GD','Shenzhen','mmdb'),(3,'geo-reader','CN','GD','Shenzhen','mmdb'),(2,'geo-reader','CN','SH','Shanghai','proxy'),(1,'geo-unknown',null,null,null,'missing_ip')) v(n,uid,country,region,city,resolution)`,
+      [projectId],
+    );
+  }
   await writeFile(join(directory, 'session.json'), JSON.stringify({ origin, login, password }), {
     mode: 0o600,
   });

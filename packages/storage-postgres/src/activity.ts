@@ -142,6 +142,7 @@ export async function accountActivity(
     if (access.allowedKinds?.includes('error')) kinds.add('error');
     if (access.readLogs) kinds.add('log');
   }
+  const includeVisits = signals.includes('event');
   const parts: string[] = [];
   if (signals.some((s) => s === 'event' || s === 'error' || s === 'log')) {
     parts.push(`SELECT received_at,service,kind AS signal,event_id AS id,source,jsonb_strip_nulls(jsonb_build_object(
@@ -172,16 +173,31 @@ export async function accountActivity(
     [...kinds],
     `WITH evidence AS (
    SELECT e.received_at,e.service,e.kind,e.source,e.event_id,e.name,e.occurred_at,e.ctx_session_id,e.ctx_trace_id,e.level,${accountIdSql} AS account_id
+   ${includeVisits ? `,e.ctx_country AS country,e.context->>'region' AS region,e.context->>'city' AS city` : ''}
    FROM telemetry.telemetry_events e ${identityJoinSql}
    WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[]) AND e.received_at>=$5::timestamptz
    AND e.received_at<$6::timestamptz AND e.retain_until>transaction_timestamp()
    AND (${signals.includes('trace') ? 'e.ctx_trace_id IS NOT NULL OR ' : ''}${accountIdSql}=${resolvedUserSql('$4')})
- ), activity(received_at,service,signal,id,source,details) AS (
+ )${
+   includeVisits
+     ? `, visits AS (
+    SELECT occurred_at,received_at,service,event_id,country,region,city FROM evidence
+    WHERE kind='event' AND source='browser' AND account_id=${resolvedUserSql('$4')}
+ )`
+     : ''
+ }, activity(received_at,service,signal,id,source,details) AS (
    ${parts.join(' UNION ALL ')}
  ), ordered AS (
    SELECT *,jsonb_build_array(service,signal,id,source)::text COLLATE "C" AS activity_key FROM activity WHERE signal=ANY($7::text[])
  )
- SELECT *,to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS precise FROM ordered
+ SELECT *,to_char(received_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS precise
+ ${
+   includeVisits
+     ? `,(SELECT row_to_json(v) FROM (SELECT occurred_at,country,region,city FROM visits ORDER BY occurred_at,received_at,service,event_id LIMIT 1) v) AS first_visit,
+ (SELECT row_to_json(v) FROM (SELECT occurred_at,country,region,city FROM visits ORDER BY occurred_at DESC,received_at DESC,service DESC,event_id DESC LIMIT 1) v) AS latest_visit`
+     : ''
+ }
+ FROM ordered
  WHERE $8::timestamptz IS NULL OR (received_at,activity_key) ${order === 'asc' ? '>' : '<'} ($8::timestamptz,$9::text COLLATE "C")
  ORDER BY received_at ${dir},activity_key ${dir} LIMIT $10`,
     [
@@ -207,8 +223,28 @@ export async function accountActivity(
       : {}),
     ...(r.details.started_at ? { started_at: new Date(r.details.started_at).toISOString() } : {}),
   }));
+  function visit(
+    row: {
+      occurred_at: string;
+      country: string | null;
+      region: string | null;
+      city: string | null;
+    } | null,
+  ) {
+    return row
+      ? {
+          occurred_at: new Date(row.occurred_at).toISOString(),
+          ...(row.country && { country: row.country }),
+          ...(row.region && { region: row.region }),
+          ...(row.city && { city: row.city }),
+        }
+      : null;
+  }
   return {
     items,
+    ...(includeVisits && {
+      geography: { first: visit(rows[0]?.first_visit), latest: visit(rows[0]?.latest_visit) },
+    }),
     nextCursor: last
       ? { received_at: last.precise as string, activity_key: last.activity_key as string }
       : null,

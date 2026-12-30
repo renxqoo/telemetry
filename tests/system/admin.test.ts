@@ -153,6 +153,7 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
       to: new Date().toISOString(),
     };
     const clean = await call('analytics/governance', 'POST', qualityWindow);
+    expect(clean.geography).toMatchObject({ browser_events: 0, attempted: 0, success_rate: null });
     expect(clean.compliance).toEqual({ inspected: 16, conforming: 16, score: 100 });
     await call(
       'analytics/query?async=true&interval_seconds=2592000',

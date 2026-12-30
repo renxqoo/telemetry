@@ -105,6 +105,46 @@ function visualHealth(project: ProjectConfiguration, rows: StoredEvent[]) {
   }));
 }
 
+function geography(rows: StoredEvent[]) {
+  const sources = {
+    proxy: 0,
+    mmdb: 0,
+    reported: 0,
+    conflict: 0,
+    missing_ip: 0,
+    not_configured: 0,
+    no_match: 0,
+    resolver_error: 0,
+    unmarked: 0,
+  };
+  let browser_events = 0,
+    country = 0,
+    region = 0,
+    city = 0;
+  for (const row of rows) {
+    if (row.source !== 'browser' || row.kind !== 'event') continue;
+    browser_events++;
+    if (row.context?.country) country++;
+    if (row.context?.region) region++;
+    if (row.context?.city) city++;
+    const code = row.context?.geo_resolution;
+    if (code && Object.hasOwn(sources, code)) sources[code]++;
+    else sources.unmarked++;
+  }
+  const attempted = browser_events - sources.reported - sources.unmarked;
+  const resolved = sources.proxy + sources.mmdb;
+  return {
+    browser_events,
+    country,
+    region,
+    city,
+    attempted,
+    resolved,
+    success_rate: attempted ? resolved / attempted : null,
+    sources,
+  };
+}
+
 export function qualityReport(
   project: ProjectConfiguration,
   rows: StoredEvent[],
@@ -227,6 +267,7 @@ export function qualityReport(
   const inspected = details.reduce((n, row) => n + row.count, 0);
   const conforming = details.reduce((n, row) => n + row.conforming, 0);
   return {
+    geography: geography(rows),
     compliance: {
       inspected,
       conforming,

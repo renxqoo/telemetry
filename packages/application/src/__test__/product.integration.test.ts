@@ -1384,6 +1384,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       city: 'Shenzhen',
     });
 
+    const geoFrom = new Date().toISOString();
     const geoEventId = randomUUID();
     const geoIngest = await inject(geoCollector, {
       method: 'POST',
@@ -1461,6 +1462,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       method: 'POST',
       url: '/v1/ingest/browser?dry_run=true',
       headers: {
+        'x-forwarded-for': '203.0.113.9',
         origin: 'https://app.example.com',
         'content-type': 'application/json',
       },
@@ -1525,6 +1527,80 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     expect(geoQueryList.statusCode).toBe(200);
     expect(geoQueryList.json().items.map((i: { id: string }) => i.id)).toEqual([geoEventId]);
 
+    expect(geoQueryList.json().items[0].context.geo_resolution).toBe('proxy');
+    const geoBatch = (contexts: object[], forwarded?: string) =>
+      inject(geoCollector, {
+        method: 'POST',
+        url: '/v1/ingest/browser',
+        headers: {
+          origin: 'https://app.example.com',
+          'content-type': 'application/json',
+          ...(forwarded ? { 'x-forwarded-for': forwarded } : {}),
+        },
+        payload: {
+          schema_version: '1',
+          project_key: 'pub_demo',
+          environment: 'production',
+          service: 'web',
+          release: '2.3.0',
+          build_id: 'web-build-5',
+          events: contexts.map((context) => ({
+            id: randomUUID(),
+            occurred_at: new Date().toISOString(),
+            kind: 'event',
+            name: 'geo_resolved',
+            properties: {},
+            context,
+          })),
+        },
+      });
+    expect((await geoBatch([{ geo_resolution: 'mmdb' }])).statusCode).toBe(400);
+    expect(
+      (
+        await geoBatch(
+          [{ city: '203.0.113.9' }, { country: 'US', region: 'CA' }, { city: 'Shanghai' }],
+          '203.0.113.9',
+        )
+      ).statusCode,
+    ).toBe(200);
+    expect((await geoBatch([{}])).statusCode).toBe(200);
+    const locations = await inject(queryApi, {
+      method: 'GET',
+      url: '/v1/events?environment=production&name=geo_resolved',
+      headers: { authorization: operatorAuth },
+    });
+    expect(locations.statusCode).toBe(200);
+    expect(locations.json().items.map((row: { context: object }) => row.context)).toEqual(
+      expect.arrayContaining([
+        { country: 'SG', region: '01', city: 'Singapore', geo_resolution: 'mmdb' },
+        { country: 'US', region: 'CA', geo_resolution: 'reported' },
+        { geo_resolution: 'missing_ip' },
+        { city: 'Shanghai', geo_resolution: 'conflict' },
+      ]),
+    );
+    expect(JSON.stringify(locations.json())).not.toContain('203.0.113.9');
+    const inspection = await inject(queryApi, {
+      method: 'POST',
+      url: '/v1/analytics/governance',
+      headers: { authorization: operatorAuth },
+      payload: {
+        environment: 'production',
+        service: 'web',
+        from: geoFrom,
+        to: new Date(Date.now() + 1).toISOString(),
+      },
+    });
+    expect(inspection.statusCode).toBe(200);
+    expect(inspection.json().geography).toMatchObject({
+      browser_events: 5,
+      country: 3,
+      region: 3,
+      city: 3,
+      attempted: 4,
+      resolved: 2,
+      success_rate: 1 / 2,
+      sources: { proxy: 1, mmdb: 1, reported: 1, missing_ip: 1, conflict: 1 },
+    });
     const geoBreakdownRes = await inject(queryApi, {
       method: 'GET',
       url: '/v1/analytics/breakdown?environment=production&dimension=country&event_name=geo_landing',

@@ -147,3 +147,13 @@ sudo ./telemetry doctor
 健康与指标从回环或受控监控侧读取。代理覆盖客户端传入的 `X-Forwarded-For`，并剥离外部提供的 CDN/IP/地理标头，只接收可信上游生成的值。保留 Authorization、Origin、Content-Type 和 `X-OneAster-Environment`。在入口按真实客户端 IP 限制浏览器采集的请求速率和并发，应用在解析请求体前按 IP 和 Origin 限制浏览器请求数，并按 IP 和项目限制事件数。公开浏览器事件可由客户端构造，需要可信来源的指标可在分析查询中限定 `source=server`，或使用只接收服务端采集的服务。告警默认只使用经过认证的服务端信号。Worker 出站只允许必要目的地，封锁内部、回环和链路本地网段。请求体上限须覆盖已启用的应用入口限制。使用当前代理的原生命令校验配置，再 reload。
 
 上线验收包含正式域名的 DNS 和证书校验、授权写入和按 ID 查回、匿名查询返回 401、公开入口的 /ready 与 /metrics 不可访问，以及既有站点状态对照。写入测试使用专用验收事件。通过后再切 SDK 或业务流量。
+
+## 浏览器地域解析
+
+采集器可使用可信反向代理提供的地域，也可用本地 GeoIP City 数据库解析客户端地址。两者都不需要浏览器 SDK 上报 IP。没有配置数据源时仍可正常采集，历史缺失地域无法从平台回填。
+
+1. 确认采集器的直接上游与项目所在配置的 `trusted_proxies` 一致。只信任受控的代理地址。公网入口覆盖 `X-Forwarded-For`，逐跳保留可校验的来源链，清除客户端自带的 `CF-Connecting-IP`、`X-Real-IP` 以及 Cloudflare、Vercel、CloudFront、`X-Geo-*` 地域头。使用 CDN 时仅转发经过来源验证的地域信息，例如 `CF-IPCountry`、`CF-Region-Code`、`CF-IPCity`。
+2. 使用本地查询时自行准备有使用许可的 City MMDB 常规文件，大小不超过 256 MiB，放在服务可以读取的目录。将 `geoip_db_path: /etc/telemetry/GeoLite2-City.mmdb` 加到 `telemetry.yaml` 的 `server` 节点，按实际绝对路径填写。原生服务直接读取，单机 Docker 包只向采集器只读挂载。首次安装或按升级流程应用，更新库后重新加载采集器，替换挂载文件时重新创建容器。库文件不可用会导致配置了该文件的采集器启动失败。
+3. 用浏览器从已知出口访问，先用 `/v1/ingest/browser?dry_run=true` 核对 `projected_events` 的地域，再检查新事件的 `context.geo_resolution`、质量巡检的自动解析成功率及未解析原因。核对多个出口，避免全部解析为代理机房。IP 只参与请求处理和本地查询，地域功能不记录原始地址，也不调用外部定位服务。
+
+一次升级窗口内完成切换，无需数据迁移。回退时移除可选配置，按升级流程重新应用，必要时恢复前一发布包与对应配置。保留对可信代理的来源校验。

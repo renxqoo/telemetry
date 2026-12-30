@@ -55,12 +55,19 @@ async function navigate(page: Page, label: string) {
   await page.getByRole('button', { name: space, exact: true }).click();
   await page.locator('nav').getByRole('button', { name: label, exact: true }).click();
 }
-const test = base.extend<{ adminPage: Page }>({
-  adminPage: async ({ page }, use, info) => {
+const test = base.extend<{ adminPage: Page; geography: boolean }>({
+  geography: [false, { option: true }],
+  adminPage: async ({ page, geography }, use, info) => {
     const dir = await mkdtemp(join(process.env.TELEMETRY_E2E_STATE_DIR!, 'admin-'));
     const server = spawn(
       'bun',
-      ['--no-env-file', 'tests/support/admin-server.ts', dir, info.project.name],
+      [
+        '--no-env-file',
+        'tests/support/admin-server.ts',
+        dir,
+        info.project.name,
+        ...(geography ? ['0', 'geography'] : []),
+      ],
       { stdio: ['ignore', 'pipe', 'inherit'] },
     );
     const closed = once(server, 'exit');
@@ -103,6 +110,7 @@ test('operators can inspect populated dashboards, open project policy settings a
 }) => {
   const nav = (text: string) => navigate(page, text);
   await expect(page.getByRole('heading', { name: '数据概览' })).toBeVisible();
+  await expect(page.getByText('当前范围没有浏览器事件')).toBeVisible();
   const cards = page.locator('.bi-kpi');
   await expect(cards.nth(0)).toContainText('480');
   await expect(cards.nth(1)).toContainText('7');
@@ -256,6 +264,7 @@ test('operators can inspect populated dashboards, open project policy settings a
   await nav('质量巡检');
   await action('执行查询').click();
   await expect(page.locator('.quality-score')).toContainText('100 / 100');
+  await expect(page.getByText('样本中没有浏览器事件，暂无地域解析结果')).toBeVisible();
   await nav('日志检索');
   await page.getByRole('button', { name: '下页' }).click();
   await expect(page.locator('.pager')).toContainText('第 2 页');
@@ -633,4 +642,37 @@ test('路径的重复折叠和事件排除同时生效', async ({ adminPage: pag
     filters: [{ field: 'name', op: 'neq', value: 'technical_ping' }],
   });
   expect(path.status()).toBe(200);
+});
+
+test.describe('浏览器地域', () => {
+  test.use({ geography: true });
+  test('国家内去重、城市下钻、访问时间和解析成功率使用同一批浏览器事件', async ({
+    adminPage: page,
+  }) => {
+    const country = page.getByRole('button', { name: '分析地域 中国', exact: true });
+    await expect(country).toContainText('1 人');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page
+      .getByRole('group', { name: '地域层级' })
+      .getByRole('button', { name: '城市' })
+      .click();
+    const city = page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' });
+    await expect(city).toContainText('1 人');
+    expect(
+      await page.locator('.geo-rank').evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    await page.setViewportSize({ width: 1366, height: 900 });
+    await city.click();
+    await expect(page.locator('.conditions')).toContainText('Shenzhen');
+    await expect(page.locator('.bi-kpi').first()).toContainText('2');
+    await navigate(page, '用户画像');
+    await page.getByLabel('用户 ID', { exact: true }).fill('geo-reader');
+    await page.locator('form.filters').getByRole('button', { name: '查询', exact: true }).click();
+    const visits = page.getByLabel('所选时段内的浏览器访问地域');
+    await expect(visits.locator('b')).toHaveText(['中国 / GD / Shenzhen', '中国 / SH / Shanghai']);
+    await navigate(page, '质量巡检');
+    await page.getByRole('button', { name: '执行查询', exact: true }).click();
+    await expect(page.locator('.geo-quality')).toContainText('75.00%');
+    await expect(page.locator('.geo-quality')).toContainText('缺少客户端地址 1 条');
+  });
 });

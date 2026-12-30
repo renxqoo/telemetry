@@ -556,3 +556,45 @@ it('does not omit authorized errors from path drilldown audits or show error nod
     await admin.end();
   }
 });
+
+it('keeps first and latest browser visits across pages without mixing servers, other users or other services', async () => {
+  const user_id = 'location_reader';
+  const visit = (offset: number, city?: string) =>
+    item('visit', user_id, offset, {
+      context: { user_id, ...(city ? { country: 'CN', city } : {}) },
+    });
+  await append([visit(2, 'Shenzhen'), visit(1, 'Shanghai'), visit(3)], 'browser');
+  await append([visit(0, 'Beijing')], 'browser', 'api');
+  await append([visit(4, 'Beijing')]);
+  await append(
+    [
+      item('visit', 'someone_else', 0, {
+        context: {
+          user_id: 'someone_else',
+          country: 'US',
+          city: 'Boston',
+          trace_id: '4'.repeat(32),
+        },
+      }),
+    ],
+    'browser',
+  );
+  const route =
+    'users/' + user_id + '/timeline?environment=test&service=web&limit=1&signals=event,trace';
+  const page = await request(route);
+  expect(page.geography).toEqual({
+    first: { occurred_at: at(1), country: 'CN', city: 'Shanghai' },
+    latest: { occurred_at: at(3) },
+  });
+  expect(
+    (await request(route.replace('event,trace', 'event'), undefined, 200, 'restricted.' + limited))
+      .geography,
+  ).toEqual(page.geography);
+  expect(page.next_cursor).toBeTruthy();
+  expect(
+    (await request(route + '&cursor=' + encodeURIComponent(page.next_cursor))).geography,
+  ).toEqual(page.geography);
+  expect(
+    (await request('users/' + user_id + '/timeline?environment=test&signals=log')).geography,
+  ).toBeUndefined();
+});

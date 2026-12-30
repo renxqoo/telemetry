@@ -40,6 +40,8 @@ import {
   loadMmdbGeoResolver,
   resolveClientIp,
   resolveRequestGeo,
+  mergeGeo,
+  sanitizeGeoInfo,
   type GeoInfo,
   type GeoResolver,
   type HeaderSource,
@@ -1077,17 +1079,29 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         }
         throw error;
       }
-      if (source === 'browser') {
-        const edgeGeo = resolveRequestGeo(peerRequest, configuration, options.geoResolver);
-        if (edgeGeo) {
-          for (const item of projected) {
-            const nextContext = { ...item.context };
-            if (!nextContext.country && edgeGeo.country) nextContext.country = edgeGeo.country;
-            if (!nextContext.region && edgeGeo.region) nextContext.region = edgeGeo.region;
-            if (!nextContext.city && edgeGeo.city) nextContext.city = edgeGeo.city;
-            item.context = nextContext;
-          }
-        }
+      const automatic =
+        source === 'browser'
+          ? resolveRequestGeo(peerRequest, configuration, options.geoResolver, clientIp)
+          : undefined;
+      for (const item of projected) {
+        const { country, region, city, ...other } = item.context ?? {};
+        const reported = sanitizeGeoInfo({ country, region, city });
+        const location = mergeGeo(reported, automatic?.geo);
+        const context = {
+          ...other,
+          ...location,
+          ...(automatic && item.kind === 'event' && !dryRun
+            ? {
+                geo_resolution: reported?.country
+                  ? 'reported'
+                  : automatic.geo?.country && !location?.country
+                    ? 'conflict'
+                    : automatic.resolution,
+              }
+            : {}),
+        };
+        if (Object.keys(context).length) item.context = context;
+        else delete item.context;
       }
       if (dryRun) {
         return jsonResponse({

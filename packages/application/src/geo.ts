@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { clipUtf8 } from '../../protocol/src/index.js';
+import type { GeoResolution } from '../../protocol/src/types.js';
 import type { Configuration } from './config.js';
 import { ipToBigInt, ipv4ToBytes, ipv6ToBytes, matchesCidr, normalizeIp } from './ip.js';
 
@@ -59,6 +60,7 @@ export function sanitizeGeoLabel(raw: unknown): string | undefined {
   const clean = stripControlChars(text).replace(/\s+/g, ' ').trim();
   if (!clean) return undefined;
   const clipped = clipUtf8(clean, 64).value;
+  if (clipped.includes(':') || /(?:\d{1,3}\.){3}\d{1,3}/.test(clipped)) return undefined;
   return clipped || undefined;
 }
 
@@ -457,52 +459,61 @@ export function resolveClientIp(
   if (trustedProxy) {
     const forwarded = readHeader(request.headers, ['x-forwarded-for']);
     if (forwarded) {
-      const hops: string[] = [];
-      for (const part of forwarded.split(',')) {
-        const parsed = normalizeIp(part);
-        if (parsed) hops.push(parsed);
+      const hops = forwarded.split(',');
+      for (let i = hops.length - 1; i >= 0; i -= 1) {
+        const hop = normalizeIp(hops[i]);
+        if (!hop) return remoteAddress;
+        if (!isTrustedProxyPeer(hop, configuration.trusted_proxies)) return hop;
       }
-      if (hops.length > 0) {
-        for (let i = hops.length - 1; i >= 0; i -= 1) {
-          const hop = hops[i]!;
-          if (!isTrustedProxyPeer(hop, configuration.trusted_proxies)) return hop;
-        }
-        return hops[0];
-      }
+      return remoteAddress;
     }
     const edgeIp = normalizeIp(readHeader(request.headers, ['cf-connecting-ip', 'x-real-ip']));
     if (edgeIp) return edgeIp;
-    return remoteAddress;
   }
   return remoteAddress;
+}
+
+export function mergeGeo(primary?: GeoInfo, fallback?: GeoInfo): GeoInfo | undefined {
+  if (!primary) return fallback;
+  if (!fallback) return primary;
+  if (
+    (primary.country && fallback.country && primary.country !== fallback.country) ||
+    (primary.region && fallback.region && primary.region !== fallback.region) ||
+    (primary.city && fallback.city && primary.city !== fallback.city)
+  )
+    return primary;
+  return { ...fallback, ...primary };
 }
 
 export function resolveRequestGeo(
   request: PeerRequest,
   configuration: Configuration,
   geoResolver?: GeoResolver,
-): GeoInfo | undefined {
-  const remoteAddress = request.remoteAddress;
-  const trustedProxy = isTrustedProxyPeer(remoteAddress, configuration.trusted_proxies);
-  const fromHeaders = trustedProxy ? extractGeoFromHeaders(request.headers) : undefined;
-  let fromResolver: GeoInfo | undefined;
-  if (geoResolver && (!fromHeaders?.country || !fromHeaders.region || !fromHeaders.city)) {
-    const clientIp = resolveClientIp(request, configuration);
-    if (clientIp) {
-      try {
-        fromResolver = sanitizeGeoInfo(geoResolver(clientIp));
-      } catch {
-        fromResolver = undefined;
-      }
-    }
+  clientIp = resolveClientIp(request, configuration),
+): { geo?: GeoInfo; resolution: Exclude<GeoResolution, 'reported'> } {
+  const trusted = isTrustedProxyPeer(request.remoteAddress, configuration.trusted_proxies);
+  const edge = trusted ? extractGeoFromHeaders(request.headers) : undefined;
+  function result(
+    reason: 'missing_ip' | 'not_configured' | 'no_match' | 'resolver_error',
+    local?: GeoInfo,
+  ): { geo?: GeoInfo; resolution: Exclude<GeoResolution, 'reported'> } {
+    const geo = mergeGeo(edge, local);
+    const resolution = edge?.country
+      ? 'proxy'
+      : geo?.country
+        ? 'mmdb'
+        : local?.country
+          ? 'conflict'
+          : reason;
+    return { resolution, ...(geo && { geo }) };
   }
-  const country = fromHeaders?.country ?? fromResolver?.country;
-  const region = fromHeaders?.region ?? fromResolver?.region;
-  const city = fromHeaders?.city ?? fromResolver?.city;
-  if (!country && !region && !city) return undefined;
-  return {
-    ...(country ? { country } : {}),
-    ...(region ? { region } : {}),
-    ...(city ? { city } : {}),
-  };
+  if (edge?.country && edge.region && edge.city) return { resolution: 'proxy', geo: edge };
+  if (!clientIp || isTrustedProxyPeer(clientIp, configuration.trusted_proxies))
+    return result('missing_ip');
+  if (!geoResolver) return result('not_configured');
+  try {
+    return result('no_match', sanitizeGeoInfo(geoResolver(clientIp)));
+  } catch {
+    return result('resolver_error');
+  }
 }

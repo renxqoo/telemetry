@@ -143,3 +143,31 @@ test('console access and local instance probes are confined to an enabled query 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('the configured GeoIP file reaches only the collector and is mounted read-only in Docker', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tlm-geo-'));
+  try {
+    const keys = credentials(join(dir, 'credentials.json'), true);
+    const path = '/etc/telemetry/City.mmdb';
+    const settings = parseSettings(source.replace('server:', 'server:\n  geoip_db_path: ' + path));
+    const env = (name: string) => readFileSync(join(dir, name + '.env'), 'utf8');
+    writeEnvironments(dir, settings, 'small', keys);
+    expect(env('collector')).toContain('TELEMETRY_GEOIP_DB_PATH=' + path + '\n');
+    writeEnvironments(dir, settings, 'small', keys, 'test-image');
+    const overlay = JSON.parse(readFileSync(join(dir, 'geoip.compose.json'), 'utf8'));
+    expect(Object.keys(overlay.services)).toEqual(['collector']);
+    const [volume] = overlay.services.collector.volumes;
+    expect(volume).toMatchObject({
+      source: path,
+      read_only: true,
+      bind: { create_host_path: false },
+    });
+    expect(env('collector')).toContain('TELEMETRY_GEOIP_DB_PATH=' + volume.target + '\n');
+    for (const name of ['query-api', 'worker']) expect(env(name)).not.toContain('GEOIP');
+    expect(() =>
+      parseSettings(source.replace('server:', 'server:\n  geoip_db_path: /etc/../bad.mmdb')),
+    ).toThrow();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -19,6 +19,7 @@ import { useEditor, Fields } from './editor';
 import { encode, pick, period, interval, display, title, type Row } from './model';
 import { lazy } from 'react';
 const UserDirectory = lazy(() => import('./pivot').then((m) => ({ default: m.UserDirectory })));
+import { VisitGeography } from './geography';
 import { Journey } from './user-journey';
 import { JobReport } from './report-inbox';
 import { Trend } from './charts';
@@ -349,6 +350,9 @@ export function People() {
       {id && (
         <>
           <Panel name="用户画像">
+            {can('read:events') && timeline.data?.geography && (
+              <VisitGeography data={timeline.data.geography} />
+            )}
             {profile.error?.cause === 'not_found' ? (
               <Empty text="该用户尚无画像" />
             ) : (

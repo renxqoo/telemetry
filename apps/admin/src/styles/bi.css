@@ -610,3 +610,59 @@
     max-width: none;
   }
 }
+.geo-rank button {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 2fr) minmax(0, 3fr) auto 1rem;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+  padding: 10px 8px;
+  border-radius: 8px;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.geo-rank button:hover,
+.geo-rank button:focus-visible {
+  background: var(--tone);
+  color: var(--blue);
+}
+.geo-rank span,
+.geo-quality,
+.event-summary b {
+  overflow-wrap: anywhere;
+}
+.geo-track,
+.geo-track i {
+  display: block;
+  height: 8px;
+  border-radius: 8px;
+  background: var(--muted);
+}
+.geo-track i {
+  background: var(--blue);
+}
+.geo-rank svg {
+  color: var(--ink-muted);
+}
+.geo-quality {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-size: 13px;
+}
+@media (max-width: 640px) {
+  .geo-rank button {
+    grid-template-columns: 1rem minmax(0, 1fr) auto 1rem;
+    gap: 6px;
+  }
+  .geo-track {
+    grid-column: 2/-1;
+    grid-row: 2;
+    height: 5px;
+  }
+  .geo-track i {
+    height: 5px;
+  }
+}

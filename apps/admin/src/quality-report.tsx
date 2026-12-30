@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { AlertTriangle, ShieldCheck, ArrowUpRight } from 'lucide-react';
 import { DataTable, Button, Panel, useApp, Empty } from './common';
 import { display, type Row } from './model';
+import { GeographyQuality } from './geography';
 import { eventLabel } from './bi-data';
 
 const issues: Record<string, string> = {
@@ -81,6 +82,7 @@ export function QualityReport({
       <small>
         质量分按已采集业务事件的合规占比计算。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本单列。
       </small>
+      {data.geography && <GeographyQuality data={data.geography} />}
       {detailed && (
         <div className="row">
           <span>
