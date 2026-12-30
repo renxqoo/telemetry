@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { EventPicker } from './event-picker';
+import { EventPicker, useObservedEvents } from './event-picker';
+import { funnelTemplates, matchEvents } from './funnel-templates';
 import { ArrowUp, Plus, X } from 'lucide-react';
 import { Button, DataTable, useApp } from './common';
 import { Fields } from './editor';
@@ -16,28 +17,29 @@ export function FunnelSteps({
   set: (rows: Row[]) => void;
 }) {
   const { project } = useApp();
-  const templates: Record<string, string[]> = {
-    注册: ['开始注册', '注册成功'],
-    激活: ['注册成功', '首次有效使用'],
-    购买: ['查看商品', '开始结账', '支付成功'],
-  };
+  const { observed } = useObservedEvents();
+  const filled = steps.some((step) => Object.values(step).some(Boolean));
   const [scenario, select] = useState('');
-  const hints = templates[scenario];
+  const hints = funnelTemplates[scenario];
 
   return (
     <div className="stack bi-steps">
       <div className="row">
         <span>漏斗模板</span>
-        {Object.entries(templates).map(([key, stepsInTemplate]) => (
+        {Object.entries(funnelTemplates).map(([key, stepsInTemplate]) => (
           <Button
             key={key}
             size="sm"
             variant="outline"
             aria-pressed={scenario === key}
-            disabled={steps.some((step) => Object.values(step).some(Boolean))}
+            disabled={filled || observed.isLoading}
             onClick={() => {
               select(key);
-              set(stepsInTemplate.map(() => ({ name: '' })));
+              set(
+                matchEvents(stepsInTemplate, catalog, observed.data?.items).map((name) => ({
+                  name,
+                })),
+              );
             }}
           >
             {key}
@@ -45,8 +47,8 @@ export function FunnelSteps({
         ))}
         <small>
           {hints
-            ? hints.join(' → ') + ' · 请为各步骤选择实际事件'
-            : '空白漏斗可选择场景，或直接选择事件'}
+            ? hints.map((h) => h.title).join(' → ') + ' · 请核对匹配事件，补选空白步骤。'
+            : '仅对空白漏斗预填已登记或已收到的同名事件。'}
         </small>
       </div>
       {steps.map((step, index) => {
@@ -58,7 +60,7 @@ export function FunnelSteps({
             <div className="row">
               <b>
                 {title}
-                {hints?.[index] && <small> · {hints[index]}</small>}
+                {hints?.[index] && <small> · {hints[index].title}</small>}
               </b>
               <EventPicker
                 name={title + ' 事件'}
@@ -157,8 +159,9 @@ export function FunnelChart({
       </div>
       <div className="funnel-note">
         {short && <b>观察时间不足，查询范围短于转化窗口。</b>}
-        各步限所选接收时段，按发生时间匹配。暂未转化表示截至查询结束尚未匹配下一步。可关联人数按身份去重，设置关联字段时仅计入有值的身份。到达人数还需匹配顺序、关联值和时间窗口。
+        各步限所选接收时段，按发生时间匹配。临近结束进入漏斗的用户可能尚未走完整个转化窗口。可关联人数按身份去重，设置关联字段时仅计入有值的身份。到达人数还需匹配顺序、关联值和时间窗口。
       </div>
+      <FunnelDiagnostics steps={steps} labels={labels} />
       <ol className="bi-funnel">
         {steps.map((row, i) => {
           const next = steps[i + 1];
@@ -222,5 +225,50 @@ export function FunnelChart({
         </>
       )}
     </div>
+  );
+}
+
+function FunnelDiagnostics({ steps, labels }: { steps: Row[]; labels: Record<string, string> }) {
+  const issues = steps.flatMap((row, index) => {
+    if (row.missing_identity_events == null) return [];
+    const reasons: string[] = [];
+    if (!row.event_count) reasons.push('没有匹配事件，检查事件名、服务和筛选条件。');
+    if (row.missing_identity_events)
+      reasons.push(
+        '缺少身份 ' + display(row.missing_identity_events) + ' 条，请检查账号、设备或会话标识。',
+      );
+    if (row.missing_join_events)
+      reasons.push('缺少关联值 ' + display(row.missing_join_events) + ' 条，请检查关联字段。');
+    if (
+      index &&
+      steps[index - 1].users &&
+      row.identifiable_users &&
+      row.previous_step_overlap != null &&
+      !row.users
+    ) {
+      reasons.push(
+        row.previous_step_overlap === 0
+          ? '与上一步没有共同身份。请核对两步是否使用一致的账号标识，也可能来自不同人群。'
+          : display(row.previous_step_overlap) +
+              ' 人也到达了上一步，请核对事件发生顺序、转化窗口和关联值。',
+      );
+    }
+    return reasons.length
+      ? [
+          <li key={row.step}>
+            <strong>
+              第 {row.step} 步 · {eventLabel(row.name, labels)}
+            </strong>
+            　{reasons.join(' ')}
+          </li>,
+        ]
+      : [];
+  });
+  if (!issues.length) return null;
+  return (
+    <section aria-label="漏斗诊断" className="funnel-note">
+      <b>漏斗诊断</b>
+      <ul>{issues}</ul>
+    </section>
   );
 }

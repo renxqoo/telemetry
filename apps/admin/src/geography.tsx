@@ -40,6 +40,7 @@ export function VisitGeography({ data }: { data: Row }) {
 export function Geography({ refreshKey }: { refreshKey: number }) {
   const { session, project, scope, range, request, go } = useApp();
   const [level, select] = useState(0);
+  const [showSources, toggleSources] = useState(false);
   const group_by = fields.slice(0, level + 1);
   const body = {
     ...scope,
@@ -81,6 +82,7 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
           }
           const top = known.filter((r) => r.unique_users > 0).slice(0, 10);
           const limited = rows.length >= maxRows;
+          const total = rows.reduce((n, row) => n + row.event_count, 0);
           return (
             <>
               {top.length ? (
@@ -130,15 +132,31 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
               )}
               <div className="between">
                 <small>
-                  {limited ? '仅统计返回的前 ' + maxRows + ' 组 · ' : ''}缺少{levels[level]}的事件{' '}
-                  {display(missing)} 条
+                  {limited
+                    ? '仅统计返回的前 ' + maxRows + ' 组 · '
+                    : total
+                      ? levels[level] +
+                        '覆盖率 ' +
+                        display((total - missing) / total, 'coverage_rate') +
+                        ' · '
+                      : ''}
+                  缺少{levels[level]}的事件 {display(missing)} 条
                 </small>
-                {missing > 0 && (
-                  <Button size="sm" variant="ghost" onClick={() => go('inspection')}>
-                    排查地域缺失 <ArrowUpRight />
-                  </Button>
-                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  aria-expanded={showSources}
+                  onClick={() => toggleSources(!showSources)}
+                >
+                  {showSources ? '收起解析来源' : '查看解析来源'}
+                </Button>
               </div>
+              {showSources && <GeographySources refreshKey={refreshKey} />}
+              {missing > 0 && (
+                <Button size="sm" variant="ghost" onClick={() => go('inspection')}>
+                  排查地域缺失 <ArrowUpRight />
+                </Button>
+              )}
             </>
           );
         }}
@@ -154,6 +172,59 @@ const reasons: Record<string, string> = {
   no_match: '地址未命中',
   resolver_error: '解析异常',
 };
+function GeographySources({ refreshKey }: { refreshKey: number }) {
+  const { session, project, scope, range, request } = useApp();
+  const field = 'ctx.geo_resolution';
+  const body = {
+    ...scope,
+    ...range,
+    kind: 'event',
+    filters: [browser],
+    metric: 'count',
+    group_by: [field],
+    limit: maxRows,
+  };
+  const query = useQuery<Row>({
+    queryKey: [session.id, project.id, 'analytics/query', body, refreshKey],
+    queryFn: ({ signal }) => request('analytics/query', {}, 'POST', body, undefined, signal),
+  });
+  return (
+    <Result value={query}>
+      {({ rows }) => {
+        const sources: Record<string, number> = {};
+        let attempted = 0;
+        for (const row of rows) {
+          const value = row.group[field];
+          const code =
+            value === 'mmdb' ||
+            value === 'proxy' ||
+            value === 'reported' ||
+            Object.hasOwn(reasons, value)
+              ? value
+              : 'unmarked';
+          sources[code] = (sources[code] ?? 0) + row.event_count;
+          if (code !== 'reported' && code !== 'unmarked') attempted += row.event_count;
+        }
+        const resolved = (sources.proxy ?? 0) + (sources.mmdb ?? 0);
+        return (
+          <section className="geo-quality" aria-label="地域解析来源">
+            <b>
+              地域自动解析成功率　{display(attempted ? resolved / attempted : null, 'success_rate')}
+            </b>
+            <small>
+              {attempted
+                ? display(resolved) + ' / ' + display(attempted) + ' 条自动解析事件'
+                : '暂无需要自动解析且有结果标记的记录'}
+              {' · '}按当前时间和服务范围内的浏览器普通事件统计
+            </small>
+            <SourceDetails sources={sources} />
+          </section>
+        );
+      }}
+    </Result>
+  );
+}
+
 export function GeographyQuality({ data }: { data: Row }) {
   if (!data.browser_events) return <small>样本中没有浏览器事件，暂无地域解析结果</small>;
   const { sources } = data;
@@ -175,6 +246,14 @@ export function GeographyQuality({ data }: { data: Row }) {
           </span>
         ))}
       </div>
+      <SourceDetails sources={sources} />
+    </section>
+  );
+}
+
+function SourceDetails({ sources }: { sources: Record<string, number> }) {
+  return (
+    <>
       <div className="metric-shelf">
         {Object.entries({
           proxy: '可信代理',
@@ -192,14 +271,19 @@ export function GeographyQuality({ data }: { data: Row }) {
         )}
       </div>
       <small>以获得国家或地区代码为成功。业务自报和未标记记录不计入自动解析率。</small>
+      {sources.unmarked > 0 && (
+        <small>未标记记录无法判断解析来源，请检查新事件的 geo_resolution 和采集器版本。</small>
+      )}
       {sources.conflict > 0 && (
         <small>请核对业务上报、代理和本地解析中的省州及城市是否一致。</small>
       )}
       {sources.missing_ip > 0 && <small>检查可信代理配置和客户端地址转发链。</small>}
-      {sources.not_configured > 0 && <small>请配置本地 GeoIP 数据库或由可信代理提供地域。</small>}
+      {sources.not_configured > 0 && (
+        <small>请核对采集器的 TELEMETRY_GEOIP_DB_PATH 和 City 库挂载，或由可信代理提供地域。</small>
+      )}
       {(sources.no_match > 0 || sources.resolver_error > 0) && (
         <small>检查出口是否为公网地址，并核对 GeoIP 数据库版本与可读性。</small>
       )}
-    </section>
+    </>
   );
 }

@@ -3526,3 +3526,130 @@ it('漏斗能区分原始事件、可关联用户和按顺序到达用户，路�
       .toMatchObject([{ path: collapsed ? ['start', 'pulse'] : ['start', 'start'], count: 1 }]);
   }
 });
+
+it('漏斗诊断区分身份缺失、关联值缺失、身份不重合和顺序不符', async () => {
+  const projectId = randomUUID();
+  const now = Date.now();
+  const samples = [
+    ['request', 'a', 'k'],
+    ['register', 'a', 'k'],
+    ['register', 'b', 'm'],
+    ['create', 'b', 'm'],
+    ['request', 'b', 'other'],
+    ['request', 'c', 'k'],
+    ['request', '', 'k'],
+    ['request', 'd', ''],
+    ['credit', 'z', 'm'],
+  ] as const;
+  await makeStore('collector').writer.appendBatch(
+    {
+      scope: {
+        projectId,
+        environment: 'production',
+        service: 'web',
+        source: 'browser',
+        release: '1',
+        buildId: 'b',
+        policyVersion: '1',
+        retentionDays: 30,
+        receiptDays: 7,
+      },
+      events: samples.map(([name, id, key], i) => ({
+        payload: {
+          id: randomUUID(),
+          occurred_at: new Date(now - 12000 + i * 500).toISOString(),
+          kind: 'event' as const,
+          name,
+          properties: { key },
+          context: id ? { user_id: id } : {},
+        },
+        digest: String(i).repeat(64),
+      })),
+    },
+    operation(),
+  );
+  const db = makeStore('query').analytics!;
+  const range = {
+    from: new Date(now - 60000).toISOString(),
+    to: new Date(now + 60000).toISOString(),
+  };
+  const run = (events: string[], join_property?: string) =>
+    db.funnel(
+      { ...range, steps: events.map((name) => ({ name })), window_seconds: 3600, join_property },
+      access(projectId),
+      operation(),
+    );
+  const all = await run(['register', 'request']);
+  expect(all.steps[0]).not.toHaveProperty('previous_step_overlap');
+  expect(all.steps[1]).toMatchObject({
+    event_count: 5,
+    identifiable_users: 4,
+    users: 1,
+    missing_identity_events: 1,
+    missing_join_events: 0,
+    previous_step_overlap: 2,
+  });
+  const linked = await run(['register', 'create', 'request'], 'key');
+  expect(linked.steps[2]).toMatchObject({
+    identifiable_users: 3,
+    users: 0,
+    missing_identity_events: 1,
+    missing_join_events: 1,
+    previous_step_overlap: 1,
+  });
+  expect((await run(['register', 'credit'])).steps[1]).toMatchObject({
+    event_count: 1,
+    users: 0,
+    previous_step_overlap: 0,
+  });
+});
+
+it('地域来源按浏览器普通事件分组并保留历史未标记记录', async () => {
+  const projectId = randomUUID();
+  const now = Date.now();
+  await makeStore('collector').writer.appendBatch(
+    {
+      scope: {
+        projectId,
+        environment: 'production',
+        service: 'web',
+        source: 'browser',
+        release: '1',
+        buildId: 'b',
+        policyVersion: '1',
+        retentionDays: 30,
+        receiptDays: 7,
+      },
+      events: (['mmdb', 'mmdb', 'missing_ip', undefined] as const).map((geo_resolution, i) => ({
+        payload: {
+          id: randomUUID(),
+          occurred_at: new Date(now - 5000 + i * 250).toISOString(),
+          kind: 'event' as const,
+          name: 'visit',
+          properties: {},
+          context: { user_id: 'visitor' + i, geo_resolution },
+        },
+        digest: String(i).repeat(64),
+      })),
+    },
+    operation(),
+  );
+  const result = await makeStore('query').analytics!.query(
+    {
+      from: new Date(now - 60000).toISOString(),
+      to: new Date(now + 60000).toISOString(),
+      kind: 'event',
+      metric: 'count',
+      filters: [{ field: 'source', op: 'eq', value: 'browser' }],
+      group_by: ['ctx.geo_resolution'],
+      limit: 200,
+    },
+    access(projectId),
+    operation(),
+  );
+  expect(
+    Object.fromEntries(
+      result.rows.map((row) => [row.group['ctx.geo_resolution'], row.event_count]),
+    ),
+  ).toEqual({ mmdb: 2, missing_ip: 1, unknown: 1 });
+});

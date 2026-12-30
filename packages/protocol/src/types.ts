@@ -394,6 +394,9 @@ export interface AnalyticsFunnelStep {
 export interface AnalyticsFunnelStepResult {
   event_count?: number;
   identifiable_users?: number;
+  missing_identity_events?: number;
+  missing_join_events?: number;
+  previous_step_overlap?: number;
   step: number;
   name: string;
   users: number;

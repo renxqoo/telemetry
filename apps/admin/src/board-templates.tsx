@@ -1,7 +1,15 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { EventPicker } from './event-picker';
-import { Activity, ChartNoAxesCombined, Wallet, LayoutTemplate, Check } from 'lucide-react';
+import { EventPicker, useObservedEvents } from './event-picker';
+import { activationSteps, matchEvents } from './funnel-templates';
+import {
+  Activity,
+  ChartNoAxesCombined,
+  Wallet,
+  LayoutTemplate,
+  Check,
+  Workflow,
+} from 'lucide-react';
 import { Button, Drawer, Failure, Input, useApp, useData } from './common';
 import { compact } from './editor';
 import { display, title, type Row } from './model';
@@ -29,6 +37,23 @@ function report(
       time_field: 'received_at',
     }),
   };
+}
+
+function activationPanels(events: string[]) {
+  const [registered, , received] = events;
+  const funnel = (title: string, names: string[]) => ({
+    title,
+    metric: 'funnel',
+    style: 'bar',
+    width: 2,
+    analysis: { steps: names.map((name) => ({ name })), window_seconds: 86400 },
+  });
+  return [
+    report('注册人数', 'unique_users', 'service', registered),
+    report('发起请求人数', 'unique_users', 'service', received),
+    funnel('注册后收到 API 请求', [registered!, received!]),
+    funnel('注册后创建密钥再发起请求', events),
+  ];
 }
 
 function templatePanels(mode: string, event: string, currency: string, technical: string[]) {
@@ -92,7 +117,14 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
   const labels = catalog.data?.event_labels ?? {};
   const events = catalog.data?.events ?? {};
   const trade = mode === 'trade',
-    monitor = mode === 'health';
+    monitor = mode === 'health',
+    activation = mode === 'activation';
+  const { observed } = useObservedEvents(undefined, activation);
+  const [overrides, edit] = useState<Record<number, string>>({});
+  const selected = matchEvents(activationSteps, catalog.data ?? {}, observed.data?.items).map(
+    (name, i) => overrides[i] ?? name,
+  );
+  const distinct = new Set(selected.filter(Boolean)).size;
   const hasNumbers = Object.values<Row>(events).some((fields) =>
     Object.values<Row>(fields).some((rule) => rule.type === 'number'),
   );
@@ -112,14 +144,21 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
   ];
   const templates = [
     { id: 'usage', name: '事件运营', note: '触发、人数、频次与来源', icon: ChartNoAxesCombined },
+    { id: 'activation', name: 'API 激活', note: '注册、创建密钥与请求转化', icon: Workflow },
     { id: 'trade', name: '交易分析', note: '金额、均值、次数与人数', icon: Wallet },
     { id: 'health', name: '服务健康', note: '自动匹配可读监控指标', icon: Activity },
   ].filter((t) => business || t.id === 'health');
   const active = templates.find((t) => t.id === mode)!;
   const ready = monitor
     ? metricsAllowed.length > 0
-    : !catalog.isLoading && !catalog.error && (!trade || (names.includes(event) && validCurrency));
-  const panels: Row[] = templatePanels(mode, event, currency, metricsAllowed);
+    : !catalog.isLoading &&
+      !catalog.error &&
+      (activation
+        ? distinct === activationSteps.length
+        : !trade || (names.includes(event) && validCurrency));
+  const panels: Row[] = activation
+    ? activationPanels(selected)
+    : templatePanels(mode, event, currency, metricsAllowed);
   const body = {
     ...scope,
     ...range,
@@ -179,7 +218,29 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
       {!monitor && (
         <>
           <Failure error={catalog.error} />
-          {!trade ? (
+          {activation ? (
+            <div className="stack activation-setup">
+              <div className="trade-guide">
+                对比注册后 1 天内发起请求的两条路径。请求接收量包含失败请求。
+                {service && <b>当前只统计 {service}，跨服务分析请先切换到全部服务。</b>}
+                {minutes < 1440 && <b>当前时段短于 1 天，只计入时段内的转化。</b>}
+              </div>
+              {activationSteps.map(({ title }, index) => (
+                <div key={title}>
+                  <small>{title}</small>
+                  <EventPicker
+                    name={title + '事件'}
+                    catalog={catalog.data ?? {}}
+                    value={selected[index]!}
+                    change={(value) => edit({ ...overrides, [index]: value })}
+                  />
+                </div>
+              ))}
+              {distinct < activationSteps.length && (
+                <small>请确认三个步骤分别对应不同的事件。</small>
+              )}
+            </div>
+          ) : !trade ? (
             <div>
               分析事件
               <EventPicker
@@ -303,7 +364,7 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
           )}
         </div>
       )}
-      {(!trade || ready) && (
+      {(!(trade || activation) || ready) && (
         <div className="template-panels">
           {panels.map((p) => (
             <div key={p.title ?? p.metric}>
@@ -311,7 +372,9 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
               <small>
                 {p.query
                   ? metrics[p.query.metric] + ' · 按' + dimensions[p.query.group_by[0]]
-                  : '监控趋势'}
+                  : p.metric === 'funnel'
+                    ? '转化漏斗 · 1 天'
+                    : '监控趋势'}
               </small>
             </div>
           ))}

@@ -1,3 +1,4 @@
+import { Geography } from '../geography';
 import { People } from '../operations';
 import { BoardTemplates } from '../board-templates';
 import { Overview } from '../dashboard';
@@ -1736,6 +1737,215 @@ it('shows first and latest visits even when the user profile is missing', async 
             },
           };
         return {};
+      },
+    },
+  );
+});
+
+it('实收事件排行榜截断后能按标识前缀找到低频到账记录，保留服务', async () => {
+  let params: Record<string, unknown> = {};
+  await withScreen(
+    <Analytics />,
+    async () => {
+      await page.getByLabelText('步骤 2 服务', { exact: true }).selectOptions('api');
+      await page.getByRole('button', { name: '查找步骤 2 事件' }).click();
+      await page.getByPlaceholder('输入名称或标识').fill('recharge');
+      const hit = page.getByRole('button', { name: /recharge_credited.*1 次/ });
+      await expect.element(hit, { timeout: 1800 }).toBeVisible();
+      await hit.click();
+      await expect
+        .element(page.getByLabelText('步骤 2 事件', { exact: true }))
+        .toHaveValue('recharge_credited');
+      expect(params).toMatchObject({
+        environment: 'test',
+        service: 'api',
+        field: 'event_name',
+        prefix: 'recharge',
+      });
+    },
+    {
+      page: 'funnel',
+      project: { id: 'p', services: ['web', 'api'] },
+      can: () => true,
+      request: async (path: string, q: Record<string, unknown>) => {
+        if (path === 'analytics/catalog') return { events: {} };
+        if (q.prefix) {
+          params = q;
+          return { items: [{ value: 'recharge_credited', count: 1 }] };
+        }
+        return { truncated: true, items: [{ value: 'landing', count: 999 }] };
+      },
+    },
+  );
+});
+
+it('运营模板按已登记和实收标识建立充值漏斗，未收到的步骤仍需选择', async () => {
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const button = page.getByRole('button', { name: '充值到账', exact: true });
+      await expect
+        .poll(() => page.getByLabelText('步骤 1 事件', { exact: true }).element().textContent)
+        .toContain('recharge_credited');
+      await expect.element(button, { timeout: 800 }).toBeVisible();
+      await button.click();
+      for (const [index, name] of [
+        'recharge_entry_clicked',
+        '',
+        'payment_method_selected',
+        'checkout_started',
+        'recharge_credited',
+      ].entries()) {
+        await expect
+          .element(page.getByLabelText('步骤 ' + (index + 1) + ' 事件', { exact: true }))
+          .toHaveValue(name);
+      }
+      await expect.element(page.getByRole('button', { name: '执行查询' })).toBeDisabled();
+      await expect.element(button).toBeDisabled();
+    },
+    {
+      page: 'funnel',
+      can: () => true,
+      request: async (path: string) =>
+        path === 'analytics/catalog'
+          ? {
+              events: {
+                checkout_started: {},
+                recharge_entry_clicked: {},
+                payment_method_selected: {},
+                unrelated: {},
+              },
+            }
+          : { items: [{ value: 'recharge_credited', count: 1 }] },
+    },
+  );
+});
+
+it('漏斗诊断区分无交集与有交集未到达，不能把零转化直接归为流失', async () => {
+  for (const overlap of [0, 2]) {
+    await withScreen(
+      <Visual
+        tab="funnel"
+        labels={{}}
+        config={{}}
+        drill={() => {}}
+        data={{
+          range,
+          window_seconds: 60,
+          steps: [
+            {
+              step: 1,
+              name: 'signup',
+              event_count: 7,
+              identifiable_users: 7,
+              users: 7,
+              conversion_from_start: 1,
+            },
+            {
+              step: 2,
+              name: 'request',
+              event_count: 10,
+              identifiable_users: 5,
+              users: 0,
+              previous_step_overlap: overlap,
+              missing_identity_events: 2,
+              missing_join_events: 1,
+              conversion_from_start: 0,
+              conversion_from_previous: 0,
+            },
+          ],
+        }}
+      />,
+      async (root) => {
+        expect(root.textContent).toContain('缺少身份 2 条');
+        expect(root.textContent).toContain('缺少关联值 1 条');
+        expect(root.textContent).toContain(overlap ? '2 人也到达了上一步' : '与上一步没有共同身份');
+        expect(root.textContent).toContain(overlap ? '发生顺序' : '账号标识');
+      },
+    );
+  }
+});
+
+it('激活看板分别统计注册后收到请求和经创建密钥后收到请求，生成私有草稿', async () => {
+  let draft: Record<string, any> = {};
+  await withScreen(
+    <BoardTemplates
+      create={(v) => {
+        draft = v;
+      }}
+    />,
+    async () => {
+      await page.getByRole('button', { name: '使用模板', exact: true }).click();
+      const choice = page.getByRole('button', { name: /API 激活/ });
+      await expect.element(choice, { timeout: 800 }).toBeVisible();
+      await choice.click();
+      const apply = page.getByRole('button', { name: '使用模板并调整' });
+      await expect.element(apply).toBeDisabled();
+      await page.getByLabelText('收到 API 请求事件', { exact: true }).selectOptions('received');
+      await apply.click();
+      expect(draft).toMatchObject({ visibility: 'private', environment: 'test' });
+      const funnels = draft.panels.filter((r: Record<string, any>) => r.metric === 'funnel');
+      expect(
+        funnels.map((r: Record<string, any>) =>
+          r.analysis.steps.map((s: Record<string, any>) => s.name),
+        ),
+      ).toEqual([
+        ['user_registered', 'received'],
+        ['user_registered', 'api_key_created', 'received'],
+      ]);
+      expect(funnels[0].analysis.window_seconds).toBe(86400);
+    },
+    {
+      environment: 'test',
+      can: () => true,
+      request: async (path: string) =>
+        path === 'analytics/catalog'
+          ? { events: { user_registered: {}, received: {} } }
+          : { items: [{ value: 'api_key_created', count: 1 }] },
+    },
+  );
+});
+
+it('地域来源按浏览器事件统计，旧记录不能被当成解析失败', async () => {
+  let body: Record<string, unknown> = {};
+  await withScreen(
+    <Geography refreshKey={0} />,
+    async (root) => {
+      const toggle = page.getByRole('button', { name: '查看解析来源' });
+      await expect.element(toggle, { timeout: 900 }).toBeVisible();
+      await toggle.click();
+      await expect.poll(() => root.textContent).toContain('未标记 7 条');
+      expect(root.textContent).toContain('未配置解析库 1 条');
+      expect(root.textContent).toContain('本地解析 2 条');
+      expect(root.textContent).toContain('66.67%');
+      expect(root.textContent).toContain('20.00%');
+      expect(body).toMatchObject({
+        kind: 'event',
+        metric: 'count',
+        service: 'web',
+        filters: [{ field: 'source', op: 'eq', value: 'browser' }],
+        group_by: ['ctx.geo_resolution'],
+      });
+    },
+    {
+      scope: { environment: 'test', service: 'web' },
+      request: async (_p: string, _q: unknown, _m: string, v: Record<string, any>) => {
+        if (v.group_by[0] === 'ctx.geo_resolution') {
+          body = v;
+          return {
+            rows: [
+              { group: { 'ctx.geo_resolution': 'unknown' }, event_count: 7 },
+              { group: { 'ctx.geo_resolution': 'mmdb' }, event_count: 2 },
+              { group: { 'ctx.geo_resolution': 'not_configured' }, event_count: 1 },
+            ],
+          };
+        }
+        return {
+          rows: [
+            { group: { 'ctx.country': 'unknown' }, event_count: 8, unique_users: 7 },
+            { group: { 'ctx.country': 'US' }, event_count: 2, unique_users: 1 },
+          ],
+        };
       },
     },
   );

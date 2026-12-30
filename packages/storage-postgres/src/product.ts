@@ -1697,11 +1697,25 @@ RETURNING o.*`,
         const diagnostics = input.steps
           .map((_, i) => {
             const mask = `(step_mask & ${1 << i}) <> 0`;
-            return `count(*) FILTER (WHERE ${mask}) AS raw_${i},
-            count(DISTINCT actor) FILTER (WHERE ${mask} AND ${eligible}) AS actors_${i}`;
+            const eligibleStep = `${mask} AND ${eligible}`;
+            return [
+              `count(*) FILTER (WHERE ${mask}) AS raw_${i}`,
+              `count(DISTINCT actor) FILTER (WHERE ${eligibleStep}) AS actors_${i}`,
+              `count(*) FILTER (WHERE ${mask} AND actor IS NULL) AS missing_identity_${i}`,
+              ...(joinExpr
+                ? [
+                    `count(*) FILTER (WHERE ${mask} AND actor IS NOT NULL AND join_val IS NULL) AS missing_join_${i}`,
+                  ]
+                : []),
+              ...(i
+                ? [
+                    `count(DISTINCT actor) FILTER (WHERE ${eligibleStep} AND max_step >= ${i - 1}) AS overlap_${i}`,
+                  ]
+                : []),
+            ].join(', ');
           })
           .join(', ');
-        const counts = `(SELECT to_jsonb(stats) FROM (SELECT ${diagnostics} FROM observed) stats) AS diagnostics`;
+        const counts = `(SELECT to_jsonb(stats) FROM (SELECT ${diagnostics} FROM observed LEFT JOIN per_actor USING (actor)) stats) AS diagnostics`;
         const grpAgg = groupExpr
           ? 'array_agg(group_val ORDER BY ts_ms ASC, recv_ts ASC, eid ASC)'
           : 'NULL::text[]';
@@ -1816,11 +1830,15 @@ ${perActorCte}${finalSql}`,
         const members = drill ? memberPage(overallRow!.members, drill.limit) : undefined;
         if (members || input.audience)
           await auditAudience(connection, value, access, members?.items.length ?? res.rows.length);
+        const stats = overallRow!.diagnostics;
         const overallSteps = buildFunnelStepResults(input.steps, readCounts(overallRow)).map(
           (step, i) => ({
             ...step,
-            event_count: overallRow!.diagnostics['raw_' + i],
-            identifiable_users: overallRow!.diagnostics['actors_' + i],
+            event_count: stats['raw_' + i],
+            identifiable_users: stats['actors_' + i],
+            missing_identity_events: stats['missing_identity_' + i],
+            missing_join_events: joinExpr ? stats['missing_join_' + i] : 0,
+            ...(i > 0 && { previous_step_overlap: stats['overlap_' + i] }),
           }),
         );
         const groups: AnalyticsFunnelGroupResult[] | undefined = groupExpr

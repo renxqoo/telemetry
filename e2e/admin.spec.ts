@@ -55,9 +55,9 @@ async function navigate(page: Page, label: string) {
   await page.getByRole('button', { name: space, exact: true }).click();
   await page.locator('nav').getByRole('button', { name: label, exact: true }).click();
 }
-const test = base.extend<{ adminPage: Page; geography: boolean }>({
-  geography: [false, { option: true }],
-  adminPage: async ({ page, geography }, use, info) => {
+const test = base.extend<{ adminPage: Page; operations: boolean }>({
+  operations: [false, { option: true }],
+  adminPage: async ({ page, operations }, use, info) => {
     const dir = await mkdtemp(join(process.env.TELEMETRY_E2E_STATE_DIR!, 'admin-'));
     const server = spawn(
       'bun',
@@ -66,7 +66,7 @@ const test = base.extend<{ adminPage: Page; geography: boolean }>({
         'tests/support/admin-server.ts',
         dir,
         info.project.name,
-        ...(geography ? ['0', 'geography'] : []),
+        ...(operations ? ['0', 'operations'] : []),
       ],
       { stdio: ['ignore', 'pipe', 'inherit'] },
     );
@@ -651,14 +651,44 @@ test('路径的重复折叠和事件排除同时生效', async ({ adminPage: pag
   expect(path.status()).toBe(200);
 });
 
-test.describe('浏览器地域', () => {
-  test.use({ geography: true });
+test.describe('产品运营', () => {
+  test.use({ operations: true });
+  test('API 激活看板可保存重开，且直接请求和经密钥创建的转化分别计算', async ({
+    adminPage: page,
+  }) => {
+    const action = (name: string) => page.getByRole('button', { name, exact: true });
+    await navigate(page, '自定义看板');
+    await action('使用模板').click();
+    await page.getByRole('button', { name: /API 激活/ }).click();
+    await action('使用模板并调整').click();
+    await page.getByLabel('名称', { exact: true }).fill('新用户激活路径');
+    await action('预览变更').click();
+    await action('确认提交').click();
+    await expect(page.getByText(/整体转化率.*66.67%.*2 \/ 3 人/)).toBeVisible();
+    await expect(page.getByText(/整体转化率.*33.33%.*1 \/ 3 人/)).toBeVisible();
+    await page.reload();
+    await action('新用户激活路径').click();
+    await expect(page.getByText(/整体转化率.*66.67%.*2 \/ 3 人/)).toBeVisible();
+    await expect(page.getByText(/整体转化率.*33.33%.*1 \/ 3 人/)).toBeVisible();
+    await navigate(page, '漏斗分析');
+    await action('充值到账').click();
+    await expect(page.getByLabel('步骤 5 事件', { exact: true })).toHaveValue('recharge_credited');
+    await action('执行查询').click();
+    await expect(page.getByText(/整体转化率.*50.00%.*1 \/ 2 人/)).toBeVisible();
+  });
   test('国家内去重、城市下钻、访问时间和解析成功率使用同一批浏览器事件', async ({
     adminPage: page,
   }) => {
     const country = page.getByRole('button', { name: '分析地域 中国', exact: true });
     await expect(country).toContainText('1 人');
     await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: '查看解析来源' }).click();
+    const sources = page.getByLabel('地域解析来源', { exact: true });
+    await expect(sources).toContainText('本地解析 2 条');
+    await expect(sources).toContainText('可信代理 1 条');
+    await expect(sources).toContainText('缺少客户端地址 1 条');
+    await expect(sources).toContainText('75.00%');
+    expect(await sources.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
     await page
       .getByRole('group', { name: '地域层级' })
       .getByRole('button', { name: '城市' })

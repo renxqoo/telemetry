@@ -48,6 +48,7 @@ const allowedContextKeys = new Set([
   'country',
   'region',
   'city',
+  'geo_resolution',
 ]);
 
 const promotedContextColumns = new Set([

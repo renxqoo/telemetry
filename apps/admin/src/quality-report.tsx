@@ -80,7 +80,7 @@ export function QualityReport({
         </div>
       </div>
       <small>
-        质量分按已采集业务事件的合规占比计算。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本单列。
+        质量分按已采集业务事件的合规占比计算。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本和地域覆盖率单独统计。
       </small>
       {data.geography && <GeographyQuality data={data.geography} />}
       {detailed && (

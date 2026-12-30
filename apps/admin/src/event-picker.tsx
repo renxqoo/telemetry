@@ -1,10 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import { Button, Drawer, Empty, Input, useApp, useData } from './common';
 import { display, interval, maxWindowDays, period, type Row } from './model';
 import { eventLabel } from './bi-data';
 
-export function useObservedEvents(service?: string, enabled = true) {
+export function useObservedEvents(service?: string, enabled = true, prefix?: string) {
   const { scope, range, can } = useApp();
   const recent = period(maxWindowDays('events') * 1440, Date.parse(range.to));
   const shortened = Date.parse(range.from) < Date.parse(recent.from);
@@ -17,6 +17,7 @@ export function useObservedEvents(service?: string, enabled = true) {
       ...window,
       step: interval(window),
       field: 'event_name',
+      ...(prefix && { prefix }),
       limit: 100,
     },
     enabled && can('read:events'),
@@ -53,17 +54,29 @@ export function EventPicker({
   const [open, show] = useState(false);
   const [text, search] = useState('');
   const { shortened, observed } = useObservedEvents(service, !error);
+  const query = text.trim();
+  const more = !error && (observed.data?.truncated || observed.data?.next_cursor);
+  const lookup = open && more && query.length <= 64 ? query : '';
+  const [prefix, setPrefix] = useState('');
+  useEffect(() => {
+    if (!lookup) return;
+    const timer = setTimeout(() => setPrefix(lookup), 250);
+    return () => clearTimeout(timer);
+  }, [lookup]);
+  const active = !!lookup && lookup === prefix;
+  const { observed: matches } = useObservedEvents(service, active, active ? prefix : undefined);
+  const searching = lookup && (!active || matches.isFetching);
   const labels = catalog.event_labels ?? {};
   const allowed = (n: string) => !exclude.includes(n) || n === value;
   const registered = error ? [] : Object.keys(catalog.events ?? {}).filter(allowed);
   const counts = new Map<string, number>(
     (error ? [] : (observed.data?.items ?? [])).map((r: Row) => [r.value, r.count]),
   );
+  if (active) for (const item of matches.data?.items ?? []) counts.set(item.value, item.count);
   const other = [...counts.keys()].filter(
     (n) => allowed(n) && !Object.hasOwn(catalog.events ?? {}, n),
   );
   const names = [...registered, ...other];
-  const query = text.trim();
   const found = names.filter((n) =>
     (n + ' ' + eventLabel(n, labels)).toLowerCase().includes(query.toLowerCase()),
   );
@@ -71,6 +84,7 @@ export function EventPicker({
   function close() {
     show(false);
     search('');
+    setPrefix('');
   }
   function select(n: string) {
     if (n && !error && drafts) {
@@ -140,6 +154,15 @@ export function EventPicker({
                     ' · 最多展示触发次数前 100 的实收事件'}
             </small>
           )}
+          {more && (
+            <small role="status">
+              {searching
+                ? '正在查找同前缀的实收事件…'
+                : active && matches.isError
+                  ? '前缀查询失败，仍可按完整标识选择。'
+                  : '输入标识前缀可查找更多实收事件，前缀区分大小写。'}
+            </small>
+          )}
           {!query && !error && used.some((n) => allowed(n)) && (
             <div className="row">
               <small>最近使用</small>
@@ -150,7 +173,7 @@ export function EventPicker({
               ))}
             </div>
           )}
-          {query && allowed(query) && !names.includes(query) && (
+          {query && !searching && allowed(query) && !names.includes(query) && (
             <Button type="button" disabled={query.length > 64} onClick={() => select(query)}>
               使用标识「{query}」
             </Button>
@@ -169,7 +192,9 @@ export function EventPicker({
               </button>
             ))}
           </div>
-          {!error && !found.length && !observed.isLoading && <Empty text="没有匹配的候选事件" />}
+          {!error && !found.length && !searching && !observed.isLoading && (
+            <Empty text="没有匹配的候选事件" />
+          )}
         </Drawer>
       )}
     </div>

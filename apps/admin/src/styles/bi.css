@@ -598,6 +598,14 @@
   display: block;
   color: var(--blue);
 }
+.funnel-note ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.funnel-note li + li {
+  margin-top: 6px;
+}
+.activation-setup .bi-picker,
 .behavior-event .bi-picker {
   max-width: none;
 }
