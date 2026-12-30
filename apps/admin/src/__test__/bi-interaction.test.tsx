@@ -1,3 +1,7 @@
+import { People } from '../operations';
+import { BoardTemplates } from '../board-templates';
+import { Overview } from '../dashboard';
+import { LlmObservability } from '../llm';
 import { createRoot } from 'react-dom/client';
 import { it, expect } from 'vitest';
 import { page } from 'vitest/browser';
@@ -72,7 +76,7 @@ it('keeps the last comparison bucket when only the preceding period crosses an h
 });
 it('does not offer a forbidden background job to an error-only reader', async () => {
   await withScreen(<EventReport catalog={{}} />, async (root) => {
-    expect(root.querySelector('button[aria-label="后台执行"]')).toBeNull();
+    expect(root.querySelector('button[aria-label="订阅报告"]')).toBeNull();
   });
 });
 it('rejects an unsupported advanced field instead of silently broadening the selected population', async () => {
@@ -99,7 +103,7 @@ it('switches the metric and dimension together when applying a template without 
     await page.getByRole('button', { name: /用户覆盖/ }).click();
     await expect.element(page.getByLabelText('分析指标')).toHaveValue('unique_users');
     await expect.element(page.getByLabelText('分组', { exact: true })).toHaveValue('service');
-    expect(root.textContent).not.toContain('保存报告');
+    expect(root.textContent).not.toContain('保存到看板');
     expect(root.textContent).not.toContain('订阅报告');
   });
 });
@@ -163,20 +167,89 @@ it('shows idle minutes as zero between per-user peaks in the overview and compar
     },
   );
 });
-it('keeps isolated samples visible on both curves without connecting unknown latency to zero', async () => {
+it.each(['line', 'area'] as const)(
+  'connects sparse %s and comparison curves to zero without changing table values',
+  async (style) => {
+    await withScreen(
+      <Trend
+        style={style}
+        keys="p95_ms"
+        comparisonLabel="上一时段"
+        rows={[null, 6, null].map((p95_ms, from) => ({ from, p95_ms }))}
+        previous={[0, null, null].map((p95_ms, from) => ({ from, p95_ms }))}
+      />,
+      async (root) => {
+        const curves = () =>
+          root.querySelectorAll<SVGPathElement>('.recharts-line-curve, .recharts-area-curve');
+        await expect.poll(() => curves().length).toBe(2);
+        const [current, previous] = Array.from(curves());
+        const baseline = previous.getBBox();
+        expect(baseline.width).toBeGreaterThan(0);
+        expect(baseline.height).toBe(0);
+        expect(current.getBBox().width).toBeCloseTo(baseline.width);
+        const length = current.getTotalLength();
+        expect(current.getPointAtLength(0).y).toBeCloseTo(baseline.y);
+        expect(current.getPointAtLength(length / 2).y).toBeLessThan(baseline.y);
+        expect(current.getPointAtLength(length).y).toBeCloseTo(baseline.y);
+        await page.getByRole('application').hover();
+        await expect.element(page.getByText('—', { exact: true })).toBeVisible();
+        await page.getByRole('button', { name: '表格' }).click();
+        await expect
+          .poll(() =>
+            Array.from(root.querySelectorAll('tbody tr'), (row) =>
+              Array.from(row.querySelectorAll('td'), (cell) => cell.textContent).slice(-2),
+            ),
+          )
+          .toEqual([
+            ['—', '0'],
+            ['6', '—'],
+            ['—', '—'],
+          ]);
+      },
+    );
+  },
+);
+it('connects the missing bucket between latency peaks without extending a shorter comparison', async () => {
   await withScreen(
     <Trend
-      keys="p95_ms"
+      style="line"
+      keys="p50_ms p95_ms"
       comparisonLabel="上一时段"
-      rows={[null, 6, null].map((p95_ms, from) => ({ from, p95_ms }))}
-      previous={[0, null, null].map((p95_ms, from) => ({ from, p95_ms }))}
+      rows={[8, null, 8].map((p50_ms, from) => ({ from, p50_ms, p95_ms: null }))}
+      previous={[0, 0].map((p50_ms, from) => ({ from, p50_ms, p95_ms: null }))}
     />,
     async (root) => {
-      const samples = () => root.querySelectorAll('.trend .recharts-surface circle[cy]');
-      await expect.poll(() => samples().length, { timeout: 1200 }).toBe(2);
-      const markers = Array.from(samples(), (c) => c.getBoundingClientRect());
-      markers.sort((a, b) => a.x - b.x);
-      expect(markers[0].y).toBeGreaterThan(markers[1].y);
+      const curves = () =>
+        Array.from(root.querySelectorAll<SVGPathElement>('.recharts-line-curve')).filter(
+          (line) => line.getTotalLength() > 0,
+        );
+      await expect.poll(() => curves().length).toBe(2);
+      const [line, previous] = curves();
+      expect(line.getBBox().width).toBeCloseTo(2 * previous.getBBox().width);
+      const middle = line.getPointAtLength(line.getTotalLength() / 2);
+      expect(middle.y).toBeCloseTo(previous.getBBox().y);
+      expect(middle.y).toBeGreaterThan(line.getPointAtLength(0).y);
+    },
+  );
+});
+it('keeps a single zero visible in charts without extending it into comparison-only buckets', async () => {
+  const rows = [{ from: 'a', count: 0 }];
+  await withScreen(
+    <>
+      <Trend
+        rows={rows}
+        keys="count"
+        comparisonLabel="上一时段"
+        previous={[2, 4].map((count, from) => ({ from, count }))}
+      />
+      <Spark rows={rows} metric="count" />
+    </>,
+    async (root) => {
+      await expect.poll(() => root.querySelectorAll('.recharts-surface circle[cy]').length).toBe(1);
+      expect(root.querySelector(':scope > svg circle[cy]')).not.toBeNull();
+      expect(
+        root.querySelector<SVGPathElement>('.recharts-area-curve')?.getTotalLength() ?? 0,
+      ).toBe(0);
     },
   );
 });
@@ -187,16 +260,20 @@ it('shows an empty message for unavailable samples and keeps the trend table acc
     await expect.element(page.getByRole('cell', { name: '—' })).toBeVisible();
   });
 });
-it('keeps negative values and isolated zeros inside the sparkline', async () => {
+it('connects a sparkline through missing and zero values while keeping negative values in view', async () => {
   await withScreen(
     <Spark metric="sum" rows={[-8, 4, null, 0].map((sum) => ({ sum }))} />,
     async (root) => {
       const plot = root.querySelector('svg')!;
-      const line = plot.querySelector('path')!.getBBox();
-      expect(line.y + line.height).toBeLessThanOrEqual(plot.viewBox.baseVal.height);
-      const marker = plot.querySelector('circle')!;
-      expect(marker.cy.baseVal.value).toBeGreaterThan(line.y);
-      expect(marker.cy.baseVal.value).toBeLessThan(line.y + line.height);
+      const line = plot.querySelector<SVGPathElement>('path[stroke]')!;
+      const bounds = line.getBBox();
+      expect(bounds.y + bounds.height).toBeLessThanOrEqual(plot.viewBox.baseVal.height);
+      const end = line.getPointAtLength(line.getTotalLength());
+      const zero = line.getPointAtLength(line.getTotalLength() - bounds.width / 3);
+      expect(end.y).toBeGreaterThan(bounds.y);
+      expect(end.y).toBeLessThan(bounds.y + bounds.height);
+      expect(zero.y).toBeCloseTo(end.y);
+      expect(end.x - zero.x).toBeCloseTo(bounds.width / 3);
     },
   );
 });
@@ -926,6 +1003,14 @@ it('regression: distribution constrains mode to dropdown values and blocks empty
       const propertyInput = page.getByLabelText('属性', { exact: true });
       await expect.element(modeSelect).toBeVisible();
       expect(modeSelect.element().tagName).toBe('SELECT');
+      await expect
+        .poll(() =>
+          Array.from((eventInput.element() as HTMLInputElement).list?.options ?? [], (o) => [
+            o.value,
+            o.label,
+          ]),
+        )
+        .toContainEqual(['signup_completed', '已收到 · 未登记']);
       await eventInput.fill('');
       await expect.element(execute).toBeDisabled();
       await expect.element(page.getByText('请选择事件名', { exact: true })).toBeVisible();
@@ -958,6 +1043,8 @@ it('regression: distribution constrains mode to dropdown values and blocks empty
       go: () => {},
       request: async (path: string, _query: unknown, _method: string, body: unknown) => {
         if (path === 'analytics/catalog') return { events: { page_viewed: {} } };
+        if (path === 'monitoring/facets')
+          return { items: [{ value: 'signup_completed', count: 3 }] };
         calls.push({ path, body });
         return { buckets: [{ label: '0-10', count: 5 }] };
       },
@@ -1035,7 +1122,11 @@ it('regression: interval, sequence, and attribution block incomplete event input
       await expect
         .element(page.getByText('请填写 2 至 8 个非空步骤事件', { exact: true }))
         .toBeVisible();
-      await page.getByLabelText('步骤 2', { exact: true }).fill('checkout_started');
+      const next = page.getByLabelText('步骤 2', { exact: true });
+      expect(
+        Array.from((next.element() as HTMLInputElement).list?.options ?? [], (o) => o.value),
+      ).toContain('page_viewed');
+      await next.fill('checkout_started');
       await modeSelect.selectOptions('strict');
       await expect.element(execute).toBeEnabled();
     },
@@ -1082,7 +1173,7 @@ it('regression: custom metric blocks execution and saving when a numeric aggrega
     <Analytics />,
     async () => {
       const execute = page.getByRole('button', { name: '执行查询', exact: true });
-      const save = page.getByRole('button', { name: '保存报告', exact: true });
+      const save = page.getByRole('button', { name: '保存到看板', exact: true });
       await expect.element(execute).toBeEnabled();
       await expect.element(save).toBeEnabled();
       await page.getByLabelText('第 1 项 指标', { exact: true }).selectOptions('sum');
@@ -1101,6 +1192,533 @@ it('regression: custom metric blocks execution and saving when a numeric aggrega
       can: () => true,
       go: () => {},
       request: async () => ({ events: { page_viewed: {} } }),
+    },
+  );
+});
+
+it('交易模板不能把浏览时长当金额或混合币种生成看板', async () => {
+  let draft: Record<string, any> = {};
+  await withScreen(
+    <BoardTemplates
+      create={(v) => {
+        draft = v;
+      }}
+    />,
+    async () => {
+      await page.getByRole('button', { name: '使用模板', exact: true }).click();
+      await page.getByRole('button', { name: /交易分析/ }).click();
+      const choice = page.getByLabelText('模板事件');
+      await expect.poll(() => choice.element().textContent).toContain('订单完成');
+      expect(choice.element().textContent).not.toContain('page_leave');
+      await choice.selectOptions('paid');
+      const apply = page.getByRole('button', { name: '使用模板并调整' });
+      await expect.element(apply).toBeDisabled();
+      await page.getByLabelText('交易币种').selectOptions('CNY');
+      await expect.element(apply).toBeDisabled();
+      await expect.element(page.getByText(/预览.*2 笔.*88 CNY/)).toBeVisible();
+      await page.getByRole('checkbox', { name: /每笔成功交易/ }).click();
+      await page.getByLabelText('交易币种').selectOptions('USD');
+      await expect.element(apply).toBeDisabled();
+      await page.getByLabelText('交易币种').selectOptions('CNY');
+      await page.getByRole('checkbox', { name: /每笔成功交易/ }).click();
+      await apply.click();
+      expect(draft.panels).toHaveLength(4);
+      expect(draft.panels[0].query.metric_property).toBe('prop.amount');
+      for (const panel of draft.panels) {
+        expect(panel.query.filters).toContainEqual({
+          field: 'prop.currency',
+          op: 'eq',
+          value: 'CNY',
+        });
+        expect(panel.title).toContain('CNY');
+        expect(panel.query.filters).toContainEqual({ field: 'prop.amount', op: 'gte', value: 0 });
+      }
+    },
+    {
+      can: () => true,
+      request: async (path: string, _q: unknown, method: string, body: Record<string, any>) => {
+        if (path === 'analytics/query') {
+          expect(method).toBe('POST');
+          expect(body).toMatchObject({
+            environment: 'test',
+            event_name: 'paid',
+            metric: 'sum',
+            metric_property: 'prop.amount',
+          });
+          expect(body.filters).toContainEqual({
+            field: 'prop.currency',
+            op: 'eq',
+            value: expect.stringMatching(/^(CNY|USD)$/),
+          });
+          return { rows: [{ event_count: 2, value: 88 }] };
+        }
+        return {
+          events: {
+            page_leave: { duration_ms: { type: 'number' } },
+            paid: {
+              duration_ms: { type: 'number' },
+              amount: { type: 'number' },
+              currency: { type: 'string', values: ['USD', 'CNY'] },
+            },
+          },
+          event_labels: { paid: '订单完成' },
+        };
+      },
+    },
+  );
+});
+
+it('漏斗不应按目录顺序预填步骤，未登记的实收事件也能入选', async () => {
+  await withScreen(
+    <Analytics />,
+    async () => {
+      const first = page.getByLabelText('步骤 1 事件', { exact: true });
+      await expect.element(first).toHaveValue('');
+      await first.selectOptions('signup');
+      const second = page.getByLabelText('步骤 2 事件', { exact: true });
+      await expect.poll(() => second.element().textContent).toContain('signup_completed');
+      await second.selectOptions('signup_completed');
+      await page.getByRole('button', { name: '执行查询' }).click();
+      await expect.element(page.getByText(/观察时间不足/)).toBeVisible();
+      await page.getByRole('button', { name: '暂未转化 4 人' }).click();
+      await expect
+        .element(page.getByText(/第 1 步暂未转化 4 人，名单可查看 2 个账号/))
+        .toBeVisible();
+    },
+    {
+      page: 'funnel',
+      can: () => true,
+      request: async (path: string, _q: unknown, _m: string, body: Record<string, any>) => {
+        if (path === 'analytics/catalog') return { events: { signup: {}, unrelated: {} } };
+        if (path === 'monitoring/facets')
+          return { items: [{ value: 'signup_completed', count: 5 }] };
+        expect(body.steps.map((s: { name: string }) => s.name)).toEqual([
+          'signup',
+          'signup_completed',
+        ]);
+        return {
+          range,
+          window_seconds: 86400,
+          steps: [
+            { name: 'signup', step: 1, users: 5, conversion_from_start: 1 },
+            {
+              name: 'signup_completed',
+              step: 2,
+              users: 1,
+              conversion_from_start: 0.2,
+              conversion_from_previous: 0.2,
+            },
+          ],
+          members: body.drilldown
+            ? { total: 2, items: [{ user_id: 'a' }, { user_id: 'b' }] }
+            : undefined,
+        };
+      },
+    },
+  );
+});
+
+it('漏斗重新查询失败后切页返回不能把上次的成功结果标成已应用', async () => {
+  let attempts = 0;
+  const workspace = {
+    page: 'funnel',
+    drafts: new Map(),
+    can: () => true,
+    request: async (path: string) => {
+      if (path === 'analytics/catalog') return { events: { start: {}, done: {} } };
+      if (path === 'monitoring/facets') return { items: [] };
+      if (++attempts > 1) throw new Error('读取失败');
+      return {
+        range,
+        window_seconds: 3600,
+        steps: [
+          { step: 1, name: 'start', users: 7, conversion_from_start: 1 },
+          {
+            step: 2,
+            name: 'done',
+            users: 5,
+            conversion_from_start: 5 / 7,
+            conversion_from_previous: 5 / 7,
+          },
+        ],
+      };
+    },
+  };
+  await withScreen(
+    <Analytics />,
+    async () => {
+      await page.getByLabelText('步骤 1 事件', { exact: true }).selectOptions('start');
+      await page.getByLabelText('步骤 2 事件', { exact: true }).selectOptions('done');
+      const run = page.getByRole('button', { name: '执行查询' });
+      await run.click();
+      await expect.element(page.getByText(/整体转化率/)).toBeVisible();
+      await run.click();
+      await expect.element(page.getByText('读取失败', { exact: true })).toBeVisible();
+    },
+    workspace,
+  );
+  await withScreen(
+    <Analytics />,
+    async (root) => {
+      await expect.element(page.getByRole('button', { name: '执行查询' })).toBeVisible();
+      expect(root.textContent).not.toContain('整体转化率');
+      expect(root.textContent).not.toContain('已应用当前条件');
+      await expect.element(page.getByLabelText('步骤 2 事件', { exact: true })).toHaveValue('done');
+    },
+    workspace,
+  );
+});
+it('总览不应将仅有的探针样本展示为业务延迟，匿名错误不应被零受影响人数掩盖', async () => {
+  await withScreen(
+    <Overview />,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('样本不足');
+      expect(root.textContent).toContain('匿名错误 3 条');
+      expect(root.textContent).toContain('cms_timeout');
+      expect(root.textContent).toContain('TimeoutError');
+      expect(root.textContent).toContain('回归 2 次');
+      expect(root.textContent).toContain('首次出现');
+      expect(
+        page.getByTitle('查看P95 / ms明细').element().querySelector('strong')?.textContent,
+      ).toBe('—');
+    },
+    {
+      project: { id: 't', services: ['api'], permissions: ['read:traces', 'read:errors'] },
+      request: async (path: string) => {
+        if (path === 'monitoring/overview')
+          return {
+            totals: {
+              affected_users: 0,
+              error_count: 3,
+              anonymous_errors: 3,
+              span_count: 1,
+              p95_ms: 0.001,
+            },
+            series: [],
+            services: [],
+          };
+        if (path === 'monitoring/issues')
+          return {
+            items: [
+              {
+                name: 'runtime.error',
+                code: 'cms_timeout',
+                error_type: 'TimeoutError',
+                first_seen_at: '2026-12-11T10:06:00Z',
+                last_seen_at: '2026-12-11T10:09:00Z',
+                regression_count: 2,
+                service: 'api',
+                error_count: 3,
+                anonymous_errors: 3,
+                affected_users: 0,
+              },
+            ],
+          };
+        return { items: [] };
+      },
+    },
+  );
+});
+it('没有 AI 调用样本时不能将零费用展示为已确认的业务费用', async () => {
+  await withScreen(
+    <LlmObservability />,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('未收到 AI 调用记录');
+      expect(root.textContent).not.toContain('$0.000000');
+      await expect.element(page.getByRole('button', { name: '查看近 7 天' })).toBeVisible();
+    },
+    {
+      request: async () => ({
+        totals: { request_count: 0, cost_micro_usd: 0 },
+        items: [],
+        series: [],
+      }),
+    },
+  );
+});
+
+it('概览区分已登记和未登记事件，不能把截断排行当作完整覆盖率', async () => {
+  await withScreen(
+    <EventReport home catalog={{ events: { visit: {} } }} />,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('未登记 20 次');
+      expect(root.textContent).toContain('已登记 75.0%');
+    },
+    reportContext(
+      [
+        ['visit', 60],
+        ['api_request', 20],
+      ],
+      [],
+    ),
+  );
+  await withScreen(
+    <EventReport home catalog={{ events: {} }} />,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('登记占比未知');
+    },
+    reportContext(
+      Array.from({ length: 200 }, (_, i) => ['evt' + i, 1]),
+      [],
+    ),
+  );
+});
+
+it('排行和变化解读对完整对比期中新出现的事件应采用同一基线', async () => {
+  await withScreen(
+    <EventReport home catalog={{ events: {} }} />,
+    async (root) => {
+      await expect
+        .poll(() => root.querySelector('.bi-ranking tbody tr')?.textContent)
+        .toContain('new_event');
+      const cells = root.querySelectorAll('.bi-ranking tbody tr:first-child td');
+      expect(cells[2].textContent).toBe('0');
+      expect(cells[3].textContent).toBe('新增');
+    },
+    reportContext([['new_event', 80]], [['previous_event', 65]]),
+  );
+  await withScreen(
+    <EventReport home catalog={{ events: {} }} />,
+    async (root) => {
+      await expect
+        .poll(() => root.querySelector('.bi-ranking tbody tr')?.textContent)
+        .toContain('new_event');
+      const cells = root.querySelectorAll('.bi-ranking tbody tr:first-child td');
+      expect(cells[2].textContent).toBe('—');
+      expect(cells[3].textContent).toBe('—');
+    },
+    reportContext(
+      [['new_event', 80]],
+      Array.from({ length: 200 }, (_, i) => ['previous' + i, 1]),
+    ),
+  );
+});
+
+it('只有数据库配置的管理人员可以从巡检带入未登记的事件标识', async () => {
+  const data = {
+    ...archived,
+    quality: [
+      { ...archived.quality[0], registered: false },
+      { ...archived.quality[0], name: 'known', registered: true },
+    ],
+  };
+  for (const [source, admin] of [
+    ['file', true],
+    ['database', false],
+    ['database', true],
+  ] as const) {
+    const actions: unknown[] = [];
+    await withScreen(
+      <QualityReport data={data} />,
+      async () => {
+        const register = page.getByRole('button', { name: '登记事件', exact: true });
+        if (source === 'database' && admin) {
+          await register.click();
+          expect(actions).toEqual([['governance', { register: 'order' }]]);
+        } else {
+          expect(register.elements()).toHaveLength(0);
+        }
+      },
+      {
+        session: { config_source: source },
+        can: (p: string) => admin && p === 'admin:control',
+        go: (...params: unknown[]) => actions.push(params),
+      },
+    );
+  }
+});
+
+it('仅一名用户的漏斗应提示样本量且不能把步骤事件量当作到达人数', async () => {
+  await withScreen(
+    <Visual
+      tab="funnel"
+      labels={{}}
+      config={{}}
+      drill={() => {}}
+      data={{
+        range,
+        window_seconds: 86400,
+        steps: [
+          {
+            name: 'signup',
+            step: 1,
+            users: 1,
+            event_count: 2,
+            identifiable_users: 1,
+            conversion_from_start: 1,
+          },
+          {
+            name: 'done',
+            step: 2,
+            users: 1,
+            event_count: 4,
+            identifiable_users: 3,
+            conversion_from_start: 1,
+            conversion_from_previous: 1,
+          },
+        ],
+      }}
+    />,
+    async (root) => {
+      expect(root.textContent).toContain('样本仅 1 人');
+      expect(root.textContent).toContain('4 次 · 可关联 3 人');
+      expect(root.textContent).toContain('1 / 1 人');
+    },
+  );
+});
+it('按日留存应显示实际建组日期和回访观察期，结束时刻恰好是午夜时不多算一天', async () => {
+  await withScreen(
+    <Visual
+      tab="retention"
+      labels={{}}
+      config={{
+        from: '2026-12-10T15:45:00Z',
+        to: '2026-12-10T16:00:00Z',
+        periods: 7,
+        time_zone: 'Asia/Singapore',
+      }}
+      drill={() => {}}
+      data={{ cohorts: [] }}
+    />,
+    async (root) => {
+      expect(root.textContent).toContain('建组日期 2026-12-10');
+      expect(root.textContent).toContain('观察至 2026-12-17');
+    },
+  );
+});
+it('质量巡检不能把未登记和已登记事件字段不合规混成一个分数', async () => {
+  await withScreen(
+    <QualityReport
+      data={{
+        ...archived,
+        compliance: { inspected: 10, conforming: 3, score: 30 },
+        quality: [
+          { name: 'order', count: 4, registered: true, conforming: 3, fields: [] },
+          { name: 'other', count: 6, registered: false, conforming: 0, fields: [] },
+        ],
+      }}
+    />,
+    async (root) => {
+      expect(root.textContent).toContain('登记记录占比 40.00%');
+      expect(root.textContent).toContain('已登记记录合规率 75.00%');
+      await page.getByRole('button', { name: '只看未登记' }).click();
+      expect(root.querySelector('tbody')?.textContent).toContain('other');
+      expect(root.querySelector('tbody')?.textContent).not.toContain('order');
+    },
+  );
+});
+
+it('ranks browser users and drills into the selected city without losing parent dimensions', async () => {
+  const original = reportContext([['visit', 80]], []);
+  let selected: unknown, query: unknown;
+  await withScreen(
+    <EventReport home catalog={{ events: {} }} />,
+    async (root) => {
+      await expect.element(page.getByRole('button', { name: '分析地域 中国' })).toBeVisible();
+      expect(root.querySelector('.geo-rank')?.textContent).toContain('7 人');
+      expect(root.textContent).toContain('缺少国家或地区的事件 3 条');
+      await page.getByRole('button', { name: '城市' }).click();
+      await page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' }).click();
+      const browser = { field: 'source', op: 'eq', value: 'browser' };
+      expect(query).toMatchObject({
+        environment: 'test',
+        service: 'web',
+        kind: 'event',
+        metric: 'unique_users',
+        filters: [browser],
+        group_by: ['ctx.country', 'ctx.region', 'ctx.city'],
+      });
+      expect(selected).toMatchObject({
+        metric: 'unique_users',
+        conditions: [
+          browser,
+          { field: 'ctx.country', op: 'eq', value: 'CN' },
+          { field: 'ctx.region', op: 'eq', value: 'GD' },
+          { field: 'ctx.city', op: 'eq', value: 'Shenzhen' },
+        ],
+      });
+    },
+    {
+      ...original,
+      scope: { environment: 'test', service: 'web' },
+      go: (_: string, value: unknown) => {
+        selected = value;
+      },
+      request: async (...args: Parameters<typeof original.request>) => {
+        const body = args[3];
+        if (Array.isArray(body.group_by) && body.group_by[0] === 'ctx.country') {
+          query = body;
+          return {
+            range,
+            rows: [
+              {
+                group: { 'ctx.country': 'CN', 'ctx.region': 'GD', 'ctx.city': 'Shenzhen' },
+                unique_users: 7,
+                event_count: 30,
+              },
+              { group: { 'ctx.country': 'unknown' }, unique_users: 2, event_count: 3 },
+            ],
+          };
+        }
+        return original.request(...args);
+      },
+    },
+  );
+});
+it('explains failed automatic lookups separately from reported and historical countries', async () => {
+  const geography = {
+    browser_events: 10,
+    country: 6,
+    region: 2,
+    city: 1,
+    resolved: 3,
+    attempted: 7,
+    success_rate: 3 / 7,
+    sources: {
+      proxy: 1,
+      mmdb: 2,
+      reported: 2,
+      unmarked: 1,
+      missing_ip: 3,
+      not_configured: 1,
+      no_match: 0,
+      resolver_error: 0,
+    },
+  };
+  await withScreen(<QualityReport data={{ ...archived, geography }} />, async (root) => {
+    expect(root.textContent).toContain('42.86%');
+    expect(root.textContent).toContain('缺少客户端地址 3 条');
+    expect(root.textContent).toContain('业务自报 2 条');
+    expect(root.textContent).toContain('未配置解析库 1 条');
+  });
+});
+it('shows first and latest visits even when the user profile is missing', async () => {
+  await withScreen(
+    <People />,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('中国 / GD / Shenzhen');
+      expect(root.textContent).toContain('首次访问');
+      expect(root.textContent).toContain('最近访问');
+      expect(root.textContent).toContain('地域未知');
+      expect(root.textContent).toContain('该用户尚无画像');
+    },
+    {
+      page: 'people',
+      environment: 'test',
+      filters: { user_id: 'u1' },
+      can: (permission: string) => permission === 'read:events',
+      request: async (path: string) => {
+        if (path.endsWith('/profile')) throw new Error('no profile', { cause: 'not_found' });
+        if (path.endsWith('/timeline'))
+          return {
+            items: [],
+            geography: {
+              first: { occurred_at: range.from, country: 'CN', region: 'GD', city: 'Shenzhen' },
+              latest: { occurred_at: range.to },
+            },
+          };
+        return {};
+      },
     },
   );
 });

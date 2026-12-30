@@ -129,7 +129,17 @@ export interface ApiErrorBody {
     items?: ErrorItem[];
   };
 }
+export type GeoResolution =
+  | 'proxy'
+  | 'mmdb'
+  | 'reported'
+  | 'conflict'
+  | 'missing_ip'
+  | 'not_configured'
+  | 'no_match'
+  | 'resolver_error';
 export interface StoredEvent extends TelemetryEvent {
+  context?: EventContext & { geo_resolution?: GeoResolution };
   clock_skew_ms: number;
   project_id: string;
   environment: string;
@@ -382,6 +392,8 @@ export interface AnalyticsFunnelStep {
   filters?: AnalyticsFilter[];
 }
 export interface AnalyticsFunnelStepResult {
+  event_count?: number;
+  identifiable_users?: number;
   step: number;
   name: string;
   users: number;

@@ -1,6 +1,16 @@
 import { useState } from 'react';
 import { Activity, AlertTriangle, Users, Timer, ArrowUpRight } from 'lucide-react';
-import { useApp, Panel, Result, useData, usePage, DataTable, Empty, Button } from './common';
+import {
+  cellLabel,
+  useApp,
+  Panel,
+  Result,
+  useData,
+  usePage,
+  DataTable,
+  Empty,
+  Button,
+} from './common';
 import { Trend, Ranking, Spark, color } from './charts';
 import { display, signals, interval, percent, title, type Row } from './model';
 
@@ -13,6 +23,9 @@ export function useOverview() {
     !!kinds,
   );
 }
+export function hasLatencySamples(row: Row) {
+  return row.span_count >= 2;
+}
 function Kpis({ data }: { data: Row }) {
   const { go } = useApp();
   return (
@@ -24,37 +37,50 @@ function Kpis({ data }: { data: Row }) {
         { metric: 'p95_ms', page: 'traces', Icon: Timer },
       ]
         .filter(({ metric }) => metric in data.totals)
-        .map(({ metric, page, Icon }) => (
-          <button
-            className="kpi"
-            title={'查看' + title(metric) + '明细'}
-            key={metric}
-            onClick={() => go(page)}
-          >
-            <div className="row">
-              <span className="tile" style={{ color: color(metric) }}>
-                <Icon size={16} />
-              </span>
-              {title(metric)}
-              <ArrowUpRight size={15} />
-            </div>
-            <div className="between">
-              <strong>{display(data.totals[metric])}</strong>
-              <Spark rows={data.series} metric={metric} />
-            </div>
-            <small>
-              {data.previous?.[metric] && data.totals[metric] != null ? (
-                <>
-                  {'较前期 '}
-                  <b>{percent(data.totals[metric], data.previous[metric])}</b>
-                </>
-              ) : (
-                '暂无可比基线'
-              )}
-              {metric === 'p95_ms' ? ' · 估算' : ''}
-            </small>
-          </button>
-        ))}
+        .map(({ metric, page, Icon }) => {
+          const latency = metric === 'p95_ms';
+          const sparse = latency && !hasLatencySamples(data.totals);
+          const previous =
+            latency && data.previous && !hasLatencySamples(data.previous)
+              ? undefined
+              : data.previous?.[metric];
+          return (
+            <button
+              className="kpi"
+              title={'查看' + title(metric) + '明细'}
+              key={metric}
+              onClick={() => go(page)}
+            >
+              <div className="row">
+                <span className="tile" style={{ color: color(metric) }}>
+                  <Icon size={16} />
+                </span>
+                {metric === 'affected_users' ? '已识别受影响用户' : title(metric)}
+                <ArrowUpRight size={15} />
+              </div>
+              <div className="between">
+                <strong>{sparse ? '—' : display(data.totals[metric], metric)}</strong>
+                {!sparse && <Spark rows={data.series} metric={metric} />}
+              </div>
+              <small>
+                {sparse ? (
+                  '样本不足 · ' + display(data.totals.span_count) + ' 个 Span'
+                ) : previous && data.totals[metric] != null ? (
+                  <>
+                    {'较前期 '}
+                    <b>{percent(data.totals[metric], previous)}</b>
+                  </>
+                ) : (
+                  '暂无可比基线'
+                )}
+                {latency && !sparse ? ' · 估算' : ''}
+                {metric === 'affected_users' &&
+                  data.totals.anonymous_errors != null &&
+                  ' · 匿名错误 ' + display(data.totals.anonymous_errors) + ' 条'}
+              </small>
+            </button>
+          );
+        })}
     </div>
   );
 }
@@ -66,6 +92,7 @@ export function Services({ data }: { data: Row }) {
       const row = data.services.find((r: Row) => r.service === service);
       return {
         ...row,
+        ...(!row || !hasLatencySamples(row) ? { p50_ms: null, p95_ms: null, p99_ms: null } : {}),
         service,
         failed_rate: row?.span_count ? row.span_error_count / row.span_count : null,
       };
@@ -143,12 +170,25 @@ export function Overview() {
               </Panel>
               {'p95_ms' in d.totals ? (
                 <Panel name="链路延迟" note={display(d.totals.span_count) + ' 个 Span · 分位估算'}>
-                  <Trend
-                    previous={d.previous_series}
-                    rows={d.series}
-                    keys="p50_ms p95_ms p99_ms"
-                    style="line"
-                  />
+                  {hasLatencySamples(d.totals) ? (
+                    <Trend
+                      previous={
+                        d.previous && hasLatencySamples(d.previous) ? d.previous_series : undefined
+                      }
+                      rows={d.series}
+                      keys="p50_ms p95_ms p99_ms"
+                      style="line"
+                    />
+                  ) : (
+                    <div className="signal-help">
+                      <Timer size={24} />
+                      <b>样本不足，暂不展示延迟分位数</b>
+                      <span>当前范围至少需要 2 个 Span。可扩大时间范围，或检查链路采集。</span>
+                      <Button variant="outline" onClick={() => go('traces')}>
+                        查看链路
+                      </Button>
+                    </div>
+                  )}
                 </Panel>
               ) : (
                 <Panel name="服务分布">
@@ -176,11 +216,40 @@ export function Overview() {
           >
             <Result value={issues}>
               {(d) => (
-                <DataTable
-                  rows={d.items}
-                  cols="name service error_count affected_users status"
-                  open={(r) => go('issues', { fingerprint: r.fingerprint })}
-                />
+                <div className="issue-list compact-issues">
+                  <DataTable
+                    rows={d.items}
+                    cols="name service error_count affected_users anonymous_errors"
+                    headers={{
+                      name: '错误 / 时间',
+                      service: '服务 / 状态',
+                      affected_users: '已识别用户',
+                    }}
+                    format={(key, r) =>
+                      key === 'name' ? (
+                        <span className="issue-id">
+                          <strong>{r.code || r.error_type || r.name}</strong>
+                          {r.code && <small>{r.error_type || r.name}</small>}
+                          {r.first_seen_at && <small>首次出现 {display(r.first_seen_at)}</small>}
+                          {r.last_seen_at && <small>最近 {display(r.last_seen_at)}</small>}
+                        </span>
+                      ) : key === 'service' ? (
+                        <span className="issue-id">
+                          {r.service}
+                          <small>{cellLabel(r.status, 'status')}</small>
+                          {r.regression_count > 0 ? (
+                            <small>回归 {display(r.regression_count)} 次</small>
+                          ) : (
+                            Date.parse(r.first_seen_at) >= Date.parse(range.from) && (
+                              <small>本期首次出现</small>
+                            )
+                          )}
+                        </span>
+                      ) : undefined
+                    }
+                    open={(r) => go('issues', { fingerprint: r.fingerprint })}
+                  />
+                </div>
               )}
             </Result>
           </Panel>
@@ -195,7 +264,13 @@ export function Overview() {
             }
           >
             <Result value={delivery}>
-              {(d) => <DataTable cols="created_at channel_type status attempts" rows={d.items} />}
+              {(d) =>
+                d.items.length ? (
+                  <DataTable cols="created_at channel_type status attempts" rows={d.items} />
+                ) : (
+                  <Empty text="当前范围暂无投递，可扩大时间范围或在全部投递中查看筛选条件。" />
+                )
+              }
             </Result>
           </Panel>
         )}

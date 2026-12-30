@@ -310,7 +310,7 @@ export function Segments() {
                   )}
                 />
               ) : (
-                <Empty text="暂未保存个人分群。打开漏斗的流失名单即可保存。" />
+                <Empty text="暂未保存个人分群。打开漏斗的未转化名单即可保存。" />
               )}
               {snapshots.pager}
             </>

@@ -131,8 +131,8 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('确认提交').click();
   await expect.element(byText('当前范围暂无数据')).toBeVisible();
   await open('投递分析', '通道投递明细');
-  await open('事件分析', '执行查询');
-  await button('执行查询').click();
+  await open('事件分析', '刷新结果');
+  await button('刷新结果').click();
   await expect.element(byText('查询结果'), { timeout: 4500 }).toBeVisible();
   for (const tab of [
     '趋势',
@@ -153,6 +153,8 @@ it('moves from monitored signals to investigation and checks the authorized mana
         tab === '转化漏斗' ? '漏斗分析' : tab === '质量巡检' ? tab : tab + '分析',
         '执行查询',
       );
+    if (tab === '留存') await page.getByLabelText('起始事件').selectOptions('smoke_event');
+    if (tab === '路径') await page.getByLabelText('锚点事件').selectOptions('smoke_event');
     if (tab === '转化漏斗') {
       await service.selectOptions('web');
       await page.getByLabelText('步骤 1 事件').selectOptions('smoke_event');

@@ -318,7 +318,7 @@ describe('geo enrichment and MMDB reader', () => {
         },
         untrustedCfg,
       ),
-    ).toBeUndefined();
+    ).toEqual({ resolution: 'not_configured' });
 
     expect(
       resolveRequestGeo(
@@ -330,7 +330,10 @@ describe('geo enrichment and MMDB reader', () => {
         fakeResolver,
       ),
     ).toEqual({
-      country: 'CN',
+      resolution: 'proxy',
+      geo: {
+        country: 'CN',
+      },
     });
 
     expect(
@@ -343,9 +346,12 @@ describe('geo enrichment and MMDB reader', () => {
         fakeResolver,
       ),
     ).toEqual({
-      country: 'CN',
-      region: 'SH',
-      city: 'Shanghai',
+      resolution: 'proxy',
+      geo: {
+        country: 'CN',
+        region: 'SH',
+        city: 'Shanghai',
+      },
     });
 
     expect(
@@ -385,4 +391,51 @@ describe('geo enrichment and MMDB reader', () => {
       ),
     ).toBe('203.0.113.44');
   });
+});
+
+it('does not assign the proxy location when the client IP is missing or the forwarded chain is malformed', () => {
+  const config = { trusted_proxies: ['loopback'] } as unknown as Configuration;
+  for (const forwarded of ['', '127.0.0.1', '203.0.113.50, bad-hop, 127.0.0.1']) {
+    expect(
+      resolveRequestGeo(
+        { remoteAddress: '127.0.0.1', headers: { 'x-forwarded-for': forwarded } },
+        config,
+        () => ({ country: 'CN' }),
+      ),
+    ).toEqual({ resolution: 'missing_ip' });
+  }
+});
+it('does not combine conflicting countries or store IP addresses in location labels', () => {
+  expect(
+    extractGeoFromHeaders({
+      'cf-ipcountry': 'CN',
+      'cf-ipcity': '203.0.113.9',
+      'cf-region': '2001%3Adb8%3A%3A2',
+    }),
+  ).toEqual({ country: 'CN' });
+  const config = { trusted_proxies: ['loopback'] } as unknown as Configuration;
+  expect(
+    resolveRequestGeo(
+      {
+        remoteAddress: '127.0.0.1',
+        headers: { 'cf-ipcountry': 'CN', 'x-forwarded-for': '203.0.113.4' },
+      },
+      config,
+      () => ({ country: 'SG', city: 'Singapore' }),
+    ),
+  ).toEqual({ resolution: 'proxy', geo: { country: 'CN' } });
+});
+
+it('distinguishes an unmatched address from a failed resolver without echoing IPs or errors', () => {
+  const config = { trusted_proxies: [] } as unknown as Configuration;
+  const peer = { remoteAddress: '203.0.113.4', headers: { 'x-forwarded-for': '198.51.100.1' } };
+  expect(resolveRequestGeo(peer, config, () => undefined)).toEqual({ resolution: 'no_match' });
+  expect(
+    resolveRequestGeo(peer, config, (ip) => {
+      throw new Error(ip);
+    }),
+  ).toEqual({ resolution: 'resolver_error' });
+  expect(
+    resolveRequestGeo(peer, config, (ip) => (ip === '203.0.113.4' ? { country: 'JP' } : undefined)),
+  ).toEqual({ resolution: 'mmdb', geo: { country: 'JP' } });
 });

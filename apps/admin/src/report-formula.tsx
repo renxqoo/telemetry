@@ -1,3 +1,4 @@
+import { EventPicker } from './event-picker';
 import { ArrowUp, Plus, X, Equal, Divide, Calculator } from 'lucide-react';
 import { Fields } from './editor';
 import { Input, Button, Failure } from './common';
@@ -138,24 +139,17 @@ export function FormulaFields({
                 </b>
                 {term.events.map((n: string, j: number) => (
                   <div className="row" key={j}>
-                    <select
-                      aria-label={name + ' 事件 ' + (j + 1)}
+                    <EventPicker
+                      name={name + ' 事件 ' + (j + 1)}
                       value={n}
-                      onChange={(e) =>
+                      catalog={catalog}
+                      exclude={term.events}
+                      change={(next) =>
                         changeEvents(
-                          term.events.map((s: string, h: number) => (h === j ? e.target.value : s)),
+                          term.events.map((s: string, h: number) => (h === j ? next : s)),
                         )
                       }
-                    >
-                      <option value="">选择事件</option>
-                      {n && !names.includes(n) && <option value={n}>{n}</option>}
-                      {names.map((k) => (
-                        <option key={k} value={k} disabled={term.events.includes(k) && n !== k}>
-                          {eventLabel(k, labels)}
-                          {labels[k] ? ' · ' + k : ''}
-                        </option>
-                      ))}
-                    </select>
+                    />
                     {term.events.length > 1 && (
                       <Button
                         variant="ghost"
@@ -173,12 +167,8 @@ export function FormulaFields({
                 <Button
                   variant="ghost"
                   size="sm"
-                  disabled={
-                    term.events.length >= 32 || !names.some((s) => !term.events.includes(s))
-                  }
-                  onClick={() =>
-                    changeEvents([...term.events, names.find((s) => !term.events.includes(s))!])
-                  }
+                  disabled={term.events.length >= 32 || term.events.includes('')}
+                  onClick={() => changeEvents([...term.events, ''])}
                 >
                   <Plus />
                   合并事件

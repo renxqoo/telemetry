@@ -56,7 +56,9 @@ export function display(value: unknown, key = '', locale = getLocale()) {
       ? '$' + (value / 1_000_000).toFixed(6)
       : key.endsWith('_rate')
         ? (value * 100).toFixed(2) + '%'
-        : value.toLocaleString(locale, { maximumFractionDigits: 2 });
+        : value.toLocaleString(locale, {
+            maximumFractionDigits: key.endsWith('_ms') && Math.abs(value) < 1 ? 6 : 2,
+          });
   if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:/.test(value))
     return new Date(value).toLocaleString(locale, { hour12: false });
   return typeof value === 'string' ? value : (JSON.stringify(value) ?? '—');
@@ -100,6 +102,7 @@ export const labels: Record<string, string> = {
   name: '名称',
   service: '服务',
   first_seen_at: '首次出现',
+  error_type: '异常类型',
   last_seen_at: '最后出现',
   last_received_at: '最后接收',
   received_at: '接收时间',

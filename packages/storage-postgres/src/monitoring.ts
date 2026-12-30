@@ -178,7 +178,7 @@ export async function monitorReport(
     const raw = `SELECT *,${bin} ${source(span)}`;
     const base =
       type === 'issues'
-        ? `WITH entries AS (SELECT e.*,coalesce(i.status,'open') AS status FROM (${raw}) e LEFT JOIN telemetry.error_issues i USING(project_id,environment,service,fingerprint) ${q.status ? "WHERE coalesce(i.status,'open')=" + param(q.status) : ''})`
+        ? `WITH entries AS (SELECT e.*,i.error_type,i.first_seen_at,i.regression_count,coalesce(i.status,'open') AS status FROM (${raw}) e LEFT JOIN telemetry.error_issues i USING(project_id,environment,service,fingerprint) ${q.status ? "WHERE coalesce(i.status,'open')=" + param(q.status) : ''})`
         : `WITH entries AS (${raw})`;
     const values = span
       ? spans
@@ -218,7 +218,7 @@ export async function monitorReport(
             ? 'last_seen_at'
             : 'error_count';
       data.items = await exec(
-        `${base} SELECT service,fingerprint,status,max(name) AS name,max(error->>'code') AS code,max(received_at) AS last_seen_at,${errors} FROM entries GROUP BY service,fingerprint,status ORDER BY ${sort} DESC,service,fingerprint${limit}`,
+        `${base} SELECT service,fingerprint,status,max(name) AS name,max(error_type) AS error_type,max(error->>'code') AS code,min(first_seen_at) AS first_seen_at,max(regression_count) AS regression_count,max(received_at) AS last_seen_at,${errors} FROM entries GROUP BY service,fingerprint,status ORDER BY ${sort} DESC,service,fingerprint${limit}`,
         params,
       );
       if (q.fingerprint)

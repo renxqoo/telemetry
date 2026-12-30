@@ -1,6 +1,8 @@
 import { PathFlow } from './path-flow';
-import { RetentionMatrix } from './retention';
-import { useState, useEffect } from 'react';
+import { RetentionMatrix, RetentionWindow } from './retention';
+import { useState, useEffect, useRef } from 'react';
+import { useAnalysisDraft, useRememberAnalysis } from './analysis-draft';
+import { useObservedEvents } from './event-picker';
 import {
   BehaviorForm,
   behaviorTitles,
@@ -91,7 +93,7 @@ function workbenchValidation(
 ): { error?: string; hint?: string } {
   if (Object.hasOwn(behaviorTitles, tab)) {
     const issue = malformed ? '' : behaviorIssue(tab, value);
-    return issue ? { error: issue } : {};
+    return issue ? (issue.startsWith('请选择') ? { hint: issue } : { error: issue }) : {};
   }
   const validInt = (n: unknown, min: number, max: number) =>
     typeof n === 'number' && Number.isInteger(n) && n >= min && n <= max;
@@ -154,22 +156,22 @@ function definitions(event: string, second: string, service: string) {
     distribution: { event_name: event, mode: 'frequency', property: '', ...cohort },
     interval: { start_event: event, end_event: second, join_property: '', ...cohort },
     funnel: {
-      steps: [{ name: event }, { name: second }],
+      steps: [{ name: '' }, { name: '' }],
       window_seconds: 86400,
       group_by: '',
       join_property: '',
       ...cohort,
     },
     retention: {
-      cohort_event: event,
-      return_event: second || event,
+      cohort_event: '',
+      return_event: '',
       periods: 7,
       granularity: 'day',
       cohort_mode: 'first',
       ...cohort,
       ...time,
     },
-    path: { anchor_event: event, direction: 'forward', mode: 'event', max_steps: 5, ...cohort },
+    path: { anchor_event: '', direction: 'forward', mode: 'event', max_steps: 5, ...cohort },
     sessions: { group_by: 'platform', source: '', ...cohort },
     heatmap: { service, page_id: '', columns: 12, rows: 8 },
     audience: { ...cohort, user_id: '', limit: 50, ...time },
@@ -244,9 +246,30 @@ export function Analytics() {
 }
 function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
   const { project, range, environment, scope, request, can, filters } = useApp();
+  const behavior = Object.hasOwn(behaviorTitles, tab);
+  const draft = useAnalysisDraft(behavior || tab === 'metric' ? tab : '');
+  const prior = draft.saved;
   const [subscribe, open] = useState(false);
-  const [unit, selectUnit] = useState<string>(filters.unit ?? '');
-  const names = Object.keys(catalog.events ?? {});
+  const [unit, selectUnit] = useState<string>(prior.unit ?? filters.unit ?? '');
+  const { observed } = useObservedEvents(
+    undefined,
+    [
+      'distribution',
+      'interval',
+      'lifecycle',
+      'sequence',
+      'attribution',
+      'timeseries',
+      'top',
+      'breakdown',
+    ].includes(tab),
+  );
+  const names = [
+    ...new Set<string>([
+      ...Object.keys(catalog.events ?? {}),
+      ...(observed.data?.items ?? []).map((r: Row) => r.value),
+    ]),
+  ];
   const endpoint = models.includes(tab) ? 'model' : tab;
   const sql = tab === 'sql';
   const initial = definitions(names[0] ?? '', names[1] ?? '', scope.service || project.services[0])[
@@ -258,25 +281,25 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
   }
   const saved = filters.analysis;
   const [value, set] = useState<Row>(
-      tab === 'metric' && filters.formula
-        ? filters.formula
-        : saved && tab === 'retention'
-          ? {
-              ...initial,
-              return_event: saved.cohort_event,
-              time_zone: 'UTC',
-              cohort_mode: 'every',
-              ...saved,
-            }
-          : { ...initial, ...saved },
+      prior.value ??
+        (tab === 'metric' && filters.formula
+          ? filters.formula
+          : saved && tab === 'retention'
+            ? {
+                ...initial,
+                return_event: saved.cohort_event,
+                time_zone: 'UTC',
+                cohort_mode: 'every',
+                ...saved,
+              }
+            : { ...initial, ...saved }),
     ),
-    [response, show] = useState<Row>(),
+    [response, show] = useState<Row | undefined>(prior.response),
     [error, fail] = useState<unknown>(),
     [busy, wait] = useState(false),
-    [json, mode] = useState(false);
+    [json, mode] = useState(!!prior.json);
   const [invalid, markInvalid] = useState(false);
-  const behavior = Object.hasOwn(behaviorTitles, tab);
-  const [executed, remember] = useState<Row>();
+  const [executed, remember] = useState<Row | undefined>(prior.executed);
   const customMetric = tab === 'metric';
   const inspection = tab === 'governance';
   const reusable =
@@ -303,6 +326,7 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     .filter(([, perm]) => can(perm))
     .map(([k]) => k);
   const choices = {
+    steps: names,
     event_name: tab === 'distribution' ? names : ['', ...names],
     cohort_event: names,
     return_event: names,
@@ -358,8 +382,13 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     });
   }
   const malformed =
-    tab === 'funnel' &&
-    (!Array.isArray(value.steps) || value.steps.some((s: Row) => !s || typeof s.name !== 'string'));
+    (tab === 'funnel' &&
+      (!Array.isArray(value.steps) ||
+        value.steps.some((s: Row) => !s || typeof s.name !== 'string'))) ||
+    (behavior &&
+      value.filters !== undefined &&
+      (!Array.isArray(value.filters) ||
+        value.filters.some((f: Row) => !f || typeof f.field !== 'string')));
   const wrongGap =
     tab === 'path' &&
     value.session_gap_seconds !== undefined &&
@@ -378,8 +407,31 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
     ...(can('read:errors') ? ['error_issues'] : []),
     ...(can('read:traces') ? ['trace_spans'] : []),
   ].join('、');
-  const [folded, fold] = useState(false);
-  const [submitted, saveInput] = useState('');
+  const [folded, fold] = useState(!!prior.folded);
+  const [submitted, saveInput] = useState<string>(prior.submitted ?? '');
+  useRememberAnalysis(draft, {
+    value,
+    unit,
+    json,
+    ...(!executed?.drilldown && !response?.members && { response, executed, submitted, folded }),
+  });
+  const [formKey, remount] = useState(0);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
+  function reset() {
+    pending.current?.abort();
+    set(initial);
+    remount((k) => k + 1);
+    selectUnit('');
+    mode(false);
+    markInvalid(false);
+    saveInput('');
+    show(undefined);
+    fail(undefined);
+    remember(undefined);
+    fold(false);
+    wait(false);
+  }
   const matching = !invalid && !malformed && submitted === JSON.stringify(input());
   const compactView = behavior && folded && matching && !json;
   useEffect(() => {
@@ -407,6 +459,8 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
   }, [filters.drill]);
   async function run(kind = 'now', drill?: Row) {
     if (busy || blocked) return;
+    const abort = new AbortController();
+    pending.current = abort;
     wait(true);
     fail(undefined);
     try {
@@ -421,7 +475,10 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         get ? body : {},
         get ? 'GET' : 'POST',
         get ? undefined : body,
+        undefined,
+        abort.signal,
       );
+      if (abort.signal.aborted) return;
       if (kind === 'csv') {
         const url = URL.createObjectURL(new Blob([result], { type: 'text/csv;charset=utf-8' }));
         const anchor = document.createElement('a');
@@ -436,9 +493,17 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         fold(true);
       }
     } catch (e) {
-      fail(e);
+      if (!abort.signal.aborted) {
+        if (kind === 'now' && !drill) {
+          show(undefined);
+          remember(undefined);
+          saveInput('');
+          fold(false);
+        }
+        fail(e);
+      }
     } finally {
-      wait(false);
+      if (!abort.signal.aborted) wait(false);
     }
   }
   return (
@@ -511,13 +576,27 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           </>
         ) : behavior ? (
           malformed ? (
-            <Failure error="请在高级模式检查步骤中的事件名称" />
+            <Failure error="请在高级模式检查步骤中的事件名称和筛选条件" />
           ) : (
-            <BehaviorForm tab={tab} value={value} set={set} catalog={catalog} />
+            <BehaviorForm key={formKey} tab={tab} value={value} set={set} catalog={catalog} />
           )
         ) : (
-          <Fields value={value} set={set} choices={choices} parent={tab} />
+          <Fields
+            value={value}
+            set={set}
+            choices={choices}
+            parent={tab}
+            descriptions={Object.fromEntries(
+              names.map((n) => [
+                n,
+                Object.hasOwn(catalog.events ?? {}, n)
+                  ? [catalog.event_labels?.[n], '已登记'].filter(Boolean).join(' · ')
+                  : '已收到 · 未登记',
+              ]),
+            )}
+          />
         )}
+        {tab === 'retention' && !matching && <RetentionWindow config={{ ...value, ...range }} />}
         <div className="row">
           {invalid && <Failure error="JSON 格式无效，请修正后再执行" />}
           {missingAccess && (
@@ -529,6 +608,24 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           <Button disabled={busy || blocked} onClick={() => void run()}>
             {busy ? '执行中' : '执行查询'}
           </Button>
+          {(behavior || customMetric) && (
+            <Button variant="ghost" disabled={busy} onClick={reset}>
+              重置分析
+            </Button>
+          )}
+          {(behavior || customMetric) && (
+            <small role="status">
+              {busy
+                ? '正在查询'
+                : error
+                  ? '查询失败，请重试'
+                  : matching
+                    ? '已应用当前条件'
+                    : submitted
+                      ? '条件已更改，请重新查询'
+                      : '待执行查询'}
+            </small>
+          )}
           {sql && can('export:csv') && (
             <Button disabled={busy || blocked} variant="outline" onClick={() => void run('csv')}>
               导出 CSV
@@ -571,15 +668,17 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
         <Failure error={error} />
         {!compactView && <Raw value={catalog} label="已登记事件、字段与人群" />}
       </Panel>
-      {response && matching && (
+      {response && matching && !busy && !error && (
         <Panel
           name="查询结果"
           note={
-            response.truncated
-              ? '结果已截断'
-              : executed?.from
-                ? display(executed.from) + ' — ' + display(executed.to)
-                : ''
+            tab === 'retention'
+              ? undefined
+              : response.truncated
+                ? '结果已截断'
+                : executed?.from
+                  ? display(executed.from) + ' — ' + display(executed.to)
+                  : ''
           }
         >
           {response.partial && <p className="warn">统计时段超出数据保留范围，结果可能不完整。</p>}
@@ -679,6 +778,10 @@ export function Visual({
     d.cohorts ??
     [];
   const first = rows[0] ?? {};
+  const step =
+    tab === 'funnel' && config.drilldown ? d.steps?.[config.drilldown.step - 1] : undefined;
+  const dropped = config.drilldown?.status === 'dropped';
+  const population = step && (dropped ? step.users - d.steps[step.step].users : step.users);
   const metric = Object.keys(first)
     .filter((k) => typeof first[k] === 'number' && !['step', 'x', 'y', 'min', 'max'].includes(k))
     .slice(0, 3)
@@ -690,6 +793,18 @@ export function Visual({
       {d.members && (
         <Panel
           name={'匹配成员 · ' + d.members.total}
+          note={
+            step && !config.drilldown.group
+              ? '第 ' +
+                step.step +
+                ' 步' +
+                (dropped ? '暂未转化 ' : '到达 ') +
+                population +
+                ' 人，名单可查看 ' +
+                d.members.total +
+                ' 个账号'
+              : undefined
+          }
           tools={
             project.can_analyze_audiences ? (
               <Button variant="outline" disabled={!d.members.total} onClick={() => open(true)}>

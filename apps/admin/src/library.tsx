@@ -11,7 +11,7 @@ export function Library() {
   const list = usePage('boards', { reports: environment, q: q || undefined });
   return (
     <Panel
-      name="指标与分析报告"
+      name="我的分析与共享指标"
       note="当前环境内可访问的看板定义。复用后可调整计算条件，原报告保持不变。"
       tools={<Button onClick={() => go('metric')}>新建组合指标</Button>}
     >

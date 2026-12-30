@@ -332,6 +332,7 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
   CASE WHEN kind='governance' THEN jsonb_array_length(result->'alerts') END AS quality_alerts,
   CASE WHEN state IN ('queued','scheduled') THEN next_run END AS next_run FROM telemetry.analytics_jobs
   WHERE scope=$1 AND expires_at>statement_timestamp() AND ($2::text IS NULL OR state=$2) AND ($3::text IS NULL OR kind=$3)
+  AND (NOT $8::boolean OR interval_seconds IS NOT NULL)
   AND (NOT $7::boolean OR EXISTS(SELECT 1 FROM telemetry.analytics_versions v WHERE v.job_id=analytics_jobs.id))
   AND ($6::text IS NULL OR (delivered_at IS NOT NULL AND ($6='all' OR read_version<version)))
   ORDER BY CASE WHEN $6::text IS NOT NULL THEN delivered_at END DESC,created_at DESC,id LIMIT $4 OFFSET $5`,
@@ -343,6 +344,7 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
             q.offset,
             q.inbox,
             q.snapshots === 'true',
+            q.subscriptions === 'true',
           ],
         );
       });

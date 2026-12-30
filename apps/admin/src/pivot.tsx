@@ -1,3 +1,4 @@
+import { useAnalysisDraft, useRememberAnalysis } from './analysis-draft';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Button, Panel, Result, DataTable, Empty, useApp, useData } from './common';
@@ -53,11 +54,13 @@ export function UserDirectory() {
 export function Pivot() {
   const { environment, can, go, filters } = useApp();
   const catalog = useData('analytics/catalog', { environment });
-  const [event, pick] = useState(filters.report?.event_name ?? '');
-  const [metric, choose] = useState<string>(filters.report?.metric ?? 'count');
-  const [axes, swap] = useState<string[]>(filters.report?.group_by ?? ['service', 'ctx.platform']);
-  const [time, clock] = useState(filters.report?.time_field ?? 'received_at');
-  const [conditions, changeConditions] = useState<Row[]>(filters.report?.filters ?? []);
+  const draft = useAnalysisDraft('pivot');
+  const initial = draft.saved.def ?? filters.report;
+  const [event, pick] = useState(initial?.event_name ?? '');
+  const [metric, choose] = useState<string>(initial?.metric ?? 'count');
+  const [axes, swap] = useState<string[]>(initial?.group_by ?? ['service', 'ctx.platform']);
+  const [time, clock] = useState(initial?.time_field ?? 'received_at');
+  const [conditions, changeConditions] = useState<Row[]>(initial?.filters ?? []);
   const [a, b] = axes;
   const fields = groupFields(catalog.data ?? {}, event);
   const def = compact({
@@ -68,6 +71,7 @@ export function Pivot() {
     filters: conditions.length ? conditions : undefined,
     time_field: time,
   });
+  useRememberAnalysis(draft, { def });
   const result = useGrouped(def);
   const labels = catalog.data?.event_labels ?? {};
   const axis = (k: string, x: string) => groupLabel(k, x, labels);

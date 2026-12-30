@@ -258,6 +258,8 @@ describe('Phase 1 LLM observability end-to-end deterministic invariants', () => 
     expect(overviewRes.status).toBe(200);
     const overview = (await overviewRes.json()) as { totals: Record<string, any> };
     expect(overview.totals.request_count).toBe(3);
+    expect(Date.parse(overview.totals.last_received_at)).toBeGreaterThanOrEqual(Date.parse(from));
+    expect(Date.parse(overview.totals.last_received_at)).toBeLessThan(Date.parse(to));
     expect(overview.totals.error_count).toBe(1);
     expect(overview.totals.fallback_count).toBe(1);
     expect(overview.totals.success_rate).toBeCloseTo(2 / 3, 12);

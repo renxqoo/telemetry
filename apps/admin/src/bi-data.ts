@@ -67,6 +67,16 @@ export function groupLabel(k: string, v: string, labels: Record<string, string>)
   if (k === 'source') return v === 'browser' ? '浏览器' : v === 'server' ? '服务端' : v;
   return v;
 }
+export function groupComparison(groups: Row, metric: string) {
+  const prior = groups.previous_period;
+  const limited =
+    !!groups.partial ||
+    !!prior?.partial ||
+    groups.rows.length >= maxRows ||
+    prior?.rows.length >= maxRows;
+  const zero = !!prior && !limited && ['count', 'unique_users', 'distinct_count'].includes(metric);
+  return { limited, zero };
+}
 export function metricValue(r: Row | undefined, metric: string) {
   if (!r) return null;
   if (metric === 'count') return r.event_count;

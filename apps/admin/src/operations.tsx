@@ -19,6 +19,7 @@ import { useEditor, Fields } from './editor';
 import { encode, pick, period, interval, display, title, type Row } from './model';
 import { lazy } from 'react';
 const UserDirectory = lazy(() => import('./pivot').then((m) => ({ default: m.UserDirectory })));
+import { VisitGeography } from './geography';
 import { Journey } from './user-journey';
 import { JobReport } from './report-inbox';
 import { Trend } from './charts';
@@ -349,6 +350,9 @@ export function People() {
       {id && (
         <>
           <Panel name="用户画像">
+            {can('read:events') && timeline.data?.geography && (
+              <VisitGeography data={timeline.data.geography} />
+            )}
             {profile.error?.cause === 'not_found' ? (
               <Empty text="该用户尚无画像" />
             ) : (
@@ -438,7 +442,13 @@ export function Jobs() {
   const list = usePage('analytics/jobs', {
     environment,
     ...pick(filters, 'state kind'),
-    ...(view === 'snapshots' ? { snapshots: 'true' } : view ? { inbox: view } : {}),
+    ...(view === 'subscriptions'
+      ? { subscriptions: 'true' }
+      : view === 'snapshots'
+        ? { snapshots: 'true' }
+        : view
+          ? { inbox: view }
+          : {}),
   });
   const { id } = filters;
   const path = 'analytics/jobs/' + encode(id);
@@ -463,8 +473,10 @@ export function Jobs() {
     <>
       <Filters fields="state kind" value={filters} apply={(v) => go('jobs', v)} />
       <div className="bi-tabs" role="group" aria-label="报告分类">
+        <button onClick={() => go('library')}>我的分析</button>
         {Object.entries({
           '': '全部任务',
+          subscriptions: '我的订阅',
           all: '已投递',
           unread: '未读报告',
           snapshots: '分群快照',

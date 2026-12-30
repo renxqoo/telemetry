@@ -16,7 +16,7 @@ import {
 import { Ranking, Trend } from './charts';
 import { encode, duration, display, pick, interval, type Row } from './model';
 import { useEditor } from './editor';
-import { Services, useOverview } from './dashboard';
+import { Services, useOverview, hasLatencySamples } from './dashboard';
 
 const levels = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'];
 function Related({ record: r }: { record: Row }) {
@@ -179,19 +179,26 @@ export function Explore() {
       </Panel>
       <Panel name="明细" note="按接收时间倒序">
         <Result value={list}>
-          {(d) => (
-            <>
-              <DataTable
-                rows={d.items}
-                cols={'received_at ' + (logs ? 'level ' : '') + 'name service source release id'}
-                open={(r) => {
-                  pause();
-                  select(r);
-                }}
-              />
-              {list.pager}
-            </>
-          )}
+          {(d) =>
+            logs && !d.items.length ? (
+              <div className="signal-help">
+                <b>当前范围没有日志</b>
+                <span>请检查服务、日志级别和时间范围，确认应用已上报日志。</span>
+              </div>
+            ) : (
+              <>
+                <DataTable
+                  rows={d.items}
+                  cols={'received_at ' + (logs ? 'level ' : '') + 'name service source release id'}
+                  open={(r) => {
+                    pause();
+                    select(r);
+                  }}
+                />
+                {list.pager}
+              </>
+            )
+          }
         </Result>
       </Panel>
       {item && <EventDetail row={item} close={() => select(undefined)} />}
@@ -294,7 +301,7 @@ export function Issues() {
                   </Button>
                 }
                 note={
-                  '窗口影响 ' +
+                  '已识别受影响用户 ' +
                   d.totals.affected_users +
                   ' 人 · 匿名错误 ' +
                   d.totals.anonymous_errors +
@@ -306,15 +313,18 @@ export function Issues() {
               </Panel>
             )}
             <Panel name={tab}>
-              <DataTable
-                rows={d.items}
-                cols={
-                  queue
-                    ? 'error_type service status last_release regression_count last_seen_at'
-                    : 'name service code status error_count affected_users last_seen_at'
-                }
-                open={(r) => browse({ ...shared, fingerprint: r.fingerprint })}
-              />
+              <div className="issue-list">
+                <DataTable
+                  rows={d.items}
+                  headers={{ affected_users: '已识别用户' }}
+                  cols={
+                    queue
+                      ? 'error_type service status last_release regression_count last_seen_at'
+                      : 'name service code error_type status error_count affected_users anonymous_errors first_seen_at last_seen_at regression_count'
+                  }
+                  open={(r) => browse({ ...shared, fingerprint: r.fingerprint })}
+                />
+              </div>
               {list.pager}
             </Panel>
           </>
@@ -430,7 +440,13 @@ export function Traces() {
             <>
               <div className="duo">
                 <Panel name="延迟分位" note="按直方图估算 · 耗时上下限仅筛选明细">
-                  <Trend rows={d.series} keys="p50_ms p95_ms p99_ms" style="line" />
+                  {hasLatencySamples(d.totals) ? (
+                    <Trend rows={d.series} keys="p50_ms p95_ms p99_ms" style="line" />
+                  ) : (
+                    <Empty
+                      text={`样本不足，当前 ${display(d.totals.span_count)} 个 Span，至少 2 个才能展示延迟分位数。`}
+                    />
+                  )}
                 </Panel>
                 <Panel name="耗时分布" note="按上界显示毫秒，点击筛选 Span">
                   <Trend
@@ -452,10 +468,13 @@ export function Traces() {
                   />
                 </Panel>
               </div>
-              <Panel name="操作排行">
+              <Panel name="操作排行" note="不足 2 个 Span 的操作不展示延迟分位数">
                 <DataTable
                   rows={d.items}
                   cols="name service span_count span_error_count p50_ms p95_ms p99_ms"
+                  format={(key, r) =>
+                    key.endsWith('_ms') && !hasLatencySamples(r) ? '—' : undefined
+                  }
                   open={(r) => {
                     select(r.service);
                     go(page, { name: r.name });

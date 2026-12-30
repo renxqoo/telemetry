@@ -778,7 +778,7 @@ export function Boards() {
                 {list.pager}
                 {!d.items.length && can('read:events') && (
                   <div className="report-tip">
-                    在事件分析或组合指标中保存报告，随后可在这里排版与分享。
+                    选择模板创建看板，或将事件分析、组合指标的结果保存到看板。
                     <Button variant="outline" size="sm" onClick={() => go('analytics')}>
                       去分析
                     </Button>

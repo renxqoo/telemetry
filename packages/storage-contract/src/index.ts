@@ -657,6 +657,7 @@ export interface AnalyticsPathQuery extends AudienceSelection {
   mode: AnalyticsPathMode;
   anchor_event: string;
   anchor_route?: string;
+  collapse_repeats?: boolean;
   max_steps: number;
   session_gap_seconds: number;
   service?: string;
@@ -848,12 +849,22 @@ export interface ActivityItem {
   name?: string;
   duration_ms?: number;
 }
+export interface BrowserVisit {
+  occurred_at: string;
+  country?: string;
+  region?: string;
+  city?: string;
+}
 export interface ProfileStore {
   activity?(
     query: ActivityQuery,
     access: ProductAccess,
     op: OperationOptions,
-  ): Promise<{ items: ActivityItem[]; nextCursor: ActivityCursor | null }>;
+  ): Promise<{
+    items: ActivityItem[];
+    nextCursor: ActivityCursor | null;
+    geography?: { first: BrowserVisit | null; latest: BrowserVisit | null };
+  }>;
   mutateBatch?(inputs: ProfileMutationInput[], operation: OperationOptions): Promise<UserProfile[]>;
   mutate(input: ProfileMutationInput, options: OperationOptions): Promise<UserProfile>;
   get(

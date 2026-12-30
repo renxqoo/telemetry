@@ -15,7 +15,10 @@ if (mode !== 'development' && mode !== 'production')
   throw new Error('Expected development or production');
 const { TELEMETRY_E2E_STATE_DIR: stateDirectory, ...environment } = process.env;
 if (!stateDirectory) throw new Error('Smoke servers must be started by Playwright');
-const port = mode === 'development' ? 4317 : 4318;
+const port = Number(
+  mode === 'development' ? process.env.TELEMETRY_E2E_DEV_PORT : process.env.TELEMETRY_E2E_PROD_PORT,
+);
+if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid smoke port');
 const origin = `http://127.0.0.1:${port}`;
 const database = await startPostgres();
 const fixture = createTestConfiguration(origin);

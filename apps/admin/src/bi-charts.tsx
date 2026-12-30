@@ -1,3 +1,4 @@
+import { Geography } from './geography';
 import { ChangeReview } from './change-review';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
@@ -23,6 +24,7 @@ import {
   eventLabel,
   grains,
   groupLabel,
+  groupComparison,
   maxRows,
   metrics,
   metricValue,
@@ -213,18 +215,21 @@ function Groups({
   const { can, go } = useApp();
   const [limit, setLimit] = useState(10);
   const [trends, plot] = useState(false);
+  const [expanded, expand] = useState(false);
   const key = (row: Row) => JSON.stringify(dims.map((k) => row.group[k]));
+  const { zero } = groupComparison(data, metric);
   const previous = new Map<string, Row>(
     (data.previous_period?.rows ?? []).map((r: Row) => [key(r), r]),
   );
   const rows: Row[] = data.rows.map((r: Row) => {
     const prev = previous.get(key(r));
     const now = metricValue(r, metric),
-      prior = metricValue(prev, metric);
+      prior = !prev && zero ? 0 : metricValue(prev, metric);
     return {
       ...r,
       groupText: dims.map((k) => groupLabel(k, r.group[k], labels)).join(' / '),
       measured: now,
+      added: !prev && zero && now != null && now > 0,
       prior,
       delta: prior && now != null ? now / prior - 1 : null,
       average: metricValue(r, 'avg_per_user'),
@@ -252,7 +257,7 @@ function Groups({
   const clipped = rows.length >= maxRows || data.previous_period?.rows.length >= maxRows;
   return (
     <Panel
-      className="bi-ranking"
+      className={expanded ? 'bi-ranking' : 'bi-ranking compact-ranking'}
       name={home ? '事件排行' : '分组明细'}
       note={
         clipped
@@ -261,6 +266,15 @@ function Groups({
       }
       tools={
         <div className="row">
+          <Button
+            className="ranking-toggle"
+            size="sm"
+            variant="outline"
+            aria-expanded={expanded}
+            onClick={() => expand(!expanded)}
+          >
+            {expanded ? '收起次要列' : '显示全部列'}
+          </Button>
           {rows.length > 1 && (
             <Button
               variant={trends ? 'default' : 'outline'}
@@ -294,7 +308,11 @@ function Groups({
                       ...dims.map((k) => [k, r.group[k]]),
                       ...columns.map((k) => [
                         headers[k],
-                        k === 'delta' && r.delta != null ? percent(r.measured, r.prior) : r[k],
+                        k === 'delta' && r.added
+                          ? '新增'
+                          : k === 'delta' && r.delta != null
+                            ? percent(r.measured, r.prior)
+                            : r[k],
                       ]),
                     ]),
                   ),
@@ -318,6 +336,12 @@ function Groups({
         open={open}
         format={(k, r) => {
           if (k === 'groupText') return <span className="bi-groupname">{r.groupText}</span>;
+          if (k === 'delta' && r.added)
+            return (
+              <span className="change" data-direction="up">
+                新增
+              </span>
+            );
           if (k === 'delta') return <Difference now={r.measured} prior={r.prior} />;
           if (k === 'measured')
             return (
@@ -474,10 +498,89 @@ function Series({
     </Panel>
   );
 }
+function EventCoverage({
+  rows,
+  registered,
+  labels,
+  total,
+  partial,
+  open,
+}: {
+  rows: Row[];
+  registered: Row;
+  labels: Record<string, string>;
+  total: number;
+  partial: boolean;
+  open: (row: Row) => void;
+}) {
+  const { go } = useApp();
+  const [name, focus] = useState('');
+  const selected = rows.find((r) => r.group.name === name) ?? rows[0];
+  if (!selected) return null;
+  const sum = rows.reduce((n, r) => n + r.event_count, 0);
+  const unknown = rows.filter((r) => !Object.hasOwn(registered, r.group.name));
+  const missing = unknown.reduce((n, r) => n + r.event_count, 0);
+  const complete = !partial && rows.length < maxRows && total > 0 && sum === total;
+  const ratio = complete ? ((total - missing) * 100) / total : 0;
+  return (
+    <section className="event-summary">
+      <div>
+        <div className="between">
+          <b>重点事件</b>
+          <select
+            aria-label="选择重点事件"
+            value={selected.group.name}
+            onChange={(e) => focus(e.target.value)}
+          >
+            {rows.map(({ group }) => (
+              <option value={group.name} key={group.name}>
+                {eventLabel(group.name, labels)}
+                {Object.hasOwn(labels, group.name) ? ' · ' + group.name : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="between">
+          <span>
+            <strong>{display(selected.event_count)}</strong> 次　{display(selected.unique_users)}{' '}
+            人触发
+          </span>
+          <Button variant="ghost" size="sm" onClick={() => open(selected)}>
+            查看趋势 <ArrowUpRight />
+          </Button>
+        </div>
+      </div>
+      <div>
+        <div className="between">
+          <b>事件登记</b>
+          <Button variant="ghost" size="sm" onClick={() => go('inspection')}>
+            查看质量巡检 <ArrowUpRight />
+          </Button>
+        </div>
+        {complete ? (
+          <div>
+            <div className="between">
+              <span>已登记 {ratio.toFixed(1)}%</span>
+              <span>
+                未登记 {display(missing)} 次 · {unknown.length} 种
+              </span>
+            </div>
+            <div className="registration-bar">
+              <div style={{ width: ratio + '%' }} />
+            </div>
+          </div>
+        ) : (
+          <small>登记占比未知 · 当前分组未覆盖完整时段或全部事件</small>
+        )}
+      </div>
+    </section>
+  );
+}
 export function BiReport({
   value,
   labels,
   home = false,
+  registered,
   grainOptions,
   onGrain,
   onMetric,
@@ -487,6 +590,7 @@ export function BiReport({
   value: Row;
   labels: Record<string, string>;
   home?: boolean;
+  registered?: Row;
   grainOptions: string[];
   onGrain: (v: string) => void;
   onMetric: (v: string) => void;
@@ -534,7 +638,8 @@ export function BiReport({
                     : value.kind === 'event'
                       ? '全部事件'
                       : '全部异常'}{' '}
-                  · {value.time_field === 'occurred_at' ? '发生时间' : '接收时间'}
+                  · {report.isFetching ? '正在查询' : '条件已自动应用'} ·{' '}
+                  {value.time_field === 'occurred_at' ? '发生时间' : '接收时间'}
                 </small>
               </div>
             )}
@@ -585,6 +690,16 @@ export function BiReport({
                 </button>
               )}
             </div>
+            {home && registered && (
+              <EventCoverage
+                rows={groups.rows}
+                registered={registered}
+                labels={labels}
+                total={totals?.event_count}
+                partial={partial}
+                open={(row) => onGroup(row, dims)}
+              />
+            )}
             <ChangeReview
               data={groups}
               dims={dims}
@@ -648,6 +763,7 @@ export function BiReport({
                 </Panel>
               )}
             </div>
+            {home && <Geography refreshKey={refreshKey} />}
             <Groups
               query={detail}
               data={groups}

@@ -34,7 +34,7 @@
   color: var(--ink-muted);
 }
 .change-highlights b {
-  max-width: 14ch;
+  max-width: min(36ch, 60vw);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

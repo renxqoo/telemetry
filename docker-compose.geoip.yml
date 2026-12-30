@@ -1,0 +1,11 @@
+services:
+  collector:
+    environment:
+      TELEMETRY_GEOIP_DB_PATH: /etc/telemetry-city.mmdb
+    volumes:
+      - type: bind
+        source: ${TELEMETRY_GEOIP_DB_PATH:?set TELEMETRY_GEOIP_DB_PATH}
+        target: /etc/telemetry-city.mmdb
+        read_only: true
+        bind:
+          create_host_path: false

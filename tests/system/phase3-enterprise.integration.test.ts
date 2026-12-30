@@ -86,7 +86,7 @@ describe('Phase 3 enterprise auth, onboarding truth, SQL schema parity, and heal
     const collectorUrl = await collector.listen({ host: '127.0.0.1', port: 0 });
 
     const consoleOrigin = 'http://127.0.0.1:4399';
-    let nowMs = Date.parse('2026-12-24T12:00:00.000Z');
+    let nowMs = Date.now();
     const queryApi = createQueryApi({
       store: reader,
       config,

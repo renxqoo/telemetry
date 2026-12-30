@@ -388,7 +388,13 @@ export function EventCatalog({
   path: string;
   writable: boolean;
 }) {
-  const { can, go } = useApp();
+  const { can, go, filters } = useApp();
+  const candidate =
+    writable &&
+    typeof filters.register === 'string' &&
+    !Object.hasOwn(project.events, filters.register)
+      ? filters.register
+      : '';
   const { edit, editor } = useEditor();
   const [selected, select] = useState('');
   const { keyword, search, status, filter, page, turn } = view;
@@ -405,7 +411,7 @@ export function EventCatalog({
   const cursor = Math.min(page, last);
   function change(action: '新建' | '编辑' | '复制' | '删除', name = '') {
     select('');
-    const draft = eventDraft(project, name);
+    const draft = action === '新建' ? { ...eventDraft(project), name } : eventDraft(project, name);
     const remove = action === '删除',
       existing = action === '编辑';
     const initial =
@@ -455,10 +461,15 @@ export function EventCatalog({
         }
         tools={
           writable && (
-            <Button onClick={() => change('新建')}>
-              <CirclePlus />
-              新建事件
-            </Button>
+            <div className="row">
+              {candidate && (
+                <Button onClick={() => change('新建', candidate)}>登记 {candidate}</Button>
+              )}
+              <Button variant={candidate ? 'outline' : 'default'} onClick={() => change('新建')}>
+                <CirclePlus />
+                新建事件
+              </Button>
+            </div>
           )
         }
       >

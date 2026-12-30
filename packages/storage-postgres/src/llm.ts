@@ -128,7 +128,10 @@ export async function llmReport(
     COALESCE(sum(CASE WHEN ttft_ms IS NOT NULL AND duration_ms > ttft_ms AND output_tokens > 0 THEN duration_ms - ttft_ms ELSE 0 END), 0)::double precision AS generation_ms_sum`;
 
   if (type === 'overview') {
-    const totalsRows = await exec(`${extractedCte} SELECT ${aggCols} FROM scoped`, params);
+    const totalsRows = await exec(
+      `${extractedCte} SELECT ${aggCols},max(received_at) AS last_received_at FROM scoped`,
+      params,
+    );
     const binSql = `floor(extract(epoch FROM (received_at - $4::timestamptz)) * 1000 / ${width})::integer AS slot`;
     const seriesRows = await exec(
       `${extractedCte} SELECT ${binSql}, ${aggCols} FROM scoped GROUP BY slot ORDER BY slot`,

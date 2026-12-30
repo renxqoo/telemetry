@@ -92,6 +92,7 @@ export function requester(session?: Session, project?: string, expired?: () => v
   };
 }
 export interface Workspace {
+  drafts?: Map<string, Row>;
   session: Session;
   project: Project;
   scope: Row;
@@ -261,7 +262,7 @@ function optionName(key: string, v: string) {
   if (key === 'source') return v === 'server' ? '服务端' : v === 'browser' ? '浏览器' : v;
   return v === 'true' ? '是' : v === 'false' ? '否' : v;
 }
-function cellLabel(cell: unknown, key: string) {
+export function cellLabel(cell: unknown, key: string) {
   if (cell && typeof cell === 'object')
     return Array.isArray(cell) && cell.every((x) => typeof x !== 'object')
       ? cell.join('、') || '—'
@@ -332,6 +333,7 @@ export function DataTable({
                 return (
                   <th
                     key={column.id}
+                    data-field={column.id}
                     scope="col"
                     aria-sort={
                       order === 'asc' ? 'ascending' : order === 'desc' ? 'descending' : 'none'
@@ -371,6 +373,8 @@ export function DataTable({
                   return (
                     <td
                       key={k}
+                      data-field={k}
+                      data-label={Object.hasOwn(headers, k) ? headers[k] : title(k)}
                       title={typeof cell === 'string' && cell !== v ? v + ' · ' + cell : v}
                     >
                       {open && !i ? (

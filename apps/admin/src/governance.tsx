@@ -112,7 +112,7 @@ export function ProjectAdmin() {
             ) : page === 'governance' ? (
               <>
                 <EventCatalog view={catalogView} project={d} path={path} writable={writable} />
-                <Panel name="采集与人群" note="变更前可在事件分析的质量巡检中提交候选配置预演。">
+                <Panel name="采集与人群" note="变更前可在质量巡检中提交候选配置预演。">
                   <div className="row">
                     {form(
                       {

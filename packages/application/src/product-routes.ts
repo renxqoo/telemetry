@@ -384,6 +384,7 @@ export const analyticsPathSchema = z.strictObject({
   direction: z.enum(['forward', 'backward']).default('forward'),
   mode: z.enum(['event', 'route']).default('event'),
   anchor_event: z.string().min(1).max(64),
+  collapse_repeats: z.boolean().optional(),
   anchor_route: z.string().min(1).max(512).optional(),
   max_steps: z.number().int().min(2).max(8).default(5),
   session_gap_seconds: z.number().int().min(60).max(86400).default(1800),
@@ -1557,6 +1558,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       );
       return jsonResponse({
         items: page.items,
+        geography: page.geography,
         range: { from, to },
         next_cursor: page.nextCursor
           ? activityCursor.encode({ binding, after: page.nextCursor, from, to })

@@ -54,6 +54,7 @@ export function writeEnvironments(
   image?: string,
 ) {
   const { server: s, database: pg } = config;
+  const geoip = image ? '/etc/telemetry-city.mmdb' : s.geoip_db_path;
   const { memory, pools, cpu } = resources(preset);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const env = (role: string, values: Record<string, string | number>) =>
@@ -68,6 +69,7 @@ export function writeEnvironments(
   for (const role of ['collector', 'query', 'worker'] as const) {
     env(role === 'query' ? 'query-api' : role, {
       DATABASE_URL: url(role),
+      ...(role === 'collector' && s.geoip_db_path && geoip && { TELEMETRY_GEOIP_DB_PATH: geoip }),
       TELEMETRY_CLEANUP_DATABASE_URL: url('cleanup'),
       TELEMETRY_STORE_OPTIONS_JSON: JSON.stringify({
         instanceId: 'tlm-' + role,
@@ -103,6 +105,25 @@ export function writeEnvironments(
     TELEMETRY_INITIAL_POOL_WAIT_MS: initialPoolWaitMs,
   });
   if (!image) return;
+  if (s.geoip_db_path)
+    save(
+      join(dir, 'geoip.compose.json'),
+      JSON.stringify({
+        services: {
+          collector: {
+            volumes: [
+              {
+                type: 'bind',
+                source: s.geoip_db_path,
+                target: geoip,
+                read_only: true,
+                bind: { create_host_path: false },
+              },
+            ],
+          },
+        },
+      }),
+    );
   env('release', {
     TELEMETRY_CONFIG_DIR: dir,
     TELEMETRY_IMAGE: image,

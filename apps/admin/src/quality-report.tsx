@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { AlertTriangle, ShieldCheck, ArrowUpRight } from 'lucide-react';
 import { DataTable, Button, Panel, useApp, Empty } from './common';
 import { display, type Row } from './model';
+import { GeographyQuality } from './geography';
 import { eventLabel } from './bi-data';
 
 const issues: Record<string, string> = {
@@ -22,7 +23,8 @@ export function QualityReport({
   data: Row;
   labels?: Record<string, string>;
 }) {
-  const { go, can, focus, select } = useApp();
+  const { go, can, focus, select, session } = useApp();
+  const [unknownOnly, toggle] = useState(false);
   const [name, show] = useState('');
   const alertRows = data.alerts.map((a: Row) => ({
     ...a,
@@ -39,6 +41,14 @@ export function QualityReport({
   }));
   const active = quality.find((r) => r.name === name);
   const c = data.compliance;
+  const live = quality.filter((r) => r.count > 0);
+  const registered = live.filter((r) => r.registered === true);
+  const inspected = live.reduce((n, r) => n + r.count, 0);
+  const known = registered.reduce((n, r) => n + r.count, 0);
+  const detailed =
+    inspected > 0 &&
+    inspected === c?.inspected &&
+    live.every((r) => typeof r.registered === 'boolean' && r.conforming != null);
   return (
     <>
       <div className="health-row">
@@ -72,12 +82,39 @@ export function QualityReport({
       <small>
         质量分按已采集业务事件的合规占比计算。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本单列。
       </small>
+      {data.geography && <GeographyQuality data={data.geography} />}
+      {detailed && (
+        <div className="row">
+          <span>
+            登记记录占比 {display(known / inspected, 'registration_rate')}（{display(known)} /{' '}
+            {display(inspected)}）
+          </span>
+          <span>
+            已登记种类 {registered.length} / {live.length}
+          </span>
+          <span>
+            已登记记录合规率{' '}
+            {display(
+              known ? registered.reduce((n, r) => n + r.conforming, 0) / known : null,
+              'compliance_rate',
+            )}
+          </span>
+        </div>
+      )}
       <div className="metric-shelf">
         {Object.entries(issues)
           .filter(([k]) => k in data.metrics)
           .map(([k, v]) => (
             <span key={k} data-warn={data.metrics[k] > 0}>
-              {v} <b>{data.metrics[k]}</b>
+              {v}{' '}
+              <b>
+                {display(data.metrics[k])}{' '}
+                {k.endsWith('_rules')
+                  ? '条规则'
+                  : k === 'unknown_properties' || k === 'type_errors'
+                    ? '次'
+                    : '条'}
+              </b>
             </span>
           ))}
       </div>
@@ -114,9 +151,24 @@ export function QualityReport({
       ) : (
         <small>本次没有命中的告警阈值。未配置的阈值不触发提醒。</small>
       )}
-      <h3>事件变化与合规率</h3>
+      <div className="between">
+        <h3>事件变化与合规率</h3>
+        {quality.some((r) => r.registered === false) && (
+          <Button
+            size="sm"
+            variant="outline"
+            aria-pressed={unknownOnly}
+            onClick={() => {
+              toggle(!unknownOnly);
+              show('');
+            }}
+          >
+            {unknownOnly ? '全部事件' : '只看未登记'}
+          </Button>
+        )}
+      </div>
       <DataTable
-        rows={quality}
+        rows={unknownOnly ? quality.filter((r) => r.registered === false) : quality}
         cols="business count previous_count volume_change abnormal compliance_rate"
         headers={{
           business: '事件',
@@ -129,17 +181,30 @@ export function QualityReport({
         open={(r) => show(r.name)}
         format={(k, r) => (k === 'volume_change' ? display(r[k], 'change_rate') : undefined)}
         actions={(r) => (
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              select(data.range.service ?? '');
-              go('analytics', { event_name: r.name });
-              focus({ from: data.range.from, to: data.range.to });
-            }}
-          >
-            查看趋势
-          </Button>
+          <>
+            {r.registered === false &&
+              can('admin:control', 'platform') &&
+              session.config_source === 'database' && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => go('governance', { register: r.name })}
+                >
+                  登记事件
+                </Button>
+              )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                select(data.range.service ?? '');
+                go('analytics', { event_name: r.name });
+                focus({ from: data.range.from, to: data.range.to });
+              }}
+            >
+              查看趋势
+            </Button>
+          </>
         )}
       />
       {active && (

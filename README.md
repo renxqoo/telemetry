@@ -40,6 +40,8 @@ docker compose logs bootstrap
 
 数据库镜像、数据卷挂载路径和卷名后缀由 `.env` 的 `POSTGRES_IMAGE`、`POSTGRES_DATA_MOUNT`、`POSTGRES_DATA_VOLUME` 指定。已有 `.env` 时，将这三个配置项补入原文件。沿用原项目名和已用数据卷的后缀可继续使用原卷。跨主版本迁移时使用新卷，先在隔离实例验证备份恢复，再切换。
 
+如需使用本地 GeoIP 解析浏览器地域，将有使用许可的 City MMDB 文件放在仓库外，把宿主机绝对路径写入 `.env` 的 `TELEMETRY_GEOIP_DB_PATH`，使用 `docker compose -f docker-compose.yml -f docker-compose.geoip.yml up -d --build` 启动。该配置只读挂载到采集器。代理地址校验、可信地域头和验证步骤见[浏览器地域解析](docs/DEPLOY-SINGLE-HOST.md#浏览器地域解析)。
+
 ## 业务接入速览
 
 - **Next.js 前端**（[SDK 文档](packages/sdk/README.md)）：

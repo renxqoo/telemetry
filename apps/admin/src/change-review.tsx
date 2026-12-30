@@ -6,7 +6,7 @@ import {
   dimensions,
   downloadCsv,
   groupLabel,
-  maxRows,
+  groupComparison,
   metrics,
   metricValue,
 } from './bi-data';
@@ -24,12 +24,7 @@ function difference(current: number, prior: number) {
 
 function changes(groups: Row, dims: string[], metric: string, labels: Record<string, string>) {
   const prior = groups.previous_period;
-  const limited =
-    groups.partial ||
-    prior.partial ||
-    groups.rows.length >= maxRows ||
-    prior.rows.length >= maxRows;
-  const zero = !limited && ['count', 'unique_users', 'distinct_count'].includes(metric);
+  const { limited, zero } = groupComparison(groups, metric);
   function byGroup(rows: Row[]) {
     return new Map(rows.map((r) => [JSON.stringify(dims.map((d) => r.group[d])), r]));
   }
