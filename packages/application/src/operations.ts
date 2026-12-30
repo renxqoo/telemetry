@@ -1,0 +1,399 @@
+import { growth } from './growth.js';
+import { createHmac } from 'node:crypto';
+import { z } from 'zod';
+import type {
+  AnalyticsStore,
+  ProductAccess,
+  OperationOptions,
+  OperationalFact as Fact,
+} from '../../storage-contract/src/index.js';
+import type { OperationsReport } from '../../storage-contract/src/analytics-jobs.js';
+import { redactText } from '../../protocol/src/index.js';
+import type { ProjectConfiguration } from './config.js';
+import { HttpError } from './errors.js';
+import { definitions } from './definitions.js';
+import { boundedWindow, byteLimit, operationWindow } from './inventory.js';
+import { group, reconstruct, subject, isAction, type Visit, type JourneyModel } from './visits.js';
+import { ratio, conversions } from './conversions.js';
+
+const ref = z.string().regex(/^[a-f0-9]{32}$/);
+const filter = z.string().min(1).max(128);
+export const operationsQuery = z
+  .strictObject({
+    ...operationWindow,
+    definition_version: z.int().nonnegative().optional(),
+    group_by: z.enum(['template', 'content']).default('template'),
+    page_key: filter.nullable().optional(),
+    content_id: filter.nullable().optional(),
+    mapping: z
+      .enum(['resolved', 'static', 'missing', 'unlisted', 'unmapped', 'conflict'])
+      .optional(),
+    channel: filter.optional(),
+    goal: filter.optional(),
+    outcome: z.enum(['success', 'failure', 'pending', 'unobserved', 'conflict']).optional(),
+    subject_ref: ref.optional(),
+    session_ref: ref.optional(),
+    user_id: filter.optional(),
+    status: z.enum(['interrupted', 'complete', 'unknown', 'lower_bound', 'conflict']).optional(),
+  })
+  .refine(boundedWindow)
+  .refine((q) => (!q.outcome || !!q.goal) && !(q.user_id && q.subject_ref));
+export type OperationsQuery = z.infer<typeof operationsQuery>;
+type Report = 'pages' | 'indicators' | 'visits' | 'visitors' | 'journey';
+function percentile(sorted: number[], q: number) {
+  if (!sorted.length) return null;
+  const i = (sorted.length - 1) * q,
+    a = sorted[Math.floor(i)]!,
+    b = sorted[Math.ceil(i)]!;
+  return a + (b - a) * (i - Math.floor(i));
+}
+function distribution(times: number[]) {
+  times.sort((a, b) => a - b);
+  const total = times.reduce((a, b) => a + b, 0);
+  return {
+    visible_sum_ms: times.length ? total : null,
+    visible_avg_ms: ratio(total, times.length),
+    visible_p50_ms: percentile(times, 0.5),
+    visible_p95_ms: percentile(times, 0.95),
+  };
+}
+function stats(visits: Visit[], model: JourneyModel, errors: boolean) {
+  const views = visits.filter((v) => !v.continuation);
+  const subjects = group(views, (v) => v.subject);
+  const allSessions = group(views, (v) => v.session);
+  const sessions = new Map([...allSessions].filter(([id]) => model.sessions.get(id)?.anchored));
+  const eligible = Array.from(sessions.keys(), (id) => model.sessions.get(id)!).filter(
+    (s) => s.bounce !== null,
+  );
+  const complete = views.filter((v) => v.status === 'complete').map((v) => v.duration_ms!);
+  const last = views.filter((v) => v.last).length;
+  const paired = views.filter((v) => v.status !== 'conflict' && v.start.context?.page_view_id);
+  let exposed = 0,
+    clicked = 0,
+    unexposed = 0,
+    friction = 0;
+  for (const v of paired) {
+    const seen = new Set<string>(),
+      hits = new Set<string>();
+    let flagged = false;
+    for (const f of v.related) {
+      if (f.kind !== 'event' || f.source !== 'browser') continue;
+      if (f.name === 'rage_click' || f.name === 'dead_click') flagged = true;
+      const id = f.properties.element_id;
+      if (typeof id !== 'string' || !id) continue;
+      if (f.name === 'element_expose') seen.add(id);
+      if (f.name === 'element_click') {
+        if (seen.has(id)) hits.add(id);
+        else unexposed++;
+      }
+    }
+    exposed += seen.size;
+    clicked += hits.size;
+    if (flagged) friction++;
+  }
+  const affected = errors
+    ? Array.from(sessions.values()).filter((list) =>
+        list.some((v) => v.related.some((f) => f.kind === 'error')),
+      ).length
+    : null;
+  const next = views.flatMap((v) => (v.next ? [v.next] : []));
+  const successors = Array.from(
+    group(next, (v) => v.page.page_key ?? '/' + v.page.mapping).values(),
+    (list) => ({
+      label: list[0]!.page.label,
+      page_key: list[0]!.page.page_key,
+      count: list.length,
+      share: ratio(list.length, next.length),
+      coverage: ratio(list.length, views.length),
+    }),
+  ).sort((a, b) => b.count - a.count);
+  const bounced = eligible.filter((s) => s.bounce).length;
+  const anonymous = Array.from(subjects.values()).filter((list) =>
+    list[0]!.start.actor?.startsWith('d:'),
+  ).length;
+  const accounts = Array.from(subjects.values()).filter((list) =>
+    list[0]!.start.actor?.startsWith('u:'),
+  ).length;
+  return {
+    values: {
+      views: views.length,
+      visitors: subjects.size,
+      exposed,
+      clicked,
+      unexposed,
+      friction,
+      element_ctr: ratio(clicked, exposed),
+      accounts,
+      anonymous,
+      sessions: sessions.size,
+      depth: ratio(views.filter((v) => v.session && sessions.has(v.session)).length, sessions.size),
+      entries: views.filter((v) => v.entry).length,
+      last,
+      engaged_rate:
+        model.engaged_ms === null
+          ? null
+          : ratio(complete.filter((n) => n >= model.engaged_ms!).length, complete.length),
+      last_share: ratio(last, eligible.length),
+      bounced,
+      bounce_denominator: eligible.length,
+      bounce_rate: ratio(bounced, eligible.length),
+      error_sessions: affected,
+      error_rate: affected === null ? null : ratio(affected, sessions.size),
+      ...distribution(complete),
+    },
+    successors,
+    quality: {
+      complete: complete.length,
+      carry_in: allSessions.size - sessions.size,
+      interrupted: views.filter((v) => v.status === 'interrupted').length,
+      lower_bound: views.filter((v) => v.status === 'lower_bound').length,
+      unknown: views.filter((v) => v.status === 'unknown').length,
+      conflict: views.filter((v) => v.status === 'conflict').length,
+      coverage: ratio(complete.length, views.length),
+      sampled: views.filter((v) => (v.start.sample_rate ?? 1) < 1).length,
+      unidentified: views.filter((v) => !v.subject).length,
+      segments: visits.length - views.length,
+      unresolved: views.filter((v) => !['resolved', 'static'].includes(v.page.mapping)).length,
+    },
+  };
+}
+function channel(v: Visit) {
+  const value = v.start.context?.utm_source;
+  return value && /^[\w.-]{1,64}$/.test(value) && !redactText(value).redacted ? value : null;
+}
+function matches(v: Visit, q: OperationsReport) {
+  return (
+    (q.page_key === undefined || v.page.page_key === q.page_key) &&
+    (q.content_id === undefined || v.page.content_id === q.content_id) &&
+    (!q.mapping || v.page.mapping === q.mapping) &&
+    (!q.channel || channel(v) === q.channel)
+  );
+}
+export async function operations(
+  store: AnalyticsStore,
+  project: ProjectConfiguration,
+  access: ProductAccess,
+  op: OperationOptions,
+  report: Report,
+  input: OperationsReport,
+  asOf: string,
+  detail?: { secret: string; query: OperationsQuery },
+) {
+  const d = definitions(project, input.environment, input.definition_version);
+  const goals = d.goals.filter((g) => !input.goal || input.goal === g.key);
+  if (input.goal && !goals.length) throw new HttpError('invalid_request');
+  const from = Date.parse(input.from),
+    to = Date.parse(input.to);
+  const horizon = Math.max(d.timeout_seconds, ...goals.map((g) => g.window_seconds));
+  const facts = await store.facts(
+    {
+      from: new Date(from - d.timeout_seconds * 1000).toISOString(),
+      to: new Date(to + horizon * 1000).toISOString(),
+      time_field: 'occurred_at',
+      service: input.service,
+      as_of: asOf,
+      max_bytes: byteLimit(project),
+    },
+    access,
+    op,
+  );
+  const model = reconstruct(facts, input.rules, d, from, to, Date.parse(asOf));
+  const views = model.visits.filter((v) => matches(v, input));
+  const errors = !!access.allowedKinds?.includes('error');
+  const base = {
+    as_of: asOf,
+    definition_version: d.version,
+    time_field: 'occurred_at',
+    range: { from: input.from, to: input.to },
+    watermark: model.watermark === null ? null : new Date(model.watermark).toISOString(),
+    errors_available: errors,
+  };
+  if (report === 'pages') {
+    const content = input.group_by === 'content';
+    function grouping(page: Visit['page']) {
+      return {
+        page_key: page.page_key,
+        content_id: content ? page.content_id : undefined,
+        mapping: content || !page.page_key ? page.mapping : undefined,
+      };
+    }
+    const totals = stats(views, model, errors);
+    const alerts = [];
+    if (
+      d.min_coverage !== undefined &&
+      totals.quality.coverage !== null &&
+      totals.quality.coverage < d.min_coverage
+    )
+      alerts.push({
+        metric: 'coverage',
+        value: totals.quality.coverage,
+        threshold: d.min_coverage,
+      });
+    const rows = Array.from(
+      group(views, (v) => JSON.stringify(grouping(v.page))).values(),
+      (list) => {
+        const p = list[0]!.page;
+        return {
+          ...grouping(p),
+          route: p.route,
+          label: content ? p.title : p.label,
+          ...stats(list, model, errors),
+        };
+      },
+    ).sort((a, b) => b.values.views - a.values.views);
+    return {
+      ...base,
+      rows,
+      totals,
+      alerts,
+      rules: input.rules,
+      orphan_leaves: { count: model.orphan.length, ...distribution(model.orphan) },
+    };
+  }
+  const anchors = new Map<string, number>();
+  for (const v of views) {
+    if (
+      v.session &&
+      !v.continuation &&
+      model.sessions.get(v.session)?.anchored &&
+      !anchors.has(v.session)
+    )
+      anchors.set(v.session, Date.parse(v.start.occurred_at));
+  }
+  const journey = model.visits.filter(
+    (v) => v.session && Date.parse(v.start.occurred_at) >= (anchors.get(v.session) ?? Infinity),
+  );
+  const results = goals.map((g) =>
+    conversions(g, facts, journey, model.watermark, access, anchors, input.service),
+  );
+  if (report === 'indicators') {
+    const rows = results.map((r) => r.summary);
+    const channels = Array.from(
+      group(views, (v) => JSON.stringify(channel(v))).values(),
+      (list) => ({ channel: channel(list[0]!), ...stats(list, model, errors).values }),
+    );
+    const population =
+      input.page_key === undefined &&
+      input.content_id === undefined &&
+      !input.channel &&
+      !input.mapping
+        ? growth(
+            facts,
+            { ...d, goals },
+            model.inWindow,
+            model.watermark,
+            access.allowedServices,
+            from,
+            to,
+            input.service,
+          )
+        : undefined;
+    return { ...base, rows, totals: stats(views, model, errors), channels, growth: population };
+  }
+  if (!detail) throw new HttpError('forbidden');
+  const { query: q, secret } = detail;
+  function reference(type: string, id: string | null) {
+    return id
+      ? createHmac('sha256', secret)
+          .update(JSON.stringify([type, access.jobScope, input.from, input.to, id]))
+          .digest('hex')
+          .slice(0, 32)
+      : null;
+  }
+  function person(f: Fact) {
+    return (
+      (!q.subject_ref || q.subject_ref === reference('visitor', subject(f))) &&
+      (!q.user_id || f.actor === 'u:' + q.user_id)
+    );
+  }
+  function outcomes(v: Visit) {
+    return results.flatMap((r) =>
+      (r.outcomes.get(v) ?? []).map((status) => ({ goal: r.summary.key, status })),
+    );
+  }
+  const selection = (q.outcome ? journey : views).filter(
+    (v) =>
+      person(v.start) &&
+      (!q.session_ref || q.session_ref === reference('session', v.session)) &&
+      (!q.status || (!v.continuation && q.status === v.status)) &&
+      (!q.outcome || outcomes(v).some((o) => o.status === q.outcome)),
+  );
+  if (report === 'visitors') {
+    const rows = Array.from(
+      group(selection, (v) => v.subject),
+      ([id, list]) => ({
+        subject_ref: reference('visitor', id),
+        identity: list[0]!.start.actor?.charAt(0),
+        first_at: list[0]!.start.occurred_at,
+        last_page: list.at(-1)!.page.title,
+        last_at: list.at(-1)!.start.occurred_at,
+        ...stats(list, model, errors),
+      }),
+    ).sort((a, b) => b.last_at.localeCompare(a.last_at));
+    return { ...base, rows };
+  }
+  function action(f: Fact) {
+    return {
+      at: f.occurred_at,
+      kind: f.kind,
+      name: f.name,
+      service: f.service,
+      source: f.source,
+      role: f.kind !== 'event' ? f.kind : isAction(f, d) ? 'action' : 'observed',
+      label: project.event_metadata?.[f.name]?.display_name ?? f.name,
+      error_id: f.kind === 'error' && errors ? f.id : undefined,
+      fingerprint: f.kind === 'error' && errors ? f.fingerprint : undefined,
+      trace_id: access.allowedKinds?.includes('span') ? f.context?.trace_id : undefined,
+    };
+  }
+  const rows = selection.map((v) => {
+    const s = v.session ? model.sessions.get(v.session) : undefined;
+    const end = v.terminal;
+    return {
+      subject_ref: reference('visitor', v.subject),
+      session_ref: reference('session', v.session),
+      tab_ref: reference('tab', v.start.context?.tab_id ?? null),
+      service: v.start.service,
+      label: v.page.title,
+      page_key: v.page.page_key,
+      content_id: v.page.content_id,
+      route: v.page.route,
+      mapping: v.page.mapping,
+      continuation: v.continuation,
+      entered_at: v.start.occurred_at,
+      ended_at: end?.occurred_at ?? null,
+      leave_reason:
+        end &&
+        ['pagehide', 'route_change', 'session_rotate', 'identity_change'].includes(
+          String(end.properties.leave_reason),
+        )
+          ? end.properties.leave_reason
+          : null,
+      status: v.status,
+      duration_ms: v.duration_ms,
+      entry: v.entry,
+      last: v.last,
+      next: v.next?.page.title,
+      session_status: s?.status,
+      last_activity: s?.last_activity,
+      logout_at: s?.logout_at,
+      actions: v.related
+        .filter(
+          (f) =>
+            model.inWindow(f) &&
+            (f.kind !== 'event' ||
+              (f.name !== 'page_checkpoint' && !input.rules.leave.includes(f.name))),
+        )
+        .map(action),
+      outcomes: outcomes(v),
+    };
+  });
+  const unassigned =
+    report === 'journey' && !q.session_ref ? model.unassigned.filter(person) : undefined;
+  return {
+    ...base,
+    rows,
+    unassigned_total: unassigned?.length,
+    unassigned: unassigned?.slice(0, q.limit).map(action),
+  };
+}

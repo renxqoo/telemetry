@@ -1,3 +1,4 @@
+import { trackPages } from './pages.js';
 import { configuration } from './config.js';
 import { createClient } from './core.js';
 import { captureAdapted, forwardLogs, registerClient, registerClientResolver } from './adapters.js';
@@ -5,11 +6,8 @@ import {
   createBrowserIdentityManager,
   createLocalQueueStorage,
   createUtmTracker,
-  currentBrowserRoute,
   readDynamicBrowserContext,
   readStaticBrowserContext,
-  watchBrowserRoutes,
-  watchPageLeave,
 } from './browser-env.js';
 import {
   getDefaultBrowserClient,
@@ -30,6 +28,7 @@ import type {
 } from './types.js';
 
 export type {
+  PageDescriptor,
   BrowserClient,
   BrowserIdentity,
   BrowserOptions,
@@ -136,6 +135,8 @@ function listen(
 }
 
 function startBrowserClient(options: BrowserOptions, asDefault: boolean): BrowserClient {
+  if (options.manualPages && (options.autoPageView || options.resolvePage))
+    throw new Error('Choose automatic or manual page tracking');
   const config = configuration(options, 'browser');
   const persistence: BrowserPersistence =
     options.persistence ?? (config.mode === 'standard' ? 'localStorage' : 'memory');
@@ -187,21 +188,29 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     };
   }
 
+  let pages: ReturnType<typeof trackPages> | undefined;
   const staticContext = autoContext ? readStaticBrowserContext(options.platform) : undefined;
   internal.setContextProvider((interaction) => {
     if (!internal.isEnabled()) return {};
-    identityManager.touchSession();
-    session.notify?.();
+    if (!pages?.emitting) {
+      const previous = identityManager.getSessionId();
+      if (identityManager.touchSession() !== previous) pages?.rotate('session_rotate');
+      session.notify?.();
+    }
     return {
       ...(!interaction && staticContext
         ? readDynamicBrowserContext(staticContext, utmTracker)
         : {}),
       ...getIdentity(),
+      ...pages?.context(),
     };
   });
 
   const client: BrowserClient = {
     ...forwardLogs(() => internal),
+    viewPage(page) {
+      return pages?.manual(page) ?? null;
+    },
     track: internal.track,
     captureError: internal.captureError,
     registerProperties: internal.registerProperties,
@@ -227,9 +236,13 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     identify(id) {
       if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
         throw new Error('Invalid telemetry user ID');
-      if (userId !== (id ?? undefined)) stopPlugins();
+      const changed = userId !== (id ?? undefined);
+      if (changed) stopPlugins();
       userId = id ?? undefined;
+      const previous = identityManager.getSessionId();
       identityManager.touchSession();
+      if (changed || previous !== identityManager.getSessionId())
+        pages?.rotate(changed ? 'identity_change' : 'session_rotate');
       session.notify?.();
     },
     reset(resetOptions?: ResetOptions) {
@@ -237,38 +250,30 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
       stopPlugins();
       identityManager.rotateSession();
       if (resetOptions?.resetDevice) identityManager.rotateDevice();
+      pages?.rotate('identity_change');
       session.notify?.();
     },
     getIdentity,
   };
   registerClient(client, internal);
-  let leave: ReturnType<typeof watchPageLeave> | undefined;
-  let stopView: (() => void) | undefined;
   function stopPageTracking() {
-    leave?.stop();
-    stopView?.();
-    leave = undefined;
-    stopView = undefined;
+    pages?.stop();
+    pages = undefined;
   }
   function refreshPageTracking() {
     stopPageTracking();
-    if (!internal.isEnabled() || typeof window === 'undefined') return;
-    if (options.autoPageLeave) {
-      leave = watchPageLeave((route, durationMs, nextRoute) => {
-        client.track(
-          'page_leave',
-          { duration_ms: durationMs, ...(nextRoute ? { next_route: nextRoute } : {}) },
-          { route },
-        );
+    if (
+      internal.isEnabled() &&
+      typeof window !== 'undefined' &&
+      (options.autoPageView || options.autoPageLeave || options.manualPages || options.resolvePage)
+    ) {
+      pages = trackPages(options, client, () => {
+        identityManager.touchSession();
+        session.notify?.();
       });
-    }
-    if (options.autoPageView) {
-      stopView = watchBrowserRoutes((toRoute, fromRoute) => {
-        client.track('page_view', fromRoute ? { from_route: fromRoute } : {}, { route: toRoute });
-      });
+      pages.start();
     }
   }
-  refreshPageTracking();
   internal.onClose(stopPageTracking);
   internal.onClose(
     listen(
@@ -280,14 +285,11 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
         config.envelope.service,
       ]),
       options.captureGlobalErrors !== false,
-      () => leave?.flush(),
+      () => pages?.hide(),
     ),
   );
   if (asDefault) setDefaultBrowserClient(client);
-  if (options.autoPageView && typeof window !== 'undefined') {
-    const initialRoute = currentBrowserRoute();
-    if (initialRoute) client.track('page_view', {}, { route: initialRoute });
-  }
+  refreshPageTracking();
   return client;
 }
 
@@ -323,6 +325,9 @@ const emptyDiagnostics: Diagnostics = {
 
 export const telemetry: DefaultTelemetry = {
   ...forwardLogs(getDefaultBrowserClient),
+  viewPage(page) {
+    return getDefaultBrowserClient()?.viewPage(page) ?? null;
+  },
   init(options: BrowserOptions): BrowserClient {
     const existing = getDefaultBrowserClient();
     if (existing) return existing;

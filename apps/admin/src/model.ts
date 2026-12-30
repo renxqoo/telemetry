@@ -402,6 +402,10 @@ export function maxWindowDays(page: string, tab?: string) {
   return [
     'insights',
     'boards',
+    'pages',
+    'visitors',
+    'indicators',
+    'inventory',
     'people',
     'analytics',
     'funnel',

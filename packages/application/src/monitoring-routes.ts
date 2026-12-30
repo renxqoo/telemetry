@@ -1,3 +1,4 @@
+import { definitions } from './definitions.js';
 import { z } from 'zod';
 import { isValidInstant } from '../../protocol/src/index.js';
 import { logLevels } from '../../protocol/src/types.js';
@@ -5,8 +6,19 @@ import { jsonResponse } from './http.js';
 import { pageFields, pageFor, parse, search } from './console-page.js';
 import type { ProductRoutesRuntime } from './product-routes.js';
 import type { ProductAccess } from '../../storage-contract/src/index.js';
-import type { Configuration, CompiledAccount } from './config.js';
+import type { Configuration, CompiledAccount, ProjectConfiguration } from './config.js';
 import { HttpError } from './errors.js';
+
+function pageLabels(project: ProjectConfiguration, environment: string) {
+  const d = definitions(project, environment);
+  return Object.fromEntries(
+    d.pages.flatMap((p) => [
+      ['ctx.route:' + p.route, p.label],
+      ['ctx.page_key:' + p.key, p.label],
+      ...(d.route_property ? [['prop.' + d.route_property + ':' + p.route, p.label]] : []),
+    ]),
+  );
+}
 
 const keyword = z
   .string()
@@ -203,6 +215,7 @@ export function registerMonitoring(
     return jsonResponse({
       ...(p.has('read:events') && {
         events: project.events,
+        page_labels: pageLabels(project, q.environment),
         event_labels: Object.fromEntries(
           Object.entries(project.event_metadata ?? {}).map(([name, meta]) => [
             name,

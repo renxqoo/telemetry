@@ -14,7 +14,7 @@ export async function enqueueAnalysisAlert(
   if (
     signal.kind === 'audience_change'
       ? signal.joined === 0 && signal.departed === 0
-      : signal.alerts === 0
+      : signal.alerts === 0 && !signal.recovered
   )
     return 0;
   const { rows } = await execute(

@@ -861,3 +861,34 @@ it.each([
     });
   },
 );
+it('browser export preserves server-enriched location evidence and page keys without accepting arbitrary context', async () => {
+  const data = page(null, ['session']);
+  const record = data.items[0]!;
+  record.source = 'browser';
+  record.context = {
+    geo_resolution: 'not_configured',
+    page_key: 'item',
+    content_id: 'a',
+    page_view_id: '00112233-4455-4677-8899-aabbccddeeff',
+    tab_id: '00112233-4455-4677-8899-aabbccddee00',
+    tab_seq: 1,
+  };
+  const dir = await temp();
+  async function save(name: string, format = 'ndjson') {
+    const io = ioFixture(vi.fn().mockResolvedValue(Response.json(data)) as typeof fetch);
+    return runCli(['export', ...filters, '--out', join(dir, name), '--format', format], io);
+  }
+  expect(await save('visits')).toBe(0);
+  expect(JSON.parse(await readFile(join(dir, 'visits'), 'utf8')).context).toMatchObject({
+    geo_resolution: 'not_configured',
+    content_id: 'a',
+  });
+  expect(await save('rows', 'csv')).toBe(0);
+  expect(await readFile(join(dir, 'rows'), 'utf8')).toContain(
+    '00112233-4455-4677-8899-aabbccddeeff',
+  );
+  Object.assign(record.context, { geo_resolution: 'fake' });
+  expect(await save('invalid')).toBe(3);
+  Object.assign(record.context, { geo_resolution: 'proxy', untrusted: true });
+  expect(await save('unknown')).toBe(3);
+});

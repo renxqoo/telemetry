@@ -157,7 +157,7 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
       return transaction(op, job.access, async (execute) => {
         const keys = [job.id, job.ticket];
         const lock = await execute(
-          `SELECT version FROM telemetry.analytics_jobs WHERE id=$1 AND ticket=$2 AND state='running' AND next_run>statement_timestamp() AND expires_at>statement_timestamp() FOR UPDATE`,
+          `SELECT version, result->>'coverage_incident' = 'true' AS incident FROM telemetry.analytics_jobs WHERE id=$1 AND ticket=$2 AND state='running' AND next_run>statement_timestamp() AND expires_at>statement_timestamp() FOR UPDATE`,
           keys,
         );
         if (!lock.rowCount) return;
@@ -179,9 +179,7 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
         }
         const version = Number(lock.rows[0]!.version) + 1;
         const members = job.task.kind === 'audience' || output.members !== undefined;
-        const report = members
-          ? await publish(execute, job, version, output.members)
-          : output.result;
+        let report = members ? await publish(execute, job, version, output.members) : output.result;
         if (members) {
           const totals = report as { total: number; joined: number; departed: number };
           await audit(execute, job.access, Number(totals.total));
@@ -192,12 +190,22 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
             joined: Number(totals.joined),
             departed: Number(totals.departed),
           });
-        } else if (job.task.kind === 'governance') {
+        } else if (job.task.kind === 'governance' || job.task.kind === 'pages') {
+          const alerts = (report as { alerts: unknown[] }).alerts.length;
+          let recovered = false;
+          if (job.task.kind === 'pages') {
+            const page = report as { totals: { quality: { coverage: number | null } } };
+            const previous = lock.rows[0]!.incident === true;
+            const open = page.totals.quality.coverage === null ? previous : alerts > 0;
+            recovered = previous && !open;
+            report = { ...page, coverage_incident: open };
+          }
           await enqueueAnalysisAlert(execute, job.access, {
             kind: 'data_quality',
             job_id: job.id,
             version,
-            alerts: (report as { alerts: unknown[] }).alerts.length,
+            alerts,
+            ...(recovered ? { recovered: true } : {}),
           });
         }
         const encoded = JSON.stringify(report);

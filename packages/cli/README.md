@@ -80,3 +80,15 @@ Use [accounts query and manage](../../docs/ACCOUNTS.md) for account lookup and c
 ## Account activity and analysis
 
 See [activity](../../docs/ACTIVITY.md) for permission requirements, time anchors and examples. Use `users timeline --signals event,error,log,trace,replay` with `--cursor` for subsequent pages. Filter `replays list` by `--account_id` to resolve device history and current aliases. Use `replays locate --error_id <uuid>`, then `replays play --error_id <uuid> --out /absolute/replay.html` to open the matched position. Include the environment and service for all replay commands. Use `analytics retention` and `analytics path` with `--drilldown` JSON and optional `--async true --save_as name` to publish a membership snapshot. Project create and update accept `--page_events` JSON or `--page_events_file`.
+
+## Operating analytics
+
+CSV event exports include `page_key`, `content_id`, `page_view_id`, `tab_id`, `tab_seq` and `geo_resolution`. Empty values indicate missing context.
+
+Use `analytics inventory`, `analytics pages`, `analytics visitors`, `analytics visits`, `analytics journey` and `analytics indicators` with `--environment` and `--spec`. The CLI sends the JSON body to the corresponding [analytics endpoint](../../docs/OPERATING-ANALYTICS.md). A visitor reference is scoped to the same principal, project, environment and time range. Detail queries require both `read:events` and `read:journeys`. Only pages and indicators support asynchronous reports. For inventory, set `sheet` to `events`, `metrics` or `differences`. When drilling into a page row, pass through its `page_key`, `content_id` and `mapping`, including null values.
+
+```sh
+telemetry analytics inventory --environment production --spec '{"from":"2026-02-01T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z","time_field":"occurred_at"}'
+telemetry analytics pages --environment production --spec '{"from":"2026-02-01T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z","group_by":"content","page_key":"model"}'
+telemetry analytics indicators --environment production --spec '{"from":"2026-02-01T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z","goal":"paid"}' --async true --save_as daily_paid --interval_seconds 86400
+```

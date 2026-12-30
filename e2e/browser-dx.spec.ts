@@ -143,7 +143,14 @@ test('browser telemetry persists device_id and session_id across reload, capture
   expect(pageViews.map((e) => e.context?.route)).toEqual(['/landing', '/checkout']);
   expect(pageViews[1]?.properties).toEqual({ from_route: '/landing', tenant: 'acme' });
 
-  const pageLeave = received.find((e) => e.name === 'page_leave');
+  const boundary = received.find(
+    (e) => e.name === 'page_leave' && e.properties.leave_reason === 'identity_change',
+  );
+  expect(boundary).toBeDefined();
+  expect(boundary?.context?.user_id).toBeUndefined();
+  const pageLeave = received.find(
+    (e) => e.name === 'page_leave' && e.properties.leave_reason === 'route_change',
+  );
   expect(pageLeave).toBeDefined();
   expect(pageLeave?.properties.next_route).toBe('/checkout');
   expect(Number(pageLeave?.properties.duration_ms)).toBeGreaterThan(0);

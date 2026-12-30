@@ -1,3 +1,4 @@
+import { pageRules } from '../../protocol/src/page.js';
 import { accountActivity } from './activity.js';
 import {
   audiencePredicate,
@@ -419,7 +420,7 @@ function mapStoredEventRow(r: Record<string, any>): StoredEvent {
     source: r.source as Source,
     id: String(r.event_id),
     occurred_at: new Date(r.occurred_at).toISOString(),
-    kind: r.kind as 'event' | 'error',
+    kind: r.kind as StoredEvent['kind'],
     name: String(r.name),
     properties: (r.properties ?? {}) as Properties,
     ...(r.context ? { context: r.context } : {}),
@@ -1344,12 +1345,13 @@ RETURNING o.*`,
     access: ProductAccess,
     rowCount: number,
     kinds: readonly string[] = ['event'],
+    queryKind: 'events' | 'activity' = 'events',
   ) {
     await query(
       connection,
       `INSERT INTO telemetry.query_audit
  (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
- VALUES(gen_random_uuid(),$1,$2,$3,$4,'events',$5,$6,$9::text[],transaction_timestamp(),$7,statement_timestamp(),statement_timestamp()+$8::int*interval '24 hours')`,
+ VALUES(gen_random_uuid(),$1,$2,$3,$4,$10,$5,$6,$9::text[],transaction_timestamp(),$7,statement_timestamp(),statement_timestamp()+$8::int*interval '24 hours')`,
       [
         access.projectId,
         access.environment,
@@ -1360,6 +1362,7 @@ RETURNING o.*`,
         rowCount,
         access.auditRetentionDays,
         [...new Set([...kinds, ...(access.audienceKinds ?? [])])],
+        queryKind,
       ],
       value,
     );
@@ -1380,6 +1383,58 @@ RETURNING o.*`,
   }
 
   const analytics: AnalyticsStore = {
+    async facts(input, access, operation) {
+      if (runtime.role !== 'query' || !access.allowedKinds?.includes('event'))
+        throw new StoreError('forbidden');
+      const kinds: string[] = resolveAllowedKinds(access, ['event', 'error']);
+      if (access.readLogs) kinds.push('log');
+      const clock = input.time_field === 'received_at' ? 'received_at' : 'occurred_at';
+      return transaction(operation, 'telemetry_events', async (connection, value) => {
+        const scope = setScopeSql(access, kinds);
+        await query(connection, scope.sql, scope.params, value);
+        const result = await query(
+          connection,
+          `WITH selected AS MATERIALIZED (
+          SELECT e.project_id,e.environment,e.service,e.source,e.event_id,e.occurred_at,e.kind,e.name,e.properties,e.context,e.level,
+                 e.fingerprint,e.truncated,e.sample_rate,e.release,e.build_id,e.received_at,e.retain_until,e.policy_version,
+                 ${actorExprSql} AS actor,e.identity_epoch::text AS epoch
+          FROM telemetry.telemetry_events e ${identityJoinSql}
+          WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
+            AND ($4::text IS NULL OR e.service=$4) AND e.kind=ANY($5::text[])
+            AND e.${clock}>=$6 AND e.${clock}<$7 AND e.received_at<=$8
+            AND e.retain_until>transaction_timestamp()
+          LIMIT $9
+        ), budget AS (
+          SELECT count(*)<$9 AND coalesce(sum(pg_column_size(s)),0)<=$10 AS ok FROM selected s
+        )
+        SELECT s.*,b.ok FROM budget b LEFT JOIN selected s ON b.ok ORDER BY occurred_at,received_at,service,source,event_id`,
+          [
+            access.projectId,
+            access.environment,
+            access.allowedServices,
+            input.service ?? null,
+            kinds,
+            input.from,
+            input.to,
+            input.as_of,
+            analyticsInputLimit + 1,
+            input.max_bytes,
+          ],
+          value,
+        );
+        if (!result.rows[0]?.ok) throw new StoreError('payload_too_large');
+        const rows = result.rows[0].event_id
+          ? result.rows.map((row) => ({
+              ...mapStoredEventRow(row),
+              actor: row.actor,
+              epoch: row.epoch,
+              ...(row.level ? { level: row.level } : {}),
+            }))
+          : [];
+        await auditAudience(connection, value, access, rows.length, kinds, 'activity');
+        return { verified: false, result: rows };
+      });
+    },
     async model(input, access, operation) {
       if (runtime.role !== 'query') throw new StoreError('forbidden');
       const kinds = resolveAllowedKinds(access, ['event']);
@@ -2170,7 +2225,7 @@ LIMIT $10`,
             outerMetricSql = 'count(actor)::double precision';
           } else if (input.metric === 'avg_per_user') {
             outerMetricSql =
-              'CASE WHEN count(actor) > 0 THEN COALESCE(sum(event_count), 0)::double precision / count(actor)::double precision ELSE 0 END';
+              'CASE WHEN count(actor) > 0 THEN COALESCE(sum(event_count), 0)::double precision / count(actor)::double precision ELSE NULL END';
           } else if (
             input.metric === 'sum' ||
             input.metric === 'avg' ||
@@ -2614,8 +2669,8 @@ SELECT
           input.service ?? null,
           input.source ?? null,
           limit + 1,
-          input.page_events?.view ?? ['$pageview', 'page_view'],
-          input.page_events?.leave ?? ['page_leave'],
+          pageRules(input.page_events).view,
+          pageRules(input.page_events).leave,
         ];
         const membership = audiencePredicate(input, access, params);
         const result = await query(
@@ -2627,7 +2682,7 @@ SELECT
   count(*)::bigint AS events,
   count(*) FILTER (WHERE e.kind='event' AND e.name=ANY($9::text[])) AS page_views,
   bool_or(e.kind = 'error') AS has_error,
-  count(*) FILTER (WHERE e.kind = 'event' AND e.name<>ALL($10::text[])) <= 1 AS is_bounce,
+  count(*) FILTER (WHERE e.kind = 'event' AND e.name NOT IN ('page_checkpoint','page_segment') AND e.name<>ALL($10::text[])) <= 1 AS is_bounce,
   GREATEST(
    GREATEST(0, EXTRACT(EPOCH FROM (max(e.occurred_at) - min(e.occurred_at))) * 1000),
    COALESCE(sum(CASE WHEN e.kind='event' AND e.name=ANY($10::text[]) THEN GREATEST(0, COALESCE(${durationPropSql}, 0)) ELSE 0 END), 0)

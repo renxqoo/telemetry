@@ -8,6 +8,7 @@ import {
   validateEndpointUrl,
   type EndpointValidationOptions,
 } from './schema.js';
+import { validPageField } from './page.js';
 import { logLevels, type LogLevel, type EventKind } from './types.js';
 import type {
   Envelope,
@@ -23,6 +24,7 @@ import type {
 } from './types.js';
 
 export * from './types.js';
+export { validPageField };
 export {
   computeLlmCostMicroUsd,
   computeLlmTps,
@@ -309,6 +311,16 @@ function parseContext(raw: unknown, code: string): { context: EventContext; cano
       context.session_id = validateText(val, 128, 0, code);
     } else if (key === 'device_id') {
       context.device_id = validateText(val, 128, 1, code);
+    } else if (key === 'page_view_id' || key === 'tab_id') {
+      if (!uuidSchema.safeParse(val).success) throw new ProtocolError(code);
+      context[key] = String(val);
+    } else if (key === 'tab_seq') {
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 1)
+        throw new ProtocolError(code);
+      context.tab_seq = val;
+    } else if (key === 'page_key' || key === 'content_id') {
+      if (!validPageField(key, val)) throw new ProtocolError(code);
+      context[key] = val;
     } else if (key === 'route') {
       context.route = validateText(val, 256, 0, code);
     } else if (key === 'platform') {

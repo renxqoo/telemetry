@@ -10,6 +10,7 @@ export const staffPermissions = [
   'read:errors',
   'read:traces',
   'read:logs',
+  'read:journeys',
   'read:replays',
   'delete:replays',
   'admin:control',

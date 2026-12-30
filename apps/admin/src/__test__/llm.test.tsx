@@ -26,6 +26,11 @@ describe('LlmObservability admin page', () => {
           cost_micro_usd: 15850,
           p95_ttft_ms: 200,
           avg_tps: null,
+          generation_samples: 0,
+          task_count: 2,
+          successful_tasks: 1,
+          task_attempts: 3,
+          priced_count: 2,
         },
         series: [
           {
@@ -120,6 +125,9 @@ describe('LlmObservability admin page', () => {
       expect(host.textContent).toContain('key_alpha');
       expect(host.textContent).toContain('claude-sonnet-4');
       expect(host.textContent).toContain('平均 TPS —');
+      expect(host.textContent).toContain('任务成功 1/2');
+      expect(host.textContent).toContain('样本 0/3');
+      expect(host.textContent).toContain('已定价 2/3');
       expect(host.querySelectorAll('[role=alert]')).toHaveLength(0);
       await page.getByRole('button', { name: 'anthropic', exact: true }).click();
       expect(opened).toEqual({ view: 'traces', filters: { trace_id: 'a'.repeat(32) } });

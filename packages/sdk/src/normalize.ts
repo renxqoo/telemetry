@@ -11,6 +11,8 @@ import {
   utf8Bytes,
   validDeviceTypes,
   viewportPattern,
+  validPageField,
+  uuidSchema,
 } from '../../protocol/src/index.js';
 import type {
   ErrorData,
@@ -108,6 +110,29 @@ export function normalizeContext(
 ): { context: EventContext; truncated: boolean } {
   const result: EventContext = {};
   let truncated = false;
+  for (const [key, wire] of [
+    ['pageKey', 'page_key'],
+    ['pageViewId', 'page_view_id'],
+    ['contentId', 'content_id'],
+    ['tabId', 'tab_id'],
+  ] as const) {
+    const value = read(input, key) ?? defaults?.[key];
+    if (value === undefined) continue;
+    if (
+      typeof value !== 'string' ||
+      !(wire === 'page_key' || wire === 'content_id'
+        ? validPageField(wire, value)
+        : uuidSchema.safeParse(value).success)
+    )
+      throw new Error('Invalid page context');
+    result[wire] = value;
+  }
+  const seq = read(input, 'tabSeq') ?? defaults?.tabSeq;
+  if (seq !== undefined) {
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1)
+      throw new Error('Invalid page sequence');
+    result.tab_seq = seq;
+  }
   const mappings = [
     ['requestId', 'request_id', 128],
     ['traceId', 'trace_id', 128],

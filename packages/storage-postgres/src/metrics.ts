@@ -139,6 +139,8 @@ export function createMetricsStore(runtime: ProductStoreRuntime): MetricsStore {
                count(*)::bigint AS point_count,
                COALESCE(sum(sample_count), 0)::bigint AS sample_count,
                COALESCE(sum(sum_value), 0)::double precision AS sum,
+               count(DISTINCT (metric_name,metric_kind,unit))>1 AS mixed,
+               bool_or(metric_kind='histogram') AS histogram,
                min(value_double)::double precision AS min,
                max(value_double)::double precision AS max
              FROM telemetry.metric_points
@@ -165,7 +167,8 @@ export function createMetricsStore(runtime: ProductStoreRuntime): MetricsStore {
 
         const pointCount = Number(agg.point_count ?? 0);
         const sampleCount = Number(agg.sample_count ?? 0);
-        const sum = Number(agg.sum ?? 0);
+        const sum = agg.mixed ? null : Number(agg.sum ?? 0);
+        const extrema = pointCount > 0 && !agg.mixed && !agg.histogram;
         return {
           verified: true,
           result: {
@@ -173,9 +176,10 @@ export function createMetricsStore(runtime: ProductStoreRuntime): MetricsStore {
               point_count: pointCount,
               sample_count: sampleCount,
               sum,
-              min: pointCount > 0 && agg.min !== null ? Number(agg.min) : null,
-              max: pointCount > 0 && agg.max !== null ? Number(agg.max) : null,
-              avg: sampleCount > 0 ? sum / sampleCount : null,
+              mixed: agg.mixed,
+              min: extrema && agg.min !== null ? Number(agg.min) : null,
+              max: extrema && agg.max !== null ? Number(agg.max) : null,
+              avg: sum !== null && sampleCount > 0 ? sum / sampleCount : null,
             },
             items: rows.map((r) => ({
               point_id: r.point_id,

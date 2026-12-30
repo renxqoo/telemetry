@@ -17,7 +17,10 @@ import { metrics, timeline, availableGrains, metricValue, maxRows } from './bi-d
 import { QualityReport } from './quality-report';
 import { FormulaResult } from './report-formula';
 import { Trend } from './charts';
+import { PageNumbers, PageRows, GoalRows } from './operating-report';
 const kinds: Record<string, string> = {
+  pages: '页面分析',
+  indicators: '经营目标',
   query: '事件分析',
   governance: '质量巡检',
   model: '业务模型',
@@ -226,6 +229,13 @@ export function JobReport({ job }: { job: Row }) {
         <p className="warn">统计时段或对比期超出数据保留范围，结果可能不完整。</p>
       )}
       {d && ['retention', 'path', 'funnel'].includes(job.kind) && <BehaviorReport job={job} />}
+      {d?.totals && ['pages', 'indicators'].includes(job.kind) && (
+        <>
+          <small>发生时间 · 口径 V{d.definition_version}</small>
+          <PageNumbers data={d} />
+          {job.kind === 'pages' ? <PageRows data={d} /> : <GoalRows data={d} />}
+        </>
+      )}
       {job.kind === 'governance' && d?.quality && <QualityReport data={d} />}
       {job.kind === 'model' && d?.terms && <FormulaResult result={d} />}
       {job.kind === 'query' && d?.rows && <QueryResult data={d} />}

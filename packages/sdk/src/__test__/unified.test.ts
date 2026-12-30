@@ -478,7 +478,14 @@ describe('unified ergonomic SDKs', () => {
     expect(timedEv.context.utm_campaign).toBe('launch');
     expect(JSON.stringify(timedEv)).not.toContain('secret_do_not_capture');
 
-    const leaveEv = sentEvents.find((e) => e.name === 'page_leave');
+    const boundary = sentEvents.find(
+      (e) => e.name === 'page_leave' && e.properties.leave_reason === 'identity_change',
+    );
+    expect(boundary).toBeDefined();
+    expect(boundary?.context?.user_id).toBeUndefined();
+    const leaveEv = sentEvents.find(
+      (e) => e.name === 'page_leave' && e.properties.leave_reason === 'route_change',
+    );
     expect(leaveEv).toBeDefined();
     expect(leaveEv?.properties.next_route).toBe('/dashboard');
     expect(leaveEv?.properties.duration_ms).toBeGreaterThan(0);

@@ -13,7 +13,23 @@ export function reportRetentionDays(auditDays: number) {
   return Math.min(auditDays, 30);
 }
 
+export interface OperationsReport {
+  environment: string;
+  from: string;
+  to: string;
+  service?: string;
+  definition_version: number;
+  rules: { view: string[]; leave: string[] };
+  group_by: 'template' | 'content';
+  page_key?: string | null;
+  content_id?: string | null;
+  mapping?: 'resolved' | 'static' | 'missing' | 'unlisted' | 'unmapped' | 'conflict';
+  goal?: string;
+  channel?: string;
+}
 export type AnalyticsTask =
+  | { kind: 'pages'; input: OperationsReport }
+  | { kind: 'indicators'; input: OperationsReport }
   | { kind: 'retention'; input: AnalyticsRetentionQuery }
   | { kind: 'path'; input: AnalyticsPathQuery }
   | { kind: 'query'; input: AnalyticsGenericQuery }

@@ -188,14 +188,18 @@ func TestClientTrackCaptureErrorPrivacyAndFrames(t *testing.T) {
 		TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		SpanID:  "bbbbbbbbbbbbbbbb",
 	})
+	viewID := newUUIDv4()
+	if client.Track(spanCtx, "order.created", map[string]any{"amount": 42}, &CaptureContext{PageViewID: "bad"}) != "" {
+		t.Fatal("invalid view identifier sent")
+	}
 	evID := client.Track(spanCtx, "order.created", map[string]any{
 		"amount": 42,
 		"tier":   "pro",
 		"ok":     nil,
 	}, &CaptureContext{
-		RequestID: "req-1",
-		Route:     "/orders?secret=token#part",
-		TraceID:   "0123456789abcdef0123456789abcdef",
+		RequestID: "req-1", PageViewID: viewID,
+		Route:   "/orders?secret=token#part",
+		TraceID: "0123456789abcdef0123456789abcdef",
 	})
 	if !isValidUUIDv4(evID) {
 		t.Fatalf("expected valid UUIDv4 event id, got %q", evID)
@@ -270,6 +274,9 @@ func TestClientTrackCaptureErrorPrivacyAndFrames(t *testing.T) {
 	}
 	if foundEv == nil || foundEv.Context == nil || foundEv.Context.Route != "/orders" || foundEv.Context.TraceID != "0123456789abcdef0123456789abcdef" || foundEv.Context.SpanID != "" {
 		t.Fatalf("expected sanitized route /orders and cleared SpanID when overriding TraceID, got %+v", foundEv)
+	}
+	if foundEv.Context.PageViewID != viewID {
+		t.Fatal("view id lost")
 	}
 	if foundErr == nil || foundErr.Error == nil {
 		t.Fatal("expected captured error event")

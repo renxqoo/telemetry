@@ -107,6 +107,7 @@ class CaptureContext:
     span_id: Optional[str] = None
     event_id: Optional[str] = None
     occurred_at: Optional[str] = None
+    page_view_id: Optional[str] = None
 
 
 @dataclass
@@ -278,6 +279,11 @@ class Telemetry:
                 ctx["user_id"] = capture.user_id
             if capture.device_id:
                 ctx["device_id"] = capture.device_id
+            if capture.page_view_id is not None:
+                view = uuid.UUID(capture.page_view_id)
+                if view.version != 4 or str(view) != capture.page_view_id:
+                    raise ValueError("Invalid page_view_id")
+                ctx["page_view_id"] = capture.page_view_id
             if capture.session_id:
                 ctx["session_id"] = capture.session_id
             if capture.request_id:

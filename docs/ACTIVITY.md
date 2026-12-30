@@ -6,6 +6,10 @@
 
 升级前备份，停止采集、查询与任务处理，执行 `bun run db:migrate`，确认就绪再启用匹配版本的服务、SDK 和 CLI。监控录制拒绝、无法定位、查询耗时、超预算、名单人数和删除审计。无双写期。回退先停用新功能和待处理任务，停止流量。无新写入可恢复旧备份，已有新写入或删除时保留现有记录并向前修复，避免恢复已遗忘的数据。
 
+## 逐页旅程
+
+[页面分析与用户旅程](OPERATING-ANALYTICS.md)按发生顺序组织一次次浏览。访问详情需 `read:events` 与 `read:journeys`。按会话聚合的事件数跳出和基于完整会话的运营跳出分别命名。后者排除自动曝光等非主动事件。
+
 ## 账号时间线
 
 `GET /v1/users/:id/timeline` 在传入 `signals` 时按账号返回 `items`、`range` 和 `next_cursor`。查询需要 `read:events`，请求的错误、日志、Trace 与录制还分别需要 `read:errors`、`read:logs`、`read:traces`、`read:replays`。无权限的组合整次拒绝。省略 `signals` 保持原有事件、错误和画像响应。
@@ -40,4 +44,4 @@ telemetry analytics path --environment production --anchor_event opened --drilld
 
 ## 页面事件语义
 
-项目创建与更新支持 `page_events`，例如 `{"view":["opened"],"leave":["departed"]}`。两组各含 1 到 16 个不重复的物理事件名，不能重叠，严格模式要求事件已注册。给 `projects update` 传入 `--page_events null` 恢复默认。会话分析仅用普通事件统计浏览次数和离开时长，同名错误仍计入会话错误率。按除离开事件外的普通事件数不超过一次判定跳出，时长取首尾跨度和离开事件非负 `duration_ms` 总和的较大值。使用查询时项目配置，不改写历史记录或变更 SDK 事件名。
+项目创建与更新支持 `page_events`，例如 `{"view":["opened"],"leave":["departed"]}`。两组各含 1 到 16 个不重复的物理事件名，不能重叠，严格模式要求事件已注册。给 `projects update` 传入 `--page_events null` 恢复默认。会话分析仅用普通事件统计浏览次数和离开时长，同名错误仍计入会话错误率。按除离开事件、`page_checkpoint` 与 `page_segment` 外的普通事件数不超过一次判定事件数口径的跳出，时长取首尾跨度和离开事件非负 `duration_ms` 总和的较大值。使用查询时项目配置，不改写历史记录或变更 SDK 事件名。

@@ -44,7 +44,17 @@ export interface PropertyRule {
   maxBytes?: number;
 }
 export type PropertyDefinitions = Readonly<Record<string, PropertyRule>>;
+export interface PageDescriptor {
+  pageKey: string;
+  route: string;
+  contentId?: string;
+}
 export interface CaptureContext {
+  pageKey?: string;
+  contentId?: string;
+  pageViewId?: string;
+  tabId?: string;
+  tabSeq?: number;
   requestId?: string;
   traceId?: string;
   spanId?: string;
@@ -120,6 +130,9 @@ export interface BrowserOptions extends CommonOptions {
   persistence?: BrowserPersistence;
   autoContext?: boolean;
   autoPageView?: boolean;
+  resolvePage?: (pathname: string) => PageDescriptor | undefined;
+  manualPages?: boolean;
+  checkpointOnHide?: boolean;
   autoPageLeave?: boolean;
   offlineQueue?: boolean;
   platform?: string;
@@ -189,6 +202,7 @@ export interface ServerClient extends TelemetryClient {
   profileUnset(this: void, userId: string, keys: readonly string[]): Promise<boolean>;
 }
 export interface BrowserClient extends TelemetryClient {
+  viewPage(this: void, page: PageDescriptor): string | null;
   identify(this: void, id: string | null): void;
   reset(this: void, options?: ResetOptions): void;
   getIdentity(this: void): BrowserIdentity;

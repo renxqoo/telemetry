@@ -5,6 +5,7 @@ import { lstat, open, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
 import {
+  geoResolutions,
   formatCsvCell,
   isValidInstant,
   projectIdSchema,
@@ -336,6 +337,11 @@ function isStoredEvent(value: unknown): value is StoredEvent {
     'error',
   ] as const)
     if (event[key] !== undefined) fields[key] = event[key];
+  if (event.context && Object.hasOwn(event.context, 'geo_resolution')) {
+    const { geo_resolution, ...clientContext } = event.context;
+    if (!geo_resolution || !geoResolutions.includes(geo_resolution)) return false;
+    fields.context = clientContext;
+  }
   try {
     validateEvent(fields);
   } catch {
@@ -460,6 +466,12 @@ const exportCsvColumns = [
   'error_code',
   'fingerprint',
   'properties_json',
+  'page_key',
+  'content_id',
+  'page_view_id',
+  'tab_id',
+  'tab_seq',
+  'geo_resolution',
 ] as const;
 function storedEventToCsvLine(event: StoredEvent): string {
   const ctx = event.context;
@@ -490,6 +502,12 @@ function storedEventToCsvLine(event: StoredEvent): string {
     event.error?.code ?? '',
     event.fingerprint ?? '',
     JSON.stringify(event.properties),
+    ctx?.page_key ?? '',
+    ctx?.content_id ?? '',
+    ctx?.page_view_id ?? '',
+    ctx?.tab_id ?? '',
+    ctx?.tab_seq ?? '',
+    ctx?.geo_resolution ?? '',
   ];
   if (event.kind === 'log')
     values.push(event.level, ctx?.request_id ?? '', ctx?.trace_id ?? '', ctx?.span_id ?? '');

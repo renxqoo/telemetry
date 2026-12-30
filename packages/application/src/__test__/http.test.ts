@@ -2163,6 +2163,7 @@ describe('production hardening regressions', () => {
       const { app, store } = setup(true, value);
       const waiters: (() => void)[] = [];
       store.analytics = {
+        facts: vi.fn(),
         heatmap: vi.fn(),
         model: vi.fn(),
         audience: vi.fn(),

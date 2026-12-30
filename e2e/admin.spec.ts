@@ -7,13 +7,16 @@ import { test as base, expect, type Page } from '@playwright/test';
 const destinations: Record<string, string[]> = {
   数据分析: [
     '数据概览',
+    '经营目标',
     '自定义看板',
     '报告中心',
+    '页面分析',
     '事件分析',
     '漏斗分析',
     '留存分析',
     '路径分析',
     '更多分析',
+    '用户旅程',
     '用户画像',
     '用户分群',
     '多维分析',
@@ -43,6 +46,7 @@ const destinations: Record<string, string[]> = {
     '接入凭证',
     '实时调试',
     '接入诊断',
+    '数据盘点',
     '事件治理',
     '质量巡检',
     '账号与组织',
@@ -55,7 +59,7 @@ async function navigate(page: Page, label: string) {
   await page.getByRole('button', { name: space, exact: true }).click();
   await page.locator('nav').getByRole('button', { name: label, exact: true }).click();
 }
-const test = base.extend<{ adminPage: Page; operations: boolean }>({
+const test = base.extend<{ adminPage: Page; operations: boolean | 'pages' }>({
   operations: [false, { option: true }],
   adminPage: async ({ page, operations }, use, info) => {
     const dir = await mkdtemp(join(process.env.TELEMETRY_E2E_STATE_DIR!, 'admin-'));
@@ -66,7 +70,7 @@ const test = base.extend<{ adminPage: Page; operations: boolean }>({
         'tests/support/admin-server.ts',
         dir,
         info.project.name,
-        ...(operations ? ['0', 'operations'] : []),
+        ...(operations ? ['0', operations === 'pages' ? 'pages' : 'operations'] : []),
       ],
       { stdio: ['ignore', 'pipe', 'inherit'] },
     );
@@ -876,4 +880,54 @@ test('账号关系查询不再整行拉伸，空别名就地提示并避免发�
   await submit.click();
   await expect(page.getByRole('dialog')).toBeVisible();
   expect(queries[2]).toEqual({ action: 'history', account_id: 'acct' });
+});
+test.describe('页面运营', () => {
+  test.use({ operations: 'pages' });
+  test('发布目录后按具体内容查看可见时长、访客和操作', async ({ adminPage: page }) => {
+    await navigate(page, '页面分析');
+    await page.getByRole('button', { name: '口径管理' }).click();
+    await page.getByRole('button', { name: '新建草稿' }).click();
+    await page.getByRole('button', { name: '添加页面', exact: true }).click();
+    await page.getByLabel('页面标识', { exact: true }).fill('model');
+    await page.getByLabel('页面名称', { exact: true }).fill('模型详情');
+    await page.getByLabel('路由模板', { exact: true }).fill('/models/[id]');
+    await page.getByLabel('动态内容', { exact: true }).check();
+    await page.getByLabel('内容标识', { exact: true }).fill('a');
+    await page.getByLabel('内容名称', { exact: true }).fill('模型 A');
+    await page.getByRole('button', { name: '添加内容', exact: true }).click();
+    await page.getByLabel('事件名', { exact: true }).fill('submitted');
+    await page.getByRole('button', { name: '添加行为', exact: true }).click();
+    await page.getByLabel('迟到宽限（秒）', { exact: true }).fill('60');
+    await page.getByRole('button', { name: '保存草稿' }).click();
+    await page.locator('summary').filter({ hasText: 'V1' }).click();
+    await page.getByRole('button', { name: '发布 V1' }).click();
+    await expect(page.locator('summary').filter({ hasText: '已发布' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: '具体内容', exact: true }).click();
+    const row = page.getByRole('row').filter({ hasText: '模型详情 · 模型 A' });
+    await expect(row).toContainText('20 秒');
+    await expect(row).toContainText('1 / 1 · 100%');
+    await row.locator('button').first().click();
+    await page.getByRole('button', { name: '访问用户', exact: true }).click();
+    await page
+      .getByRole('row')
+      .filter({ hasText: '模型详情 · 模型 A' })
+      .locator('button')
+      .first()
+      .click();
+    await expect(page.locator('.op-timeline')).toContainText('submitted');
+    await expect(page.locator('.op-timeline')).toContainText('20 秒 · 完整');
+    await expect(page.locator('.op-timeline')).toContainText('实际退出时间未知');
+    await navigate(page, '数据盘点');
+    await page.getByRole('button', { name: '指标清单', exact: true }).click();
+    await expect(
+      page
+        .getByRole('row')
+        .filter({ has: page.getByRole('cell', { name: '浏览次数', exact: true }) }),
+    ).toContainText('page_view');
+    await page.getByRole('button', { name: '差异清单', exact: true }).click();
+    await expect(
+      page.getByRole('row').filter({ hasText: 'submitted' }).filter({ hasText: '实收未登记' }),
+    ).toContainText('核对发送名称');
+  });
 });

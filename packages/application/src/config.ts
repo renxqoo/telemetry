@@ -1,3 +1,4 @@
+import { definitionHistory } from './definitions.js';
 import { replayLimits } from '../../protocol/src/replay.js';
 import { eventCatalogFields, validCatalog, validVisualTransition } from './event-catalog.js';
 import { createHash } from 'node:crypto';
@@ -94,6 +95,7 @@ export const accountPermissions = z
       'read:errors',
       'read:logs',
       'read:traces',
+      'read:journeys',
       'read:replays',
       'delete:replays',
       'manage:issues',
@@ -168,6 +170,8 @@ const project = z.strictObject({
   service_settings: scopeSettings,
   services: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 64)),
   events: z.record(identifier, propertyMap).default({}),
+  definitions: definitionHistory.optional(),
+  analytics_bytes: z.int().min(1024).max(33554432).optional(),
   ...eventCatalogFields,
   logs: logRules,
   error_policy: z
@@ -347,6 +351,51 @@ const schema = z
       )
         issue();
       if (!validCatalog(item)) issue();
+      const reserved = new Set(['page_checkpoint', 'page_segment']);
+      if (
+        [...(item.page_events?.view ?? []), ...(item.page_events?.leave ?? [])].some((k) =>
+          reserved.has(k),
+        )
+      )
+        issue();
+      for (const entry of item.definitions ?? []) {
+        if (
+          [
+            ...Object.keys(entry.actions),
+            ...entry.goals.flatMap((g) => [
+              g.entry,
+              g.success,
+              g.failure,
+              g.refund,
+              g.registration,
+            ]),
+          ].some((k) => k && reserved.has(k))
+        )
+          issue();
+        if (!item.environments.includes(entry.environment)) issue();
+        for (const property of [
+          entry.route_property,
+          ...entry.pages.map((p) => p.content_property),
+        ]) {
+          if (
+            property &&
+            isSensitiveKey(property, new Set(item.redact_keys?.map((k) => k.toLowerCase())))
+          )
+            issue();
+        }
+        for (const goal of entry.goals) {
+          if (goal.service && !item.services.includes(goal.service)) issue();
+          for (const key of [
+            goal.join_property,
+            goal.amount_property,
+            goal.currency_property,
+            goal.refund_key,
+          ]) {
+            if (key && isSensitiveKey(key, new Set(item.redact_keys?.map((k) => k.toLowerCase()))))
+              issue();
+          }
+        }
+      }
       if (item.profile_rules?.length) {
         const keys = new Set(item.redact_keys?.map((k) => k.toLowerCase()));
         const fields = new Set<string>();

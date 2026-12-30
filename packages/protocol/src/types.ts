@@ -61,6 +61,11 @@ export interface EventContext {
   user_id?: string;
   session_id?: string;
   device_id?: string;
+  page_key?: string;
+  content_id?: string;
+  page_view_id?: string;
+  tab_id?: string;
+  tab_seq?: number;
   route?: string;
   platform?: string;
   device_type?: DeviceType;
@@ -129,15 +134,17 @@ export interface ApiErrorBody {
     items?: ErrorItem[];
   };
 }
-export type GeoResolution =
-  | 'proxy'
-  | 'mmdb'
-  | 'reported'
-  | 'conflict'
-  | 'missing_ip'
-  | 'not_configured'
-  | 'no_match'
-  | 'resolver_error';
+export const geoResolutions = [
+  'proxy',
+  'mmdb',
+  'reported',
+  'conflict',
+  'missing_ip',
+  'not_configured',
+  'no_match',
+  'resolver_error',
+] as const;
+export type GeoResolution = (typeof geoResolutions)[number];
 export interface StoredEvent extends TelemetryEvent {
   context?: EventContext & { geo_resolution?: GeoResolution };
   clock_skew_ms: number;

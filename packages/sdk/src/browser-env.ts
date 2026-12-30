@@ -419,62 +419,6 @@ export function readDynamicBrowserContext(
   return result;
 }
 
-export function watchPageLeave(
-  onLeave: (route: string, durationMs: number, nextRoute?: string) => void,
-) {
-  let activeRoute = currentBrowserRoute();
-  let accumulatedMs = 0;
-  let visibleSince: number | null =
-    typeof document === 'undefined' || document.visibilityState !== 'hidden'
-      ? performance.now()
-      : null;
-
-  function flushDuration(nextRoute?: string): void {
-    const now = performance.now();
-    if (visibleSince !== null) {
-      accumulatedMs += Math.max(0, now - visibleSince);
-      visibleSince = null;
-    }
-    const durationMs = Math.round(accumulatedMs);
-    const route = activeRoute;
-    accumulatedMs = 0;
-    if (route && durationMs > 0) {
-      onLeave(route, durationMs, nextRoute);
-    }
-  }
-
-  const onVisibility = () => {
-    if (typeof document === 'undefined') return;
-    if (document.visibilityState === 'hidden') {
-      if (visibleSince !== null) {
-        accumulatedMs += Math.max(0, performance.now() - visibleSince);
-        visibleSince = null;
-      }
-    } else if (visibleSince === null) {
-      visibleSince = performance.now();
-    }
-  };
-
-  const unwatchRoutes = watchBrowserRoutes((toRoute) => {
-    flushDuration(toRoute);
-    activeRoute = toRoute;
-    visibleSince =
-      typeof document === 'undefined' || document.visibilityState !== 'hidden'
-        ? performance.now()
-        : null;
-  });
-
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
-  return {
-    flush: () => flushDuration(),
-    stop() {
-      unwatchRoutes();
-      if (typeof document !== 'undefined')
-        document.removeEventListener('visibilitychange', onVisibility);
-    },
-  };
-}
-
 export function watchBrowserNavigation(listener: () => void): () => void {
   if (
     typeof window === 'undefined' ||
@@ -535,17 +479,4 @@ export function watchBrowserNavigation(listener: () => void): () => void {
     registry?.watchers.delete(listener);
     if (registry && registry.watchers.size === 0) registry.restore();
   };
-}
-
-export function watchBrowserRoutes(
-  onChange: (toRoute: string, fromRoute: string | undefined) => void,
-): () => void {
-  let lastRoute = currentBrowserRoute();
-  return watchBrowserNavigation(() => {
-    const nextRoute = currentBrowserRoute();
-    if (!nextRoute || nextRoute === lastRoute) return;
-    const previous = lastRoute;
-    lastRoute = nextRoute;
-    onChange(nextRoute, previous);
-  });
 }

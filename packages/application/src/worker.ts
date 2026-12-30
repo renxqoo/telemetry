@@ -485,13 +485,18 @@ export function createAlertWorker(options: AlertWorkerOptions) {
       )
         return;
       const membership = signal.kind === 'audience_change';
-      const label = membership ? 'Audience Change' : 'Data Quality';
+      const recovered = !membership && signal.recovered;
+      const label = membership
+        ? 'Audience Change'
+        : recovered
+          ? 'Data Quality Recovered'
+          : 'Data Quality';
       const counts = membership
         ? `${signal.joined} joined, ${signal.departed} departed`
         : `${signal.alerts} quality alerts`;
       await dispatchToRule(
         rule,
-        `${signal.kind}:${signal.job_id}`,
+        `${signal.kind}:${signal.job_id}` + (recovered ? `:recovered:${signal.version}` : ''),
         `[${label}] ${rule.name}`,
         `Job ${signal.job_id} v${signal.version}, ${counts}`,
         signal,

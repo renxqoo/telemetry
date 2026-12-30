@@ -173,7 +173,20 @@ it('publishes only committed task counters with the query scope through the actu
     });
     expect(await hidden.json()).toEqual({ items: [] });
     await begin();
-    await enqueueAnalysisAlert(execute, scope, { ...quality, version: 4 });
+    await enqueueAnalysisAlert(execute, scope, {
+      ...quality,
+      version: 4,
+      alerts: 0,
+      recovered: true,
+    });
+    await execute('COMMIT');
+    expect(await worker.runOnce()).toMatchObject({ sent: 1, failed: 0 });
+    expect(sink.at(-1)).toMatchObject({
+      event: 'data_quality',
+      details: { alerts: 0, recovered: true, version: 4 },
+    });
+    await begin();
+    await enqueueAnalysisAlert(execute, scope, { ...quality, version: 5 });
     await execute('COMMIT');
     const paused = await fetch(ruleUrl + '?environment=test', {
       method: 'PATCH',
@@ -182,7 +195,7 @@ it('publishes only committed task counters with the query scope through the actu
     });
     expect(paused.status).toBe(200);
     expect(await worker.runOnce()).toMatchObject({ outboxClaimed: 1, sent: 0 });
-    expect(sink).toHaveLength(2);
+    expect(sink).toHaveLength(3);
   } finally {
     const op = { signal: new AbortController().signal, deadlineAtMs: Date.now() + 3000 };
     try {

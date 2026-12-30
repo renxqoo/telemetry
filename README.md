@@ -4,6 +4,8 @@
 
 ## 核心能力
 
+- **[页面分析与用户旅程](docs/OPERATING-ANALYTICS.md)** 从模板进入具体内容，查看真实浏览、可见时长、完整样本覆盖率与已授权访问。经营目标按主体和动作键核对服务端结果，分币种查看成交与退款。
+
 - **[监控管理台](docs/design/ADMIN.md)** 通过 Query API 同源提供 `/admin/`，支持信号趋势、错误与链路下钻、共享看板、告警处置、产品分析、回放、项目配置、具名成员与操作审计。使用 `TELEMETRY_CONSOLE_ORIGIN` 或单机配置 `server.console_origin` 启用。
 
 - **[结构化日志](docs/LOGS.md)** 支持六级日志、独立读写权限、查询审计、采样、配额与保留期。使用请求 ID 和链路标识关联日志、事件和异常。服务端 [withStreamSpan](packages/sdk/TRACING.md) 记录首个非空响应块与流结束原因。

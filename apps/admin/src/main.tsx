@@ -108,6 +108,7 @@ type Page = [string, string, LucideIcon, ComponentType<{ accept: () => void }>, 
 const monitored = 'read:events read:errors read:traces';
 const rules = 'read:errors manage:alerts admin:control';
 const admin = 'admin:control platform';
+const Operating = lazy(() => import('./operating'));
 const Segments = lazy(() => import('./segments').then((m) => ({ default: m.Segments })));
 const Pivot = lazy(() => import('./pivot').then((m) => ({ default: m.Pivot })));
 const Library = lazy(() => import('./library').then((m) => ({ default: m.Library })));
@@ -129,6 +130,7 @@ const groups: [string, string, Page[]][] = [
     '工作台',
     [
       ['insights', '数据概览', ChartPie, BusinessOverview, read],
+      ['indicators', '经营目标', ChartColumn, Operating, read],
       ['boards', '自定义看板', LayoutGrid, Boards, monitored],
       ['jobs', '报告中心', FileChartColumn, Jobs, read],
     ],
@@ -137,6 +139,7 @@ const groups: [string, string, Page[]][] = [
     bi,
     '行为分析',
     [
+      ['pages', '页面分析', LayoutGrid, Operating, read],
       ['analytics', '事件分析', ChartNoAxesCombined, Analytics, 'read:events read:errors'],
       ['funnel', '漏斗分析', Funnel, Analytics, read],
       ['retention', '留存分析', CalendarDays, Analytics, read],
@@ -148,6 +151,7 @@ const groups: [string, string, Page[]][] = [
     bi,
     '用户分析',
     [
+      ['visitors', '用户旅程', Route, Operating, 'read:journeys'],
       ['people', '用户画像', UserRound, People, 'read:events read:errors'],
       ['segments', '用户分群', UsersRound, Segments, read],
     ],
@@ -212,6 +216,7 @@ const groups: [string, string, Page[]][] = [
     dataSpace,
     '数据治理',
     [
+      ['inventory', '数据盘点', ListChecks, Operating, read],
       ['governance', '事件治理', Database, ProjectAdmin, admin],
       ['inspection', '质量巡检', ListChecks, Analytics, read],
       ['accounts', '账号与组织', Contact, People, read],
@@ -370,7 +375,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
         label,
         items.filter(
           ([key, , , , perm]) =>
-            (key !== 'sql' || can('read:events')) &&
+            (!['sql', 'visitors'].includes(key) || can('read:events')) &&
             can(...perm.split(' ')) &&
             (!!project.id || ['projects', 'members', 'settings', 'audit', 'health'].includes(key)),
         ),

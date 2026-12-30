@@ -292,11 +292,17 @@ describe('Phase 2 OTLP Logs/Metrics and SMTP alert delivery deterministic invari
     );
     expect(qRes.status).toBe(200);
     const qJson = (await qRes.json()) as {
-      totals: { point_count: number; sample_count: number; sum: number };
+      totals: { point_count: number; sample_count: number; sum: number | null };
     };
     expect(qJson.totals.point_count).toBe(3);
     expect(qJson.totals.sample_count).toBe(6);
-    expect(qJson.totals.sum).toBeCloseTo(135.5, 9);
+    const histogram = await fetch(qRes.url + '&metric_kind=histogram', {
+      headers: { authorization: 'Bearer ' + fixture.readToken },
+    });
+    expect(await histogram.json()).toMatchObject({
+      totals: { avg: 25, min: null, max: null, sum: 100 },
+    });
+    expect(qJson.totals).toMatchObject({ mixed: true, sum: null, min: null, max: null, avg: null });
 
     const smtp = createDeterministicSmtpServer(['ok', 'tempfail_then_ok', 'permfail']);
     const smtpPort = await smtp.listen();

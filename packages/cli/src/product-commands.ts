@@ -102,6 +102,12 @@ export const productCommandOptions: Record<string, string[]> = {
     'after_user_id',
     'credentials',
   ],
+  'analytics pages': [...taskOptions, 'spec', 'environment', 'credentials'],
+  'analytics indicators': [...taskOptions, 'spec', 'environment', 'credentials'],
+  'analytics visits': ['spec', 'environment', 'credentials'],
+  'analytics visitors': ['spec', 'environment', 'credentials'],
+  'analytics journey': ['spec', 'environment', 'credentials'],
+  'analytics inventory': ['spec', 'environment', 'credentials'],
   'analytics model': [...taskOptions, 'spec', 'environment', 'credentials'],
   'analytics heatmap': [
     'environment',
@@ -637,7 +643,17 @@ export async function runProductCommand(
     const params = buildParams(options, taskOptions);
     return params.size ? path + '?' + params.toString() : path;
   }
-  if (command === 'analytics model') {
+  if (
+    [
+      'analytics model',
+      'analytics inventory',
+      'analytics pages',
+      'analytics visits',
+      'analytics visitors',
+      'analytics journey',
+      'analytics indicators',
+    ].includes(command)
+  ) {
     helpers.ensure(options, ['environment', 'spec']);
     let spec: unknown;
     try {
@@ -648,7 +664,7 @@ export async function runProductCommand(
     if (!spec || typeof spec !== 'object' || Array.isArray(spec))
       helpers.fail('Expected --spec JSON object.', 2);
     await helpers.writeJson(
-      await helpers.request(taskPath('/v1/analytics/model'), auth, {
+      await helpers.request(taskPath('/v1/analytics/' + command.split(' ')[1]), auth, {
         method: 'POST',
         body: { ...spec, environment: options.environment },
       }),

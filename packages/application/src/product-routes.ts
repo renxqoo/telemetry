@@ -1,3 +1,11 @@
+import { registerMonitoring, deliveryList } from './monitoring-routes.js';
+import { registerLlmRoutes } from './llm-routes.js';
+import {
+  parse as consoleParse,
+  search,
+  pageFor,
+  pageFields as definitionListFields,
+} from './console-page.js';
 import {
   alertOptions,
   alertPatches,
@@ -6,6 +14,10 @@ import {
 import { isAnalysisKind } from '../../protocol/src/analysis-alert.js';
 import { governanceQuery, candidateProject, governanceReport } from './event-governance.js';
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
+import { definitions, definitionDraft, publishDefinition } from './definitions.js';
+import { operations, operationsQuery } from './operations.js';
+import { pageRules } from '../../protocol/src/page.js';
+import { byteLimit, inventory, inventoryQuery, operationalPage } from './inventory.js';
 import { registerReplayRoutes } from './replay-routes.js';
 import { registerAccountRoutes } from './account-routes.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -725,9 +737,6 @@ function cloneConfigMutable(configuration: Configuration): Record<string, any> {
   return JSON.parse(JSON.stringify(configuration)) as Record<string, any>;
 }
 
-import { registerMonitoring, deliveryList } from './monitoring-routes.js';
-import { registerLlmRoutes } from './llm-routes.js';
-import { parse as consoleParse, search, pageFor } from './console-page.js';
 export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   const { app, store, config } = runtime;
   const activityCursor = cursorCodec<ActivityCursor>(runtime.cursorKeys, () => runtime.now());
@@ -1285,6 +1294,98 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       Boolean(audience),
     );
     return jsonResponse({ kind, range: { from, to }, items });
+  });
+
+  for (const report of ['pages', 'indicators', 'visits', 'visitors', 'journey'] as const) {
+    app.post('/v1/analytics/' + report, async (c) => {
+      const request = c.req.raw;
+      const { configuration, identity } = authorizeAny(request, ['read:events']);
+      const aggregate = report === 'pages' || report === 'indicators';
+      if (!aggregate && !identity.permissions.has('read:journeys'))
+        throw new HttpError('forbidden');
+      const q = parseBody(operationsQuery, await runtime.readJson(request));
+      if (aggregate && (q.user_id || q.subject_ref || q.session_ref || q.status || q.outcome))
+        throw new HttpError('invalid_request');
+      if (report === 'journey' && !q.user_id && !q.subject_ref && !q.session_ref)
+        throw new HttpError('invalid_request');
+      const access = buildProductAccess(request, configuration, identity, q.environment, q.service);
+      access.readLogs = !aggregate && identity.permissions.has('read:logs');
+      const project = identity.project;
+      const definition = definitions(project, q.environment, q.definition_version);
+      const input = {
+        environment: q.environment,
+        from: q.from,
+        to: q.to,
+        service: q.service,
+        group_by: q.group_by,
+        page_key: q.page_key,
+        content_id: q.content_id,
+        mapping: q.mapping,
+        channel: q.channel,
+        goal: q.goal,
+        rules: definition.rules,
+        definition_version: definition.version,
+      };
+      if (!store.analytics) throw new HttpError('storage_unavailable');
+      if (report === 'pages' || report === 'indicators') {
+        if (q.cursor && queryParam(request.url, 'async')) throw new HttpError('invalid_request');
+        const queued = await enqueueAnalysis(runtime, request, { kind: report, input }, access);
+        if (queued) return queued;
+      }
+      const page = operationalPage(runtime, access, q, configuration.revision, report);
+      const result = await runHeavyAnalytics(request, configuration, (op) =>
+        operations(
+          store.analytics!,
+          project,
+          access,
+          op,
+          report,
+          input,
+          page.asOf,
+          aggregate ? undefined : { secret: runtime.cursorKeys[0]!.secret, query: q },
+        ),
+      );
+      return jsonResponse({ ...result, ...page.wrap<unknown>(result.rows) });
+    });
+  }
+  app.post('/v1/analytics/inventory', async (c) => {
+    const request = c.req.raw;
+    const { configuration, identity } = authorizeAny(request, ['read:events']);
+    const input = parseBody(inventoryQuery, await runtime.readJson(request));
+    const access = buildProductAccess(
+      request,
+      configuration,
+      identity,
+      input.environment,
+      input.service,
+    );
+    access.readLogs = identity.permissions.has('read:logs');
+    const page = operationalPage(runtime, access, input, configuration.revision, 'inventory');
+    if (!store.analytics) throw new HttpError('storage_unavailable');
+    const facts = await runHeavyAnalytics(request, configuration, (op) =>
+      store.analytics!.facts(
+        { ...input, as_of: page.asOf, max_bytes: byteLimit(identity.project) },
+        access,
+        op,
+      ),
+    );
+    const definition = definitions(identity.project, input.environment);
+    const services = input.service ? [input.service] : access.allowedServices;
+    const rows = inventory(facts, identity.project, definition, input.sheet, services);
+    return jsonResponse({
+      ...page.wrap<unknown>(rows),
+      definition_version: definition.version,
+      sheet: input.sheet,
+      services,
+      signals: [
+        'event',
+        ...(access.allowedKinds?.includes('error') ? ['error'] : []),
+        ...(access.readLogs ? ['log'] : []),
+      ],
+      observed: facts.length,
+      range: { from: input.from, to: input.to },
+      time_field: input.time_field,
+    });
   });
 
   app.post('/v1/analytics/governance', async (c) => {
@@ -2468,6 +2569,96 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       },
       201,
     );
+  });
+
+  const definitionsPath = '/v1/admin/projects/:id/definitions';
+  function definitionContext(request: Request, id: string) {
+    const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
+    assertProjectAdminScope(scopedProjectId, id);
+    const project = configuration.projects.find((p) => p.id === id);
+    if (!project) throw new HttpError('not_found');
+    return { configuration, actorKeyId, project, entries: project.definitions ?? [] };
+  }
+
+  app.get(definitionsPath, (c) => {
+    const { configuration, entries } = definitionContext(c.req.raw, c.req.param('id'));
+    const input = consoleParse(z.strictObject({ ...definitionListFields }), search(c.req.raw));
+    const page = pageFor(
+      runtime.cursorKeys,
+      runtime.now,
+      [c.req.param('id'), configuration.revision],
+      input,
+    );
+    return jsonResponse({
+      revision: configuration.revision,
+      ...page.wrap(entries.slice().reverse().slice(page.offset)),
+    });
+  });
+  app.post(definitionsPath, async (c) => {
+    const req = c.req.raw;
+    const { configuration, actorKeyId, project, entries } = definitionContext(
+      req,
+      c.req.param('id'),
+    );
+    const { expected_revision, ...draft } = parseBody(definitionDraft, await runtime.readJson(req));
+    if (configuration.revision !== expected_revision) throw new HttpError('config_conflict');
+    const entry = {
+      ...draft,
+      rules: pageRules(project.page_events),
+      version: (entries.at(-1)?.version ?? 0) + 1,
+      author: actorKeyId,
+      created_at: new Date(runtime.now()).toISOString(),
+    };
+    const projects = configuration.projects.map((p) =>
+      p.id === project.id ? { ...p, definitions: [...entries, entry] } : p,
+    );
+    const saved = await commitControlChange(
+      req,
+      { ...configuration, projects },
+      actorKeyId,
+      'draft_definitions',
+      project.id,
+    );
+    return jsonResponse({ revision: saved.revision, version: entry.version }, 201);
+  });
+  app.post(definitionsPath + '/:version/publish', async (c) => {
+    const req = c.req.raw;
+    const { configuration, actorKeyId, project, entries } = definitionContext(
+      req,
+      c.req.param('id')!,
+    );
+    const { expected_revision } = parseBody(publishDefinition, await runtime.readJson(req));
+    const version = Number(c.req.param('version'));
+    const entry = entries.find((d) => d.version === version);
+    if (!entry) throw new HttpError('not_found');
+    if (entry.published_at)
+      return jsonResponse({
+        revision: configuration.revision,
+        version,
+        published_at: entry.published_at,
+      });
+    if (
+      configuration.revision !== expected_revision ||
+      entries.some(
+        (d) => d.environment === entry.environment && d.version > version && d.published_at,
+      )
+    )
+      throw new HttpError('config_conflict');
+    const published_at = new Date(runtime.now()).toISOString();
+    const definitions = entries.map((d) =>
+      d === entry ? { ...d, published_at, publisher: actorKeyId } : d,
+    );
+    const projects = configuration.projects.map((p) =>
+      p.id === project.id ? { ...p, definitions } : p,
+    );
+    const saved = await commitControlChange(
+      req,
+      { ...configuration, projects },
+      actorKeyId,
+      'publish_definitions',
+      project.id,
+    );
+    return jsonResponse({ revision: saved.revision, version, published_at });
   });
 
   app.get('/v1/admin/projects/:id', async (c) => {

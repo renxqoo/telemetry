@@ -1,3 +1,4 @@
+import type { StoredEvent } from '../../protocol/src/types.js';
 import type { AlertOptions, AlertPatches } from '../../protocol/src/alert-settings.js';
 import type {
   ReplayLocation,
@@ -717,7 +718,23 @@ export interface AudienceQuery {
   limit: number;
 }
 
+export interface OperationalFact extends StoredEvent {
+  actor: string | null;
+  epoch: string | null;
+}
 export interface AnalyticsStore {
+  facts(
+    input: {
+      from: string;
+      to: string;
+      service?: string;
+      time_field: AnalyticsTimeField;
+      as_of: string;
+      max_bytes: number;
+    },
+    access: ProductAccess,
+    operation: OperationOptions,
+  ): Promise<OperationalFact[]>;
   heatmap(
     input: {
       from: string;
@@ -1003,7 +1020,8 @@ export interface MetricQueryResult {
   totals: {
     point_count: number;
     sample_count: number;
-    sum: number;
+    mixed: boolean;
+    sum: number | null;
     min: number | null;
     max: number | null;
     avg: number | null;

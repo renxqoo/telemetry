@@ -2,6 +2,10 @@
 
 零第三方依赖的纯 Go 标准库服务端 SDK（模块路径 `github.com/renxqoo/telemetry/sdk/go`，Go 1.24+），覆盖业务埋点、隐私安全错误采集、OTLP/HTTP 服务端链路追踪（JSON + gzip）、W3C 上下文传播与 `net/http` 中间件。
 
+## 关联页面
+
+`CaptureContext.PageViewID` 可传入应用已核实的浏览 UUID v4。使用小写标准格式，非法引用会丢弃该记录。服务端仍需传入从业务身份解析的 UserID。会话和浏览 ID 各有独立用途，详见[用户旅程](../../docs/OPERATING-ANALYTICS.md)。
+
 ## 能力概览
 
 - **一体化入口（`Telemetry`）**：

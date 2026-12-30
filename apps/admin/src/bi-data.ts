@@ -26,6 +26,8 @@ export const dimensions: Record<string, string> = {
   'ctx.browser': '浏览器',
   'ctx.os': '操作系统',
   'ctx.route': '页面路径',
+  'ctx.page_key': '页面标识',
+  'ctx.content_id': '内容标识',
   'ctx.country': '国家',
   'ctx.region': '地区',
   'ctx.city': '城市',
@@ -64,6 +66,8 @@ export function eventLabel(name: string, labels: Record<string, string>) {
 export function groupLabel(k: string, v: string, labels: Record<string, string>) {
   if (v === 'unknown') return '未知';
   if (k === 'name') return eventLabel(v, labels);
+  const path = k + ':' + v;
+  if (Object.hasOwn(labels, path)) return labels[path] + ' · ' + v;
   if (k === 'source') return v === 'browser' ? '浏览器' : v === 'server' ? '服务端' : v;
   return v;
 }

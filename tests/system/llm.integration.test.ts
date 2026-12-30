@@ -297,6 +297,52 @@ describe('Phase 1 LLM observability end-to-end deterministic invariants', () => 
       success_rate: 1,
     });
 
+    const additional = JSON.parse(otlpBody);
+    additional.resourceSpans[0].scopeSpans[0].spans = validSpans.slice(0, 2).map((s, i) => ({
+      ...s,
+      traceId: randomBytes(16).toString('hex'),
+      spanId: randomBytes(8).toString('hex'),
+      endTimeUnixNano: String(BigInt(s.startTimeUnixNano) + 4000000000n),
+      attributes: [
+        { key: 'llm.task_id', value: otlpStr('78922ffa-7eff-41bc-84cd-bbb7d28eb2cf') },
+        ...s.attributes.map((a) =>
+          a.key === 'llm.api_key_id'
+            ? { key: a.key, value: otlpStr('speed_test') }
+            : a.key === 'llm.ttft_ms'
+              ? { key: a.key, value: otlpDouble(1000) }
+              : a.key === 'llm.output_tokens'
+                ? { key: a.key, value: otlpInt(i ? 60n : 120n) }
+                : a,
+        ),
+      ],
+    }));
+    const sent = await fetch(collectorUrl + '/v1/traces', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + fixture.writeToken,
+        'x-oneaster-environment': 'test',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify(additional),
+    });
+    expect(sent.status).toBe(200);
+    const speed = await fetch(queryUrl + '/v1/llm/keys?' + qs, {
+      headers: { authorization: 'Bearer ' + fixture.readToken },
+    });
+    const data = (await speed.json()) as { items: Record<string, any>[] };
+    expect(data.items.find((i) => i.api_key_id === 'speed_test')).toMatchObject({
+      request_count: 2,
+      avg_tps: 40,
+      task_count: 1,
+      successful_tasks: 1,
+      task_success_rate: 1,
+      success_rate: 0.5,
+      task_attempts: 2,
+      priced_count: 2,
+      cost_micro_usd: 4840,
+      generation_samples: 1,
+      output_tokens: 180,
+    });
     await sql.query(
       `UPDATE telemetry.llm_rollups_hourly SET cost_micro_usd = cost_micro_usd + 1 WHERE project_id = $1 AND provider = 'openai' AND model = 'gpt-4.1' AND api_key_id = 'key_alpha'`,
       [project.id],

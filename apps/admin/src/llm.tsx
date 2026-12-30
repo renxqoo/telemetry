@@ -28,14 +28,16 @@ function LlmKpis({ totals }: { totals: Row }) {
           </div>
           <small>
             {key === 'cost_micro_usd'
-              ? '精确微美元聚合'
+              ? `已定价 ${display(totals.priced_count)}/${display(totals.request_count)} 次 · 微美元`
               : key === 'p95_ttft_ms'
                 ? '首包延迟 · 估算'
                 : key === 'total_tokens'
                   ? `输入 ${display(totals.input_tokens)} · 输出 ${display(totals.output_tokens)}`
                   : key === 'success_rate'
-                    ? `错误 ${display(totals.error_count)} · 平均 TPS ${display(totals.avg_tps)}`
-                    : '窗口累计'}
+                    ? `错误 ${display(totals.error_count)} · 平均 TPS ${display(totals.avg_tps)} tokens/s · 样本 ${display(totals.generation_samples)}/${display(totals.request_count)}`
+                    : key === 'request_count'
+                      ? `任务成功 ${display(totals.successful_tasks)}/${display(totals.task_count)} · 含任务标识 ${display(totals.task_attempts)} 次`
+                      : '窗口累计'}
           </small>
         </div>
       ))}

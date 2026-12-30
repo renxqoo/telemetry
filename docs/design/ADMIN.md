@@ -2,6 +2,10 @@
 
 管理台由 Hono 5.0.0 的 Query API 在同源 `/admin/` 提供。未设置 `TELEMETRY_CONSOLE_ORIGIN` 时保留无界面部署。采集端、SDK 和 CLI 不依赖前端。页面以 [renxqoo/shadcn-admin](https://github.com/renxqoo/shadcn-admin/tree/de00d9a) 为基线，使用 React、Vite、Tailwind、TanStack Query、TanStack Table 和 Recharts。模板许可见 [MIT](../../apps/admin/LICENSE)。
 
+## 运营分析
+
+「数据管理 → 数据盘点」核对实收事件、字段和未触发的登记项。「数据分析 → 页面分析」可切换模板与具体内容，按完整、未知、仅下界和冲突等证据下钻。「用户旅程」同时要求 `read:events` 与 `read:journeys`，可从用户画像或页面详情进入。经营目标按动作键与服务端结果对账。目录、权限、报告和时钟的操作步骤见[运营分析手册](../OPERATING-ANALYTICS.md)。
+
 ## 启用和首次登录
 
 ### 单机包

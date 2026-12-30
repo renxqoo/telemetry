@@ -329,7 +329,7 @@ export function createConsoleStore(runtime: ProductStoreRuntime): ConsoleStore {
         await exec(scope.sql, scope.params);
         return exec(
           `SELECT id,name,kind,state,version,attempts,error,created_at,expires_at,interval_seconds,delivered_at,delivered_at IS NOT NULL AND read_version<version AS unread,
-  CASE WHEN kind='governance' THEN jsonb_array_length(result->'alerts') END AS quality_alerts,
+  CASE WHEN kind IN ('governance','pages') THEN jsonb_array_length(result->'alerts') END AS quality_alerts,
   CASE WHEN state IN ('queued','scheduled') THEN next_run END AS next_run FROM telemetry.analytics_jobs
   WHERE scope=$1 AND expires_at>statement_timestamp() AND ($2::text IS NULL OR state=$2) AND ($3::text IS NULL OR kind=$3)
   AND (NOT $8::boolean OR interval_seconds IS NOT NULL)

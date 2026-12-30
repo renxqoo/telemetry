@@ -19,6 +19,7 @@ export const permissions: Record<string, string> = {
   'read:errors': '读取异常',
   'read:logs': '读取日志',
   'read:traces': '读取链路',
+  'read:journeys': '查看访客与会话明细',
   'read:replays': '读取回放',
   'delete:replays': '删除回放',
   'manage:issues': '处理错误',

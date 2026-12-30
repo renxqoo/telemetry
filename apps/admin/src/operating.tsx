@@ -1,0 +1,577 @@
+import { DefinitionEditor } from './definition-editor';
+import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import {
+  Button,
+  DataTable,
+  Drawer,
+  Failure,
+  Filters,
+  Panel,
+  Result,
+  Tabs,
+  useApp,
+  usePage,
+} from './common';
+import { display, pick, type Row } from './model';
+import { downloadCsv } from './bi-data';
+import {
+  elapsed,
+  rate,
+  states,
+  PageRows,
+  PageNumbers,
+  GoalRows,
+  JourneyRows,
+} from './operating-report';
+import './styles/operating.css';
+
+function Publication() {
+  const { project, environment, request, refresh, go } = useApp();
+  const path = 'admin/projects/' + project.id + '/definitions';
+  const result = usePage(path, { limit: 50 });
+  const { pager } = result;
+  const [draft, edit] = useState<string>();
+  const [busy, set] = useState(false);
+  const [error, fail] = useState<unknown>();
+  async function submit(revision: number, version?: number) {
+    set(true);
+    fail(undefined);
+    try {
+      const body = version ? {} : JSON.parse(draft!);
+      await request(
+        path + (version ? '/' + version + '/publish' : ''),
+        {},
+        'POST',
+        {
+          ...body,
+          environment: version ? undefined : environment,
+          expected_revision: revision,
+        },
+        revision,
+      );
+      edit(undefined);
+      await result.refetch();
+      refresh();
+    } catch (e) {
+      fail(e);
+    } finally {
+      set(false);
+    }
+  }
+  function copy(r: Row) {
+    edit(
+      JSON.stringify(
+        pick(
+          r,
+          'time_zone route_property pages actions goals timeout_seconds grace_seconds engaged_seconds min_coverage',
+        ),
+        null,
+        2,
+      ),
+    );
+  }
+  return (
+    <Result value={result}>
+      {(d) => {
+        const items = d.items.filter((r: Row) => r.environment === environment);
+        const active = items.find((r: Row) => r.published_at);
+        return (
+          <>
+            <div className="row">
+              <Button variant="outline" onClick={() => go('governance')}>
+                配置浏览与离页事件
+              </Button>
+              <Button onClick={() => copy(active ?? { pages: [], actions: {}, goals: [] })}>
+                新建草稿
+              </Button>
+            </div>
+            <small>
+              目录按环境发布。动态页面需添加公开内容标识和名称。未配置迟到宽限时不推断会话超时。
+            </small>
+            {draft !== undefined && (
+              <>
+                <DefinitionEditor value={draft} change={edit} />
+                <Button disabled={busy} onClick={() => void submit(d.revision)}>
+                  保存草稿
+                </Button>
+              </>
+            )}
+            {error != null && <Failure error={error} />}
+            {items.map((r: Row) => (
+              <details key={r.version}>
+                <summary>
+                  V{r.version} · {r.published_at ? '已发布' : '草稿'} · {r.pages.length} 个页面 ·{' '}
+                  {r.goals.length} 项目标 · {display(r.published_at ?? r.created_at)}
+                </summary>
+                <pre>{JSON.stringify(r, null, 2)}</pre>
+                <Button variant="outline" onClick={() => copy(r)}>
+                  复制为草稿
+                </Button>
+                {!r.published_at && r.version > (active?.version ?? 0) && (
+                  <Button disabled={busy} onClick={() => void submit(d.revision, r.version)}>
+                    发布 V{r.version}
+                  </Button>
+                )}
+              </details>
+            ))}
+            {pager}
+          </>
+        );
+      }}
+    </Result>
+  );
+}
+
+const headings: Record<string, string> = {
+  pages: '页面表现',
+  indicators: '经营目标',
+  visitors: '访问用户',
+  visits: '逐次浏览',
+  journey: '行为旅程',
+  inventory: '数据盘点',
+};
+const inventorySheets: Record<string, string> = {
+  events: '事件清单',
+  metrics: '指标清单',
+  differences: '差异清单',
+};
+function InventoryReport({ data }: { data: Row }) {
+  const { go, can } = useApp();
+  const [selected, choose] = useState<Row>();
+  const title = inventorySheets[data.sheet]!;
+  return (
+    <>
+      <div className="between">
+        <Tabs
+          values={Object.values(inventorySheets)}
+          current={title}
+          change={(label) =>
+            go('inventory', {
+              sheet: Object.keys(inventorySheets).find((key) => inventorySheets[key] === label),
+            })
+          }
+        />
+        {can('export:csv') && (
+          <Button
+            variant="outline"
+            disabled={!data.rows.length}
+            onClick={() =>
+              downloadCsv(
+                title,
+                data.rows.map((row: Row) => ({
+                  ...data.range,
+                  as_of: data.as_of,
+                  definition_version: data.definition_version,
+                  time_field: data.time_field,
+                  services: data.services,
+                  signals: data.signals,
+                  ...row,
+                })),
+              )
+            }
+          >
+            导出本页
+          </Button>
+        )}
+      </div>
+      <small>
+        V{data.definition_version} · 接收时间 · 快照 {display(data.as_of)} · 授权服务{' '}
+        {data.services.join('、')} · 信号 {data.signals.join('、')} · 实收 {data.observed} 条 ·
+        本清单 {data.total} 项
+      </small>
+      {data.sheet === 'metrics' ? (
+        <>
+          <p>输入数按实收记录计算。去重、配对和观察窗口后的结果请在对应报告查看。</p>
+          <DataTable
+            rows={data.rows}
+            cols="label key formula source service inputs owner report"
+            headers={{
+              label: '指标',
+              key: '标识',
+              formula: '计算规则',
+              source: '来源事件',
+              service: '权威服务',
+              inputs: '输入记录',
+              owner: '负责人',
+              report: '使用位置',
+            }}
+          />
+        </>
+      ) : data.sheet === 'differences' ? (
+        <>
+          <p>同一条记录可有多项差异。缺负责人和未收到按定义计数，其余按记录计数。</p>
+          <DataTable
+            rows={data.rows}
+            cols="name service source release issue affected owner verify"
+            headers={{ issue: '差异', affected: '涉及数量', owner: '负责人', verify: '复核方式' }}
+          />
+        </>
+      ) : (
+        <>
+          <p>含未触发的登记事件。选择事件查看字段完整性。</p>
+          <DataTable
+            rows={data.rows}
+            cols="label name kind service source release count registered page_role with_view with_session sampled"
+            headers={{
+              label: '名称',
+              registered: '已登记',
+              page_role: '页面角色',
+              with_view: '含浏览标识',
+              with_session: '含会话',
+              sampled: '采样记录',
+            }}
+            open={choose}
+          />{' '}
+        </>
+      )}
+      {selected && (
+        <Drawer name={selected.label} close={() => choose(undefined)}>
+          <small>
+            {selected.service} · {selected.owner ?? '未知负责人'} ·{' '}
+            {display(selected.first_received_at)} 至 {display(selected.last_received_at)}
+          </small>
+          <p>
+            账号 {selected.with_account} · 设备 {selected.with_device} · 标签 {selected.with_tab} ·
+            路径 {selected.with_route} · 页面 {selected.with_page} · 内容 {selected.with_content} ·
+            时长 {selected.with_duration} · 收发相差超过 60 秒 {selected.late_60s}
+          </p>
+          <DataTable
+            rows={selected.fields}
+            cols="name present missing types"
+            headers={{ name: '属性', present: '有值', missing: '缺失', types: '类型' }}
+          />
+          <Button onClick={() => go('analytics', { event_name: selected.name })}>事件分析</Button>
+        </Drawer>
+      )}
+    </>
+  );
+}
+function Results({ data, report, body }: { data: Row; report: string; body: Row }) {
+  const { can, go, request, notify } = useApp();
+  const [selected, choose] = useState<Row>();
+  const [interval, change] = useState('');
+  const [busy, set] = useState(false);
+  const detail = can('read:journeys');
+  const aggregate = report === 'pages' || report === 'indicators';
+  const version = { definition_version: data.definition_version };
+  const { page_key, content_id, mapping, channel } = body;
+  const filter = { page_key, content_id, mapping, channel, ...version };
+  async function save() {
+    set(true);
+    try {
+      const job = await request(
+        'analytics/' + report,
+        { async: true, interval_seconds: interval },
+        'POST',
+        { ...body, ...version },
+      );
+      go('jobs', { id: job.id });
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      set(false);
+    }
+  }
+  if (report === 'inventory') return <InventoryReport data={data} />;
+  return (
+    <>
+      <div className="between">
+        <small>
+          发生时间 · V{data.definition_version} · 快照 {display(data.as_of)} · 共 {data.total} 项
+        </small>
+        {aggregate && (
+          <div className="row">
+            <select aria-label="报告周期" value={interval} onChange={(e) => change(e.target.value)}>
+              <option value="">单次</option>
+              <option value="3600">每小时</option>
+              <option value="86400">每天</option>
+              <option value="604800">每周</option>
+            </select>
+            <Button variant="outline" disabled={busy} onClick={() => void save()}>
+              {interval ? '订阅报告' : '保存报告'}
+            </Button>
+            {can('export:csv') && (
+              <Button
+                variant="outline"
+                disabled={!data.rows.length}
+                onClick={() =>
+                  downloadCsv(
+                    report,
+                    data.rows.map((r: Row) => ({
+                      ...version,
+                      ...data.range,
+                      ...r,
+                      ...r.values,
+                      ...r.quality,
+                    })),
+                  )
+                }
+              >
+                导出本页
+              </Button>
+            )}
+          </div>
+        )}
+      </div>
+      {aggregate && <PageNumbers data={data} />}
+      {aggregate && data.watermark === null && (
+        <small>未设迟到宽限，超时与依赖超时的指标暂不可判定。</small>
+      )}
+      {report === 'pages' && (
+        <>
+          <small>
+            浏览事件 {data.rules.view.join('、')} · 离页事件 {data.rules.leave.join('、')} ·
+            跨窗进入会话 {data.totals.quality.carry_in} · 身份或会话切换{' '}
+            {data.totals.quality.interrupted}
+          </small>
+          {!data.definition_version && (
+            <p className="warn">
+              当前环境尚未发布页面目录。请在口径管理里登记页面模板与内容，并在事件治理中确认浏览事件名称。
+            </p>
+          )}
+          <PageRows data={data} inspect={choose} />
+          <small>
+            完整样本才计入时长分布。下界 {data.totals.quality.lower_bound} · 未知{' '}
+            {data.totals.quality.unknown} · 冲突 {data.totals.quality.conflict} · 未定位内容或页面{' '}
+            {data.totals.quality.unresolved}
+          </small>
+          <small>
+            同范围未配对离页有效样本 {data.orphan_leaves.count} · 离页样本 P50{' '}
+            {elapsed(data.orphan_leaves.visible_p50_ms)} · 不计入访问时长
+          </small>
+          {selected && (
+            <Drawer
+              name={selected.label}
+              desc={selected.route ?? '未映射到已发布的页面目录'}
+              close={() => choose(undefined)}
+            >
+              <PageNumbers data={{ ...data, totals: selected }} />
+              <div className="row">
+                {body.group_by !== 'content' && (
+                  <Button
+                    onClick={() =>
+                      go('pages', {
+                        ...version,
+                        page_key: selected.page_key,
+                        mapping: selected.mapping,
+                        group_by: 'content',
+                      })
+                    }
+                  >
+                    查看具体内容
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    go('indicators', {
+                      ...version,
+                      page_key: selected.page_key,
+                      content_id: selected.content_id,
+                      mapping: selected.mapping,
+                    })
+                  }
+                >
+                  查看转化
+                </Button>
+                {detail && (
+                  <Button
+                    variant="outline"
+                    onClick={() =>
+                      go('visitors', {
+                        ...version,
+                        page_key: selected.page_key,
+                        content_id: selected.content_id,
+                        mapping: selected.mapping,
+                      })
+                    }
+                  >
+                    访问用户
+                  </Button>
+                )}
+              </div>
+              <h3>按时长证据查看浏览</h3>
+              <div className="metric-shelf">
+                {['complete', 'interrupted', 'lower_bound', 'unknown', 'conflict'].map((status) => (
+                  <button
+                    key={status}
+                    disabled={!detail || !selected.quality[status]}
+                    onClick={() =>
+                      go('visitors', {
+                        ...version,
+                        view: 'visits',
+                        page_key: selected.page_key,
+                        content_id: selected.content_id,
+                        mapping: selected.mapping,
+                        status,
+                      })
+                    }
+                  >
+                    {states[status]} · {selected.quality[status]}
+                  </button>
+                ))}
+              </div>
+              {!detail && <small>查看逐次浏览需开通用户旅程权限。</small>}
+              <p>
+                可见合计 {elapsed(selected.values.visible_sum_ms)} · 平均{' '}
+                {elapsed(selected.values.visible_avg_ms)} · 末页占比{' '}
+                {rate(selected.values.last_share)}
+              </p>
+              <p>
+                控件曝光后点击率 {rate(selected.values.element_ctr)} · {selected.values.clicked} /{' '}
+                {selected.values.exposed} 个浏览与控件组合 · 无曝光点击 {selected.values.unexposed}{' '}
+                次 · 存在连点或无响应信号 {selected.values.friction} 次浏览
+              </p>
+              <h3>同标签页去向</h3>
+              <DataTable
+                rows={selected.successors}
+                cols="label count share coverage"
+                headers={{
+                  label: '后继页面',
+                  count: '次数',
+                  share: '已知中占比',
+                  coverage: '全部中占比',
+                }}
+                format={(key, r) =>
+                  ['share', 'coverage'].includes(key) ? rate(r[key]) : undefined
+                }
+              />
+            </Drawer>
+          )}
+        </>
+      )}
+      {report === 'indicators' && (
+        <>
+          <GoalRows
+            data={data}
+            drill={detail ? (f) => go('visitors', { ...filter, ...f, view: 'visits' }) : undefined}
+          />
+          <h3>浏览来源</h3>
+          <DataTable
+            rows={data.channels}
+            cols="channel views visitors sessions"
+            headers={{ channel: 'UTM 来源', views: '浏览', visitors: '主体', sessions: '会话' }}
+            open={(r) => r.channel && go('indicators', { ...filter, channel: r.channel })}
+          />
+        </>
+      )}
+      {report === 'visitors' && (
+        <DataTable
+          rows={data.rows.map((r: Row) => ({ ...r, ...r.values }))}
+          cols="subject_ref identity sessions views last_page last_at visible_sum_ms"
+          headers={{
+            subject_ref: '访客代号',
+            identity: '识别方式',
+            sessions: '会话',
+            views: '浏览',
+            last_page: '最近页面',
+            last_at: '最近进入',
+            visible_sum_ms: '完整可见合计',
+          }}
+          format={(key, r) =>
+            key === 'subject_ref'
+              ? r.subject_ref.slice(0, 12)
+              : key === 'identity'
+                ? ({ u: '账号', d: '匿名设备', s: '会话' } as Row)[r.identity]
+                : key === 'visible_sum_ms'
+                  ? elapsed(r.visible_sum_ms)
+                  : undefined
+          }
+          open={(r) => go('visitors', { ...version, view: 'journey', subject_ref: r.subject_ref })}
+        />
+      )}
+      {['journey', 'visits'].includes(report) && <JourneyRows data={data} />}
+    </>
+  );
+}
+export default function Operating() {
+  const { page, scope, range, filters, session, project, can, go, request, pause } = useApp();
+  const [publishing, show] = useState(false);
+  const [trail, set] = useState<{ id: string; items: string[] }>({ id: '', items: [] });
+  const report =
+    page === 'visitors' && ['visits', 'journey'].includes(filters.view) ? filters.view : page;
+  const { view: _view, ...selected } = filters;
+  const body = { ...scope, ...range, ...selected };
+  const path = 'analytics/' + report;
+  const id = JSON.stringify([project.id, session.id, path, body]);
+  const items = id === trail.id ? trail.items : [];
+  const cursor = items.at(-1);
+  const result = useQuery<Row>({
+    queryKey: [session.id, project.id, path, body, cursor],
+    queryFn: ({ signal }) => request(path, {}, 'POST', { ...body, cursor }, undefined, signal),
+  });
+  return (
+    <Panel
+      name={headings[report]}
+      tools={
+        <div className="row">
+          {Object.keys(filters).length > 0 && (
+            <Button variant="outline" onClick={() => go(page)}>
+              清除条件
+            </Button>
+          )}
+          {page !== 'pages' && (
+            <Button variant="outline" onClick={() => go('pages')}>
+              页面分析
+            </Button>
+          )}
+          {can('admin:control') && (
+            <Button variant="outline" onClick={() => show(true)}>
+              口径管理
+            </Button>
+          )}
+        </div>
+      }
+    >
+      {publishing && (
+        <Drawer name="页面目录与经营目标" close={() => show(false)}>
+          <Publication />
+        </Drawer>
+      )}
+      {page === 'pages' && (
+        <Tabs
+          values={['页面模板', '具体内容']}
+          current={filters.group_by === 'content' ? '具体内容' : '页面模板'}
+          change={(v) => go(page, { group_by: v === '具体内容' ? 'content' : 'template' })}
+        />
+      )}
+      {page === 'visitors' && (
+        <Filters
+          fields="user_id"
+          value={{ user_id: filters.user_id }}
+          apply={(f) => go('visitors', f.user_id ? { view: 'journey', user_id: f.user_id } : {})}
+        />
+      )}
+      {page === 'indicators' && (
+        <div className="row">
+          {['funnel', 'retention', 'path', 'inspection'].map((k, i) => (
+            <Button key={k} size="sm" variant="outline" onClick={() => go(k)}>
+              {['漏斗分析', '留存分析', '路径分析', '质量巡检'][i]}
+            </Button>
+          ))}
+        </div>
+      )}
+      <Result value={result}>
+        {(data) => <Results key={id + cursor} data={data} report={report} body={body} />}
+      </Result>
+      {(items.length > 0 || result.data?.next_cursor) && (
+        <div className="pager">
+          <Button disabled={!items.length} onClick={() => set({ id, items: items.slice(0, -1) })}>
+            上一页
+          </Button>{' '}
+          第 {items.length + 1} 页{' '}
+          <Button
+            disabled={!result.data?.next_cursor}
+            onClick={() => {
+              pause();
+              set({ id, items: [...items, result.data!.next_cursor] });
+            }}
+          >
+            下一页
+          </Button>
+        </div>
+      )}
+    </Panel>
+  );
+}

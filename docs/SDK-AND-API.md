@@ -4,6 +4,12 @@
 
 浏览器[用户行为回放](REPLAY.md)使用独立的 `POST /v1/ingest/replay` 和 `/v1/replays` 查询与删除接口。普通埋点的事件批次不接收回放帧。
 
+## 页面与经营分析入口
+
+[运营分析 API、目录与指标定义](OPERATING-ANALYTICS.md)列出六个 POST 查询及草稿发布流程。事件 context 支持 `page_key`、`content_id`、`page_view_id`、`tab_id`、`tab_seq`。两个实例 ID 均为小写 UUID v4，序号为正安全整数。页面键以英文字母起始，最多 64 个 ASCII 字符，内容键最多 128 个，允许字母、数字、点、连字符与下划线。字段接受敏感信息检查。服务端通过 TS `pageViewId`、Go `PageViewID` 或 Python `page_view_id` 传递获准的浏览引用。不能拿事件 ID 代替浏览 ID。
+
+`analytics/query` 在去重主体数为零时返回空的 `avg_per_user`。`GET /v1/metrics` 返回 `totals.mixed`，混合名称、类型或单位时合计、均值和极值为空，直方图没有样本极值时 min/max 为空。AI 聚合提供 `generation_samples`、`priced_count`、`task_attempts`、`task_count`、`successful_tasks` 和 `task_success_rate`。明确同一任务的尝试可携带 `llm.task_id`，值为小写 UUID v4。
+
 ## 1. 项目、身份与权限
 
 一个项目对应一个独立数据域，项目内区分环境。服务帐号凭证固定绑定一个项目、允许的环境和服务，以及服务端、日志、链路和项目管理对应的权限子集。浏览器公开写入标识绑定项目、环境、服务和允许的 Origin；不具有查询权限。

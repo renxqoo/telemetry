@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { operations } from './operations.js';
 import { governanceReport } from './event-governance.js';
 import {
   StoreError,
@@ -182,6 +183,18 @@ async function compute(
         owner,
         days,
         Date.now(),
+      ),
+    };
+  if (task.kind === 'pages' || task.kind === 'indicators')
+    return {
+      result: await operations(
+        store.analytics,
+        owner.project,
+        access,
+        op,
+        task.kind,
+        task.input,
+        new Date().toISOString(),
       ),
     };
   if (task.kind === 'governance')

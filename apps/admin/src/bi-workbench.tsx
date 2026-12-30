@@ -427,7 +427,7 @@ export function BusinessOverview() {
 }
 export function EventReport({ home = false, catalog }: { home?: boolean; catalog: Row }) {
   const { go, range, filters, can, notify } = useApp();
-  const labels = catalog.event_labels ?? {};
+  const labels = { ...catalog.event_labels, ...catalog.page_labels };
 
   const defaults = {
     kind: can('read:events') ? 'event' : 'error',
@@ -643,6 +643,11 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
                     移除
                   </button>
                 </span>
+              )}
+              {value.kind === 'event' && can('read:events') && (
+                <Button variant="outline" onClick={() => go('pages')}>
+                  页面与停留
+                </Button>
               )}
               {value.kind === 'event' && !value.snapshot_id && (
                 <SavePanel

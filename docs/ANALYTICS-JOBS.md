@@ -1,8 +1,12 @@
 # 异步分析与定时分群
 
+## 页面及经营报告
+
+[页面与目标聚合](OPERATING-ANALYTICS.md)保存已发布定义版本、页面事件规则和筛选范围。执行时复核权限，按当时可用事实计算整份结果，不存储访问名单。定时任务按执行时刻平移窗口，订阅不会自动采用后来发布的版本。需要采用新版本时创建对应订阅并取消原任务。页面报告低于覆盖率阈值时，质量通知携带任务编号、期号和异常项数。异常后首次测得覆盖率达到阈值时发送一次恢复通知，异常数为 0，附 `recovered: true`。没有样本时保留异常状态。
+
 ## 提交与执行
 
-在 `POST /v1/analytics/` 下的 `audience`、`query`、`funnel`、`model`、`governance` 接口加查询参数 `async=true`。请求正文沿用同步格式。响应 HTTP 202 包含 `id` 和 `state`，调用方应保存任务 ID。重复提交会创建不同任务。可选 `save_as` 为显示名称，最多 64 个字符，以小写字母开头。可选 `interval_seconds` 为 60 秒到 30 天的调度间隔。省略时执行一次。
+在 `POST /v1/analytics/` 下的 `audience`、`query`、`funnel`、`model`、`governance`、`pages`、`indicators` 接口加查询参数 `async=true`。请求正文沿用同步格式。响应 HTTP 202 包含 `id` 和 `state`，调用方应保存任务 ID。重复提交会创建不同任务。可选 `save_as` 为显示名称，最多 64 个字符，以小写字母开头。可选 `interval_seconds` 为 60 秒到 30 天的调度间隔。省略时执行一次。
 
 ```sh
 telemetry analytics audience --environment production --segment engaged --async true --save_as active --interval_seconds 3600

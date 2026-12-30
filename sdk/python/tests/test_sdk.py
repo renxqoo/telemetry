@@ -169,7 +169,7 @@ class TestConformanceAndPythonSdk(unittest.TestCase):
                 ev_id = tel.track(
                     "job_step",
                     {"idx": idx},
-                    CaptureContext(event_id=deterministic_event_id(f"coro:{idx}")),
+                    CaptureContext(event_id=deterministic_event_id(f"coro:{idx}"), page_view_id=deterministic_event_id(f"page:{idx}")),
                 )
                 assert ev_id is not None
                 expected_map[ev_id] = (span.context.trace_id, span.context.span_id)
@@ -182,6 +182,8 @@ class TestConformanceAndPythonSdk(unittest.TestCase):
         async def run_all() -> None:
             await asyncio.gather(*(worker(i) for i in range(32)))
 
+        with self.assertRaises(ValueError):
+            tel.track("job_step", context=CaptureContext(page_view_id="invalid"))
         asyncio.run(run_all())
         result = tel.close()
         self.assertEqual(result["events"], 32)
@@ -197,6 +199,7 @@ class TestConformanceAndPythonSdk(unittest.TestCase):
         self.assertEqual(len(stored_events), 32)
         cross_leaks = 0
         for ev in stored_events:
+            self.assertEqual(ev["context"]["page_view_id"], deterministic_event_id("page:" + str(ev["properties"]["idx"])))
             exp_tid, exp_sid = expected_map[ev["id"]]
             if ev["context"].get("trace_id") != exp_tid or ev["context"].get("span_id") != exp_sid:
                 cross_leaks += 1

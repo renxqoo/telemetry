@@ -31,7 +31,13 @@ function finalizeMetrics(row: Row) {
     reasoning_tokens: num(row.reasoning_tokens),
     total_tokens: num(row.total_tokens),
     cost_micro_usd: num(row.cost_micro_usd),
-    avg_tps: outTokens > 0 && genMs > 0 ? (outTokens * 1000) / genMs : null,
+    task_count: num(row.task_count),
+    successful_tasks: num(row.successful_tasks),
+    task_success_rate: num(row.task_count) ? num(row.successful_tasks) / num(row.task_count) : null,
+    task_attempts: num(row.task_attempts),
+    priced_count: num(row.priced_count),
+    generation_samples: num(row.generation_samples),
+    avg_tps: genMs > 0 ? (num(row.generation_tokens) * 1000) / genMs : null,
   };
   delete out.ttft_buckets;
   delete out.duration_buckets;
@@ -39,6 +45,7 @@ function finalizeMetrics(row: Row) {
   delete out.ttft_max_ms;
   delete out.duration_max_ms;
   delete out.generation_ms_sum;
+  delete out.generation_tokens;
   if (ttftBuckets) {
     const maxTtft = num(row.ttft_max_ms);
     for (const p of [50, 95, 99])
@@ -83,6 +90,7 @@ export async function llmReport(
 
   const extractedCte = `WITH extracted AS (
     SELECT s.service, s.received_at, s.status_code, s.duration_ns, s.trace_id, s.span_id,
+      (SELECT a->'value'->>'value' FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.task_id' LIMIT 1) AS task_id,
       COALESCE((SELECT a->'value'->>'value' FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.provider' LIMIT 1), '') AS provider,
       COALESCE(
         (SELECT a->'value'->>'value' FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.response_model' LIMIT 1),
@@ -97,7 +105,7 @@ export async function llmReport(
       COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.output_tokens' LIMIT 1), 0) AS output_tokens,
       COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.reasoning_tokens' LIMIT 1), 0) AS reasoning_tokens,
       COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.total_tokens' LIMIT 1), 0) AS total_tokens,
-      COALESCE((SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.cost_micro_usd' LIMIT 1), 0) AS cost_micro_usd,
+      (SELECT (a->'value'->>'value')::bigint FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.cost_micro_usd' LIMIT 1) AS cost_micro_usd,
       COALESCE(
         (SELECT (a->'value'->>'value')::double precision FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='llm.ttft_ms' LIMIT 1),
         (SELECT (a->'value'->>'value')::double precision FROM jsonb_array_elements(s.safe_payload->'attributes') a WHERE a->>'key'='stream.first_chunk_ms' LIMIT 1)
@@ -110,8 +118,13 @@ export async function llmReport(
     WHERE provider <> ''${providerFilter}${modelFilter}${keyFilter}
   )`;
 
+  const generated = 'ttft_ms >= 0 AND duration_ms > ttft_ms AND output_tokens > 0';
   const aggCols = `
     count(*)::bigint AS request_count,
+    count(cost_micro_usd) AS priced_count,
+    count(task_id) AS task_attempts,
+    count(DISTINCT (service,task_id)) FILTER (WHERE task_id IS NOT NULL) AS task_count,
+    count(DISTINCT (service,task_id)) FILTER (WHERE task_id IS NOT NULL AND status_code=1) AS successful_tasks,
     count(*) FILTER (WHERE status_code = 2)::bigint AS error_count,
     count(*) FILTER (WHERE fallback_from <> '')::bigint AS fallback_count,
     COALESCE(sum(input_tokens), 0)::bigint AS input_tokens,
@@ -125,7 +138,9 @@ export async function llmReport(
     COALESCE(max(ttft_ms), 0)::double precision AS ttft_max_ms,
     ARRAY[${traceHistogramCounts('duration_ns')}] AS duration_buckets,
     COALESCE(max(duration_ns)::double precision / 1000000.0, 0) AS duration_max_ms,
-    COALESCE(sum(CASE WHEN ttft_ms IS NOT NULL AND duration_ms > ttft_ms AND output_tokens > 0 THEN duration_ms - ttft_ms ELSE 0 END), 0)::double precision AS generation_ms_sum`;
+    count(*) FILTER (WHERE ${generated}) AS generation_samples,
+    sum(output_tokens) FILTER (WHERE ${generated}) AS generation_tokens,
+    sum(duration_ms - ttft_ms) FILTER (WHERE ${generated}) AS generation_ms_sum`;
 
   if (type === 'overview') {
     const totalsRows = await exec(
@@ -156,6 +171,12 @@ export async function llmReport(
           total_tokens: 0,
           cost_micro_usd: 0,
           avg_tps: null,
+          generation_samples: 0,
+          task_attempts: 0,
+          task_count: 0,
+          successful_tasks: 0,
+          task_success_rate: null,
+          priced_count: 0,
           p50_ttft_ms: null,
           p95_ttft_ms: null,
           p99_ttft_ms: null,

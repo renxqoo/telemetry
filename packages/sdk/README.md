@@ -118,3 +118,29 @@ const result = await recording.stop();
   - `installBrowserPlugins(client?, { exposure, autoClick, webVitals })`：组合安装并返回统一清理函数（省略 `client` 时自动绑定全局 `telemetry` 单例）。
 - **Next.js 前端**：`initNextTelemetry({ dsn })`（默认 `autoPageView: true`，适合 `instrumentation-client.ts`）+ 全局单例 `telemetry` + 内置 `<TelemetryProvider>` / `useTelemetry()` / `<TelemetryErrorBoundary>`（`@oneaster/telemetry/next/client`）
 - **Node/Bun 服务端一体化（事件、日志、异常与链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用日志方法、`track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`；同时导出 `deterministicEventId(businessKey)`，并在 `CaptureContext` 支持可选 `eventId`（UUID v4）与 `occurredAt`（UTC ISO-8601 或 `Date`）用于 Outbox 重试幂等与业务真实时间回填。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。
+
+## 动态页面与可见时长
+
+```ts
+import { createBrowserTelemetry } from '@oneaster/telemetry/browser';
+
+const client = createBrowserTelemetry({
+  dsn: 'https://pub_example@collector.example.com/production/web',
+  autoPageView: true,
+  autoPageLeave: true,
+  checkpointOnHide: true,
+  resolvePage(pathname) {
+    if (pathname === '/studio') return { pageKey: 'studio', route: '/studio' };
+    const match = /^\/models\/(a|b)$/.exec(pathname);
+    if (!match) return;
+    return { pageKey: 'model', route: '/models/[modelId]', contentId: match[1] };
+  },
+});
+client.track('open_picker');
+```
+
+解析函数只接收 pathname。未返回合法描述时跳过该次页面采集。配置前先核实应用可上报的业务标识及[页面目录](../../docs/OPERATING-ANALYTICS.md)。重复渲染同一描述不新建浏览，同模板切换内容会新建浏览。手动路由使用 `manualPages: true`，关闭自动浏览且不设置 resolvePage，路由提交后调用 `client.viewPage({ pageKey, route, contentId })`。返回值是该事件的 ID 或 null。
+
+开启 `autoPageLeave` 后使用前台可见时间累计 `duration_ms`。`checkpointOnHide` 在转入隐藏时上报 `page_checkpoint`。检查点是累计值，传输不保证成功。换号或会话轮换结算旧段，开启追踪时新段使用 `page_segment`。离页原因有 route_change、pagehide、identity_change、session_rotate。关闭采集时释放追踪状态。页面退出不等于账号登出。
+
+严格模式需在 SDK 和项目两端登记启用的事件与属性。`page_view` 的 from_route 为字符串，`page_leave` 的 duration_ms 为数字，leave_reason 和 next_route 为字符串。需要身份分段时登记 leave_reason 和 page_segment。启用检查点时登记 page_checkpoint 的数值属性 duration_ms。属性定义须匹配实际发出的公共属性。客户端初始化一次，销毁时调用 `client.close()`。

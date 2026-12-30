@@ -1,7 +1,9 @@
+import { uuidSchema } from './schema.js';
 import type { Attribute, Attributes, AttributeValue, SafeSpan } from './traces/types.js';
 
 export const llmAttributeKeys = {
   provider: 'llm.provider',
+  taskId: 'llm.task_id',
   requestModel: 'llm.request_model',
   responseModel: 'llm.response_model',
   model: 'llm.model',
@@ -194,6 +196,17 @@ export function validateAndEnrichLlmSpan(
   const provider = readStringAttr(map, llmAttributeKeys.provider);
   if (!provider) return { ok: true, attributes: filtered, modified, strippedContent };
 
+  if (
+    map.has(llmAttributeKeys.taskId) &&
+    !uuidSchema.safeParse(readStringAttr(map, llmAttributeKeys.taskId)).success
+  )
+    return {
+      ok: false,
+      reason: 'invalid_llm_task_id',
+      attributes: filtered,
+      modified,
+      strippedContent,
+    };
   const inputTokens = readIntAttr(map, llmAttributeKeys.inputTokens);
   const cachedTokens = readIntAttr(map, llmAttributeKeys.cachedInputTokens);
   const outputTokens = readIntAttr(map, llmAttributeKeys.outputTokens);

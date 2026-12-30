@@ -49,6 +49,7 @@ const (
 )
 
 type CaptureContext struct {
+	PageViewID   string
 	RequestID    string
 	TraceID      string
 	SpanID       string
@@ -103,6 +104,7 @@ func resolveEventMeta(capture *CaptureContext) (string, string, bool) {
 }
 
 type EventContext struct {
+	PageViewID   string `json:"page_view_id,omitempty"`
 	RequestID    string `json:"request_id,omitempty"`
 	TraceID      string `json:"trace_id,omitempty"`
 	SpanID       string `json:"span_id,omitempty"`
@@ -1303,6 +1305,7 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 		if capture.UserID != "" {
 			merged.UserID = capture.UserID
 		}
+		merged.PageViewID = capture.PageViewID
 		if capture.SessionID != "" {
 			merged.SessionID = capture.SessionID
 		}
@@ -1390,6 +1393,13 @@ func buildEventContext(ctx context.Context, capture *CaptureContext) (*EventCont
 	truncated := false
 	out := &EventContext{}
 	hasAny := false
+	if merged.PageViewID != "" {
+		if !isValidUUIDv4(merged.PageViewID) {
+			return nil, false, errInvalidConfig
+		}
+		out.PageViewID = merged.PageViewID
+		hasAny = true
+	}
 	if merged.RequestID != "" {
 		clipped := clipUTF8(merged.RequestID, 128)
 		truncated = truncated || clipped != merged.RequestID

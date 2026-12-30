@@ -343,6 +343,11 @@ export function People() {
   ];
   return (
     <>
+      {page === 'people' && id && can('read:events') && can('read:journeys') && (
+        <Button variant="outline" onClick={() => go('visitors', { user_id: id, view: 'journey' })}>
+          查看逐页旅程
+        </Button>
+      )}
       {page === 'people' && (
         <Filters value={filters} fields="user_id" apply={(v) => go('people', v)} />
       )}

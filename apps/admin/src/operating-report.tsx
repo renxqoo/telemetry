@@ -1,0 +1,382 @@
+import { Button, DataTable, Empty, useApp } from './common';
+import { display, type Row } from './model';
+
+export function elapsed(ms: number | null) {
+  if (ms == null) return '未知';
+  const minutes = Math.floor(ms / 60000);
+  return (minutes ? minutes + ' 分 ' : '') + Number(((ms % 60000) / 1000).toFixed(3)) + ' 秒';
+}
+export function rate(value: number | null) {
+  return value == null ? '—' : Number((value * 100).toFixed(2)) + '%';
+}
+export const states: Record<string, string> = {
+  success: '成功',
+  failure: '失败',
+  unobserved: '结果缺失',
+  pending: '待观察',
+  conflict: '证据冲突',
+  complete: '完整',
+  interrupted: '跨边界分段',
+  lower_bound: '仅下界',
+  unknown: '未知',
+  inferred_timeout: '推定超时',
+  logout: '已登出',
+  observing: '观察中',
+  route_change: '跳转',
+  pagehide: '页面离开',
+  session_rotate: '会话轮换',
+  identity_change: '身份变更',
+};
+export function PageNumbers({ data }: { data: Row }) {
+  const { values: v, quality: q } = data.totals;
+  const stats = [
+    ['浏览次数', v.views, '续段 ' + q.segments + ' · 采样浏览 ' + q.sampled],
+    ['去重主体', v.visitors, '账号 ' + v.accounts + ' · 匿名设备 ' + v.anonymous],
+    ['可见时长 P50', elapsed(v.visible_p50_ms), 'P95 ' + elapsed(v.visible_p95_ms)],
+    ['时长覆盖率', rate(q.coverage), q.complete + ' / ' + v.views + ' 条完整'],
+    ['运营跳出率', rate(v.bounce_rate), v.bounced + ' / ' + v.bounce_denominator + ' 个合格会话'],
+    [
+      '异常会话占比',
+      rate(v.error_rate),
+      data.errors_available ? v.error_sessions + ' / ' + v.sessions + ' 个会话' : '无异常查看权限',
+    ],
+  ];
+  return (
+    <>
+      <div className="op-stats">
+        {stats.map(([label, value, note]) => (
+          <div key={label}>
+            <small>{label}</small>
+            <strong>{value}</strong>
+            <small>{note}</small>
+          </div>
+        ))}
+      </div>
+      {data.alerts?.length > 0 && (
+        <p className="warn">
+          时长覆盖率低于 {rate(data.alerts[0].threshold)}，请检查离页上报和配对键。
+        </p>
+      )}
+    </>
+  );
+}
+export function PageRows({ data, inspect }: { data: Row; inspect?: (item: Row) => void }) {
+  const rows = data.rows.map((r: Row) => ({ ...r, ...r.values, ...r.quality }));
+  return (
+    <DataTable
+      rows={rows}
+      open={inspect}
+      cols="label views visitors visible_p50_ms visible_p95_ms coverage entries last successor"
+      headers={{
+        label: '页面 / 内容',
+        views: '浏览',
+        visitors: '主体',
+        visible_p50_ms: '可见 P50',
+        visible_p95_ms: '可见 P95',
+        coverage: '完整样本',
+        entries: '入口',
+        last: '末页',
+        successor: '主要去向',
+      }}
+      format={(key, r) => {
+        if (key === 'label')
+          return (
+            <span className="op-title">
+              {r.label}
+              <small>{r.route ?? '请检查页面目录'}</small>
+            </span>
+          );
+        if (key.startsWith('visible')) return elapsed(r[key]);
+        if (key === 'coverage')
+          return (
+            <span className="op-title">
+              {r.complete} / {r.views} · {rate(r.coverage)}
+              <meter min={0} max={1} value={r.coverage ?? 0} />
+            </span>
+          );
+        if (key === 'successor')
+          return r.successors[0]
+            ? r.successors[0].label + ' · ' + rate(r.successors[0].share)
+            : '—';
+      }}
+    />
+  );
+}
+function Growth({ data }: { data: Row }) {
+  return (
+    <>
+      <p>
+        活跃账号 {data.active_accounts} · 服务端注册 {data.registered_accounts} · 服务端激活{' '}
+        {data.activated_accounts}
+      </p>
+      <DataTable
+        rows={[data.periods]}
+        cols="day time_zone daily week_to_date month_to_date rolling_7 rolling_30 stickiness"
+        headers={{
+          day: '截至日期',
+          time_zone: '统计时区',
+          daily: '日活',
+          week_to_date: '本周累计',
+          month_to_date: '本月累计',
+          rolling_7: '近 7 日',
+          rolling_30: '近 30 日',
+          stickiness: '日活 / 30 日活跃',
+        }}
+        format={(k, r) => (k === 'stickiness' ? rate(r.stickiness) : undefined)}
+      />
+      <small>
+        截至所选窗口末端，按可见记录去重。未覆盖周期起点时显示 —。过期与缺报会影响结果。
+      </small>
+      {data.activation.length > 0 && (
+        <>
+          <h3>注册后的请求与业务成功</h3>
+          <DataTable
+            rows={data.activation}
+            cols="label registered mature arrivals arrival_rate succeeded success_rate pending missing_key"
+            headers={{
+              label: '目标',
+              registered: '注册',
+              mature: '成熟账号',
+              arrivals: '收到请求',
+              arrival_rate: '到达率',
+              succeeded: '业务成功',
+              success_rate: '首次成功率',
+              pending: '待观察',
+              missing_key: '缺业务键',
+            }}
+            format={(k, r) => (k.endsWith('_rate') ? rate(r[k]) : undefined)}
+          />
+        </>
+      )}
+    </>
+  );
+}
+export function GoalRows({ data, drill }: { data: Row; drill?: (filters: Row) => void }) {
+  return (
+    <div className="stack">
+      {data.growth && <Growth data={data.growth} />}
+      {data.rows.length ? (
+        <h3>页面辅助转化</h3>
+      ) : (
+        <Empty text="当前版本没有可用目标。请在口径管理中登记提交事件、动作键和权威服务。" />
+      )}
+      {data.rows.map((r: Row) => (
+        <section className="op-goal" key={r.key}>
+          <div className="between">
+            <h3>
+              {r.label} · {r.owner}
+            </h3>
+            <small>观察窗 {elapsed(r.window_seconds * 1000)}</small>
+          </div>
+          {!r.available ? (
+            <p>当前范围缺少权威服务，请核对权限或选择全部服务。</p>
+          ) : (
+            <>
+              <div className="row">
+                <b>业务成功率 {rate(r.success_rate)}</b>
+                <b>
+                  会话转化率 {rate(r.overall_rate)} · 成熟 {r.mature_sessions}
+                </b>
+                <span>
+                  提交 {r.attempts} 次 · 业务键 {r.unique_keys} 个 · 重复结果 {r.duplicates} 条
+                </span>
+              </div>
+              <div className="metric-shelf">
+                {Object.entries({
+                  success: r.succeeded,
+                  failure: r.failed,
+                  pending: r.pending,
+                  unobserved: r.missing,
+                  conflict: r.conflicts,
+                }).map(([outcome, n]) => (
+                  <button
+                    key={outcome}
+                    disabled={!drill || !n}
+                    onClick={() => drill?.({ goal: r.key, outcome })}
+                  >
+                    {states[outcome]} · {n}
+                  </button>
+                ))}
+              </div>
+              <small>
+                成功会话 {r.successful_sessions} / 提交会话 {r.submitted_sessions} · 缺业务键{' '}
+                {r.missing_key} 次 · 待观察和冲突不计入业务成功率
+              </small>
+              {r.money && (
+                <>
+                  <DataTable
+                    rows={r.money.by_currency}
+                    cols="currency orders gross_minor refund_minor net_minor average_order_minor active_accounts paying_accounts arpu_minor arppu_minor repeat_rate"
+                    format={(key, r) => (key === 'repeat_rate' ? rate(r.repeat_rate) : undefined)}
+                    headers={{
+                      currency: '币种',
+                      orders: '订单',
+                      average_order_minor: '客单价',
+                      active_accounts: '提交账号',
+                      paying_accounts: '付费账号',
+                      arpu_minor: '提交账号 ARPU',
+                      arppu_minor: 'ARPPU',
+                      repeat_rate: '复购率',
+                      gross_minor: '成交（最小单位）',
+                      refund_minor: '退款（最小单位）',
+                      net_minor: '净额（最小单位）',
+                    }}
+                  />
+                  <small>
+                    金额或币种无效 {r.money.invalid} 笔 ·
+                    均价按币种最小单位显示。账号均值基于已提交账号的有效成交额，未扣退款。复购按同币种至少两笔正额成交的付费账号计算。
+                  </small>
+                </>
+              )}
+            </>
+          )}
+        </section>
+      ))}
+    </div>
+  );
+}
+export function JourneyRows({ data }: { data: Row }) {
+  const { go, select, can } = useApp();
+  const version = { definition_version: data.definition_version };
+  if (!data.rows.length && !data.unassigned?.length) return <Empty text="当前范围没有匹配的浏览" />;
+  return (
+    <>
+      <ol className="op-timeline">
+        {data.rows.map((r: Row, i: number) => (
+          <li key={i}>
+            <time>
+              {display(r.entered_at)}
+              <small>
+                {r.service} · {r.tab_ref ? '标签 ' + r.tab_ref.slice(0, 6) : '标签未知'}
+              </small>
+            </time>
+            <div className="stack">
+              <div className="between">
+                <b>
+                  {r.label}
+                  {r.continuation ? ' · 技术续段' : ''}
+                </b>
+                <strong>
+                  {r.status === 'lower_bound' ? '至少 ' : ''}
+                  {elapsed(r.duration_ms)} · {states[r.status]}
+                </strong>
+              </div>
+              <small>
+                {r.route}　{r.entry ? '入口 ' : ''}
+                {r.last ? '末页 ' : ''}
+                {r.ended_at
+                  ? (states[r.leave_reason] ?? '离页') + ' ' + display(r.ended_at)
+                  : '离页时间未知'}
+                {r.next ? ' → ' + r.next : ''}
+              </small>
+              {r.actions.map((a: Row, k: number) => (
+                <div key={k} className="row">
+                  <small>{display(a.at)}</small> {a.label}
+                  {a.fingerprint && can('read:errors') && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        select(a.service);
+                        go('errors', { fingerprint: a.fingerprint });
+                      }}
+                    >
+                      同类错误
+                    </Button>
+                  )}
+                  {a.error_id && a.source === 'browser' && can('read:replays') && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        select(a.service);
+                        go('replays', { error_id: a.error_id });
+                      }}
+                    >
+                      查找回放
+                    </Button>
+                  )}
+                  {a.trace_id && can('read:traces') && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => go('traces', { trace_id: a.trace_id })}
+                    >
+                      链路
+                    </Button>
+                  )}
+                  {a.trace_id && can('read:logs') && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => go('logs', { trace_id: a.trace_id })}
+                    >
+                      日志
+                    </Button>
+                  )}
+                </div>
+              ))}
+              {r.outcomes.map((o: Row, k: number) => (
+                <b key={k}>
+                  {o.goal} · {states[o.status]}
+                </b>
+              ))}
+              <div className="row">
+                {r.session_ref && (
+                  <button
+                    className="link"
+                    onClick={() =>
+                      go('visitors', { ...version, view: 'journey', session_ref: r.session_ref })
+                    }
+                  >
+                    会话 {r.session_ref.slice(0, 8)}
+                  </button>
+                )}
+                {r.subject_ref && (
+                  <button
+                    className="link"
+                    onClick={() =>
+                      go('visitors', { ...version, view: 'journey', subject_ref: r.subject_ref })
+                    }
+                  >
+                    访客 {r.subject_ref.slice(0, 8)}
+                  </button>
+                )}
+                {r.page_key && (
+                  <button
+                    className="link"
+                    onClick={() =>
+                      go('pages', {
+                        ...version,
+                        page_key: r.page_key,
+                        content_id: r.content_id,
+                        mapping: r.mapping,
+                        group_by: 'content',
+                      })
+                    }
+                  >
+                    查看页面
+                  </button>
+                )}
+              </div>
+              {r.session_status && (
+                <small>
+                  {states[r.session_status]} · 最后活动 {display(r.last_activity)}
+                  {r.logout_at ? ' · 登出 ' + display(r.logout_at) : ' · 实际退出时间未知'}
+                </small>
+              )}
+            </div>
+          </li>
+        ))}
+      </ol>
+      {!!data.unassigned?.length && (
+        <>
+          <h3>
+            未归属到页面的记录 · 显示 {data.unassigned.length} / {data.unassigned_total}
+          </h3>
+          <DataTable rows={data.unassigned} cols="at service label" />
+        </>
+      )}
+    </>
+  );
+}
