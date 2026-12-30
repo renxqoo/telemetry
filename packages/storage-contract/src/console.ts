@@ -29,6 +29,7 @@ export interface Listing {
   offset: number;
   reports?: string;
   inbox?: 'all' | 'unread';
+  subscriptions?: 'true';
   snapshots?: 'true';
   visibility?: 'project' | 'private';
   favorite?: string;

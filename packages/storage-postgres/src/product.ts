@@ -140,7 +140,7 @@ const defaultFrequencyBuckets = [1, 2, 3, 6, 11, 26, 51];
 const analyticsInputLimit = 200000;
 const analyticsInputExceeded = '(SELECT exceeded FROM input_budget) AS input_exceeded';
 
-function boundedAnalyticsInput(name: 'matched' | 'recent', selection: string): string {
+function boundedAnalyticsInput(name: 'matched' | 'recent' | 'observed', selection: string): string {
   return `WITH candidates AS MATERIALIZED (${selection} LIMIT ${analyticsInputLimit + 1}),
  input_budget AS MATERIALIZED (SELECT count(*) > ${analyticsInputLimit} AS exceeded FROM candidates),
  ${name} AS (SELECT * FROM candidates WHERE NOT (SELECT exceeded FROM input_budget))`;
@@ -1693,7 +1693,15 @@ RETURNING o.*`,
         const extraWhere = globalFilters.clauses.length
           ? ` AND ${globalFilters.clauses.join(' AND ')}`
           : '';
-        const joinWhere = joinExpr ? ` AND NULLIF(${joinExpr},'') IS NOT NULL` : '';
+        const eligible = 'actor IS NOT NULL' + (joinExpr ? ' AND join_val IS NOT NULL' : '');
+        const diagnostics = input.steps
+          .map((_, i) => {
+            const mask = `(step_mask & ${1 << i}) <> 0`;
+            return `count(*) FILTER (WHERE ${mask}) AS raw_${i},
+            count(DISTINCT actor) FILTER (WHERE ${mask} AND ${eligible}) AS actors_${i}`;
+          })
+          .join(', ');
+        const counts = `(SELECT to_jsonb(stats) FROM (SELECT ${diagnostics} FROM observed) stats) AS diagnostics`;
         const grpAgg = groupExpr
           ? 'array_agg(group_val ORDER BY ts_ms ASC, recv_ts ASC, eid ASC)'
           : 'NULL::text[]';
@@ -1771,16 +1779,16 @@ RETURNING o.*`,
   ORDER BY s_0 DESC, grp ASC
   LIMIT 50
  )
- SELECT *, ${analyticsInputExceeded}${selected} FROM overall
+ SELECT *, ${analyticsInputExceeded}, ${counts}${selected} FROM overall
  UNION ALL
- SELECT *, ${analyticsInputExceeded}${page ? ',NULL::jsonb AS members' : ''} FROM grouped`
+ SELECT *, ${analyticsInputExceeded}, NULL::jsonb AS diagnostics${page ? ',NULL::jsonb AS members' : ''} FROM grouped`
           : `
- SELECT true AS is_overall, NULL::text AS grp, ${stepCountCols}, ${analyticsInputExceeded}${selected} FROM per_actor`;
+ SELECT true AS is_overall, NULL::text AS grp, ${stepCountCols}, ${analyticsInputExceeded}, ${counts}${selected} FROM per_actor`;
 
         const res = await query(
           connection,
           `${boundedAnalyticsInput(
-            'matched',
+            'observed',
             `
  SELECT ${actorExprSql} AS actor,
         (${bitTerms.join(' | ')})::integer AS step_mask,
@@ -1794,10 +1802,9 @@ RETURNING o.*`,
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > statement_timestamp()
    AND e.name = ANY($6::text[])
-   AND e.context IS NOT NULL
-   AND ${actorExprSql} IS NOT NULL
-   AND (${stepConds.join(' OR ')})${joinWhere}${extraWhere}${membership}`,
+   AND (${stepConds.join(' OR ')})${extraWhere}${membership}`,
           )},
+ matched AS (SELECT * FROM observed WHERE ${eligible}),
 ${perActorCte}${finalSql}`,
           params,
           value,
@@ -1809,7 +1816,13 @@ ${perActorCte}${finalSql}`,
         const members = drill ? memberPage(overallRow!.members, drill.limit) : undefined;
         if (members || input.audience)
           await auditAudience(connection, value, access, members?.items.length ?? res.rows.length);
-        const overallSteps = buildFunnelStepResults(input.steps, readCounts(overallRow));
+        const overallSteps = buildFunnelStepResults(input.steps, readCounts(overallRow)).map(
+          (step, i) => ({
+            ...step,
+            event_count: overallRow!.diagnostics['raw_' + i],
+            identifiable_users: overallRow!.diagnostics['actors_' + i],
+          }),
+        );
         const groups: AnalyticsFunnelGroupResult[] | undefined = groupExpr
           ? res.rows
               .filter((r) => !r.is_overall)
@@ -2400,11 +2413,13 @@ ORDER BY period.is_previous, ${rowOrder}`;
         whereParts.push(`${actorExprSql} IS NOT NULL`);
         const profileJoin = filterBuilt.needsProfile ? profileJoinSql : '';
         const needsRoute = input.mode === 'route' || Boolean(input.anchor_route);
+        const foldEvents = input.mode === 'event' && input.collapse_repeats;
+        const scopedFold = foldEvents && input.anchor_route;
 
         params.push(input.direction);
         const dirIdx = params.length;
-        params.push(input.mode === 'route');
-        const isRouteIdx = params.length;
+        params.push(input.mode === 'route' || !!foldEvents);
+        const collapseIdx = params.length;
         params.push(input.anchor_event);
         const anchorEventIdx = params.length;
         params.push(input.anchor_route ?? null);
@@ -2427,8 +2442,12 @@ ORDER BY period.is_previous, ${rowOrder}`;
             )
           : '';
         const routeSelect = needsRoute ? ", NULLIF(e.context->>'route','') AS route" : '';
+        const anchorNames = scopedFold
+          ? `CASE WHEN route = $${anchorRouteIdx} THEN name END`
+          : 'name';
+        const labels = scopedFold ? 'name' : 'route';
         const routeAgg = needsRoute
-          ? 'array_agg(route ORDER BY ts_ms ASC, recv_ts ASC, eid ASC)'
+          ? `array_agg(${labels} ORDER BY ts_ms ASC, recv_ts ASC, eid ASC)`
           : 'NULL::text[]';
         const anchorHaving = input.anchor_route
           ? `bool_or(name = $${anchorEventIdx} AND route = $${anchorRouteIdx})`
@@ -2451,7 +2470,7 @@ ORDER BY period.is_previous, ${rowOrder}`;
           )},
 actor_streams AS (
  SELECT actor,
-        array_agg(name ORDER BY ts_ms ASC, recv_ts ASC, eid ASC) AS names,
+        array_agg(${anchorNames} ORDER BY ts_ms ASC, recv_ts ASC, eid ASC) AS names,
         ${routeAgg} AS routes,
         array_agg(ts_ms ORDER BY ts_ms ASC, recv_ts ASC, eid ASC) AS ts_arr
  FROM recent
@@ -2463,9 +2482,9 @@ paths AS MATERIALIZED (
  FROM actor_streams s
  CROSS JOIN LATERAL telemetry.eval_path_stream(
   $${dirIdx},
-  $${isRouteIdx}::boolean,
+  $${collapseIdx}::boolean,
   $${anchorEventIdx},
-  $${anchorRouteIdx}::text,
+  ${scopedFold ? 'NULL' : `$${anchorRouteIdx}`}::text,
   $${maxStepsIdx}::integer,
   $${gapMsIdx}::double precision,
   s.names,

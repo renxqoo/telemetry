@@ -708,10 +708,18 @@ article[data-page='me'] form {
     flex-shrink: 0;
   }
   header select:first-of-type {
-    max-width: 36vw;
+    max-width: 40vw;
+    font-size: 13px;
+    text-overflow: ellipsis;
   }
   header select + select {
-    max-width: 21vw;
+    max-width: 34vw;
+    padding-inline: 6px;
+    flex-shrink: 0;
+    font-size: 13px;
+  }
+  header select.production-env {
+    min-width: min(34vw, 108px);
   }
   .pagehead select {
     max-width: 43vw;
@@ -812,5 +820,77 @@ article[data-page='me'] form {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+@media (min-width: 1151px) {
+  .llm-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.signal-help {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  text-align: center;
+  padding: 24px 16px;
+  min-height: 220px;
+  gap: 12px;
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+.signal-help b {
+  font-size: 16px;
+  color: var(--foreground);
+}
+.issue-id {
+  display: grid;
+  gap: 3px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.compact-issues .gridscroll :is(td, th) {
+  padding-inline: 7px;
+}
+@media (max-width: 700px) {
+  .issue-list .gridscroll {
+    max-height: none;
+    overflow: visible;
+  }
+  .issue-list :is(table, tbody) {
+    display: block;
+    min-width: 0;
+    width: 100%;
+  }
+  .issue-list thead {
+    display: none;
+  }
+  .issue-list tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px 16px;
+    padding: 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .issue-list .gridscroll td {
+    display: grid;
+    justify-items: start;
+    gap: 3px;
+    max-width: none;
+    border: none;
+    padding: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .issue-list td:before {
+    content: attr(data-label);
+    color: var(--ink-muted);
+    font-size: 11px;
+  }
+  .issue-list .gridscroll button.link {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
   }
 }

@@ -1,7 +1,9 @@
+import { EventPicker } from './event-picker';
 import { lazy, useState } from 'react';
-import { ArrowRight, Filter, Plus, RotateCcw, Search, X, Timer } from 'lucide-react';
+import { ArrowRight, Filter, Plus, RotateCcw, X, Timer } from 'lucide-react';
 import { Button, Input, Drawer, Failure, useApp, Result, useData, Empty } from './common';
 import { compact, JsonInput } from './editor';
+import { useAnalysisDraft, useRememberAnalysis } from './analysis-draft';
 import { homePreference, encode, type Row } from './model';
 import { BiReport } from './bi-charts';
 import { basic, dimensions, eventLabel, metrics, comparisons, availableGrains } from './bi-data';
@@ -353,74 +355,29 @@ function Conditions({
     </Drawer>
   );
 }
-function FindEvent({
-  names,
-  labels,
-  change,
-  close,
-}: {
-  names: string[];
-  labels: Record<string, string>;
-  change: (v: string) => void;
-  close: () => void;
-}) {
-  const [text, search] = useState('');
-  const found = names.filter((n) =>
-    (n + ' ' + eventLabel(n, labels)).toLowerCase().includes(text.trim().toLowerCase()),
-  );
-  return (
-    <Drawer
-      name="查找事件"
-      desc="按业务名称或事件标识搜索，也可以直接输入尚未登记的事件标识。"
-      close={close}
-    >
-      <Input
-        autoFocus
-        type="search"
-        value={text}
-        placeholder="输入名称或标识"
-        onChange={(e) => search(e.target.value)}
-      />
-      <div className="bi-events">
-        {found.map((n) => (
-          <button key={n} onClick={() => change(n)}>
-            <span>{eventLabel(n, labels)}</span>
-            <small>{n}</small>
-          </button>
-        ))}
-      </div>
-      {!found.length && <Empty text="目录中没有匹配的事件" />}
-      {text.trim() && !names.includes(text.trim()) && (
-        <Button disabled={text.trim().length > 64} onClick={() => change(text.trim())}>
-          按输入标识查询
-        </Button>
-      )}
-    </Drawer>
-  );
-}
 const BoardPlots = lazy(() => import('./boards').then((m) => ({ default: m.BoardPlots })));
 export function BusinessOverview() {
   const { project, session, scope, environment, service, go } = useApp();
   const key = homePreference(session.id, project.id, environment);
   const [id, pin] = useState(() => localStorage.getItem(key));
-  const [overview, change] = useState(false);
+  const [overview, change] = useState(!id);
   const board = useData(id ? 'boards/' + encode(id) : '', {}, !!id);
   const mismatch = !!service && board.data && board.data.definition.service !== service;
-  const events = !id || overview || mismatch;
+  const events = overview || mismatch;
   const catalog = useData('analytics/catalog', { environment: scope.environment }, !!events);
   return (
     <>
-      {id && (
-        <div className="between">
-          <div className="bi-tabs" role="group" aria-label="概览视图">
-            <button aria-pressed={!events} onClick={() => change(false)} disabled={!!mismatch}>
-              业务看板
-            </button>
-            <button aria-pressed={!!events} onClick={() => change(true)}>
-              事件总览
-            </button>
-          </div>
-          {mismatch && <small>当前服务与首页看板范围不同，已切换至事件总览。</small>}
+      <div className="between">
+        <div className="bi-tabs" role="group" aria-label="概览视图">
+          <button aria-pressed={!events} onClick={() => change(false)} disabled={!!mismatch}>
+            业务概览
+          </button>
+          <button aria-pressed={!!events} onClick={() => change(true)}>
+            采集概览
+          </button>
+        </div>
+        {mismatch && <small>当前服务与首页看板范围不同，已切换至事件总览。</small>}
+        {id && (
           <div className="row">
             {board.data && (
               <Button variant="outline" size="sm" onClick={() => go('boards', { id })}>
@@ -438,9 +395,22 @@ export function BusinessOverview() {
               取消业务首页
             </Button>
           </div>
+        )}
+      </div>
+      {!events && !id ? (
+        <div className="signal-help formbox">
+          <b>为当前项目选择业务指标</b>
+          <span>
+            从看板选择注册、激活、付费或留存指标，打开看板后点击「设为业务首页」。技术上报和埋点覆盖可在采集概览查看。
+          </span>
+          <div className="row">
+            <Button onClick={() => go('boards')}>选择业务看板</Button>
+            <Button variant="outline" onClick={() => go('funnel')}>
+              创建转化漏斗
+            </Button>
+          </div>
         </div>
-      )}
-      {events ? (
+      ) : events ? (
         <Result value={catalog}>{(d) => <EventReport home catalog={d} />}</Result>
       ) : (
         <Result value={board}>
@@ -458,7 +428,7 @@ export function BusinessOverview() {
 export function EventReport({ home = false, catalog }: { home?: boolean; catalog: Row }) {
   const { go, range, filters, can, notify } = useApp();
   const labels = catalog.event_labels ?? {};
-  const names = Object.keys(catalog.events ?? {});
+
   const defaults = {
     kind: can('read:events') ? 'event' : 'error',
     metric: 'count',
@@ -472,15 +442,19 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
     compare: 'previous_period',
     granularity: '',
   };
-  const [value, set] = useState<Row>({
-    ...defaults,
-    metric: filters.metric ?? 'count',
-    compare: filters.compare ?? (filters.report ? '' : defaults.compare),
-    event_name: filters.event_name ?? '',
-    filters: filters.conditions ?? [],
-    group_by: filters.event_name ? ['service'] : defaults.group_by,
-    ...filters.report,
-  });
+  const draft = useAnalysisDraft(home ? '' : 'analytics');
+  const [value, set] = useState<Row>(
+    draft.saved.value ?? {
+      ...defaults,
+      metric: filters.metric ?? 'count',
+      compare: filters.compare ?? (filters.report ? '' : defaults.compare),
+      event_name: filters.event_name ?? '',
+      filters: filters.conditions ?? [],
+      group_by: filters.event_name ? ['service'] : defaults.group_by,
+      ...filters.report,
+    },
+  );
+  useRememberAnalysis(draft, { value });
   const [turn, refresh] = useState(0);
   const [drawer, show] = useState('');
   const close = () => show('');
@@ -502,9 +476,6 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
     ...Object.fromEntries(properties.map((k) => ['prop.' + k, '属性 · ' + k])),
   };
   if (value.kind === 'event') delete fields.error_code;
-  const options = Object.fromEntries(
-    names.map((n) => [n, Object.hasOwn(labels, n) ? labels[n] + ' · ' + n : n]),
-  );
   const changeEvent = (v: string) => {
     update({
       event_name: v,
@@ -572,10 +543,13 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
       {home ? (
         <div className="bi-welcome">
           <span>
-            普通事件 <small>按接收时间统计，同一用户在整个时段内只计一次</small>
+            事件采集概况 <small>包含技术上报 · 按接收时间统计 · 人数在时段内去重</small>
           </span>
           <div className="row">
             {compare}
+            <Button variant="outline" onClick={() => go('boards')}>
+              选择业务看板
+            </Button>
             <Button onClick={() => go('analytics')}>
               分析事件
               <ArrowRight />
@@ -593,24 +567,14 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
                 options={{ event: '普通事件', error: '异常' }}
               />
             )}
-            <div className="bi-picker">
-              <Select
-                name="事件名"
-                value={value.event_name}
-                empty={value.kind === 'event' ? '全部事件' : '全部异常'}
-                options={value.kind === 'event' ? options : {}}
-                change={changeEvent}
-              />
-              <Button
-                variant="ghost"
-                size="icon"
-                title="查找事件"
-                aria-label="查找事件"
-                onClick={() => show('search')}
-              >
-                <Search />
-              </Button>
-            </div>
+            <EventPicker
+              name="事件名"
+              value={value.event_name}
+              catalog={catalog}
+              empty={value.kind === 'event' ? '全部事件' : '全部异常'}
+              change={changeEvent}
+              error={value.kind === 'error'}
+            />
             <Select name="分析指标" value={value.metric} options={metrics} change={changeMetric} />
             {!basic.includes(value.metric) && (
               <Input
@@ -650,7 +614,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
               筛选{value.filters.length ? ' · ' + value.filters.length : ''}
             </Button>
             <Button onClick={() => refresh(turn + 1)} disabled={!ready}>
-              执行查询
+              刷新结果
             </Button>
             <Button
               variant="ghost"
@@ -698,7 +662,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
               {can('read:events') && (
                 <Button
                   variant="outline"
-                  aria-label="后台执行"
+                  aria-label="订阅报告"
                   title="后台执行与定时推送"
                   disabled={!ready || !!value.snapshot_id}
                   onClick={() => show('job')}
@@ -766,6 +730,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
       {ready ? (
         <BiReport
           home={home}
+          registered={catalog.events}
           refreshKey={turn}
           value={prepared}
           labels={labels}
@@ -783,14 +748,6 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
           catalog={catalog}
           fields={fields}
           apply={update}
-          close={close}
-        />
-      )}
-      {drawer === 'search' && (
-        <FindEvent
-          names={value.kind === 'event' ? names : []}
-          labels={labels}
-          change={changeEvent}
           close={close}
         />
       )}

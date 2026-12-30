@@ -382,6 +382,8 @@ export interface AnalyticsFunnelStep {
   filters?: AnalyticsFilter[];
 }
 export interface AnalyticsFunnelStepResult {
+  event_count?: number;
+  identifiable_users?: number;
   step: number;
   name: string;
   users: number;

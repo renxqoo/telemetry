@@ -176,6 +176,7 @@ export function registerMonitoring(
         state: option,
         kind: option,
         inbox: z.enum(['all', 'unread']).optional(),
+        subscriptions: z.literal('true').optional(),
         snapshots: z.literal('true').optional(),
       }),
       search(req),

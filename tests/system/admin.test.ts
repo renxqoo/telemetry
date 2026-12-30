@@ -44,7 +44,13 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
     });
     expect(report.previous.event_count).toBe(0);
     expect(report.series).toHaveLength(24);
-    expect((await call('monitoring/issues' + query)).items).toHaveLength(2);
+    const issues = (await call('monitoring/issues' + query)).items;
+    expect(issues).toHaveLength(2);
+    for (const issue of issues) {
+      expect(issue.error_type).toBeTruthy();
+      expect(issue.regression_count).toBe(0);
+      expect(Date.parse(issue.first_seen_at)).toBeLessThanOrEqual(Date.parse(issue.last_seen_at));
+    }
     expect((await call('monitoring/logs' + query)).totals.log_count).toBe(16);
     expect((await call('monitoring/dependencies' + query)).items).toMatchObject([
       { caller: 'web', callee: 'api', span_count: 40 },
@@ -260,6 +266,8 @@ it('keeps member grants, session lifetime, monitor totals and dashboard versions
         (v: { id: string }) => v.id,
       ),
     ).toEqual([frozen.id]);
+    const subscriptions = await call('analytics/jobs?environment=test&subscriptions=true&limit=1');
+    expect(subscriptions.items).toMatchObject([{ id: weekly.id, interval_seconds: 3600 }]);
     const users = await call('analytics/query', 'POST', {
       environment: 'test',
       kind: 'event',

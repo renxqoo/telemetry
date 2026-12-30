@@ -19,6 +19,33 @@ function shift(day: string, unit: string, index: number) {
   else d.setUTCDate(d.getUTCDate() + index * (unit === 'week' ? 7 : 1));
   return d.getTime();
 }
+function periodStart(time: number, unit: string) {
+  const d = new Date(time);
+  if (unit === 'week') d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+  if (unit === 'month') d.setUTCDate(1);
+  return d.toISOString().slice(0, 10);
+}
+export function RetentionWindow({ config }: { config: Row }) {
+  const { from, to } = config.range ?? config;
+  if (!from || !to) return null;
+  const unit = config.granularity ?? 'day';
+  const zone = config.time_zone || 'UTC';
+  try {
+    const first = periodStart(calendar(from, zone), unit);
+    const last = periodStart(calendar(new Date(Date.parse(to) - 1).toISOString(), zone), unit);
+    const end = (n: number) => new Date(shift(last, unit, n + 1) - 1).toISOString().slice(0, 10);
+    const stop = end(0);
+    return (
+      <small>
+        建组日期 {first}
+        {first !== stop ? ' 至 ' + stop : ''} · 按自然{periods[unit]}对齐 · {zone} · 最晚观察至{' '}
+        {end(config.periods ?? 7)}
+      </small>
+    );
+  } catch {
+    return <small className="warn">请检查统计时区与时间范围</small>;
+  }
+}
 export function retentionCells(data: Row, config: Row) {
   const unit = config.granularity ?? 'day',
     zone = config.time_zone ?? 'UTC';
@@ -57,9 +84,17 @@ export function RetentionMatrix({
   const rows = retentionCells(data, config);
   const [lost, change] = useState(false);
   const unit = periods[config.granularity ?? 'day'];
-  if (!rows.length) return <Empty text="未找到建组用户，尝试扩大日期范围或更换起始事件" />;
+  const summary = <RetentionWindow config={config} />;
+  if (!rows.length)
+    return (
+      <>
+        {summary}
+        <Empty text="未找到建组用户，尝试扩大日期范围或更换起始事件" />
+      </>
+    );
   return (
     <div className="stack cohort">
+      {summary}
       <div className="between">
         <small>
           按自然{unit} · {config.time_zone ?? 'UTC'} ·{' '}

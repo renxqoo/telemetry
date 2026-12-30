@@ -3,6 +3,7 @@ import {
   lazy,
   Suspense,
   useCallback,
+  useMemo,
   useEffect,
   useState,
   useRef,
@@ -223,6 +224,14 @@ const groups: [string, string, Page[]][] = [
     ],
   ],
 ];
+const completeWeek = '最近 7 个完整日';
+function lastWeek() {
+  const end = new Date();
+  end.setHours(0, 0, 0, 0);
+  const start = new Date(end);
+  start.setDate(start.getDate() - 7);
+  return { from: start.toISOString(), to: end.toISOString() };
+}
 const presets: Record<string, number> = {
   '近 15 分钟': 15,
   '近 1 小时': 60,
@@ -323,7 +332,8 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   const [search, find] = useState(false),
     [term, type] = useState(''),
     [custom, open] = useState(false);
-  const [selectedPreset, presetChange] = useState(entry.valid ? '自定义' : '近 1 小时'),
+  const [selectedPreset, presetChange] = useState(entry.valid ? '自定义' : ''),
+    [week, updateWeek] = useState(lastWeek),
     [selectedRange, setRange] = useState(entry.valid ? entry.range : period(60)),
     [auto, tick] = useState('暂停刷新'),
     [error, fail] = useState<unknown>();
@@ -399,11 +409,18 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
   }
   const analytical = View === Analytics;
   const filters = page === location.page ? location.filters : {};
+  const grants = JSON.stringify([session.id, session.projects]);
+  const drafts = useMemo(() => new Map<string, Row>(), [grants]);
+  const defaultWeek = page === 'retention' && !selectedPreset;
   const maxDays = maxWindowDays(page, filters.tab);
   const shortened =
     Date.parse(selectedRange.to) - Date.parse(selectedRange.from) > maxDays * 86400000;
-  const range = shortened ? period(maxDays * 1440, Date.parse(selectedRange.to)) : selectedRange;
-  const preset = shortened ? '自定义' : selectedPreset;
+  const range = defaultWeek
+    ? week
+    : shortened
+      ? period(maxDays * 1440, Date.parse(selectedRange.to))
+      : selectedRange;
+  const preset = defaultWeek ? completeWeek : shortened ? '自定义' : selectedPreset || '近 1 小时';
   const keepAnalysis = [
     'insights',
     'analytics',
@@ -461,7 +478,8 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
     window.scrollTo(0, 0);
   }
   function refresh() {
-    if (presets[preset]) setRange(period(presets[preset]));
+    if (defaultWeek) updateWeek(lastWeek());
+    else if (presets[preset]) setRange(period(presets[preset]));
     void client.invalidateQueries();
   }
   async function profile() {
@@ -576,6 +594,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
     <Context.Provider
       value={{
         session,
+        drafts,
         project,
         scope,
         range,
@@ -639,6 +658,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
             <div className="divide" />
             <select
               aria-label="项目"
+              title={project.name}
               value={project.id}
               onChange={(e) => {
                 client.clear();
@@ -663,6 +683,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
             {environment && (
               <select
                 aria-label="环境"
+                title={environment}
                 className={/^(prod|production)$/i.test(environment) ? 'production-env' : ''}
                 value={environment}
                 onChange={(e) => {
@@ -761,13 +782,18 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                     <Choice
                       label="时间范围"
                       options={[
+                        ...(page === 'retention' ? [completeWeek] : []),
                         ...Object.keys(presets).filter((k) => presets[k] <= maxDays * 1440),
                         '自定义',
                       ]}
                       value={preset}
                       onChange={(v) => {
                         if (v === '自定义') open(true);
-                        else {
+                        else if (v === completeWeek) {
+                          remember(undefined);
+                          updateWeek(lastWeek());
+                          presetChange('');
+                        } else {
                           remember(undefined);
                           presetChange(v);
                           setRange(period(presets[v]));
@@ -873,6 +899,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 <View
                   accept={() => accept()}
                   key={JSON.stringify([
+                    grants,
                     project.id,
                     environment,
                     keepAnalysis ? '' : service,
@@ -971,12 +998,20 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
         <CommandInput
           value={term}
           onValueChange={type}
-          placeholder="输入页面、Trace ID、请求或用户 ID"
+          placeholder="输入页面、事件名、Trace ID、请求或用户 ID"
         />
         <CommandList>
           <CommandEmpty>未找到匹配项</CommandEmpty>
-          {term && (
+          {term.trim() && (
             <CommandGroup heading="精确定位">
+              {term.trim().length <= 64 && pages.some(([key]) => key === 'events') && (
+                <CommandItem
+                  value={'name ' + term}
+                  onSelect={() => go('events', { name: term.trim() })}
+                >
+                  按事件名称查明细 · {term.trim()}
+                </CommandItem>
+              )}
               {pages
                 .filter(([key]) => ['traces', 'logs', 'events', 'errors', 'people'].includes(key))
                 .map(([key, name]) => (
@@ -989,11 +1024,13 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                           ? 'trace_id'
                           : key === 'people'
                             ? 'user_id'
-                            : 'request_id']: term,
+                            : 'request_id']: term.trim(),
                       })
                     }
                   >
-                    {name} · {term}
+                    {name} ·{' '}
+                    {key === 'traces' ? 'Trace ID' : key === 'people' ? '用户 ID' : '请求 ID'} ·{' '}
+                    {term.trim()}
                   </CommandItem>
                 ))}
             </CommandGroup>

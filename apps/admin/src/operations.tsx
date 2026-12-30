@@ -438,7 +438,13 @@ export function Jobs() {
   const list = usePage('analytics/jobs', {
     environment,
     ...pick(filters, 'state kind'),
-    ...(view === 'snapshots' ? { snapshots: 'true' } : view ? { inbox: view } : {}),
+    ...(view === 'subscriptions'
+      ? { subscriptions: 'true' }
+      : view === 'snapshots'
+        ? { snapshots: 'true' }
+        : view
+          ? { inbox: view }
+          : {}),
   });
   const { id } = filters;
   const path = 'analytics/jobs/' + encode(id);
@@ -463,8 +469,10 @@ export function Jobs() {
     <>
       <Filters fields="state kind" value={filters} apply={(v) => go('jobs', v)} />
       <div className="bi-tabs" role="group" aria-label="报告分类">
+        <button onClick={() => go('library')}>我的分析</button>
         {Object.entries({
           '': '全部任务',
+          subscriptions: '我的订阅',
           all: '已投递',
           unread: '未读报告',
           snapshots: '分群快照',

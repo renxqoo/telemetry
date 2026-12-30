@@ -1,3 +1,4 @@
+import { EventPicker } from './event-picker';
 import { useState } from 'react';
 import { Button, Input, useApp } from './common';
 import { Fields, compact } from './editor';
@@ -20,6 +21,13 @@ export function behaviorIssue(tab: string, config: Row) {
       return '转化窗口需在 1 秒至 30 天之间，精确到秒';
   }
   if (tab === 'path') {
+    if (
+      config.filters?.some(
+        (f: Row) => f.field === 'name' && f.op === 'neq' && f.value === config.anchor_event,
+      )
+    )
+      return '不能排除锚点事件';
+    if ((config.filters?.length ?? 0) > 16) return '筛选条件最多 16 个';
     if (!config.anchor_event) return '请选择锚点事件';
     if (!valid(config.max_steps ?? 5, 2, 8)) return '最多步数需为 2 至 8 之间的整数';
   }
@@ -65,6 +73,7 @@ export function behaviorSummary(tab: string, config: Row, labels: Record<string,
               name(config.anchor_event),
             config.mode === 'route' ? '页面路径' : '事件',
             config.anchor_route,
+            config.collapse_repeats && config.mode !== 'route' && '合并相邻重复事件',
             (config.max_steps ?? 5) + ' 步',
             '会话间隔 ' + duration(config.session_gap_seconds ?? 1800),
           ];
@@ -150,23 +159,16 @@ export function EventChoice({
   all?: boolean;
 }) {
   return (
-    <label>
-      {name}
-      <select aria-label={name} value={value ?? ''} onChange={(e) => set(e.target.value)}>
-        <option value="">
-          {all ? '全部事件' : name === '回访事件' ? '与起始事件相同' : '选择事件'}
-        </option>
-        {value && !Object.hasOwn(catalog.events ?? {}, value) && (
-          <option value={value}>{value}</option>
-        )}
-        {Object.keys(catalog.events ?? {}).map((n) => (
-          <option key={n} value={n}>
-            {eventLabel(n, catalog.event_labels ?? {})}
-            {catalog.event_labels?.[n] ? ' · ' + n : ''}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div className="behavior-event">
+      <span>{name}</span>
+      <EventPicker
+        name={name}
+        value={value}
+        catalog={catalog}
+        change={set}
+        empty={all ? '全部事件' : name === '回访事件' ? '与起始事件相同' : '选择事件'}
+      />
+    </div>
   );
 }
 export function FieldSelect({
@@ -295,6 +297,37 @@ export function BehaviorForm({
               </label>
             )}
             {num('max_steps', '最多步数', 2, 8)}
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={v.mode === 'route' || !!v.collapse_repeats}
+                disabled={v.mode === 'route'}
+                onChange={(e) => put('collapse_repeats')(e.target.checked)}
+              />
+              合并相邻重复节点
+            </label>
+            <div>
+              <b>排除技术事件</b>
+              <EventPicker
+                name="排除技术事件"
+                value=""
+                catalog={catalog}
+                empty="选择要排除的事件"
+                exclude={[
+                  v.anchor_event,
+                  ...(v.filters ?? [])
+                    .filter((f: Row) => f.field === 'name' && f.op === 'neq')
+                    .map((f: Row) => f.value),
+                ]}
+                change={(name) => {
+                  if (name)
+                    put('filters')([
+                      ...(v.filters ?? []),
+                      { field: 'name', op: 'neq', value: name },
+                    ]);
+                }}
+              />
+            </div>
             <Duration
               name="会话间隔"
               min={60}

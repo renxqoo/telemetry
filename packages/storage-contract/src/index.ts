@@ -657,6 +657,7 @@ export interface AnalyticsPathQuery extends AudienceSelection {
   mode: AnalyticsPathMode;
   anchor_event: string;
   anchor_route?: string;
+  collapse_repeats?: boolean;
   max_steps: number;
   session_gap_seconds: number;
   service?: string;

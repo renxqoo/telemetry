@@ -10,7 +10,6 @@ import {
   Tooltip,
   XAxis,
   YAxis,
-  type DotItemDotProps,
 } from 'recharts';
 import {
   ArrowUpRight,
@@ -49,15 +48,9 @@ export function color(key: string, i = 0) {
   };
   return fixed[key] ?? palette[i % palette.length];
 }
-function isolatedDot({ cx, cy, points, index, stroke, strokeDasharray }: DotItemDotProps) {
-  if (cx == null || cy == null || points[index - 1]?.y != null || points[index + 1]?.y != null)
-    return null;
-  return (
-    <circle cx={cx} cy={cy} r={3} stroke={stroke} fill={strokeDasharray ? 'var(--card)' : stroke} />
-  );
-}
-function dots(rows: Row[], key: string) {
-  return (rows.length === 1 || rows.some((r) => r[key] == null)) && isolatedDot;
+function lineValues(rows: Row[], key: string): number[] {
+  const values = rows.map((row) => row[key]);
+  return values.some(Number.isFinite) ? values.map((v) => (Number.isFinite(v) ? v : 0)) : [];
 }
 const compactTicks = Intl.NumberFormat('en', { notation: 'compact' });
 const percentTicks = Intl.NumberFormat('en', { style: 'percent', maximumSignificantDigits: 3 });
@@ -114,6 +107,21 @@ export function Trend({
     comparing && previous.length > rows.length
       ? [...rows, ...previous.slice(rows.length).map((p) => ({ [x]: '仅对比 · ' + display(p[x]) }))]
       : rows;
+  const tableRows = comparing
+    ? aligned.map((r, i) => ({
+        ...r,
+        ...Object.fromEntries([x, ...shown].map((k) => ['previous.' + k, previous[i]?.[k]])),
+      }))
+    : rows;
+  function plotRows() {
+    const points: Row[] = tableRows.map((row) => ({ ...row, raw: row }));
+    for (const key of shown) {
+      if (style !== 'bar') lineValues(rows, key).forEach((value, i) => (points[i][key] = value));
+      if (comparing)
+        lineValues(previous, key).forEach((value, i) => (points[i]['previous.' + key] = value));
+    }
+    return points;
+  }
   const format = (v: any) =>
     time && !String(v).startsWith('仅对比 · ')
       ? new Date(v).toLocaleString('zh-CN', {
@@ -193,16 +201,7 @@ export function Trend({
       </div>
       {table ? (
         <DataTable
-          rows={
-            comparing
-              ? aligned.map((r, i) => ({
-                  ...r,
-                  ...Object.fromEntries(
-                    [x, ...shown].map((k) => ['previous.' + k, previous[i]?.[k]]),
-                  ),
-                }))
-              : rows
-          }
+          rows={tableRows}
           headers={seriesLabels}
           cols={[
             x,
@@ -224,8 +223,8 @@ export function Trend({
           >
             <ComposedChart
               syncId={time && !expanded ? 'window' : undefined}
-              data={comparing ? aligned.map((r, i) => ({ ...r, previous: previous[i] })) : rows}
-              margin={{ top: 12, right: 12, bottom: 0, left: ratesOnly ? 0 : -16 }}
+              data={plotRows()}
+              margin={{ top: 12, right: 12, bottom: 0, left: 0 }}
               onMouseDown={(e) => {
                 if (canZoom && e.activeTooltipIndex != null) setStart(Number(e.activeTooltipIndex));
               }}
@@ -264,6 +263,24 @@ export function Trend({
                 <YAxis
                   key={i}
                   yAxisId={i}
+                  allowDecimals={
+                    rate ||
+                    !shown
+                      .filter((k) => !isRate(k))
+                      .every(
+                        (k) =>
+                          k.endsWith('_count') ||
+                          [
+                            'count',
+                            '次数',
+                            'affected_users',
+                            'unique_users',
+                            '触发次数',
+                            '触发人数',
+                            '属性去重数',
+                          ].includes(k),
+                      )
+                  }
                   domain={rate ? rateDomain : undefined}
                   orientation={i ? 'right' : 'left'}
                   axisLine={false}
@@ -281,7 +298,10 @@ export function Trend({
                     ? { fill: 'var(--tone)' }
                     : { stroke: 'var(--muted-foreground)', strokeDasharray: '3 4' }
                 }
-                formatter={(v, k) => [display(v, String(k)), label(String(k))]}
+                formatter={(_, k, { payload }) => [
+                  display(payload.raw[String(k)], String(k)),
+                  label(String(k)),
+                ]}
                 contentStyle={{
                   borderRadius: 10,
                   boxShadow: '0 8px 28px #132d5017',
@@ -298,7 +318,7 @@ export function Trend({
                   isAnimationActive: false,
                   stroke: color(key, i),
                   strokeWidth: 2,
-                  dot: dots(rows, key),
+                  dot: rows.length === 1 && { r: 3, fill: color(key, i) },
                 };
                 return style === 'bar' ? (
                   <Bar
@@ -329,7 +349,7 @@ export function Trend({
                     strokeWidth={1.5}
                     strokeOpacity={0.7}
                     strokeDasharray="4 4"
-                    dot={dots(previous, k)}
+                    dot={previous.length === 1 && { r: 3, fill: 'var(--card)' }}
                   />
                 ))}
               {start !== undefined && end !== undefined && rows[start] && rows[end] && (
@@ -377,19 +397,19 @@ export function Trend({
 }
 export function Spark({ rows, metric }: { rows: Row[]; metric: string }) {
   const id = useId();
-  const nums = rows.map((row) => row[metric]);
-  const values = nums.filter(Number.isFinite);
+  const values = lineValues(rows, metric);
   if (!values.length) return null;
   const min = Math.min(0, ...values);
   const span = Math.max(0, ...values) - min || 1;
   const y = (v: number) => 35 - ((v - min) / span) * 32;
-  const points = nums.map((v, i) =>
-    Number.isFinite(v)
-      ? { x: nums.length === 1 ? 43 : 3 + (80 * i) / (nums.length - 1), y: y(v) }
-      : null,
-  );
-  const path = points
-    .map((p, i) => (p ? (points[i - 1] ? 'L' : 'M') + p.x + ',' + p.y : ''))
+  if (values.length === 1)
+    return (
+      <svg width="86" height="38" viewBox="0 0 86 38" aria-hidden="true">
+        <circle cx={43} cy={y(values[0])} r={2.5} fill={color(metric)} />
+      </svg>
+    );
+  const path = values
+    .map((v, i) => (i ? 'L' : 'M') + (3 + (80 * i) / (values.length - 1)) + ',' + y(v))
     .join(' ');
   return (
     <svg width="86" height="38" viewBox="0 0 86 38" aria-hidden="true">
@@ -399,14 +419,7 @@ export function Spark({ rows, metric }: { rows: Row[]; metric: string }) {
           <stop offset="1" stopColor={color(metric)} stopOpacity=".015" />
         </linearGradient>
       </defs>
-      {values.length > 1 && values.length === nums.length && (
-        <path fill={`url(#${id})`} d={path + ' L83,' + y(0) + ' L3,' + y(0) + ' Z'} />
-      )}
-      {points.map((p, i) =>
-        p && !points[i - 1] && !points[i + 1] ? (
-          <circle key={i} cx={p.x} cy={p.y} r={2.5} fill={color(metric)} />
-        ) : null,
-      )}
+      <path fill={`url(#${id})`} d={path + ' L83,' + y(0) + ' L3,' + y(0) + ' Z'} />
       <path fill="none" stroke={color(metric)} strokeWidth="1.8" strokeLinejoin="round" d={path} />
     </svg>
   );

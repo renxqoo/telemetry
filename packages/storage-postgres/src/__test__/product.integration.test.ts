@@ -3431,3 +3431,98 @@ describe('PostgreSQL product storage capabilities', () => {
     }
   });
 });
+
+it('漏斗能区分原始事件、可关联用户和按顺序到达用户，路径折叠不消耗步数', async () => {
+  const projectId = randomUUID();
+  const analytics = makeStore('query').analytics!;
+  const now = Date.now();
+  const range = {
+    from: new Date(now - 60000).toISOString(),
+    to: new Date(now + 60000).toISOString(),
+  };
+  await makeStore('collector').writer.appendBatch(
+    {
+      scope: {
+        projectId,
+        environment: 'production',
+        service: 'web',
+        source: 'browser',
+        release: '1',
+        buildId: 'b',
+        policyVersion: '1',
+        retentionDays: 30,
+        receiptDays: 7,
+      },
+      events: [
+        ['start', 'a'],
+        ['start', 'a'],
+        ['pulse', 'a'],
+        ['done', 'a'],
+        ['done', 'b'],
+        ['done', ''],
+      ].map(([name, id], i) => ({
+        payload: {
+          id: randomUUID(),
+          occurred_at: new Date(now - 6000 + i * 500).toISOString(),
+          kind: 'event' as const,
+          name: name!,
+          properties: {},
+          context: id ? { user_id: id, route: i === 0 ? '/first' : '/other' } : {},
+        },
+        digest: String(i).repeat(64),
+      })),
+    },
+    operation(),
+  );
+  const funnel = await analytics.funnel(
+    {
+      ...range,
+      steps: [{ name: 'start' }, { name: 'done' }],
+      window_seconds: 3600,
+      group_by: 'service',
+    },
+    access(projectId),
+    operation(),
+  );
+  expect.soft(funnel.steps).toMatchObject([
+    { event_count: 2, identifiable_users: 1, users: 1 },
+    { event_count: 3, identifiable_users: 2, users: 1 },
+  ]);
+  expect(funnel.groups?.[0].steps[1]).not.toHaveProperty('event_count');
+  const path = await analytics.path(
+    {
+      ...range,
+      direction: 'forward',
+      mode: 'event',
+      anchor_event: 'start',
+      max_steps: 2,
+      session_gap_seconds: 1800,
+      limit: 10,
+      collapse_repeats: true,
+      filters: [{ field: 'name', op: 'neq', value: 'pulse' }],
+    },
+    access(projectId),
+    operation(),
+  );
+  expect(path.top_paths[0]?.path).toEqual(['start', 'done']);
+  for (const collapsed of [true, false]) {
+    const scoped = await analytics.path(
+      {
+        ...range,
+        direction: 'forward',
+        mode: 'event',
+        anchor_event: 'start',
+        anchor_route: '/first',
+        max_steps: 2,
+        session_gap_seconds: 1800,
+        limit: 10,
+        collapse_repeats: collapsed,
+      },
+      access(projectId),
+      operation(),
+    );
+    expect
+      .soft(scoped.top_paths)
+      .toMatchObject([{ path: collapsed ? ['start', 'pulse'] : ['start', 'start'], count: 1 }]);
+  }
+});

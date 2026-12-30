@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { EventPicker } from './event-picker';
 import { ArrowUp, Plus, X } from 'lucide-react';
 import { Button, DataTable, useApp } from './common';
 import { Fields } from './editor';
@@ -14,9 +16,39 @@ export function FunnelSteps({
   set: (rows: Row[]) => void;
 }) {
   const { project } = useApp();
-  const names = Object.keys(catalog.events ?? {});
+  const templates: Record<string, string[]> = {
+    注册: ['开始注册', '注册成功'],
+    激活: ['注册成功', '首次有效使用'],
+    购买: ['查看商品', '开始结账', '支付成功'],
+  };
+  const [scenario, select] = useState('');
+  const hints = templates[scenario];
+
   return (
     <div className="stack bi-steps">
+      <div className="row">
+        <span>漏斗模板</span>
+        {Object.entries(templates).map(([key, stepsInTemplate]) => (
+          <Button
+            key={key}
+            size="sm"
+            variant="outline"
+            aria-pressed={scenario === key}
+            disabled={steps.some((step) => Object.values(step).some(Boolean))}
+            onClick={() => {
+              select(key);
+              set(stepsInTemplate.map(() => ({ name: '' })));
+            }}
+          >
+            {key}
+          </Button>
+        ))}
+        <small>
+          {hints
+            ? hints.join(' → ') + ' · 请为各步骤选择实际事件'
+            : '空白漏斗可选择场景，或直接选择事件'}
+        </small>
+      </div>
       {steps.map((step, index) => {
         const { name, service, ...rules } = step;
         const update = (value: Row) => set(steps.map((s, i) => (i === index ? value : s)));
@@ -24,21 +56,17 @@ export function FunnelSteps({
         return (
           <div key={index} className="formbox">
             <div className="row">
-              <b>{title}</b>
-              <select
-                aria-label={title + ' 事件'}
+              <b>
+                {title}
+                {hints?.[index] && <small> · {hints[index]}</small>}
+              </b>
+              <EventPicker
+                name={title + ' 事件'}
                 value={name}
-                onChange={(e) => update({ ...step, name: e.target.value })}
-              >
-                <option value="">请选择事件</option>
-                {name && !names.includes(name) && <option value={name}>{name}</option>}
-                {names.map((n) => (
-                  <option key={n} value={n}>
-                    {eventLabel(n, catalog.event_labels ?? {})}
-                    {catalog.event_labels?.[n] ? ' · ' + n : ''}
-                  </option>
-                ))}
-              </select>
+                catalog={catalog}
+                service={service}
+                change={(next) => update({ ...step, name: next })}
+              />
               <select
                 aria-label={title + ' 服务'}
                 value={service ?? ''}
@@ -57,6 +85,7 @@ export function FunnelSteps({
                 onClick={() => {
                   const items = steps.slice();
                   items.splice(index, 1);
+                  select('');
                   items.splice(index - 1, 0, step);
                   set(items);
                 }}
@@ -68,7 +97,10 @@ export function FunnelSteps({
                 size="icon"
                 disabled={steps.length <= 2}
                 aria-label={'删除' + title}
-                onClick={() => set(steps.filter((_, i) => i !== index))}
+                onClick={() => {
+                  select('');
+                  set(steps.filter((_, i) => i !== index));
+                }}
               >
                 <X />
               </Button>
@@ -85,7 +117,10 @@ export function FunnelSteps({
         size="sm"
         variant="outline"
         disabled={steps.length >= 8}
-        onClick={() => set([...steps, { name: '' }])}
+        onClick={() => {
+          select('');
+          set([...steps, { name: '' }]);
+        }}
       >
         <Plus />
         添加步骤
@@ -104,14 +139,25 @@ export function FunnelChart({
   drill?: (patch: Row) => void;
 }) {
   const steps: Row[] = data.steps;
+  if (!steps.length) return <p>没有可展示的漏斗步骤</p>;
+  const windowMs = data.window_seconds * 1000;
+  const short = data.range && Date.parse(data.range.to) - Date.parse(data.range.from) < windowMs;
   const rate = (value: number, base: number) => (base ? display(value, 'conversion_rate') : '—');
   return (
     <div className="stack">
       <div className="between">
-        <h3>整体转化率　{rate(steps[steps.length - 1].conversion_from_start, steps[0].users)}</h3>
+        <h3>
+          整体转化率　{rate(steps[steps.length - 1].conversion_from_start, steps[0].users)} ·{' '}
+          {display(steps.at(-1)!.users)} / {display(steps[0].users)} 人
+          {steps[0].users === 1 && <small className="warn"> · 样本仅 1 人</small>}
+        </h3>
         <small>
-          {drill ? '按首步人数绘制，名单仅包含可识别账号' : '历史报告只读，按首步人数绘制'}
+          {drill ? '按账号、设备或会话去重，名单仅显示可识别账号' : '历史报告只读，按首步人数绘制'}
         </small>
+      </div>
+      <div className="funnel-note">
+        {short && <b>观察时间不足，查询范围短于转化窗口。</b>}
+        各步限所选接收时段，按发生时间匹配。暂未转化表示截至查询结束尚未匹配下一步。可关联人数按身份去重，设置关联字段时仅计入有值的身份。到达人数还需匹配顺序、关联值和时间窗口。
       </div>
       <ol className="bi-funnel">
         {steps.map((row, i) => {
@@ -123,6 +169,11 @@ export function FunnelChart({
                 <small>第 {row.step} 步</small>
                 <b>{eventLabel(row.name, labels)}</b>
                 {labels[row.name] && <small>{row.name}</small>}
+                {row.event_count != null && (
+                  <small>
+                    {display(row.event_count)} 次 · 可关联 {display(row.identifiable_users)} 人
+                  </small>
+                )}
               </div>
               <button
                 className="bi-stage"
@@ -146,7 +197,7 @@ export function FunnelChart({
                   disabled={!drill}
                   onClick={() => drill?.({ drilldown: { step: row.step, status: 'dropped' } })}
                 >
-                  流失 {display(lost)} 人
+                  暂未转化 {display(lost)} 人
                 </Button>
               )}
             </li>

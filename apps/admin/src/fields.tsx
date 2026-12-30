@@ -225,6 +225,7 @@ function Scalar({
   set,
   options,
   suggest = false,
+  descriptions,
   translate = false,
   typed = false,
   required = false,
@@ -235,6 +236,7 @@ function Scalar({
   set: (v: any) => void;
   options?: readonly string[];
   suggest?: boolean;
+  descriptions?: Record<string, string>;
   translate?: boolean;
   typed?: boolean;
   required?: boolean;
@@ -278,7 +280,7 @@ function Scalar({
           />
           <datalist id={listId}>
             {options.filter(Boolean).map((item) => (
-              <option value={item} key={item} />
+              <option value={item} key={item} label={descriptions?.[item]} />
             ))}
           </datalist>
         </>
@@ -320,6 +322,8 @@ function List({
   name,
   parent,
   dataType,
+  suggestions,
+  descriptions,
 }: {
   items: any[];
   change: (values: any[]) => void;
@@ -327,6 +331,8 @@ function List({
   name: string;
   parent: string;
   dataType?: string;
+  suggestions?: readonly string[];
+  descriptions?: Record<string, string>;
 }) {
   function append() {
     if (field === 'steps')
@@ -412,6 +418,9 @@ function List({
               value={value}
               set={update}
               typed={parent === 'filters'}
+              options={suggestions}
+              suggest={!!suggestions}
+              descriptions={descriptions}
               required
             />
             {tools}
@@ -425,12 +434,14 @@ export function Fields({
   value,
   set,
   choices = {},
+  descriptions,
   locked = [],
   parent = '',
 }: {
   value: Row;
   set: (v: Row) => void;
   choices?: Options;
+  descriptions?: Record<string, string>;
   locked?: string[];
   parent?: string;
 }) {
@@ -506,6 +517,8 @@ export function Fields({
             name={name}
             parent={parent}
             dataType={value.type}
+            suggestions={parent === 'sequence' && key === 'steps' ? options : undefined}
+            descriptions={descriptions}
           />
         ) : complex ? (
           <div className="formbox stack">
@@ -533,6 +546,7 @@ export function Fields({
             name={name}
             value={v}
             options={options}
+            descriptions={descriptions}
             suggest={
               !!parent &&
               [

@@ -114,3 +114,8 @@ it('reopens a permitted report by board ID and rejects an invalid link before re
   expect(sharedView(viewer, link + id)).toMatchObject({ valid: true, filters: { id } });
   expect(sharedView(viewer, link + 'invalid')).toMatchObject({ valid: false, filters: {} });
 });
+
+it('微秒级延迟不能舍入为零毫秒', () => {
+  expect(display(0.001, 'p95_ms')).toBe('0.001');
+  expect(display(0, 'p95_ms')).toBe('0');
+});

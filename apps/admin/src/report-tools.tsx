@@ -59,7 +59,7 @@ export function SavePanel({ panel, disabled = false }: { panel: Row; disabled?: 
     <>
       <Button variant="outline" disabled={disabled} onClick={() => show(true)}>
         <BookmarkPlus />
-        保存报告
+        保存到看板
       </Button>
       {open && <SaveDialog panel={panel} close={() => show(false)} />}
     </>
@@ -112,8 +112,8 @@ function SaveDialog({ panel, close }: { panel: Row; close: () => void }) {
   const shared = (target ? current?.definition.visibility : visibility) === 'project';
   return (
     <Drawer
-      name="保存分析报告"
-      desc="看板保留指标和筛选条件，打开时重新计算。请勿在定义中填写敏感信息。"
+      name="保存到看板"
+      desc="保存后可在「自定义看板」打开，系统会根据指标和筛选条件重新计算。请勿在定义中填写敏感信息。"
       close={() => {
         if (!busy) close();
       }}
