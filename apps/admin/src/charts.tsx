@@ -33,6 +33,9 @@ export function color(key: string, i = 0) {
     error_count: '#ed5960',
     span_count: '#09a79c',
     span_error_count: '#ec596d',
+    error_rate: '#ec596d',
+    failed_rate: '#ec596d',
+    cost_micro_usd: '#089579',
     p95_ms: '#8659dc',
     affected_users: '#079d88',
     pending: '#9286d6',
@@ -53,6 +56,7 @@ function lineValues(rows: Row[], key: string): number[] {
   return values.some(Number.isFinite) ? values.map((v) => (Number.isFinite(v) ? v : 0)) : [];
 }
 const compactTicks = Intl.NumberFormat('en', { notation: 'compact' });
+const moneyTicks = Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 4 });
 const percentTicks = Intl.NumberFormat('en', { style: 'percent', maximumSignificantDigits: 3 });
 const rateDomain = [0, (max: number) => max || 1] as const;
 function isRate(key: string) {
@@ -96,6 +100,7 @@ export function Trend({
   const visible = metrics.filter((k) => !hidden.includes(k));
   const shown = visible.length ? visible : metrics;
   const ratesOnly = shown.every(isRate);
+  const costOnly = shown.every((k) => k === 'cost_micro_usd');
   const mixed = !ratesOnly && shown.some(isRate);
   const axis = (key: string) => (mixed && isRate(key) ? 1 : 0);
   const chartHeight = expanded ? Math.max(280, Math.round(window.innerHeight * 0.61)) : height;
@@ -270,8 +275,19 @@ export function Trend({
                       .every(
                         (k) =>
                           k.endsWith('_count') ||
+                          k.endsWith('_tokens') ||
                           [
                             'count',
+                            'sent',
+                            'failed',
+                            'pending',
+                            'suppressed',
+                            'TRACE',
+                            'DEBUG',
+                            'INFO',
+                            'WARN',
+                            'ERROR',
+                            'FATAL',
                             '次数',
                             'affected_users',
                             'unique_users',
@@ -287,8 +303,12 @@ export function Trend({
                   tickLine={false}
                   tickMargin={6}
                   fontSize={11}
-                  width={62}
-                  tickFormatter={(v) => (rate ? percentTicks : compactTicks).format(v)}
+                  width={costOnly ? 88 : 62}
+                  tickFormatter={(v) =>
+                    costOnly
+                      ? '$' + moneyTicks.format(v / 1e6)
+                      : (rate ? percentTicks : compactTicks).format(v)
+                  }
                 />
               ))}
               <Tooltip

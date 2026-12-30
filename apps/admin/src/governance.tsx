@@ -18,7 +18,8 @@ import {
 import { Fields, useEditor } from './editor';
 import { encode, asRows, pick, display, type Row } from './model';
 import { Ranking, Trend } from './charts';
-import { Services, useOverview } from './dashboard';
+import { useOverview } from './dashboard';
+import { Services } from './service-overview';
 
 export function ProjectAdmin() {
   const { project, session, page, environment, go, service, filters, range, can } = useApp();

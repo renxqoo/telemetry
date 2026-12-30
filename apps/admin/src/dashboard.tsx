@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Activity, AlertTriangle, Users, Timer, ArrowUpRight } from 'lucide-react';
+import { Activity, AlertTriangle, Users, Timer, ArrowUpRight, ArrowRight } from 'lucide-react';
 import {
   cellLabel,
   useApp,
@@ -13,18 +13,16 @@ import {
 } from './common';
 import { Trend, Ranking, Spark, color } from './charts';
 import { display, signals, interval, percent, title, type Row } from './model';
+import { Services, hasLatencySamples } from './service-overview';
 
-export function useOverview() {
+export function useOverview(enabled = true) {
   const { scope, project, range } = useApp();
   const kinds = signals(project);
   return useData(
     'monitoring/overview',
     { ...scope, ...range, step: interval(range), signals: kinds, compare: 'previous_period' },
-    !!kinds,
+    enabled && !!kinds,
   );
-}
-export function hasLatencySamples(row: Row) {
-  return row.span_count >= 2;
 }
 function Kpis({ data }: { data: Row }) {
   const { go } = useApp();
@@ -84,46 +82,6 @@ function Kpis({ data }: { data: Row }) {
     </div>
   );
 }
-export function Services({ data }: { data: Row }) {
-  const { go, select, project } = useApp();
-  const rows = project.services
-    .filter((s) => !data.service || data.service === s)
-    .map((service) => {
-      const row = data.services.find((r: Row) => r.service === service);
-      return {
-        ...row,
-        ...(!row || !hasLatencySamples(row) ? { p50_ms: null, p95_ms: null, p99_ms: null } : {}),
-        service,
-        failed_rate: row?.span_count ? row.span_error_count / row.span_count : null,
-      };
-    });
-  return (
-    <Panel name="服务概况" note="点击服务查看操作排行与慢 Span">
-      <DataTable
-        rows={rows}
-        cols={[
-          'service',
-          ...[
-            'event_count',
-            'error_count',
-            'error_rate',
-            'span_count',
-            'span_error_count',
-            'p50_ms',
-            'p95_ms',
-            'p99_ms',
-          ].filter((k) => k in data.totals),
-          ...('span_count' in data.totals ? ['failed_rate'] : []),
-          'last_received_at',
-        ].join(' ')}
-        open={(r) => {
-          select(r.service);
-          go('services');
-        }}
-      />
-    </Panel>
-  );
-}
 export function Overview() {
   const { go, scope, range, can, service } = useApp();
   const query = useOverview();
@@ -169,7 +127,12 @@ export function Overview() {
                 />
               </Panel>
               {'p95_ms' in d.totals ? (
-                <Panel name="链路延迟" note={display(d.totals.span_count) + ' 个 Span · 分位估算'}>
+                <Panel
+                  name="链路延迟"
+                  note={
+                    display(d.totals.span_count) + ' 个 Span · 分位估算，缺少样本的时段按 0 连线'
+                  }
+                >
                   {hasLatencySamples(d.totals) ? (
                     <Trend
                       previous={
@@ -279,44 +242,76 @@ export function Overview() {
   );
 }
 export function Dependencies() {
-  const { scope, range, go } = useApp();
+  const { scope, range, go, select } = useApp();
   const data = usePage('monitoring/dependencies', { ...scope, ...range, step: interval(range) });
   return (
-    <Panel name="服务依赖图" note="只展示已接收且双方可见的父子 Span。点击边打开样例链路。">
+    <Panel
+      name="服务依赖图"
+      note="从调用方指向被调用方，按跨服务调用量排序。选择一行，查看样例链路的全部授权服务。"
+    >
       <Result value={data}>
-        {(d) => (
-          <>
-            <small>
-              未关联父级 {d.missing_parents} · {d.truncated ? '已截断' : '当前窗口'}
-            </small>
-            {!d.items.length && <Empty />}
-            {d.items.map((r: Row, i: number) => (
-              <button
-                className="edge"
-                key={i}
-                onClick={() => go('traces', { trace_id: r.trace_id })}
-              >
-                <b>{r.caller}</b>
+        {(d) => {
+          const calls = d.items.reduce((n: number, r: Row) => n + r.span_count, 0);
+          const failures = d.items.reduce((n: number, r: Row) => n + r.span_error_count, 0);
+          return (
+            <>
+              <div className="channel-summary">
                 <span>
-                  {display(r.span_count)} 次调用 · {display(r.span_error_count)} 失败
-                  {r.span_count > 0 && (
-                    <small>
-                      失败率 {display(r.span_error_count / r.span_count, 'failed_rate')}
-                    </small>
-                  )}
-                  <i
-                    style={{
-                      height: Math.min(12, 1 + Math.log2(r.span_count)),
-                      background: r.span_error_count ? '#ee805b' : '#2da896',
-                    }}
-                  />
+                  本页依赖 <b>{display(d.items.length)}</b>
                 </span>
-                <b>{r.callee}</b>
-              </button>
-            ))}
-            {data.pager}
-          </>
-        )}
+                <span>
+                  调用量 <b>{display(calls)}</b>
+                </span>
+                <span>
+                  失败调用 <b>{display(failures)}</b>
+                </span>
+                <span>
+                  失败率 <b>{display(calls ? failures / calls : null, 'failed_rate')}</b>
+                </span>
+              </div>
+              <div className="between">
+                <small>窗口内未关联父级 {display(d.missing_parents)} 条，未计入依赖</small>
+                <small>{d.truncated && '还有更多依赖 · '}橙色表示失败调用占比</small>
+              </div>
+              {!d.items.length && (
+                <Empty text="当前范围没有可关联的跨服务调用，可扩大时间范围或检查父子 Span 是否都已上报。" />
+              )}
+              {d.items.map((r: Row) => {
+                const ratio = r.span_count > 0 ? r.span_error_count / r.span_count : null;
+                return (
+                  <button
+                    type="button"
+                    className="service-link"
+                    key={JSON.stringify([r.caller, r.callee])}
+                    onClick={() => {
+                      if (scope.service) select('');
+                      go('traces', { trace_id: r.trace_id });
+                    }}
+                  >
+                    <span className="link-direction">
+                      <b>{r.caller}</b>
+                      <ArrowRight size={18} aria-label="调用" />
+                      <b>{r.callee}</b>
+                    </span>
+                    <span className="link-volume">
+                      <span>{display(r.span_count)} 次调用</span>
+                      <span className="meter">
+                        <i style={{ width: (ratio ?? 0) * 100 + '%' }} />
+                      </span>
+                    </span>
+                    <span className="link-failure">
+                      {display(r.span_error_count)} 次失败 · {display(ratio, 'failed_rate')}
+                    </span>
+                    <span className="link-open">
+                      样例链路 <ArrowUpRight size={14} />
+                    </span>
+                  </button>
+                );
+              })}
+              {data.pager}
+            </>
+          );
+        }}
       </Result>
     </Panel>
   );

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Cpu, DollarSign, GitBranch, Layers, Timer } from 'lucide-react';
 import { Button, DataTable, Panel, Result, useApp, useData } from './common';
 import { Trend } from './charts';
@@ -42,7 +43,14 @@ function LlmKpis({ totals }: { totals: Row }) {
   );
 }
 
+const trends: Record<string, string> = {
+  调用量: 'request_count error_count fallback_count',
+  'Token 用量': 'input_tokens output_tokens total_tokens',
+  费用: 'cost_micro_usd',
+  首包延迟: 'p50_ttft_ms p95_ttft_ms p99_ttft_ms',
+};
 export function LlmObservability() {
+  const [trend, choose] = useState('调用量');
   const { scope, range, go, can, focus } = useApp();
   const queryParams = { ...scope, ...range, step: interval(range) };
   const overview = useData('llm/overview', queryParams);
@@ -100,7 +108,25 @@ export function LlmObservability() {
             <LlmKpis totals={d.totals ?? {}} />
             <Panel
               name="AI 调用与费用趋势"
-              note={'按接收时间汇总 · 最近接收 ' + display(d.totals.last_received_at)}
+              tools={
+                <div className="bi-switch metric-switch" role="group" aria-label="AI 趋势指标">
+                  {Object.keys(trends).map((k) => (
+                    <button
+                      type="button"
+                      key={k}
+                      aria-pressed={trend === k}
+                      onClick={() => choose(k)}
+                    >
+                      {k}
+                    </button>
+                  ))}
+                </div>
+              }
+              note={
+                '按接收时间汇总 · 最近接收 ' +
+                display(d.totals.last_received_at) +
+                (trend === '首包延迟' ? ' · 缺少样本的时段按 0 连线' : '')
+              }
             >
               <Trend
                 rows={(d.series ?? []).map((row: Row, i: number) => ({
@@ -108,7 +134,9 @@ export function LlmObservability() {
                   from: row.at,
                   to: d.series[i + 1]?.at ?? range.to,
                 }))}
-                keys="request_count error_count fallback_count"
+                key={trend}
+                keys={trends[trend]}
+                style={trend === '首包延迟' ? 'line' : 'area'}
               />
             </Panel>
           </>
@@ -137,14 +165,17 @@ export function LlmObservability() {
                 )}
               </Result>
             </Panel>
-            <Panel name="模型路由降级" note="记录主模型失败后切换至备模型的链路与接管成功率">
+            <Panel
+              name="模型路由降级"
+              note="点击供应商查看降级样例链路，成功率按备模型接管结果计算。"
+            >
               <Result value={fallbacks}>
                 {(d) => (
                   <DataTable
                     rows={d.items ?? []}
                     cols="provider fallback_from model fallback_count error_count success_rate cost_micro_usd"
                     open={(row) => {
-                      if (row.sample_trace_id) go('traces');
+                      if (row.sample_trace_id) go('traces', { trace_id: row.sample_trace_id });
                     }}
                   />
                 )}

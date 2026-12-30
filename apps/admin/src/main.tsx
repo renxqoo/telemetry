@@ -96,6 +96,7 @@ import './styles/reports.css';
 import './styles/review.css';
 import './styles/connections.css';
 import './styles/studio.css';
+import './styles/monitoring.css';
 const Connections = lazy(() => import('./connections').then((m) => ({ default: m.Connections })));
 const LiveDebug = lazy(() => import('./live-debug').then((m) => ({ default: m.LiveDebug })));
 const BusinessOverview = lazy(() =>

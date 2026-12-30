@@ -189,8 +189,15 @@ test('operators can inspect populated dashboards, open project policy settings a
   await page.getByRole('button', { name: 'CheckoutError' }).first().click();
   await expect(page.getByText('标记解决')).toBeVisible();
   await nav('服务依赖');
-  await page.locator('.edge').first().click();
+  await page.getByLabel('服务', { exact: true }).selectOption('web');
+  await page.getByRole('button', { name: /web 调用 api .*样例链路/ }).click();
   await expect(page.locator('.water')).toHaveCount(2);
+  await expect(page.locator('.water').filter({ hasText: 'GET /checkout' })).toBeVisible();
+  await expect(page.locator('.water').filter({ hasText: 'POST /payments' })).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: '服务依赖图' })).toBeVisible();
+  await expect(page.getByLabel('服务', { exact: true })).toHaveValue('web');
+  await page.getByLabel('服务', { exact: true }).selectOption('');
   await nav('自定义看板');
   await page.getByText('新建看板').click();
   await page.getByLabel('名称', { exact: true }).fill('Core metrics');
@@ -675,4 +682,33 @@ test.describe('浏览器地域', () => {
     await expect(page.locator('.geo-quality')).toContainText('75.00%');
     await expect(page.locator('.geo-quality')).toContainText('缺少客户端地址 1 条');
   });
+});
+
+test('服务监控窄屏能对比延迟，查看失败操作后仍只展示失败记录', async ({ adminPage: page }) => {
+  await navigate(page, '服务监控');
+  await page.setViewportSize({ width: 390, height: 844 });
+  const comparison = page.getByLabel('服务对比', { exact: true });
+  await expect(comparison.getByRole('button').first()).toContainText('web');
+  expect(await comparison.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await comparison.getByRole('button').first().click();
+  await expect(page.getByLabel('服务', { exact: true })).toHaveValue('web');
+  await page.getByRole('button', { name: '只看失败', exact: true }).click();
+  const operation = page.getByRole('button', { name: 'GET /checkout', exact: true });
+  await expect(operation.locator('xpath=ancestor::tr')).toContainText('70');
+  await operation.click();
+  await expect(page.getByLabel('状态码', { exact: true })).toHaveValue('2');
+  await expect(page.getByText('本页 70 条', { exact: true })).toBeVisible();
+  const statuses = page.locator('.span-detail tbody td[data-field="status_code"]');
+  await expect(statuses).toHaveText(Array.from({ length: 70 }, () => '错误'));
+  for (const panel of ['.operation-ranking', '.span-detail']) {
+    const table = page.locator(panel + ' .gridscroll');
+    expect(await table.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  }
+  await page.getByRole('button', { name: /大于 25 ms，至多 50 ms/ }).click();
+  await expect(statuses).toHaveText(Array.from({ length: 22 }, () => '错误'));
+  const values = await page.locator('.span-detail td[data-field="duration_ms"]').allTextContents();
+  expect(values.every((v) => Number(v) > 25 && Number(v) <= 50)).toBe(true);
+  expect(values).toContain('50');
+  await page.getByRole('button', { name: '清除耗时' }).click();
+  await expect(statuses).toHaveCount(70);
 });

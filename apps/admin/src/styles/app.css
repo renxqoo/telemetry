@@ -553,34 +553,15 @@ tr:last-child td {
   box-shadow: 0 1px 3px #0a20351a;
   font-weight: 610;
 }
-.edge,
 .water {
   display: flex;
   align-items: center;
   gap: 12px;
   justify-content: space-between;
 }
-.edge b {
-  border-radius: 10px;
-  padding: 15px;
-  background: var(--tone);
-  color: var(--blue);
-}
-.edge span,
 .water div {
   flex: 1;
   position: relative;
-}
-.edge i {
-  display: block;
-  margin-top: 7px;
-  border-radius: 10px;
-}
-.edge i:after {
-  content: '▶';
-  position: absolute;
-  right: -6px;
-  bottom: -7px;
 }
 .water {
   width: 100%;

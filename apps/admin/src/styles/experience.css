@@ -271,7 +271,6 @@ article {
 .legend button:enabled:hover,
 .ranking button:enabled:hover,
 .tabs button:hover,
-.edge:hover,
 .water:hover,
 .water[aria-pressed='true'] {
   background: var(--tone);
@@ -565,19 +564,6 @@ article > .tabs {
   letter-spacing: -0.4px;
   font-weight: 650;
 }
-.edge {
-  padding: 10px;
-  border-radius: 10px;
-  font-size: 13px;
-}
-.edge b {
-  overflow-wrap: anywhere;
-  max-width: 30%;
-  min-width: 15%;
-}
-.edge small {
-  display: block;
-}
 .water {
   border-radius: 5px;
   font-size: 13px;
@@ -798,13 +784,6 @@ article[data-page='me'] form {
   }
   .gridscroll td.actions {
     padding: 5px;
-  }
-  .edge {
-    gap: 6px;
-    padding-inline: 2px;
-  }
-  .edge b {
-    padding: 9px;
   }
   .expanded-chart {
     padding: 14px;

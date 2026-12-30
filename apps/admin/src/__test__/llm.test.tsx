@@ -1,3 +1,4 @@
+import { page } from 'vitest/browser';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it } from 'vitest';
@@ -5,7 +6,7 @@ import { Context, type Workspace } from '../common';
 import { LlmObservability } from '../llm';
 
 describe('LlmObservability admin page', () => {
-  it('renders exact micro-USD formatting and null-denominator placeholders with zero alerts', async () => {
+  it('shows exact dollar costs in the trend, handles null metrics and opens the selected fallback trace', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -26,7 +27,16 @@ describe('LlmObservability admin page', () => {
           p95_ttft_ms: 200,
           avg_tps: null,
         },
-        series: [],
+        series: [
+          {
+            at: '2026-12-24T00:00:00.000Z',
+            request_count: 3,
+            error_count: 1,
+            fallback_count: 1,
+            cost_micro_usd: 15850,
+            total_tokens: 4900,
+          },
+        ],
       },
       'llm/models': {
         items: [
@@ -74,6 +84,7 @@ describe('LlmObservability admin page', () => {
         ],
       },
     };
+    let opened: unknown;
     const workspace = {
       session: { id: 's1' },
       project: {
@@ -88,7 +99,9 @@ describe('LlmObservability admin page', () => {
       range: { from: '2026-12-24T00:00:00.000Z', to: '2026-12-24T01:00:00.000Z' },
       scope: { environment: 'production' },
       page: 'llm',
-      go: () => {},
+      go: (view: string, filters: unknown) => {
+        opened = { view, filters };
+      },
       select: () => {},
       can: (...perms: string[]) => perms.includes('read:traces'),
       request: async (path: string) => responses[path] ?? { items: [] },
@@ -108,6 +121,11 @@ describe('LlmObservability admin page', () => {
       expect(host.textContent).toContain('claude-sonnet-4');
       expect(host.textContent).toContain('平均 TPS —');
       expect(host.querySelectorAll('[role=alert]')).toHaveLength(0);
+      await page.getByRole('button', { name: 'anthropic', exact: true }).click();
+      expect(opened).toEqual({ view: 'traces', filters: { trace_id: 'a'.repeat(32) } });
+      await page.getByRole('button', { name: '费用', exact: true }).click();
+      await page.getByRole('button', { name: '表格', exact: true }).click();
+      expect(host.querySelector('.trend table')?.textContent).toContain('$0.015850');
     } finally {
       root.unmount();
       host.remove();

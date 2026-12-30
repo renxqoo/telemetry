@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   useApp,
+  cellLabel,
   usePage,
   useData,
   Panel,
@@ -16,7 +17,9 @@ import {
 import { Ranking, Trend } from './charts';
 import { encode, duration, display, pick, interval, type Row } from './model';
 import { useEditor } from './editor';
-import { Services, useOverview, hasLatencySamples } from './dashboard';
+import { useOverview } from './dashboard';
+import { Services, hasLatencySamples } from './service-overview';
+import { TraceFilters, DurationDistribution } from './trace-analysis';
 
 const levels = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'];
 function Related({ record: r }: { record: Row }) {
@@ -401,8 +404,8 @@ function Waterfall({ rows }: { rows: Row[] }) {
 export function Traces() {
   const { scope, range, filters, page, go, environment, can, service, select } = useApp();
   const trace = filters.trace_id;
-  const overview = useOverview();
   const allowed = can('read:traces');
+  const overview = useOverview(page === 'services' || !allowed);
   const op = usePage(
     'monitoring/operations',
     { ...scope, ...range, step: interval(range), ...pick(filters, 'status_code name sort') },
@@ -428,18 +431,51 @@ export function Traces() {
       {page === 'services' && (
         <Result value={overview}>{(d) => <Services data={{ ...d, service }} />}</Result>
       )}
-      <Filters
-        fields="trace_id name status_code min_duration_ns max_duration_ns sort"
-        value={filters}
-        apply={(v) => go(page, v)}
-        choices={{ status_code: ['0', '1', '2'], sort: ['count', 'p95_ms', 'error_count'] }}
-      />
+      <TraceFilters />
       {!trace && (
         <Result value={op}>
           {(d) => (
             <>
+              <div className="channel-summary trace-summary">
+                <span>
+                  操作匹配 Span <b>{display(d.totals.span_count)}</b>
+                </span>
+                <span>
+                  失败 <b>{display(d.totals.span_error_count)}</b>
+                </span>
+                <span>
+                  失败率{' '}
+                  <b>
+                    {display(
+                      d.totals.span_count ? d.totals.span_error_count / d.totals.span_count : null,
+                      'failed_rate',
+                    )}
+                  </b>
+                </span>
+                <span>
+                  P95{' '}
+                  <b>
+                    {hasLatencySamples(d.totals) && d.totals.p95_ms != null
+                      ? display(d.totals.p95_ms, 'p95_ms') + ' ms'
+                      : '—'}
+                  </b>
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-pressed={filters.status_code === '2'}
+                  onClick={() =>
+                    go(page, {
+                      ...filters,
+                      status_code: filters.status_code === '2' ? undefined : '2',
+                    })
+                  }
+                >
+                  {filters.status_code === '2' ? '查看全部状态' : '只看失败'}
+                </Button>
+              </div>
               <div className="duo">
-                <Panel name="延迟分位" note="按直方图估算 · 耗时上下限仅筛选明细">
+                <Panel name="延迟分位" note="按直方图估算，缺少样本的时段按 0 连线">
                   {hasLatencySamples(d.totals) ? (
                     <Trend rows={d.series} keys="p50_ms p95_ms p99_ms" style="line" />
                   ) : (
@@ -448,27 +484,13 @@ export function Traces() {
                     />
                   )}
                 </Panel>
-                <Panel name="耗时分布" note="按上界显示毫秒，点击筛选 Span">
-                  <Trend
-                    rows={d.totals.buckets.map((count: number, i: number) => ({
-                      count,
-                      name: d.bounds_ms[i] ?? '溢出',
-                      i,
-                    }))}
-                    x="name"
-                    keys="count"
-                    style="bar"
-                    choose={(r) =>
-                      go(page, {
-                        ...filters,
-                        min_duration_ns: r.i ? d.bounds_ms[r.i - 1] * 1e6 + 1 : 0,
-                        max_duration_ns: d.bounds_ms[r.i] ? d.bounds_ms[r.i] * 1e6 : undefined,
-                      })
-                    }
-                  />
-                </Panel>
+                <DurationDistribution data={d} />
               </div>
-              <Panel name="操作排行" note="不足 2 个 Span 的操作不展示延迟分位数">
+              <Panel
+                name="操作排行"
+                className="operation-ranking"
+                note="点击操作名查看明细，保留状态和耗时条件。少于 2 个 Span 时不展示延迟分位数。"
+              >
                 <DataTable
                   rows={d.items}
                   cols="name service span_count span_error_count p50_ms p95_ms p99_ms"
@@ -477,7 +499,7 @@ export function Traces() {
                   }
                   open={(r) => {
                     select(r.service);
-                    go(page, { name: r.name });
+                    go(page, { ...filters, name: r.name });
                   }}
                 />
                 {op.pager}
@@ -488,6 +510,8 @@ export function Traces() {
       )}
       <Panel
         name={trace ? '链路瀑布 · ' + trace : 'Span 明细'}
+        className={trace ? 'trace-detail' : 'span-detail'}
+        note={trace ? undefined : '按接收时间倒序排列，点击记录查看链路瀑布。'}
         tools={
           trace &&
           service && (
@@ -501,7 +525,10 @@ export function Traces() {
           {(d) => (
             <>
               {trace ? (
-                <Waterfall rows={d.items} />
+                <Waterfall
+                  key={JSON.stringify([trace, service, range, d.items[0]?.span_id])}
+                  rows={d.items}
+                />
               ) : (
                 <DataTable
                   rows={d.items.map((r: Row) => ({
@@ -510,6 +537,18 @@ export function Traces() {
                     status_code: r.status?.code,
                   }))}
                   cols="received_at service name duration_ms status_code trace_id"
+                  format={(key, r) =>
+                    key === 'status_code' ? (
+                      <span
+                        className="badge"
+                        data-value={
+                          r.status_code === 2 ? 'failed' : r.status_code === 1 ? 'sent' : undefined
+                        }
+                      >
+                        {cellLabel(r.status_code, key)}
+                      </span>
+                    ) : undefined
+                  }
                   open={(r) => go('traces', { trace_id: r.trace_id })}
                 />
               )}

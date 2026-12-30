@@ -268,6 +268,8 @@ export function cellLabel(cell: unknown, key: string) {
       ? cell.join('、') || '—'
       : Object.keys(cell).length + ' 项';
   const value = display(cell, key);
+  if (key === 'status_code' && cell != null)
+    return ['未设置', '正常', '错误'][Number(cell)] ?? value;
   return key === 'state' || key === 'status' ? optionName(key, value) : value;
 }
 export function DataTable({
@@ -565,7 +567,9 @@ export function Filters({
   value,
   apply,
   choices = {},
+  validate,
 }: {
+  validate?: (value: Row) => string | undefined;
   fields: string;
   value: Row;
   apply: (v: Row) => void;
@@ -604,6 +608,12 @@ export function Filters({
         const values = Object.fromEntries(
           [...new FormData(e.currentTarget)].filter(([, v]) => v !== ''),
         );
+        const problem = validate?.(values);
+        if (problem) {
+          expand(true);
+          fail(problem);
+          return;
+        }
         if (values.span_id && !values.trace_id) {
           expand(true);
           fail('按 Span ID 查询时请同时填写 Trace ID');

@@ -55,6 +55,24 @@ async function withScreen(
   }
 }
 
+it('shows whole delivery counts on the axis even when only one message was sent', async () => {
+  await withScreen(
+    <Trend
+      keys="sent failed pending suppressed"
+      style="bar"
+      rows={[{ from: 'a', sent: 1, failed: 0, pending: 0, suppressed: 0 }]}
+    />,
+    async (root) => {
+      const ticks = () =>
+        Array.from(root.querySelectorAll('svg text'), (t) => t.textContent ?? '').filter((v) =>
+          /^\d/.test(v),
+        );
+      await expect.poll(ticks).toContain('1');
+      expect(ticks()).toContain('0');
+      expect(ticks().every((v) => Number.isInteger(Number(v)))).toBe(true);
+    },
+  );
+});
 it('keeps the last comparison bucket when only the preceding period crosses an hour', async () => {
   await withScreen(
     <Trend
