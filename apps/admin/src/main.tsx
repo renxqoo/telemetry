@@ -257,6 +257,7 @@ const hints: Record<string, string> = {
   applications: '管理项目内的应用标识与采集状态',
   environments: '配置项目环境、默认选择和采集开关',
   debug: '查看最近 15 分钟的事件与拒绝样本',
+  accounts: '查询账号归属、变更历史与组织成员，管理绑定关系',
   governance: '登记事件、定义属性并管理事件映射',
   members: '管理成员身份与项目访问范围',
   health: '检查实例就绪状态与配置版本',

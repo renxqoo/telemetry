@@ -813,3 +813,67 @@ test('接入中心固定操作列完整显示操作按钮', async ({ adminPage: 
     }
   }
 });
+
+test('账号关系查询不再整行拉伸，空别名就地提示并避免发送 400 请求', async ({ adminPage: page }) => {
+  await navigate(page, '账号与组织');
+  const type = page.getByLabel('查询类型', { exact: true });
+  const namespace = page.getByLabel('命名空间', { exact: true });
+  const external = page.getByLabel('外部标识', { exact: true });
+  const submit = page.getByRole('button', { name: '查询关系' });
+  const queries: unknown[] = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('/v1/accounts/query')) queries.push(request.postDataJSON().query);
+  });
+  await submit.waitFor();
+  for (const width of [1440, 920]) {
+    await page.setViewportSize({ width, height: 844 });
+    const positions = await Promise.all(
+      [type, namespace, external, submit].map((field) =>
+        field.evaluate((el) => el.getBoundingClientRect().top),
+      ),
+    );
+    expect(Math.max(...positions) - Math.min(...positions)).toBeLessThanOrEqual(1);
+  }
+  await submit.click();
+  await expect(namespace).toHaveAccessibleDescription('请填写命名空间');
+  await expect(external).toHaveAccessibleDescription('请填写外部标识');
+  await expect(namespace).toBeFocused();
+  await namespace.fill('CRM');
+  await external.fill('中'.repeat(43));
+  await submit.click();
+  await expect(namespace).toHaveAccessibleDescription(/小写字母/);
+  await expect(external).toHaveAccessibleDescription(/128 字节/);
+  expect(queries).toEqual([]);
+  await namespace.fill('crm');
+  await external.fill('no-match');
+  await external.press('Enter');
+  await expect(page.getByRole('alert')).toContainText('未找到匹配的记录');
+  expect(queries).toEqual([{ action: 'resolve', namespace: 'crm', external_id: 'no-match' }]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await type.selectOption('erasure');
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.getByLabel('任务标识').fill('invalid');
+  await submit.click();
+  await expect(page.getByLabel('任务标识')).toHaveAccessibleDescription(/UUID/);
+  await type.selectOption('behavior');
+  await page.getByLabel('账号 ID', { exact: true }).fill('acct');
+  await page.getByLabel('开始', { exact: true }).fill('2026-01-01T00:00');
+  await page.getByLabel('结束', { exact: true }).fill('2026-04-02T00:00');
+  await submit.click();
+  await expect(page.getByLabel('结束', { exact: true })).toHaveAccessibleDescription(/90 天/);
+  expect(
+    await page.locator('article').evaluate((el) => el.scrollWidth - el.clientWidth),
+  ).toBeLessThanOrEqual(1);
+  expect(queries).toHaveLength(1);
+  await page.getByLabel('结束', { exact: true }).fill('2026-01-02T00:00');
+  await submit.click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  expect(queries[1]).toMatchObject({ action: 'behavior', account_id: 'acct' });
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await type.selectOption('history');
+  await page.getByLabel('账号 ID', { exact: true }).fill('acct');
+  await submit.click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  expect(queries[2]).toEqual({ action: 'history', account_id: 'acct' });
+});

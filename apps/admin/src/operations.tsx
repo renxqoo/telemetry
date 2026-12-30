@@ -8,14 +8,14 @@ import {
   Result,
   DataTable,
   Filters,
-  Choice,
   Drawer,
-  Failure,
   useApp,
   useData,
   usePage,
 } from './common';
-import { useEditor, Fields } from './editor';
+import { useEditor } from './editor';
+import { AccountQuery } from './account-query';
+import { Link2, Merge, Undo2, Building2, Trash2 } from 'lucide-react';
 import { encode, pick, period, interval, display, title, type Row } from './model';
 import { lazy } from 'react';
 const UserDirectory = lazy(() => import('./pivot').then((m) => ({ default: m.UserDirectory })));
@@ -308,7 +308,7 @@ export function Deliveries() {
   );
 }
 export function People() {
-  const { page, environment, range, scope, can, filters, go, request, project } = useApp();
+  const { page, environment, range, scope, can, filters, go, project } = useApp();
   const { user_id: id } = filters;
   const catalog = useData('analytics/catalog', { environment }, !!id && can('read:events'));
   const profile = useData('users/' + encode(id) + '/profile', { environment }, !!id);
@@ -320,27 +320,27 @@ export function People() {
     { ...scope, ...range, signals: available.join(',') },
     !!id && can('read:events'),
   );
-  const [data, show] = useState<Row>(),
-    [error, fail] = useState<unknown>();
+  const [data, show] = useState<Row>();
   const { edit, editor } = useEditor();
-  const actions: Row = {
-    resolve: { namespace: '', external_id: '' },
-    history: { account_id: '' },
-    profile: { user_id: id ?? '' },
-    behavior: { account_id: '', ...range },
-    organization: { organization_id: '' },
-    erasure: { job_id: '' },
-  };
-  const writes: Row = {
-    bind: {
-      links: [{ namespace: '', external_id: '', account_id: null, expected_account_id: null }],
+  const writes = [
+    {
+      action: 'bind',
+      name: '绑定或解绑',
+      icon: Link2,
+      value: {
+        links: [{ namespace: '', external_id: '', account_id: null, expected_account_id: null }],
+      },
     },
-    merge: { source: '', target: '' },
-    undo: { change_id: '' },
-    organization: { organization_id: '', expected_version: 0, members: [], properties: {} },
-    forget: { account_id: '' },
-  };
-  const [query, set] = useState<Row>({ action: 'resolve', ...actions.resolve });
+    { action: 'merge', name: '合并', icon: Merge, value: { source: '', target: '' } },
+    { action: 'undo', name: '撤销', icon: Undo2, value: { change_id: '' } },
+    {
+      action: 'organization',
+      name: '组织关系',
+      icon: Building2,
+      value: { organization_id: '', expected_version: 0, members: [], properties: {} },
+    },
+    { action: 'forget', name: '遗忘', icon: Trash2, value: { account_id: '' } },
+  ];
   return (
     <>
       {page === 'people' && (
@@ -378,41 +378,20 @@ export function People() {
           )}
         </>
       )}
-      {page === 'accounts' && can('read:events') && (
-        <Panel name="账号、别名与组织" note="查询账号关系需要当前项目全部服务的权限。">
-          <Choice
-            translate
-            value={query.action}
-            label="查询类型"
-            options={Object.keys(actions)}
-            onChange={(action) => set({ action, ...actions[action] })}
-          />
-          <Fields value={query} set={set} locked={['action']} />
-          <Button
-            onClick={() => {
-              fail(undefined);
-              void request('accounts/query', {}, 'POST', { environment, query })
-                .then(show)
-                .catch(fail);
-            }}
-          >
-            查询关系
-          </Button>
-          <Failure error={error} />
-        </Panel>
-      )}
+      {page === 'accounts' && can('read:events') && <AccountQuery show={show} />}
       {page === 'accounts' && can('admin:control') && (
         <Panel name="管理账号关系">
           <div className="row">
-            {Object.entries(writes).map(([action, v], i) => (
+            {writes.map(({ action, name, icon: Icon, value }) => (
               <Button
                 variant="outline"
                 key={action}
+                className={action === 'forget' ? 'text-destructive' : undefined}
                 onClick={() =>
                   edit({
-                    name: action,
+                    name,
                     path: 'accounts/manage',
-                    value: { ...v, action },
+                    value: { ...value, action },
                     locked: ['action'],
                     transform: (change) => ({ change, environment, projects: [project.id] }),
                     danger: true,
@@ -420,7 +399,8 @@ export function People() {
                   })
                 }
               >
-                {['绑定或解绑', '合并', '撤销', '组织关系', '遗忘'][i]}
+                <Icon />
+                {name}
               </Button>
             ))}
           </div>

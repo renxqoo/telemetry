@@ -929,3 +929,63 @@ article[data-page='me'] form {
     text-align: left;
   }
 }
+
+.account-panel {
+  container-type: inline-size;
+}
+.account-query {
+  display: flex;
+  align-items: flex-start;
+  gap: clamp(10px, 1.4cqi, 14px);
+  max-width: 1080px;
+}
+.account-query label {
+  flex: 1;
+  min-width: 0;
+  line-height: 20px;
+}
+.account-query label:first-child {
+  flex: 0 0 clamp(144px, 20cqi, 180px);
+}
+.account-query input,
+.account-query select {
+  font-weight: 400;
+}
+.account-query select {
+  height: 36px;
+  width: 100%;
+}
+.account-query small {
+  color: var(--destructive);
+  line-height: 1.5;
+}
+.account-query button {
+  margin-top: 26px;
+}
+.account-query input[type='datetime-local'] {
+  font-family: inherit;
+  padding-inline: 8px;
+}
+@container (max-width: 970px) {
+  .account-query:has(input[type='datetime-local']) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .account-query:has(input[type='datetime-local']) button {
+    margin-top: 0;
+    justify-self: start;
+  }
+}
+@container (max-width: 595px) {
+  .account-query,
+  .account-query:has(input[type='datetime-local']) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .account-query button,
+  .account-query:has(input[type='datetime-local']) button {
+    justify-self: stretch;
+    margin-top: 0;
+  }
+}
