@@ -34,6 +34,7 @@ import { useEditor, Fields, compact } from './editor';
 import { Trend } from './charts';
 import { FormulaResult } from './report-formula';
 import { ShareBoard } from './report-tools';
+import { PageRows, GoalRows, PageNumbers } from './operating-report';
 import { dimensions, metrics, timeline, comparisons, groupLabel, metricValue } from './bi-data';
 import { homePreference, display, interval, period, signals, title, type Row } from './model';
 
@@ -153,7 +154,11 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
                 ? title(p.metric)
                 : p.metric === 'formula'
                   ? '组合指标'
-                  : (behaviorTitles[p.metric] ?? '事件分析')}
+                  : p.operating
+                    ? p.metric === 'pages'
+                      ? '页面分析'
+                      : '经营目标'
+                    : (behaviorTitles[p.metric] ?? '事件分析')}
             </b>
             <div className="row">
               <Button
@@ -205,7 +210,7 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
                 onChange={(metric) => patch(i, { metric })}
               />
             )}
-            {!p.analysis && p.metric !== 'pivot' && p.metric !== 'formula' && (
+            {!p.operating && !p.analysis && p.metric !== 'pivot' && p.metric !== 'formula' && (
               <select
                 aria-label={'图形 ' + (i + 1)}
                 value={p.style}
@@ -224,7 +229,7 @@ function Layout({ value: v, set, initial }: { value: Row; set: (v: Row) => void;
               <option value="2">整行</option>
             </select>
           </div>
-          {!p.analysis && p.metric !== 'pivot' && p.metric !== 'formula' && (
+          {!p.operating && !p.analysis && p.metric !== 'pivot' && p.metric !== 'formula' && (
             <label>
               图表高度 · {p.height ?? 244} px
               <input
@@ -332,8 +337,83 @@ function LinkedFilter({
     </form>
   );
 }
+function PanelMigration({ board, index }: { board: Row; index: number }) {
+  const { range, request, environment, session, project, notify } = useApp();
+  const [busy, wait] = useState(false);
+  const [plan, show] = useState<Row>();
+  const [error, fail] = useState<unknown>();
+  async function run(apply: boolean) {
+    wait(true);
+    fail(undefined);
+    try {
+      const next = await request('analytics/panel-preview', {}, 'POST', {
+        ...range,
+        environment,
+        id: board.id,
+        version: board.version,
+        index,
+      });
+      if (!apply || !next.ready || next.digest !== plan?.digest) {
+        show(next);
+        if (apply) notify('结果已变化，请重新核对');
+        return;
+      }
+      const panels = board.definition.panels.map((panel: Row, i: number) => {
+        if (i !== index) return panel;
+        const { query: _query, ...view } = panel;
+        return {
+          ...view,
+          metric: next.kind,
+          operating: { ...panel.operating, definition_version: next.definition_version },
+        };
+      });
+      await request(
+        'boards/' + board.id,
+        {},
+        'PATCH',
+        { ...board.definition, panels },
+        board.version,
+      );
+      await Promise.all(
+        ['boards', 'boards/' + board.id].map((k) =>
+          client.invalidateQueries({ queryKey: [session.id, project.id, k] }),
+        ),
+      );
+      show(undefined);
+      notify('已更新看板口径');
+    } catch (e) {
+      fail(e);
+    } finally {
+      wait(false);
+    }
+  }
+  return (
+    <details>
+      <summary>迁移报告口径</summary>
+      <div className="row">
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void run(false)}>
+          按当前范围对账
+        </Button>
+        {plan?.ready ? (
+          <>
+            <small>
+              原浏览 {plan.before} 次 · V{plan.definition_version} 复算 {plan.after} 次 ·
+              按发生时间统计。将替换当前面板。
+            </small>
+            <Button size="sm" disabled={busy} onClick={() => void run(true)}>
+              确认替换
+            </Button>
+          </>
+        ) : (
+          plan && <small>没有可等价迁移的版本或结果不一致，保留当前面板。</small>
+        )}
+      </div>
+      {error != null && <Failure error={error} />}
+    </details>
+  );
+}
 export function BoardPlots({ board }: { board: Row }) {
-  const { range, scope, project, select, go, can } = useApp();
+  const { range, scope, project, select, go, can, session } = useApp();
   const d = board.definition;
   const original: Row[] = d.panels;
   const [condition, apply] = useState<Row>();
@@ -381,6 +461,13 @@ export function BoardPlots({ board }: { board: Row }) {
   const labels = catalog.data?.event_labels ?? {};
   function open(p: Row, drill?: Row) {
     select(d.service ?? '');
+    if (p.operating)
+      return go(p.metric, {
+        ...p.operating,
+        board: board.id,
+        revision: board.version,
+        index: panels.indexOf(p),
+      });
     go(
       p.analysis ? p.metric : p.formula ? 'metric' : p.metric === 'pivot' ? 'pivot' : 'analytics',
       {
@@ -484,6 +571,17 @@ export function BoardPlots({ board }: { board: Row }) {
               )
             }
           >
+            {!presenting &&
+              !condition &&
+              can('read:events') &&
+              board.owner === 'member:' + session.id &&
+              (p.operating || (p.metric === 'analysis' && p.query.metric === 'count')) && (
+                <PanelMigration
+                  key={JSON.stringify([board.id, board.version, range, i])}
+                  board={board}
+                  index={i}
+                />
+              )}
             {monitor(p) ? (
               !monitorRange ? (
                 <Empty text="监控指标最长 7 天，请缩短时间范围" />
@@ -510,6 +608,18 @@ export function BoardPlots({ board }: { board: Row }) {
             ) : (
               <Result value={reports[i]!}>
                 {(result) => {
+                  if (p.operating)
+                    return (
+                      <>
+                        <PageNumbers data={result} />
+                        {p.metric === 'pages' ? (
+                          <PageRows data={result} />
+                        ) : (
+                          <GoalRows data={result} />
+                        )}
+                        {result.next_cursor && <small>仅显示前 200 项，继续分析可翻页查看。</small>}
+                      </>
+                    );
                   if (p.analysis)
                     return (
                       <Visual

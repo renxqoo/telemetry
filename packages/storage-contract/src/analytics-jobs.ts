@@ -64,7 +64,34 @@ export interface AnalysisPage {
   limit: number;
   changes: boolean;
 }
+export interface MigrationSource {
+  version: number;
+  state: string;
+  task: AnalyticsTask;
+  result: Record<string, unknown>;
+  rollback_version: number | null;
+}
+export type ReportChange =
+  | { action: 'apply'; task: AnalyticsTask; result: unknown }
+  | { action: 'rollback' | 'seal'; source_version: number };
 export interface AnalyticsJobs {
+  references(
+    version: number,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<{ reports: number; subscriptions: number; panels: number | null }>;
+  migrationSource(
+    id: string,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<MigrationSource>;
+  changeReport(
+    id: string,
+    version: number,
+    change: ReportChange,
+    access: ProductAccess,
+    op: OperationOptions,
+  ): Promise<{ version: number }>;
   enqueue(
     task: AnalyticsTask,
     schedule: AnalysisSchedule,

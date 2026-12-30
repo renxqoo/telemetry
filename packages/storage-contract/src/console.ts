@@ -64,6 +64,7 @@ export interface Board {
     query?: Record<string, unknown>;
     formula?: Record<string, unknown>;
     analysis?: Record<string, unknown>;
+    operating?: Record<string, unknown>;
   }[];
   environment?: string;
   minutes: number;

@@ -1,3 +1,4 @@
+import { downloadCsv } from './bi-data';
 import { Button, DataTable, Empty, useApp } from './common';
 import { display, type Row } from './model';
 
@@ -12,6 +13,7 @@ export function rate(value: number | null) {
 export const states: Record<string, string> = {
   success: '成功',
   failure: '失败',
+  missing_key: '缺业务键',
   unobserved: '结果缺失',
   pending: '待观察',
   conflict: '证据冲突',
@@ -127,6 +129,70 @@ function Growth({ data }: { data: Row }) {
       <small>
         截至所选窗口末端，按可见记录去重。未覆盖周期起点时显示 —。过期与缺报会影响结果。
       </small>
+      {data.revenue?.map((r: Row) => (
+        <section key={r.key} className="op-goal">
+          <h3>{r.label} · 期间收支</h3>
+          <small>
+            按服务端确认日入账 · 金额为最小货币单位 · 退款未匹配同期订单 {r.unmatched_refunds} 笔 ·
+            无效 {r.invalid} 笔 · 退款冲突 {r.refund_conflicts} 笔 · 重复 {r.duplicates} 条
+          </small>
+          {r.sampled && <p className="warn">存在采样，仅显示已收到的金额。</p>}
+          <DataTable
+            rows={r.by_currency}
+            cols="currency orders gross_minor refund_minor net_minor average_order_minor arpu_minor arppu_minor repeat_rate"
+            headers={{
+              currency: '币种',
+              orders: '订单',
+              gross_minor: '成交',
+              refund_minor: '退款',
+              net_minor: '净额',
+              average_order_minor: '客单价',
+              arpu_minor: '活跃账号平均成交',
+              arppu_minor: '付费活跃账号平均成交',
+              repeat_rate: '复购率',
+            }}
+            format={(k, b) => (k === 'repeat_rate' ? rate(b.repeat_rate) : undefined)}
+          />
+        </section>
+      ))}
+      {data.lifetime?.map((r: Row) => (
+        <section key={r.key} className="op-goal">
+          <h3>
+            {r.label} · 注册后 {r.days} 天生命周期价值（LTV）
+          </h3>
+          <p>
+            初始注册 {r.cohort} 人 · 待观察 {r.pending} 人 · 重复 {r.duplicates} 条 · 无效成交{' '}
+            {r.invalid} 条 · 退款冲突 {r.refund_conflicts} 条
+          </p>
+          <small>
+            {
+              (
+                {
+                  pending: '观察窗口尚未结束',
+                  sampled: '存在采样',
+                  incomplete: '金额或业务键不完整',
+                  empty: '无符合条件的账号',
+                  observed: '窗口已结束，按实收记录计算',
+                } as Row
+              )[r.status]
+            }{' '}
+            · 按每个币种的累计净额除以全部初始注册账号，金额以最小单位表示。
+          </small>
+          <DataTable
+            rows={r.by_currency}
+            cols="currency orders paying_accounts gross_minor refund_minor net_minor ltv_minor"
+            headers={{
+              currency: '币种',
+              orders: '订单',
+              paying_accounts: '付费账号',
+              gross_minor: '成交',
+              refund_minor: '退款',
+              net_minor: '净额',
+              ltv_minor: '人均 LTV',
+            }}
+          />
+        </section>
+      ))}
       {data.activation.length > 0 && (
         <>
           <h3>注册后的请求与业务成功</h3>
@@ -151,10 +217,70 @@ function Growth({ data }: { data: Row }) {
     </>
   );
 }
+function RevenueExport({ report }: { report: Row }) {
+  const { can, environment, project } = useApp();
+  const { growth, range } = report;
+  if (!range || !can('export:csv') || (!growth.revenue?.length && !growth.lifetime?.length))
+    return null;
+  function entries(basis: string, goals: Row[]) {
+    return goals.flatMap((g) =>
+      (g.by_currency.length ? g.by_currency : [{}]).map((b: Row) => ({
+        project: project.id,
+        environment,
+        ...range,
+        as_of: report.as_of,
+        watermark: report.watermark,
+        definition_version: report.definition_version,
+        goal: g.key,
+        label: g.label,
+        basis,
+        days: g.days,
+        cohort: g.cohort,
+        pending: g.pending,
+        status: g.status,
+        sampled: g.sampled,
+        duplicates: g.duplicates,
+        invalid: g.invalid,
+        refund_conflicts: g.refund_conflicts,
+        unmatched_refunds: g.unmatched_refunds,
+        currency: b.currency,
+        orders: b.orders,
+        gross_minor: b.gross_minor,
+        refund_minor: b.refund_minor,
+        net_minor: b.net_minor,
+        ltv_minor: b.ltv_minor,
+        active_accounts: b.active_accounts,
+        paying_accounts: b.paying_accounts,
+        arpu_minor: b.arpu_minor,
+        arppu_minor: b.arppu_minor,
+        average_order_minor: b.average_order_minor,
+        repeat_rate: b.repeat_rate,
+      })),
+    );
+  }
+  return (
+    <Button
+      variant="outline"
+      onClick={() =>
+        downloadCsv('revenue', [
+          ...entries('period', growth.revenue),
+          ...entries('registration', growth.lifetime),
+        ])
+      }
+    >
+      导出期间收支与生命周期价值
+    </Button>
+  );
+}
 export function GoalRows({ data, drill }: { data: Row; drill?: (filters: Row) => void }) {
   return (
     <div className="stack">
-      {data.growth && <Growth data={data.growth} />}
+      {data.growth && (
+        <>
+          <RevenueExport report={data} />
+          <Growth data={data.growth} />
+        </>
+      )}
       {data.rows.length ? (
         <h3>页面辅助转化</h3>
       ) : (
@@ -188,6 +314,7 @@ export function GoalRows({ data, drill }: { data: Row; drill?: (filters: Row) =>
                   pending: r.pending,
                   unobserved: r.missing,
                   conflict: r.conflicts,
+                  missing_key: r.missing_key,
                 }).map(([outcome, n]) => (
                   <button
                     key={outcome}
@@ -199,8 +326,9 @@ export function GoalRows({ data, drill }: { data: Row; drill?: (filters: Row) =>
                 ))}
               </div>
               <small>
-                成功会话 {r.successful_sessions} / 提交会话 {r.submitted_sessions} · 缺业务键{' '}
-                {r.missing_key} 次 · 待观察和冲突不计入业务成功率
+                平均成功耗时 {elapsed(r.mean_success_ms)} · 成功会话 {r.successful_sessions} /
+                提交会话 {r.submitted_sessions} · 缺业务键 {r.missing_key} 次 ·
+                待观察和冲突不计入业务成功率
               </small>
               {r.money && (
                 <>
@@ -223,7 +351,7 @@ export function GoalRows({ data, drill }: { data: Row; drill?: (filters: Row) =>
                     }}
                   />
                   <small>
-                    金额或币种无效 {r.money.invalid} 笔 ·
+                    退款冲突 {r.money.refund_conflicts} 笔 · 金额或币种无效 {r.money.invalid} 笔 ·
                     均价按币种最小单位显示。账号均值基于已提交账号的有效成交额，未扣退款。复购按同币种至少两笔正额成交的付费账号计算。
                   </small>
                 </>
@@ -241,6 +369,11 @@ export function JourneyRows({ data }: { data: Row }) {
   if (!data.rows.length && !data.unassigned?.length) return <Empty text="当前范围没有匹配的浏览" />;
   return (
     <>
+      <div className="row">
+        范围合计 · 浏览 {data.summary.values.views} 次 · 完整可见{' '}
+        {elapsed(data.summary.values.visible_sum_ms)} · 时长覆盖{' '}
+        {rate(data.summary.quality.coverage)}
+      </div>
       <ol className="op-timeline">
         {data.rows.map((r: Row, i: number) => (
           <li key={i}>
@@ -262,6 +395,7 @@ export function JourneyRows({ data }: { data: Row }) {
                 </strong>
               </div>
               <small>
+                {r.previous && r.previous + ' → '}
                 {r.route}　{r.entry ? '入口 ' : ''}
                 {r.last ? '末页 ' : ''}
                 {r.ended_at
@@ -269,9 +403,22 @@ export function JourneyRows({ data }: { data: Row }) {
                   : '离页时间未知'}
                 {r.next ? ' → ' + r.next : ''}
               </small>
+              <details>
+                <summary>
+                  自然经过 {elapsed(r.elapsed_ms)} · 来源 {r.channel ?? '未知'} · 数据时间
+                </summary>
+                <small>
+                  进入接收 {display(r.received_at)} · 离页接收{' '}
+                  {r.leave_received_at ? display(r.leave_received_at) : '未知'} · 版本{' '}
+                  {r.release ?? '未知'}
+                </small>
+              </details>
               {r.actions.map((a: Row, k: number) => (
                 <div key={k} className="row">
-                  <small>{display(a.at)}</small> {a.label}
+                  <small title={'接收 ' + display(a.received_at)}>{display(a.at)}</small> {a.label}{' '}
+                  <small>
+                    {a.service} · {a.source}
+                  </small>
                   {a.fingerprint && can('read:errors') && (
                     <Button
                       size="sm"

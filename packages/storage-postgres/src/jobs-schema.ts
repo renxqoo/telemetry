@@ -13,6 +13,11 @@ CREATE INDEX IF NOT EXISTS analytics_due ON telemetry.analytics_jobs(next_run) W
 CREATE INDEX IF NOT EXISTS analytics_expiry ON telemetry.analytics_jobs(expires_at);
 CREATE INDEX IF NOT EXISTS analytics_domain ON telemetry.analytics_jobs(project_id,environment);
 CREATE INDEX IF NOT EXISTS analytics_owner ON telemetry.analytics_jobs(scope,environment);
+CREATE TABLE IF NOT EXISTS telemetry.analytics_history(
+ job_id uuid NOT NULL,scope text NOT NULL,version integer NOT NULL,kind text NOT NULL,
+ result jsonb NOT NULL, criteria jsonb NOT NULL, rollback_task jsonb, archived_at timestamptz NOT NULL DEFAULT statement_timestamp(),
+ PRIMARY KEY(job_id,version), FOREIGN KEY(job_id,scope) REFERENCES telemetry.analytics_jobs(id,scope) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS telemetry.analytics_versions(
  job_id uuid NOT NULL,scope text NOT NULL,version integer NOT NULL,created_at timestamptz NOT NULL DEFAULT statement_timestamp(),
  total integer NOT NULL,joined integer NOT NULL,departed integer NOT NULL,from_time timestamptz NOT NULL,to_time timestamptz NOT NULL,
@@ -25,7 +30,7 @@ CREATE TABLE IF NOT EXISTS telemetry.analytics_members(
 CREATE UNIQUE INDEX IF NOT EXISTS analytics_active ON telemetry.analytics_members(job_id,user_id) WHERE departed IS NULL;
 DO $$ DECLARE relation text;
 BEGIN
- FOREACH relation IN ARRAY ARRAY['analytics_jobs','analytics_versions','analytics_members'] LOOP
+ FOREACH relation IN ARRAY ARRAY['analytics_jobs','analytics_versions','analytics_members','analytics_history'] LOOP
   EXECUTE format('ALTER TABLE telemetry.%I ENABLE ROW LEVEL SECURITY',relation);
   EXECUTE format('ALTER TABLE telemetry.%I FORCE ROW LEVEL SECURITY',relation);
   EXECUTE format('REVOKE ALL ON telemetry.%I FROM PUBLIC',relation);

@@ -1,3 +1,5 @@
+import { operationalFilters } from './operations.js';
+import { definitions } from './definitions.js';
 import { credentialRef } from './config.js';
 import { reportRetentionDays } from '../../storage-contract/src/analytics-jobs.js';
 import { randomBytes } from 'node:crypto';
@@ -109,6 +111,11 @@ const boardSchema = z
           z.strictObject({ ...chart, metric: z.literal('analysis'), query }),
           z.strictObject({
             ...chart,
+            metric: z.enum(['pages', 'indicators']),
+            operating: operationalFilters,
+          }),
+          z.strictObject({
+            ...chart,
             metric: z.literal('pivot'),
             query: z.strictObject({
               kind: z.literal('event'),
@@ -149,7 +156,9 @@ const boardSchema = z
       .max(24),
   })
   .refine((board) => {
-    const reports = board.panels.filter((p) => 'query' in p || 'formula' in p || 'analysis' in p);
+    const reports = board.panels.filter(
+      (p) => 'operating' in p || 'query' in p || 'formula' in p || 'analysis' in p,
+    );
     return (
       !!reports.length === !!board.environment &&
       (reports.length === board.panels.length || board.minutes <= 10080)
@@ -879,6 +888,19 @@ export function registerConsole(runtime: ProductRoutesRuntime, options: ConsoleO
     if (body?.service && !staff.identity!.services.has(body.service))
       throw new HttpError('forbidden');
     for (const panel of body?.panels ?? []) {
+      if ('operating' in panel) {
+        const active = definitions(
+          staff.identity!.project,
+          body!.environment!,
+          panel.operating.definition_version,
+        );
+        const goal = panel.operating.goal;
+        if (
+          goal &&
+          !active.goals.some((g) => g.key === goal && staff.identity!.services.has(g.service))
+        )
+          throw new HttpError('forbidden');
+      }
       if (
         panel.metric === 'funnel' &&
         panel.analysis.steps.some(

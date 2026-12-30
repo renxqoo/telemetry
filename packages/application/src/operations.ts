@@ -13,27 +13,43 @@ import type { ProjectConfiguration } from './config.js';
 import { HttpError } from './errors.js';
 import { definitions } from './definitions.js';
 import { boundedWindow, byteLimit, operationWindow } from './inventory.js';
-import { group, reconstruct, subject, isAction, type Visit, type JourneyModel } from './visits.js';
-import { ratio, conversions } from './conversions.js';
+import {
+  group,
+  reconstruct,
+  subject,
+  session,
+  isAction,
+  type Visit,
+  type JourneyModel,
+} from './visits.js';
+import { conversions } from './conversions.js';
+import { ratio } from './revenue.js';
 
 const ref = z.string().regex(/^[a-f0-9]{32}$/);
 const filter = z.string().min(1).max(128);
+export const operationalFilters = z.strictObject({
+  definition_version: z.int().positive(),
+  group_by: z.enum(['template', 'content']).default('template'),
+  page_key: filter.nullable().optional(),
+  content_id: filter.nullable().optional(),
+  mapping: z.enum(['resolved', 'static', 'missing', 'unlisted', 'unmapped', 'conflict']).optional(),
+  channel: filter.optional(),
+  goal: filter.optional(),
+});
 export const operationsQuery = z
   .strictObject({
     ...operationWindow,
+    ...operationalFilters.shape,
     definition_version: z.int().nonnegative().optional(),
-    group_by: z.enum(['template', 'content']).default('template'),
-    page_key: filter.nullable().optional(),
-    content_id: filter.nullable().optional(),
-    mapping: z
-      .enum(['resolved', 'static', 'missing', 'unlisted', 'unmapped', 'conflict'])
+    outcome: z
+      .enum(['success', 'failure', 'pending', 'unobserved', 'conflict', 'missing_key'])
       .optional(),
-    channel: filter.optional(),
-    goal: filter.optional(),
-    outcome: z.enum(['success', 'failure', 'pending', 'unobserved', 'conflict']).optional(),
     subject_ref: ref.optional(),
     session_ref: ref.optional(),
     user_id: filter.optional(),
+    action: filter.optional(),
+    release: filter.optional(),
+    has_error: z.boolean().optional(),
     status: z.enum(['interrupted', 'complete', 'unknown', 'lower_bound', 'conflict']).optional(),
   })
   .refine(boundedWindow)
@@ -72,12 +88,25 @@ function stats(visits: Visit[], model: JourneyModel, errors: boolean) {
     clicked = 0,
     unexposed = 0,
     friction = 0;
+  const measures = new Map<string, number[]>();
   for (const v of paired) {
+    const final = new Map<string, number>();
     const seen = new Set<string>(),
       hits = new Set<string>();
     let flagged = false;
     for (const f of v.related) {
       if (f.kind !== 'event' || f.source !== 'browser') continue;
+      if (f.name === 'web_vital') {
+        const { metric, value } = f.properties;
+        if (
+          typeof metric === 'string' &&
+          ['LCP', 'CLS', 'INP', 'TTFB', 'FCP'].includes(metric) &&
+          typeof value === 'number' &&
+          Number.isFinite(value) &&
+          value >= 0
+        )
+          final.set(metric, value);
+      }
       if (f.name === 'rage_click' || f.name === 'dead_click') flagged = true;
       const id = f.properties.element_id;
       if (typeof id !== 'string' || !id) continue;
@@ -86,6 +115,11 @@ function stats(visits: Visit[], model: JourneyModel, errors: boolean) {
         if (seen.has(id)) hits.add(id);
         else unexposed++;
       }
+    }
+    for (const [metric, value] of final) {
+      const samples = measures.get(metric) ?? [];
+      samples.push(value);
+      measures.set(metric, samples);
     }
     exposed += seen.size;
     clicked += hits.size;
@@ -96,17 +130,19 @@ function stats(visits: Visit[], model: JourneyModel, errors: boolean) {
         list.some((v) => v.related.some((f) => f.kind === 'error')),
       ).length
     : null;
-  const next = views.flatMap((v) => (v.next ? [v.next] : []));
-  const successors = Array.from(
-    group(next, (v) => v.page.page_key ?? '/' + v.page.mapping).values(),
-    (list) => ({
-      label: list[0]!.page.label,
-      page_key: list[0]!.page.page_key,
-      count: list.length,
-      share: ratio(list.length, next.length),
-      coverage: ratio(list.length, views.length),
-    }),
-  ).sort((a, b) => b.count - a.count);
+  function neighbors(direction: 'previous' | 'next') {
+    const next = views.flatMap((v) => (v[direction] ? [v[direction]] : []));
+    return Array.from(
+      group(next, (v) => v.page.page_key ?? '/' + v.page.mapping).values(),
+      (list) => ({
+        label: list[0]!.page.label,
+        page_key: list[0]!.page.page_key,
+        count: list.length,
+        share: ratio(list.length, next.length),
+        coverage: ratio(list.length, views.length),
+      }),
+    ).sort((a, b) => b.count - a.count);
+  }
   const bounced = eligible.filter((s) => s.bounce).length;
   const anonymous = Array.from(subjects.values()).filter((list) =>
     list[0]!.start.actor?.startsWith('d:'),
@@ -141,7 +177,18 @@ function stats(visits: Visit[], model: JourneyModel, errors: boolean) {
       error_rate: affected === null ? null : ratio(affected, sessions.size),
       ...distribution(complete),
     },
-    successors,
+    successors: neighbors('next'),
+    predecessors: neighbors('previous'),
+    vitals: Array.from(measures, ([metric, samples]) => ({
+      metric,
+      samples: samples.length,
+      p75: percentile(
+        samples.sort((a, b) => a - b),
+        0.75,
+      ),
+      unit: metric === 'CLS' ? 'score' : 'ms',
+      coverage: ratio(samples.length, views.length),
+    })),
     quality: {
       complete: complete.length,
       carry_in: allSessions.size - sessions.size,
@@ -157,11 +204,11 @@ function stats(visits: Visit[], model: JourneyModel, errors: boolean) {
     },
   };
 }
-function channel(v: Visit) {
+function channel(v: Pick<Visit, 'start'>) {
   const value = v.start.context?.utm_source;
   return value && /^[\w.-]{1,64}$/.test(value) && !redactText(value).redacted ? value : null;
 }
-function matches(v: Visit, q: OperationsReport) {
+function matches(v: Pick<Visit, 'start' | 'page'>, q: OperationsReport) {
   return (
     (q.page_key === undefined || v.page.page_key === q.page_key) &&
     (q.content_id === undefined || v.page.content_id === q.content_id) &&
@@ -185,10 +232,28 @@ export async function operations(
   const from = Date.parse(input.from),
     to = Date.parse(input.to);
   const horizon = Math.max(d.timeout_seconds, ...goals.map((g) => g.window_seconds));
+  const populationScope =
+    report === 'indicators' &&
+    input.page_key === undefined &&
+    input.content_id === undefined &&
+    !input.channel &&
+    !input.mapping;
+  const lifetimeSeconds = populationScope
+    ? Math.max(
+        0,
+        ...goals
+          .filter(
+            (g) =>
+              access.allowedServices.includes(g.service) &&
+              (!input.service || g.service === input.service),
+          )
+          .map((g) => (g.ltv_days ?? 0) * 86400),
+      )
+    : 0;
   const facts = await store.facts(
     {
       from: new Date(from - d.timeout_seconds * 1000).toISOString(),
-      to: new Date(to + horizon * 1000).toISOString(),
+      to: new Date(to + Math.max(horizon, lifetimeSeconds) * 1000).toISOString(),
       time_field: 'occurred_at',
       service: input.service,
       as_of: asOf,
@@ -197,7 +262,16 @@ export async function operations(
     access,
     op,
   );
-  const model = reconstruct(facts, input.rules, d, from, to, Date.parse(asOf));
+  const model = reconstruct(
+    lifetimeSeconds > horizon
+      ? facts.filter((f) => Date.parse(f.occurred_at) < to + horizon * 1000)
+      : facts,
+    input.rules,
+    d,
+    from,
+    to,
+    Date.parse(asOf),
+  );
   const views = model.visits.filter((v) => matches(v, input));
   const errors = !!access.allowedKinds?.includes('error');
   const base = {
@@ -217,6 +291,7 @@ export async function operations(
         mapping: content || !page.page_key ? page.mapping : undefined,
       };
     }
+    const orphan = model.orphan.filter((v) => matches(v, input));
     const totals = stats(views, model, errors);
     const alerts = [];
     if (
@@ -247,7 +322,18 @@ export async function operations(
       totals,
       alerts,
       rules: input.rules,
-      orphan_leaves: { count: model.orphan.length, ...distribution(model.orphan) },
+      orphan_leaves: {
+        count: orphan.length,
+        ...distribution(orphan.map((v) => v.duration)),
+        pages: Array.from(
+          group(orphan, (v) => JSON.stringify(grouping(v.page))).values(),
+          (list) => ({
+            label: content ? list[0]!.page.title : list[0]!.page.label,
+            count: list.length,
+            ...distribution(list.map((v) => v.duration)),
+          }),
+        ),
+      },
     };
   }
   const anchors = new Map<string, number>();
@@ -272,22 +358,18 @@ export async function operations(
       group(views, (v) => JSON.stringify(channel(v))).values(),
       (list) => ({ channel: channel(list[0]!), ...stats(list, model, errors).values }),
     );
-    const population =
-      input.page_key === undefined &&
-      input.content_id === undefined &&
-      !input.channel &&
-      !input.mapping
-        ? growth(
-            facts,
-            { ...d, goals },
-            model.inWindow,
-            model.watermark,
-            access.allowedServices,
-            from,
-            to,
-            input.service,
-          )
-        : undefined;
+    const population = populationScope
+      ? growth(
+          facts,
+          { ...d, goals },
+          model.inWindow,
+          model.watermark,
+          access.allowedServices,
+          from,
+          to,
+          input.service,
+        )
+      : undefined;
     return { ...base, rows, totals: stats(views, model, errors), channels, growth: population };
   }
   if (!detail) throw new HttpError('forbidden');
@@ -311,9 +393,14 @@ export async function operations(
       (r.outcomes.get(v) ?? []).map((status) => ({ goal: r.summary.key, status })),
     );
   }
+  if (q.has_error !== undefined && !errors) throw new HttpError('forbidden');
   const selection = (q.outcome ? journey : views).filter(
     (v) =>
       person(v.start) &&
+      (!q.release || v.start.release === q.release) &&
+      (!q.action ||
+        v.related.some((f) => f.kind === 'event' && f.name === q.action && model.inWindow(f))) &&
+      (q.has_error === undefined || v.related.some((f) => f.kind === 'error') === q.has_error) &&
       (!q.session_ref || q.session_ref === reference('session', v.session)) &&
       (!q.status || (!v.continuation && q.status === v.status)) &&
       (!q.outcome || outcomes(v).some((o) => o.status === q.outcome)),
@@ -327,6 +414,13 @@ export async function operations(
         first_at: list[0]!.start.occurred_at,
         last_page: list.at(-1)!.page.title,
         last_at: list.at(-1)!.start.occurred_at,
+        channel: channel(list[0]!),
+        last_activity: list.reduce((at, v) => {
+          const activity =
+            (v.session && model.sessions.get(v.session)?.last_activity) || v.start.occurred_at;
+          return activity > at ? activity : at;
+        }, list[0]!.start.occurred_at),
+        last_result: list.flatMap(outcomes).at(-1),
         ...stats(list, model, errors),
       }),
     ).sort((a, b) => b.last_at.localeCompare(a.last_at));
@@ -335,6 +429,8 @@ export async function operations(
   function action(f: Fact) {
     return {
       at: f.occurred_at,
+      received_at: f.received_at,
+      release: f.release,
       kind: f.kind,
       name: f.name,
       service: f.service,
@@ -361,6 +457,12 @@ export async function operations(
       mapping: v.page.mapping,
       continuation: v.continuation,
       entered_at: v.start.occurred_at,
+      received_at: v.start.received_at,
+      release: v.start.release,
+      channel: channel(v),
+      previous: v.previous?.page.title,
+      elapsed_ms: end ? Date.parse(end.occurred_at) - Date.parse(v.start.occurred_at) : null,
+      leave_received_at: end?.received_at ?? null,
       ended_at: end?.occurred_at ?? null,
       leave_reason:
         end &&
@@ -389,10 +491,16 @@ export async function operations(
     };
   });
   const unassigned =
-    report === 'journey' && !q.session_ref ? model.unassigned.filter(person) : undefined;
+    report === 'journey'
+      ? model.unassigned.filter(
+          (f) =>
+            person(f) && (!q.session_ref || q.session_ref === reference('session', session(f))),
+        )
+      : undefined;
   return {
     ...base,
     rows,
+    summary: stats(selection, model, errors),
     unassigned_total: unassigned?.length,
     unassigned: unassigned?.slice(0, q.limit).map(action),
   };

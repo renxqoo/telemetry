@@ -85,9 +85,13 @@ See [activity](../../docs/ACTIVITY.md) for permission requirements, time anchors
 
 CSV event exports include `page_key`, `content_id`, `page_view_id`, `tab_id`, `tab_seq` and `geo_resolution`. Empty values indicate missing context.
 
+Use `analytics preview` for a draft definition and `analytics migration` for an owned saved report. Supply the current revision for the draft and the current result version for the report. Follow the [migration procedure](../../docs/ANALYTICS-JOBS.md#历史报告和看板切换) before applying or sealing a change. The `growth` object in an unfiltered indicators report separates period revenue and registration cohort LTV by currency.
+
 Use `analytics inventory`, `analytics pages`, `analytics visitors`, `analytics visits`, `analytics journey` and `analytics indicators` with `--environment` and `--spec`. The CLI sends the JSON body to the corresponding [analytics endpoint](../../docs/OPERATING-ANALYTICS.md). A visitor reference is scoped to the same principal, project, environment and time range. Detail queries require both `read:events` and `read:journeys`. Only pages and indicators support asynchronous reports. For inventory, set `sheet` to `events`, `metrics` or `differences`. When drilling into a page row, pass through its `page_key`, `content_id` and `mapping`, including null values.
 
 ```sh
+telemetry analytics preview --environment test --spec '{"from":"2026-02-01T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z","version":2,"expected_revision":4}'
+telemetry analytics migration --environment test --spec '{"action":"preview","id":"7b6487f2-ac0f-42a1-a3fb-51cf71de6a63","version":1}'
 telemetry analytics inventory --environment production --spec '{"from":"2026-02-01T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z","time_field":"occurred_at"}'
 telemetry analytics pages --environment production --spec '{"from":"2026-02-01T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z","group_by":"content","page_key":"model"}'
 telemetry analytics indicators --environment production --spec '{"from":"2026-02-01T00:00:00.000Z","to":"2026-02-02T00:00:00.000Z","goal":"paid"}' --async true --save_as daily_paid --interval_seconds 86400

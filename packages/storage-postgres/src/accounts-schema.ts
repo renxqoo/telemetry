@@ -206,6 +206,7 @@ BEGIN
   SELECT j.id FROM telemetry.analytics_jobs j
   WHERE j.project_id=job.project_id AND j.environment=job.environment AND (
     EXISTS(SELECT 1 FROM telemetry.analytics_members m WHERE m.job_id=j.id AND m.user_id=ANY(job.users))
+    OR EXISTS(SELECT 1 FROM telemetry.analytics_history h CROSS JOIN LATERAL jsonb_path_query(jsonb_build_array(h.result,h.criteria),'strict $.** ? (@.type() == "string")') u WHERE h.job_id=j.id AND u #>> '{}' =ANY(job.users))
     OR j.payload #>> '{task,input,user_id}'=ANY(job.users)
     OR EXISTS(SELECT 1 FROM jsonb_path_query(j.payload->'task','$.**.user_ids[*]') u WHERE u #>> '{}' =ANY(job.users))
     OR EXISTS(SELECT 1 FROM jsonb_path_query(j.result,'strict $.** ? (@.type() == "string")') u WHERE u #>> '{}' =ANY(job.users))

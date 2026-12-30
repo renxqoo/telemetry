@@ -13,4 +13,4 @@
 
 ## 页面查询数值验收
 
-在仓库根目录运行 `bun --no-env-file tests/lab/operating.ts`，自动建立并关闭临时数据库，核对三个窗口的浏览次数、主体数、累计时长、覆盖率和单账号旅程。每组输出首请求与重复测量分位数。参见[运行范围与样例结果](../../docs/implementation/OPERATIONS-PLATFORM.md)。
+在仓库根目录运行 `bun --no-env-file tests/lab/operating.ts`，自动建立并关闭临时数据库，核对三个窗口的浏览次数、主体数、累计时长、覆盖率和单账号旅程。切换 288 次浏览的历史报告并核对过期清理。另以 10,000 个注册账号、5,000 笔成交、1,000 笔退款及 1,000 条重复退款核对 7 天 LTV 和确认日净额。每组输出首请求与重复测量分位数。参见[运行范围与样例结果](../../docs/implementation/OPERATIONS-PLATFORM.md)。

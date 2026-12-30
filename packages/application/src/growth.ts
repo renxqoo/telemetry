@@ -1,8 +1,87 @@
 import type { OperationalFact as Fact } from '../../storage-contract/src/index.js';
 import type { Definitions } from './definitions.js';
 import { isAction, group, subject } from './visits.js';
-import { ratio, businessKey } from './conversions.js';
+import { ratio, businessKey, money, perUnit, type Goal } from './revenue.js';
 
+function lifetime(
+  goal: Goal,
+  facts: Fact[],
+  inWindow: (f: Fact) => boolean,
+  watermark: number | null,
+) {
+  const days = goal.ltv_days!;
+  const starts = new Map<string, number>();
+  const events = facts.filter(
+    (f) => f.kind === 'event' && f.source === 'server' && f.service === goal.service,
+  );
+  for (const f of events)
+    if (
+      f.actor?.startsWith('u:') &&
+      f.name === goal.registration &&
+      inWindow(f) &&
+      !starts.has(f.actor)
+    )
+      starts.set(f.actor, Date.parse(f.occurred_at));
+  let pending = 0;
+  const span = days * 86400000;
+  for (const start of starts.values())
+    if (watermark === null || start + span > watermark) pending++;
+  const windows = new Map<string, { from: number; to: number }>();
+  const payments = events.filter((f) => f.name === goal.success || f.name === goal.refund);
+  const related = new Set(
+    payments.filter((f) => {
+      if (!f.actor || !starts.has(f.actor)) return false;
+      const age = Date.parse(f.occurred_at) - starts.get(f.actor)!;
+      if (age < 0 || age >= span) return false;
+      const key = businessKey(f, goal.join_property);
+      if (key && f.name === goal.success) {
+        const existing = windows.get(key),
+          start = starts.get(f.actor)!;
+        windows.set(key, {
+          from: Math.min(existing?.from ?? start, start),
+          to: Math.max(existing?.to ?? start + span, start + span),
+        });
+      }
+      return true;
+    }),
+  );
+  const rows = payments.filter((f) => {
+    if (related.has(f)) return true;
+    const window = windows.get(businessKey(f, goal.join_property) ?? '');
+    if (!window) return false;
+    const at = Date.parse(f.occurred_at);
+    return at >= window.from && at < window.to;
+  });
+  const ledger = money(goal, rows, new Set(starts.keys()))!;
+  const sampled =
+    rows.some((f) => (f.sample_rate ?? 1) < 1) ||
+    events.some((f) => (f.sample_rate ?? 1) < 1 && f.name === goal.registration && inWindow(f));
+  const status = !starts.size
+    ? 'empty'
+    : pending
+      ? 'pending'
+      : sampled
+        ? 'sampled'
+        : ledger.invalid || ledger.refund_conflicts
+          ? 'incomplete'
+          : 'observed';
+  return {
+    key: goal.key,
+    label: goal.label,
+    days,
+    cohort: starts.size,
+    pending,
+    status,
+    ...ledger,
+    by_currency: ledger.by_currency.map((b) => ({
+      ...b,
+      ltv_minor:
+        status === 'observed' && b.net_minor !== null
+          ? perUnit(BigInt(b.net_minor), starts.size)
+          : null,
+    })),
+  };
+}
 function activePeriods(accounts: Fact[], timeZone: string, from: number, to: number) {
   const calendar = new Intl.DateTimeFormat('en-US', {
     timeZone,
@@ -123,5 +202,29 @@ export function growth(
     registered_accounts: registered.size,
     activated_accounts: activated.size,
     activation,
+    revenue: d.goals
+      .filter(
+        (g) =>
+          g.amount_property && allowed.includes(g.service) && (!service || service === g.service),
+      )
+      .map((g) => {
+        const records = facts.filter(
+          (f) =>
+            inWindow(f) &&
+            f.kind === 'event' &&
+            f.source === 'server' &&
+            f.service === g.service &&
+            [g.success, g.refund].includes(f.name),
+        );
+        const accounts = new Set(active.map((f) => f.actor!));
+        const ledger = money(g, records, accounts, 'confirmation')!;
+        const sampled = records.some((f) => (f.sample_rate ?? 1) < 1);
+        return { key: g.key, label: g.label, sampled, ...ledger };
+      }),
+    lifetime: d.goals
+      .filter(
+        (g) => g.ltv_days && allowed.includes(g.service) && (!service || service === g.service),
+      )
+      .map((g) => lifetime(g, facts, inWindow, watermark)),
   };
 }

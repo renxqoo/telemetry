@@ -12,6 +12,7 @@ const goalFields = {
   join_property: '业务键属性',
   window_seconds: '观察窗（秒）',
   registration: '注册事件',
+  ltv_days: '注册队列 LTV（天）',
   amount_property: '金额属性（整数最小单位）',
   currency_property: '币种属性',
   refund: '退款事件',
@@ -37,7 +38,7 @@ function fields(data: Row, labels: Record<string, string>, update: (patch: Row) 
   return (
     <div className="op-fields">
       {Object.entries(labels).map(([key, label]) => {
-        const numeric = key.endsWith('_seconds') || key === 'min_coverage';
+        const numeric = key === 'ltv_days' || key.endsWith('_seconds') || key === 'min_coverage';
         return (
           <label key={key}>
             {label}

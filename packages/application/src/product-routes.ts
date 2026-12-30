@@ -14,10 +14,9 @@ import {
 import { isAnalysisKind } from '../../protocol/src/analysis-alert.js';
 import { governanceQuery, candidateProject, governanceReport } from './event-governance.js';
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
-import { definitions, definitionDraft, publishDefinition } from './definitions.js';
-import { operations, operationsQuery } from './operations.js';
+import { definitionDraft, publishDefinition } from './definitions.js';
 import { pageRules } from '../../protocol/src/page.js';
-import { byteLimit, inventory, inventoryQuery, operationalPage } from './inventory.js';
+import { registerOperatingRoutes } from './operating-routes.js';
 import { registerReplayRoutes } from './replay-routes.js';
 import { registerAccountRoutes } from './account-routes.js';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -727,12 +726,6 @@ const settingsPatchSchema = z.strictObject({
   retention: retentionPatchSchema.optional(),
 });
 
-function parseBody<T>(schema: z.ZodType<T>, raw: unknown): T {
-  const parsed = schema.safeParse(raw);
-  if (!parsed.success) throw new HttpError('invalid_request');
-  return parsed.data;
-}
-
 function cloneConfigMutable(configuration: Configuration): Record<string, any> {
   return JSON.parse(JSON.stringify(configuration)) as Record<string, any>;
 }
@@ -896,7 +889,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   }
 
   function readCohort(request: Request) {
-    return parseBody(z.strictObject(cohortFields), {
+    return consoleParse(z.strictObject(cohortFields), {
       tag: queryParam(request.url, 'tag'),
       segment: queryParam(request.url, 'segment'),
       snapshot_id: queryParam(request.url, 'snapshot_id'),
@@ -1052,7 +1045,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const fingerprint = c.req.param('fingerprint');
     if (!fingerprint || utf8Bytes(fingerprint) > 256) throw new HttpError('invalid_request');
-    const body = parseBody(issuePatchSchema, await runtime.readJson(request));
+    const body = consoleParse(issuePatchSchema, await runtime.readJson(request));
     const access = buildProductAccess(request, configuration, identity, environment, undefined, [
       'error',
     ]);
@@ -1072,7 +1065,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       'manage:sourcemaps',
       'admin:control',
     ]);
-    const body = parseBody(
+    const body = consoleParse(
       sourceMapUploadSchema,
       await runtime.readJson(request, 16 * 1024 * 1024),
     );
@@ -1195,7 +1188,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const search = new URL(request.url).searchParams;
     const raw = Object.fromEntries(search);
     if (search.size !== Object.keys(raw).length) throw new HttpError('invalid_request');
-    const { environment, from, to, ...input } = parseBody(heatmap, raw);
+    const { environment, from, to, ...input } = consoleParse(heatmap, raw);
     const access = buildProductAccess(
       request,
       configuration,
@@ -1296,102 +1289,18 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return jsonResponse({ kind, range: { from, to }, items });
   });
 
-  for (const report of ['pages', 'indicators', 'visits', 'visitors', 'journey'] as const) {
-    app.post('/v1/analytics/' + report, async (c) => {
-      const request = c.req.raw;
-      const { configuration, identity } = authorizeAny(request, ['read:events']);
-      const aggregate = report === 'pages' || report === 'indicators';
-      if (!aggregate && !identity.permissions.has('read:journeys'))
-        throw new HttpError('forbidden');
-      const q = parseBody(operationsQuery, await runtime.readJson(request));
-      if (aggregate && (q.user_id || q.subject_ref || q.session_ref || q.status || q.outcome))
-        throw new HttpError('invalid_request');
-      if (report === 'journey' && !q.user_id && !q.subject_ref && !q.session_ref)
-        throw new HttpError('invalid_request');
-      const access = buildProductAccess(request, configuration, identity, q.environment, q.service);
-      access.readLogs = !aggregate && identity.permissions.has('read:logs');
-      const project = identity.project;
-      const definition = definitions(project, q.environment, q.definition_version);
-      const input = {
-        environment: q.environment,
-        from: q.from,
-        to: q.to,
-        service: q.service,
-        group_by: q.group_by,
-        page_key: q.page_key,
-        content_id: q.content_id,
-        mapping: q.mapping,
-        channel: q.channel,
-        goal: q.goal,
-        rules: definition.rules,
-        definition_version: definition.version,
-      };
-      if (!store.analytics) throw new HttpError('storage_unavailable');
-      if (report === 'pages' || report === 'indicators') {
-        if (q.cursor && queryParam(request.url, 'async')) throw new HttpError('invalid_request');
-        const queued = await enqueueAnalysis(runtime, request, { kind: report, input }, access);
-        if (queued) return queued;
-      }
-      const page = operationalPage(runtime, access, q, configuration.revision, report);
-      const result = await runHeavyAnalytics(request, configuration, (op) =>
-        operations(
-          store.analytics!,
-          project,
-          access,
-          op,
-          report,
-          input,
-          page.asOf,
-          aggregate ? undefined : { secret: runtime.cursorKeys[0]!.secret, query: q },
-        ),
-      );
-      return jsonResponse({ ...result, ...page.wrap<unknown>(result.rows) });
-    });
-  }
-  app.post('/v1/analytics/inventory', async (c) => {
-    const request = c.req.raw;
-    const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const input = parseBody(inventoryQuery, await runtime.readJson(request));
-    const access = buildProductAccess(
-      request,
-      configuration,
-      identity,
-      input.environment,
-      input.service,
-    );
-    access.readLogs = identity.permissions.has('read:logs');
-    const page = operationalPage(runtime, access, input, configuration.revision, 'inventory');
-    if (!store.analytics) throw new HttpError('storage_unavailable');
-    const facts = await runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.facts(
-        { ...input, as_of: page.asOf, max_bytes: byteLimit(identity.project) },
-        access,
-        op,
-      ),
-    );
-    const definition = definitions(identity.project, input.environment);
-    const services = input.service ? [input.service] : access.allowedServices;
-    const rows = inventory(facts, identity.project, definition, input.sheet, services);
-    return jsonResponse({
-      ...page.wrap<unknown>(rows),
-      definition_version: definition.version,
-      sheet: input.sheet,
-      services,
-      signals: [
-        'event',
-        ...(access.allowedKinds?.includes('error') ? ['error'] : []),
-        ...(access.readLogs ? ['log'] : []),
-      ],
-      observed: facts.length,
-      range: { from: input.from, to: input.to },
-      time_field: input.time_field,
-    });
-  });
+  registerOperatingRoutes(
+    runtime,
+    authorizeAny,
+    buildProductAccess,
+    runHeavyAnalytics,
+    analyticsQuerySchema,
+  );
 
   app.post('/v1/analytics/governance', async (c) => {
     const request = c.req.raw;
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const input = parseBody(governanceQuery, await runtime.readJson(request));
+    const input = consoleParse(governanceQuery, await runtime.readJson(request));
     if (input.candidate && !identity.permissions.has('admin:control'))
       throw new HttpError('forbidden');
     const access = buildProductAccess(
@@ -1417,7 +1326,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(modelSchema, await runtime.readJson(request));
+    const body = consoleParse(modelSchema, await runtime.readJson(request));
     const range = parseTimeRange(body.from, body.to, runtime.now(), 7 * 86400000, 30 * 86400000);
     const access = buildProductAccess(
       request,
@@ -1450,7 +1359,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(funnelSchema, await runtime.readJson(request));
+    const body = consoleParse(funnelSchema, await runtime.readJson(request));
     const { from, to } = parseTimeRange(
       body.from,
       body.to,
@@ -1501,7 +1410,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
-    const body = parseBody(analyticsQuerySchema, await runtime.readJson(request));
+    const body = consoleParse(analyticsQuerySchema, await runtime.readJson(request));
     if (
       body.time_zone &&
       !body.granularity &&
@@ -1610,7 +1519,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     );
     if (selected !== undefined) {
       if (!store.profiles.activity) throw new HttpError('storage_unavailable');
-      const signals = parseBody(
+      const signals = consoleParse(
         z
           .array(z.enum(['event', 'error', 'log', 'trace', 'replay']))
           .min(1)
@@ -1695,7 +1604,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     const { configuration, identity } = authorizeAny(request, ['read:events']);
 
-    const body = parseBody(audienceQuerySchema, await runtime.readJson(request));
+    const body = consoleParse(audienceQuerySchema, await runtime.readJson(request));
     const access = buildProductAccess(
       request,
       configuration,
@@ -1766,7 +1675,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
     const summary = identity.memberVersion && queryParam(request.url, 'async') === 'true';
-    const body = parseBody(
+    const body = consoleParse(
       summary ? retentionDrillSchema.partial({ drilldown: true }) : retentionDrillSchema,
       await runtime.readJson(request),
     );
@@ -1817,7 +1726,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const return_event = queryParam(request.url, 'return_event') ?? cohort_event;
     if (!cohort_event) throw new HttpError('invalid_request');
     const service = queryParam(request.url, 'service');
-    const options = parseBody(retentionOptions, {
+    const options = consoleParse(retentionOptions, {
       ...readCohort(request),
       time_field: queryParam(request.url, 'time_field'),
       time_zone: queryParam(request.url, 'time_zone'),
@@ -1942,7 +1851,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(analyticsSqlSchema, await runtime.readJson(request));
+    const body = consoleParse(analyticsSqlSchema, await runtime.readJson(request));
     const access = buildProductAccess(request, configuration, identity, body.environment);
     if (
       staffFor(request) &&
@@ -1976,7 +1885,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(analyticsPathSchema, await runtime.readJson(request));
+    const body = consoleParse(analyticsPathSchema, await runtime.readJson(request));
     const { from, to } = parseTimeRange(
       body.from,
       body.to,
@@ -2085,7 +1994,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events', 'read:errors']);
-    const body = parseBody(analyticsDistributionSchema, await runtime.readJson(request));
+    const body = consoleParse(analyticsDistributionSchema, await runtime.readJson(request));
     if (body.mode === 'property' && !body.property) throw new HttpError('invalid_request');
     const hasReadEvents = identity.permissions.has('read:events');
     const hasReadErrors = identity.permissions.has('read:errors');
@@ -2135,7 +2044,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['read:events']);
-    const body = parseBody(analyticsIntervalSchema, await runtime.readJson(request));
+    const body = consoleParse(analyticsIntervalSchema, await runtime.readJson(request));
     const { from, to } = parseTimeRange(
       body.from,
       body.to,
@@ -2206,7 +2115,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const request = c.req.raw;
     if (!store.alerts) throw new HttpError('storage_unavailable');
     const { configuration, identity } = authorizeAny(request, ['manage:alerts', 'admin:control']);
-    const body = parseBody(alertRuleCreateSchema, await runtime.readJson(request));
+    const body = consoleParse(alertRuleCreateSchema, await runtime.readJson(request));
     if (isAnalysisKind(body.kind)) {
       validateAnalysisRule(identity, body);
       body.source = 'all';
@@ -2265,7 +2174,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const environment = queryParam(request.url, 'environment') ?? '';
     const id = c.req.param('id');
     if (!uuidSchema.safeParse(id).success) throw new HttpError('invalid_request');
-    const body = parseBody(alertRuleUpdateSchema, await runtime.readJson(request));
+    const body = consoleParse(alertRuleUpdateSchema, await runtime.readJson(request));
     if (body.channels) {
       const allowPrivate =
         runtime.allowPrivateWebhooks === true && configuration.profile === 'development';
@@ -2477,7 +2386,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   app.patch('/v1/admin/settings', async (c) => {
     const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request, true);
-    const body = parseBody(settingsPatchSchema, await runtime.readJson(request));
+    const body = consoleParse(settingsPatchSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     if (body.endpoints) mutable.endpoints = body.endpoints;
     if (body.trusted_proxies) mutable.trusted_proxies = body.trusted_proxies;
@@ -2528,7 +2437,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   app.post('/v1/admin/projects', async (c) => {
     const request = c.req.raw;
     const { configuration, actorKeyId } = authorizeAdmin(request, true);
-    const body = parseBody(projectCreateSchema, await runtime.readJson(request));
+    const body = consoleParse(projectCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const id = body.id ?? randomUUID();
     if (mutable.projects.some((p: { id: string }) => p.id === id))
@@ -2600,7 +2509,10 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       req,
       c.req.param('id'),
     );
-    const { expected_revision, ...draft } = parseBody(definitionDraft, await runtime.readJson(req));
+    const { expected_revision, ...draft } = consoleParse(
+      definitionDraft,
+      await runtime.readJson(req),
+    );
     if (configuration.revision !== expected_revision) throw new HttpError('config_conflict');
     const entry = {
       ...draft,
@@ -2627,7 +2539,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       req,
       c.req.param('id')!,
     );
-    const { expected_revision } = parseBody(publishDefinition, await runtime.readJson(req));
+    const { expected_revision } = consoleParse(publishDefinition, await runtime.readJson(req));
     const version = Number(c.req.param('version'));
     const entry = entries.find((d) => d.version === version);
     if (!entry) throw new HttpError('not_found');
@@ -2682,7 +2594,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
     assertProjectAdminScope(scopedProjectId, id);
-    const body = parseBody(projectPatchSchema, await runtime.readJson(request));
+    const body = consoleParse(projectPatchSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
@@ -2720,7 +2632,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       const id = c.req.param('id'),
         key = c.req.param('credential');
       assertProjectAdminScope(scopedProjectId, id);
-      const patch = parseBody(
+      const patch = consoleParse(
         z
           .strictObject({ display_name: credentialName, disabled: z.boolean().optional() })
           .refine((v) => Object.keys(v).length > 0),
@@ -2748,7 +2660,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
     assertProjectAdminScope(scopedProjectId, id);
-    const body = parseBody(browserKeyCreateSchema, await runtime.readJson(request));
+    const body = consoleParse(browserKeyCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');
@@ -2816,7 +2728,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const { configuration, actorKeyId, scopedProjectId } = authorizeAdmin(request);
     const id = c.req.param('id');
     assertProjectAdminScope(scopedProjectId, id);
-    const body = parseBody(serviceAccountCreateSchema, await runtime.readJson(request));
+    const body = consoleParse(serviceAccountCreateSchema, await runtime.readJson(request));
     const mutable = cloneConfigMutable(configuration);
     const target = mutable.projects.find((p: { id: string }) => p.id === id);
     if (!target) throw new HttpError('not_found');

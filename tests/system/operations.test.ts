@@ -133,6 +133,10 @@ it('inventory with log access avoids audit rejection and lists unregistered and 
       count: 2,
       registered: false,
       with_account: 1,
+      with_route: 2,
+      resolved_pages: 2,
+      resolved_content: 0,
+      page_role: null,
       fields: expect.arrayContaining([
         expect.objectContaining({ name: 'amount', present: 1, missing: 1 }),
       ]),
@@ -193,6 +197,7 @@ const draft = {
     {
       key: 'paid',
       registration: 'registered',
+      ltv_days: 7,
       label: '成交',
       owner: 'growth',
       entry: 'submit',
@@ -312,11 +317,14 @@ it('B: same-tab successors, unique conversions, affected sessions and matching s
   await send([
     event('page_view', 5100, home),
     event('page_view', 5110, model),
+    event('web_vital', 5111, model, { metric: 'LCP', value: 300 }),
+    event('web_vital', 5112, model, { metric: 'LCP', value: 400 }),
     event('page_view', 5120, studio),
     event('submit', 5121, studio, { order_id: 'x' }),
     event('submit', 5122, studio, { order_id: 'x' }),
     event('page_view', 5150, b),
     event('exposure', 5151, b),
+    event('web_vital', 5152, b, { metric: 'LCP', value: 1200 }),
     event('page_view', 5160, c),
     event('page_view', 5170, last),
     event('submit', 5171, last, { order_id: 'y' }),
@@ -348,6 +356,8 @@ it('B: same-tab successors, unique conversions, affected sessions and matching s
   expect(data.rows[0]).toMatchObject({
     page_key: 'model',
     values: { views: 3, entries: 2, last: 1, last_share: 1 / 3 },
+    predecessors: [{ page_key: 'home', count: 1 }],
+    vitals: [{ metric: 'LCP', samples: 2, p75: 1000 }],
     successors: [{ page_key: 'studio', count: 2, share: 1, coverage: 2 / 3 }],
   });
   const goal = { ...input, page_key: 'model', goal: 'paid' };
@@ -725,4 +735,439 @@ it('coverage alert recovers once on a measured return above the threshold', asyn
   } finally {
     await sql.end();
   }
+});
+
+it('conflicting refunds must not silently count the first amount and duplicate delivery must not double pay', async () => {
+  const actor = { user_id: 'r-conflict' };
+  const view = page(actor);
+  await send([
+    event('page_view', 40000, view),
+    event('submit', 40001, view, { order_id: 'ambiguous' }),
+  ]);
+  await send(
+    [
+      event('paid', 40002, actor, { order_id: 'ambiguous', minor: 1000, currency: 'CNY' }),
+      ...[100, 250].map((minor, i) =>
+        event('refund', 40003 + i, actor, {
+          order_id: 'ambiguous',
+          refund_id: 'dup',
+          minor,
+          currency: 'CNY',
+        }),
+      ),
+    ],
+    'api',
+  );
+  const result = await request('analytics/indicators', {
+    ...range,
+    from: at(40000),
+    to: at(40020),
+  });
+  expect(result.rows[0]).toMatchObject({
+    succeeded: 1,
+    money: { refund_conflicts: 1, by_currency: [{ gross_minor: '1000', net_minor: null }] },
+  });
+});
+
+it('seven-day realised LTV counts the entire registration cohort once, honours the exclusive end, and reconciles the saved report', async () => {
+  const a = { user_id: 'ltv-a' },
+    b = { user_id: 'ltv-b' },
+    c = { user_id: 'ltv-c' };
+  const start = 1200000;
+  const q = { ...range, from: at(start), to: at(start + 60) };
+  const sale = { minor: 1000, currency: 'CNY', order_id: 'L1' };
+  const refund = { ...sale, minor: 200, refund_id: 'R1' };
+  await send(
+    [
+      event('registered', start, a),
+      event('registered', start + 1, a),
+      event('registered', start + 2, b),
+      event('registered', start + 3, c),
+      event('paid', start + 10, a, sale),
+      event('paid', start + 12, a, sale),
+      event('refund', start + 2 * 86400, a, refund),
+      event('refund', start + 2 * 86400 + 1, a, refund),
+      event('paid', start + 3 * 86400, a, { ...sale, minor: 201, order_id: 'L2' }),
+      event('paid', start + 4 * 86400, b, { ...sale, minor: 60, order_id: 'L3', currency: 'USD' }),
+      event('paid', start + 7 * 86400, a, { ...sale, order_id: 'excluded' }),
+    ],
+    'api',
+  );
+  await send([event('paid', start + 11, a, { ...sale, order_id: 'browser' })]);
+  const data = await request('analytics/indicators', q);
+  const expected = [
+    {
+      cohort: 3,
+      days: 7,
+      pending: 0,
+      status: 'observed',
+      duplicates: 2,
+      by_currency: [
+        {
+          currency: 'CNY',
+          orders: 2,
+          gross_minor: '1201',
+          refund_minor: '200',
+          net_minor: '1001',
+          ltv_minor: '333.67',
+          repeat_rate: 1,
+        },
+        { currency: 'USD', orders: 1, net_minor: '60', ltv_minor: '20.00' },
+      ],
+    },
+  ];
+  expect(data.growth.lifetime).toMatchObject(expected);
+  expect((await cli('indicators', q)).growth.lifetime).toEqual(data.growth.lifetime);
+  expect((await request('analytics/indicators', { ...q, service: 'web' })).growth.lifetime).toEqual(
+    [],
+  );
+  const job = await request('analytics/indicators?async=true', q, 202);
+  expect(await runAnalysisJob(reader, config, op().signal)).toBe(true);
+  const saved = await readJob(job.id);
+  expect(saved.result.growth.lifetime).toMatchObject(expected);
+});
+async function readJob(id: string) {
+  const res = await fetch(endpoint + '/v1/analytics/jobs/' + id + '?environment=test', {
+    headers: { authorization: 'Bearer ' + fixture.readToken },
+  });
+  expect(res.status).toBe(200);
+  return (await res.json()) as Record<string, any>;
+}
+it('unmatured cohorts and over-refunds do not yield a misleading LTV', async () => {
+  const a = { user_id: 'ltv-incomplete' };
+  const now = Math.floor((Date.now() - Date.UTC(2026, 1, 1)) / 1000);
+  const sale = { order_id: 'unsettled', minor: 21, currency: 'CNY' };
+  await send(
+    [
+      event('registered', now - 100, a),
+      event('paid', now - 40, a, sale),
+      event('registered', 2000000, a),
+      event('paid', 2000010, a, sale),
+      event('refund', 2000011, a, { ...sale, minor: 22, refund_id: 'excess' }),
+    ],
+    'api',
+  );
+  const read = async (start: number) =>
+    (await request('analytics/indicators', { ...range, from: at(start), to: at(start + 100) }))
+      .growth.lifetime[0];
+  expect(await read(now - 100)).toMatchObject({
+    cohort: 1,
+    pending: 1,
+    status: 'pending',
+    by_currency: [{ ltv_minor: null }],
+  });
+  expect(await read(2000000)).toMatchObject({
+    status: 'incomplete',
+    refund_conflicts: 1,
+    by_currency: [{ ltv_minor: null, net_minor: null }],
+  });
+});
+
+it('owned historical reports migrate atomically, preserve frozen counts, reject stale previews and support rollback and seal', async () => {
+  const seconds = Math.floor((Date.now() - Date.UTC(2026, 1, 1)) / 1000) - 7200;
+  const window = { environment: 'test', from: at(seconds), to: at(seconds + 120) };
+  const a = page({ user_id: 'report-owner' });
+  await send([
+    event('page_view', seconds + 1, a),
+    event('page_leave', seconds + 31, a, { duration_ms: 27000 }),
+  ]);
+  const original = await request(
+    'analytics/query?async=true',
+    {
+      ...window,
+      kind: 'event',
+      event_names: ['page_view', '$pageview'],
+      metric: 'count',
+      time_field: 'occurred_at',
+    },
+    202,
+  );
+  const execute = async () => expect(await runAnalysisJob(reader, config, op().signal)).toBe(true);
+  await execute();
+  const first = await readJob(original.id);
+  expect(first).toMatchObject({
+    state: 'completed',
+    version: 1,
+    result: { rows: [{ event_count: 1 }] },
+  });
+  const q = { id: original.id, environment: 'test', version: 1, action: 'preview' };
+  const path = 'analytics/migration';
+  await request(path, q, 404, basic);
+  const plan = await cli('migration', q);
+  expect(plan).toMatchObject({
+    ready: true,
+    definition_version: 1,
+    before: 1,
+    after: 1,
+    quality: { complete: 1 },
+  });
+  await request(path, { ...q, action: 'apply', digest: '0'.repeat(64) }, 409);
+  const change = { ...q, action: 'apply', digest: plan.digest };
+  const concurrent = await Promise.all(
+    [change, change].map((body) =>
+      fetch(endpoint + '/v1/' + path, {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer ' + fixture.readToken,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      }),
+    ),
+  );
+  expect(concurrent.map((r) => r.status).sort((a, b) => a - b)).toEqual([200, 409]);
+  const migrated = await readJob(q.id);
+  expect(migrated).toMatchObject({
+    kind: 'pages',
+    version: 2,
+    result: { definition_version: 1, totals: { values: { views: 1, visible_sum_ms: 27000 } } },
+    history: [{ version: 1, reversible: true }],
+  });
+  const history = await fetch(
+    endpoint + '/v1/analytics/jobs/' + q.id + '?environment=test&version=1',
+    { headers: { authorization: 'Bearer ' + fixture.readToken } },
+  );
+  expect(await history.json()).toMatchObject({
+    kind: 'query',
+    version: 1,
+    state: 'archived',
+    result: first.result,
+  });
+  expect(await request(path, { ...q, version: 2, source_version: 1, action: 'rollback' })).toEqual({
+    version: 3,
+  });
+  expect(await readJob(q.id)).toMatchObject({ kind: 'query', version: 3, result: first.result });
+  const fresh = await request(path, { ...q, version: 3 });
+  await request(path, { ...change, version: 3, digest: fresh.digest });
+  await request(path, { ...q, version: 4, source_version: 3, action: 'seal' });
+  await request(path, { ...q, version: 4, source_version: 3, action: 'rollback' }, 409);
+  expect((await readJob(q.id)).history.every((h: { reversible: boolean }) => !h.reversible)).toBe(
+    true,
+  );
+  await request('analytics/jobs/' + q.id + '/refresh?environment=test', {});
+  await execute();
+  expect(await readJob(q.id)).toMatchObject({
+    kind: 'pages',
+    version: 5,
+    result: { definition_version: 1, totals: { values: { views: 1 } } },
+  });
+  const subset = await request(
+    'analytics/query?async=true',
+    {
+      ...window,
+      kind: 'event',
+      event_name: 'page_view',
+      time_field: 'occurred_at',
+      metric: 'count',
+    },
+    202,
+  );
+  await execute();
+  expect((await request(path, { ...q, id: subset.id })).ready).toBe(false);
+  const raw = await request(
+    'analytics/query?async=true',
+    { ...window, kind: 'event', event_name: 'submit', metric: 'count' },
+    202,
+  );
+  await execute();
+  expect(await request(path, { ...q, id: raw.id })).toEqual({
+    ready: false,
+    reason: 'unsupported_scope',
+  });
+});
+
+it('page selection must not include orphan leaves from other templates or reverse navigation on equal timestamps', async () => {
+  const v = page({ user_id: 'same-time', tab_seq: 1 });
+  const next = page({ ...v, tab_seq: 3 }, 'studio');
+  await send([event('page_view', 41500, next)]);
+  await send([
+    event('page_view', 41500, v),
+    event('page_leave', 41504, page({}, 'studio'), { duration_ms: 3000 }),
+    event('page_leave', 41506, page({}), { duration_ms: 11000 }),
+  ]);
+  const q = { ...range, from: at(41500), to: at(41510) };
+  const r = await request('analytics/pages', { ...q, page_key: 'model' });
+  expect.soft(r.orphan_leaves).toMatchObject({ count: 1, visible_p50_ms: 11000 });
+  const j = await request('analytics/journey', { ...q, user_id: 'same-time' });
+  expect(j.rows.map((v: { page_key: string }) => v.page_key)).toEqual(['model', 'studio']);
+  expect(j.rows[0].entry).toBe(true);
+  expect(j.rows[1].last).toBe(true);
+});
+
+it('an unmatched refund actor cannot silently inflate cohort value and period refunds belong to confirmation day', async () => {
+  const start = 2400000,
+    a = { user_id: 'buyer' },
+    sale = { order_id: 'foreign', currency: 'CNY', minor: 1000 };
+  await send(
+    [
+      event('registered', start, a),
+      event('paid', start + 1, a, sale),
+      event(
+        'refund',
+        start + 100,
+        { user_id: 'other' },
+        { ...sale, refund_id: 'wrong', minor: 300 },
+      ),
+      event('refund', start + 86400, a, { ...sale, refund_id: 'right', minor: 300 }),
+    ],
+    'api',
+  );
+  const first = await request('analytics/indicators', {
+    ...range,
+    from: at(start),
+    to: at(start + 10),
+  });
+  expect.soft(first.growth.lifetime[0]).toMatchObject({
+    status: 'incomplete',
+    refund_conflicts: 1,
+    by_currency: [{ ltv_minor: null }],
+  });
+  const second = await request('analytics/indicators', {
+    ...range,
+    from: at(start + 86400),
+    to: at(start + 2 * 86400),
+  });
+  expect(second.growth.revenue).toMatchObject([
+    {
+      by_currency: [
+        { currency: 'CNY', orders: 0, gross_minor: '0', refund_minor: '300', net_minor: '-300' },
+      ],
+    },
+  ]);
+});
+it('definition migration reconciles amounts on server-only reports and blocks lost goals even with identical views', async () => {
+  const a = page({ user_id: 'migration' }),
+    start = 3600000;
+  await send(
+    [
+      event('registered', start, a),
+      event('submit', start + 2, a, { order_id: 'M' }),
+      event('paid', start + 3, a, { order_id: 'M', minor: 321, currency: 'CNY' }),
+    ],
+    'api',
+  );
+  await send([event('page_view', start - 1, a)]);
+  const save = async (from: number) => {
+    const j = await request(
+      'analytics/indicators?async=true',
+      { ...range, from: at(from), to: at(start + 60) },
+      202,
+    );
+    expect(await runAnalysisJob(reader, config, op().signal)).toBe(true);
+    return { environment: 'test', id: j.id, version: 1, action: 'preview' };
+  };
+  const server = await save(start),
+    all = await save(start - 1);
+  const nowSeconds = Math.floor((Date.now() - Date.UTC(2026, 1, 1)) / 1000) - 30;
+  const incident = page({ user_id: 'reader' }, 'home');
+  await send([event('page_view', nowSeconds, incident)]);
+  const recurring = await request(
+    'analytics/pages?async=true&interval_seconds=86400',
+    { ...range, page_key: 'home', from: at(nowSeconds - 300), to: at(nowSeconds + 30) },
+    202,
+  );
+  expect(await runAnalysisJob(reader, config, op().signal)).toBe(true);
+  const subscription = { environment: 'test', id: recurring.id, version: 1 };
+  const sql = new Client({ connectionString: db.url });
+  await sql.connect();
+  try {
+    const access = (
+      await sql.query(
+        'UPDATE telemetry.analytics_jobs SET read_version=version WHERE id=$1 RETURNING payload',
+        [recurring.id],
+      )
+    ).rows[0].payload.access;
+    const { task, result } = await reader.jobs!.migrationSource(recurring.id, access, op());
+    await expect(
+      reader.jobs!.changeReport(
+        recurring.id,
+        1,
+        { action: 'apply', task, result },
+        { ...access, memberVersion: 1, actorKeyId: 'member:' + randomUUID() },
+        op(),
+      ),
+    ).rejects.toMatchObject({ code: 'config_conflict' });
+    expect((await readJob(recurring.id)).version).toBe(1);
+  } finally {
+    await sql.end();
+  }
+  const d2 = await request(
+    catalog,
+    { ...draft, expected_revision: 3, goals: [{ ...draft.goals[0], label: '销售' }] },
+    201,
+  );
+  const refs = await request('analytics/preview', {
+    ...range,
+    version: 2,
+    expected_revision: d2.revision,
+  });
+  expect(refs.references.subscriptions).toBe(1);
+  const published = await request(catalog + '/2/publish', { expected_revision: d2.revision });
+  const path = 'analytics/migration';
+  const check = await request(path, { ...subscription, action: 'preview' });
+  expect(check.ready).toBe(true);
+  await request(path, { ...subscription, action: 'apply', digest: check.digest });
+  expect(await readJob(recurring.id)).toMatchObject({
+    version: 2,
+    result: { coverage_incident: true },
+  });
+  await request(path, { ...subscription, version: 2, action: 'rollback', source_version: 1 });
+  const dbCheck = new Client({ connectionString: db.url });
+  await dbCheck.connect();
+  try {
+    expect(
+      (
+        await dbCheck.query(
+          'SELECT version,read_version FROM telemetry.analytics_jobs WHERE id=$1',
+          [recurring.id],
+        )
+      ).rows,
+    ).toEqual([{ version: 3, read_version: 3 }]);
+    await send([event('page_leave', nowSeconds + 5, incident, { duration_ms: 4000 })]);
+    await request('analytics/jobs/' + recurring.id + '/refresh?environment=test', {});
+    expect(await runAnalysisJob(reader, config, op().signal)).toBe(true);
+    expect(
+      (
+        await dbCheck.query(
+          "SELECT payload FROM telemetry.alert_outbox WHERE payload->>'job_id'=$1 ORDER BY (payload->>'version')::int",
+          [recurring.id],
+        )
+      ).rows,
+    ).toMatchObject([
+      { payload: { version: 1, alerts: 1 } },
+      { payload: { version: 4, alerts: 0, recovered: true } },
+    ]);
+  } finally {
+    await dbCheck.end();
+  }
+  expect.soft(await request(path, server)).toMatchObject({ ready: true, before: 0, after: 0 });
+  expect((await request(path, all)).ready).toBe(true);
+  const d3 = await request(
+    catalog,
+    { ...draft, expected_revision: published.revision, goals: [] },
+    201,
+  );
+  const spec = {
+    ...range,
+    from: at(start - 1),
+    to: at(start + 60),
+    version: 3,
+    expected_revision: d3.revision,
+  };
+  await request('analytics/preview', spec, 403, basic);
+  const preview = await cli('preview', spec);
+  expect(preview).toMatchObject({
+    references: { reports: 0, subscriptions: 0 },
+    active: { version: 2, growth: { lifetime: [{ by_currency: [{ ltv_minor: '321.00' }] }] } },
+    candidate: { version: 3, goals: [], growth: { lifetime: [] } },
+  });
+  expect((await request('analytics/indicators', range)).definition_version).toBe(2);
+  await request(catalog + '/3/publish', { expected_revision: d3.revision });
+  await request('analytics/preview', spec, 409);
+  expect(await request(path, all)).toMatchObject({
+    ready: false,
+    before: 1,
+    after: 1,
+    reason: 'incomparable',
+  });
 });

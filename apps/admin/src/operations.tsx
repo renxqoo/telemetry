@@ -21,7 +21,7 @@ import { lazy } from 'react';
 const UserDirectory = lazy(() => import('./pivot').then((m) => ({ default: m.UserDirectory })));
 import { VisitGeography } from './geography';
 import { Journey } from './user-journey';
-import { JobReport } from './report-inbox';
+import { ReportMigration, JobReport } from './report-inbox';
 import { Trend } from './charts';
 
 const kinds = [
@@ -494,26 +494,28 @@ export function Jobs() {
             apply={(v) => go('jobs', { id, ...v })}
           />
           <div className="row">
-            {['refresh', 'retry', 'cancel'].map((action, i) => (
-              <Button
-                variant="outline"
-                key={action}
-                onClick={() =>
-                  edit({
-                    name: ['立即刷新', '失败重试', '取消任务'][i],
-                    path: path + '/' + action,
-                    query: { environment },
-                    danger: i === 2,
-                  })
-                }
-              >
-                {['立即刷新', '失败重试', '取消'][i]}
-              </Button>
-            ))}
+            {!filters.version &&
+              ['refresh', 'retry', 'cancel'].map((action, i) => (
+                <Button
+                  variant="outline"
+                  key={action}
+                  onClick={() =>
+                    edit({
+                      name: ['立即刷新', '失败重试', '取消任务'][i],
+                      path: path + '/' + action,
+                      query: { environment },
+                      danger: i === 2,
+                    })
+                  }
+                >
+                  {['立即刷新', '失败重试', '取消'][i]}
+                </Button>
+              ))}
           </div>
           <Result value={job}>
             {(d) => (
               <>
+                <ReportMigration key={d.id + ':' + d.version + ':' + d.state} job={d} />
                 <JobReport job={d} />
                 {d.trend && project.can_analyze_audiences && (
                   <Button

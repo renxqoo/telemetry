@@ -43,6 +43,7 @@ const goal = z
       .int()
       .positive()
       .max(30 * 86400),
+    ltv_days: z.int().positive().max(365).optional(),
     amount_property: name.optional(),
     currency_property: name.optional(),
     refund: name.optional(),
@@ -50,6 +51,7 @@ const goal = z
   })
   .refine(
     (g) =>
+      (!g.ltv_days || (!!g.registration && !!g.amount_property)) &&
       !!g.amount_property === !!g.currency_property &&
       !!g.refund === !!g.refund_key &&
       (!g.refund || !!g.amount_property) &&

@@ -19,6 +19,16 @@ type Execute = (
 ) => Promise<{ rows: Record<string, any>[]; rowCount: number | null }>;
 const maxMembers = 50000;
 
+async function authorized(execute: Execute, access: ProductAccess) {
+  if (access.memberVersion === undefined) return true;
+  await execute("SELECT set_config('telemetry.console','true',true)");
+  const auth = await execute(
+    'SELECT id FROM telemetry.console_members WHERE id=$1 AND NOT disabled AND version=$2 FOR SHARE',
+    [access.actorKeyId.slice(7), access.memberVersion],
+  );
+  return !!auth.rowCount;
+}
+
 async function publish(
   execute: Execute,
   job: AnalysisJob,
@@ -113,6 +123,97 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
     );
   }
   return {
+    references(version, access, op) {
+      return transaction(op, access, async (execute) => {
+        if (!(await authorized(execute, access))) throw new StoreError('config_conflict');
+        const jobs = (
+          await execute(
+            `SELECT count(*)::int AS reports,count(*) FILTER(WHERE interval_seconds IS NOT NULL)::int AS subscriptions
+          FROM telemetry.analytics_jobs WHERE scope=$1 AND expires_at>statement_timestamp() AND kind IN ('pages','indicators') AND payload#>>'{task,input,definition_version}'=$2`,
+            [access.jobScope, String(version)],
+          )
+        ).rows[0]!;
+        const panels =
+          access.memberVersion === undefined
+            ? null
+            : (
+                await execute(
+                  `SELECT count(*)::int AS n FROM telemetry.console_boards b CROSS JOIN LATERAL jsonb_array_elements(b.definition->'panels') panel
+          WHERE b.project_id=$1 AND b.owner=$2 AND b.definition->>'environment'=$3 AND (b.definition->>'service' IS NULL OR b.definition->>'service'=ANY($4::text[])) AND panel#>>'{operating,definition_version}'=$5`,
+                  [
+                    access.projectId,
+                    access.actorKeyId,
+                    access.environment,
+                    access.allowedServices,
+                    String(version),
+                  ],
+                )
+              ).rows[0]!.n;
+        await audit(execute, access, jobs.reports + (panels ?? 0));
+        return { reports: jobs.reports, subscriptions: jobs.subscriptions, panels };
+      });
+    },
+    migrationSource(id, access, op) {
+      return transaction(op, access, async (execute) => {
+        const row = (
+          await execute(
+            `SELECT version,state,payload->'task' AS task,result,
+         (SELECT version FROM telemetry.analytics_history h WHERE h.job_id=j.id AND rollback_task IS NOT NULL) AS rollback_version
+         FROM telemetry.analytics_jobs j WHERE id=$1 AND expires_at>statement_timestamp()`,
+            [id],
+          )
+        ).rows[0];
+        if (!row) throw new StoreError('not_found');
+        await audit(execute, access, 1);
+        return row as import('../../storage-contract/src/analytics-jobs.js').MigrationSource;
+      });
+    },
+    changeReport(id, version, change, access, op) {
+      return transaction(op, access, async (execute) => {
+        const current = (
+          await execute(
+            `SELECT state,version,kind FROM telemetry.analytics_jobs WHERE id=$1 AND expires_at>statement_timestamp() FOR UPDATE`,
+            [id],
+          )
+        ).rows[0];
+        if (!current) throw new StoreError('not_found');
+        if (!(await authorized(execute, access))) throw new StoreError('config_conflict');
+        if (current.version !== version || !['scheduled', 'completed'].includes(current.state))
+          throw new StoreError('config_conflict');
+        const archived = (
+          await execute(
+            `SELECT version,rollback_task,result FROM telemetry.analytics_history WHERE job_id=$1 AND rollback_task IS NOT NULL FOR UPDATE`,
+            [id],
+          )
+        ).rows[0];
+        if (
+          change.action === 'apply'
+            ? !!archived
+            : !archived || archived.version !== change.source_version
+        )
+          throw new StoreError('config_conflict');
+        if (archived)
+          await execute(
+            'UPDATE telemetry.analytics_history SET rollback_task=NULL WHERE job_id=$1 AND version=$2',
+            [id, archived.version],
+          );
+        await audit(execute, access, 1);
+        if (change.action === 'seal') return { version };
+        const task = change.action === 'apply' ? change.task : archived!.rollback_task;
+        const result = JSON.stringify(change.action === 'apply' ? change.result : archived!.result);
+        if (Buffer.byteLength(result) > 1024 * 1024) throw new StoreError('payload_too_large');
+        await execute(
+          `INSERT INTO telemetry.analytics_history(job_id,scope,version,kind,result,criteria,rollback_task)
+          SELECT id,scope,version,kind,result,payload->'task'->'input',CASE WHEN $2 THEN payload->'task' END FROM telemetry.analytics_jobs WHERE id=$1`,
+          [id, change.action === 'apply'],
+        );
+        await execute(
+          `UPDATE telemetry.analytics_jobs SET kind=$2,payload=jsonb_set(payload,'{task}',$3::jsonb),result=$4::jsonb || CASE WHEN result ? 'coverage_incident' THEN jsonb_build_object('coverage_incident',result->'coverage_incident') ELSE '{}'::jsonb END,read_version=CASE WHEN read_version=version THEN version+1 ELSE read_version END,version=version+1 WHERE id=$1`,
+          [id, task.kind, JSON.stringify(task), result],
+        );
+        return { version: version + 1 };
+      });
+    },
     enqueue(task, schedule, access, op) {
       return transaction(
         op,
@@ -161,14 +262,8 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
           keys,
         );
         if (!lock.rowCount) return;
-        if (!output.error && job.access.memberVersion !== undefined) {
-          await execute("SELECT set_config('telemetry.console','true',true)");
-          const auth = await execute(
-            'SELECT id FROM telemetry.console_members WHERE id=$1 AND NOT disabled AND version=$2 FOR SHARE',
-            [job.access.actorKeyId.slice(7), job.access.memberVersion],
-          );
-          if (!auth.rowCount) output = { error: 'forbidden' };
-        }
+        if (!output.error && !(await authorized(execute, job.access)))
+          output = { error: 'forbidden' };
         if (output.error) {
           await execute(
             `UPDATE telemetry.analytics_jobs SET error=$3,ticket=NULL,state=CASE WHEN attempts>=3 OR $3 IN ('forbidden','invalid_request','payload_too_large') THEN 'failed' ELSE 'queued' END,
@@ -248,7 +343,26 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
           [id, version],
         );
         if (!trend.length) {
-          if (page.version || page.changes) throw new StoreError('not_found');
+          if (page.changes) throw new StoreError('not_found');
+          if (page.version) {
+            const frozen = (
+              await execute(
+                'SELECT kind,version,result,criteria,archived_at FROM telemetry.analytics_history WHERE job_id=$1 AND version=$2',
+                [id, page.version],
+              )
+            ).rows[0];
+            if (!frozen) throw new StoreError('not_found');
+            await audit(execute, access, 1);
+            return { ...base, ...frozen, state: 'archived', next_run: null };
+          }
+          if (['query', 'pages', 'indicators'].includes(base.kind)) {
+            base.history = (
+              await execute(
+                'SELECT version,kind,archived_at,rollback_task IS NOT NULL AS reversible FROM telemetry.analytics_history WHERE job_id=$1 ORDER BY version DESC',
+                [id],
+              )
+            ).rows;
+          }
           await audit(execute, access, base.result == null ? 0 : 1);
           return base;
         }

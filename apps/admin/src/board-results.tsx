@@ -56,6 +56,12 @@ export function useBoardReports(panels: Row[], source: Row, enabled: boolean) {
     return key;
   }
   const recipes = panels.map((p) => {
+    if (p.operating)
+      return {
+        keys: [
+          include('analytics/' + p.metric, { ...source, ...range, ...p.operating, limit: 200 }),
+        ],
+      };
     if (p.analysis)
       return {
         keys: [include('analytics/' + p.metric, behaviorBody(p.metric, p.analysis, source, range))],
@@ -113,6 +119,7 @@ function grouping(query: Row) {
   return dims.map((k) => dimensions[k] ?? k.replace(/^prop\./, '属性 · ')).join('、');
 }
 function clockLabel(panel: Row) {
+  if (panel.operating) return '发生时间';
   if (panel.analysis)
     return panel.metric === 'retention'
       ? panel.analysis.time_field === 'occurred_at'
@@ -123,6 +130,15 @@ function clockLabel(panel: Row) {
   return (panel.query ?? panel.formula).time_field === 'occurred_at' ? '发生时间' : '接收时间';
 }
 export function boardCaption(panel: Row, labels: Record<string, string>) {
+  if (panel.operating)
+    return [
+      panel.metric === 'pages' ? '页面分析' : '经营目标',
+      '发生时间',
+      'V' + panel.operating.definition_version,
+      panel.description,
+    ]
+      .filter(Boolean)
+      .join(' · ');
   if (panel.analysis)
     return [behaviorSummary(panel.metric, panel.analysis, labels), panel.description]
       .filter(Boolean)
@@ -138,6 +154,15 @@ export function boardCaption(panel: Row, labels: Record<string, string>) {
 }
 
 function summary(p: Row, result: Row) {
+  if (p.operating) {
+    if (p.metric === 'pages')
+      return { current: result.totals.values.views, previous: null, label: '浏览次数' };
+    return {
+      current: JSON.stringify({ goals: result.rows, growth: result.growth }),
+      previous: null,
+      label: '经营目标',
+    };
+  }
   if (p.analysis) {
     if (p.metric === 'funnel')
       return {
@@ -200,7 +225,13 @@ export function BoardExport({
   const ready = results.every((q, i) => {
     if (!q?.data || q.isFetching || q.error || q.data.partial) return false;
     const p = d.panels[i];
-    return !!(p.analysis || p.query || p.formula || Object.hasOwn(q.data.totals, p.metric));
+    return !!(
+      p.operating ||
+      p.analysis ||
+      p.query ||
+      p.formula ||
+      Object.hasOwn(q.data.totals, p.metric)
+    );
   });
   return (
     <Button
@@ -233,7 +264,7 @@ export function BoardExport({
               对比方式: comparisons[compare] ?? '',
               对比值: previous,
               变化率: compare ? percent(current, previous) : '',
-              口径: p.description ?? '',
+              口径: p.operating ? 'V' + p.operating.definition_version : (p.description ?? ''),
               ...(linked(i) && { 联动筛选: linked(i) }),
             };
           }),

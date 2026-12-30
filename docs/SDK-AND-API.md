@@ -6,7 +6,7 @@
 
 ## 页面与经营分析入口
 
-[运营分析 API、目录与指标定义](OPERATING-ANALYTICS.md)列出六个 POST 查询及草稿发布流程。事件 context 支持 `page_key`、`content_id`、`page_view_id`、`tab_id`、`tab_seq`。两个实例 ID 均为小写 UUID v4，序号为正安全整数。页面键以英文字母起始，最多 64 个 ASCII 字符，内容键最多 128 个，允许字母、数字、点、连字符与下划线。字段接受敏感信息检查。服务端通过 TS `pageViewId`、Go `PageViewID` 或 Python `page_view_id` 传递获准的浏览引用。不能拿事件 ID 代替浏览 ID。
+[运营分析 API、目录与指标定义](OPERATING-ANALYTICS.md)列出数据盘点、页面、访客、旅程、经营查询及草稿试算与发布流程。报告引用更新见[历史报告迁移](ANALYTICS-JOBS.md#历史报告和看板切换)。事件 context 支持 `page_key`、`content_id`、`page_view_id`、`tab_id`、`tab_seq`。两个实例 ID 均为小写 UUID v4，序号为正安全整数。页面键以英文字母起始，最多 64 个 ASCII 字符，内容键最多 128 个，允许字母、数字、点、连字符与下划线。字段接受敏感信息检查。服务端通过 TS `pageViewId`、Go `PageViewID` 或 Python `page_view_id` 传递获准的浏览引用。不能拿事件 ID 代替浏览 ID。
 
 `analytics/query` 在去重主体数为零时返回空的 `avg_per_user`。`GET /v1/metrics` 返回 `totals.mixed`，混合名称、类型或单位时合计、均值和极值为空，直方图没有样本极值时 min/max 为空。AI 聚合提供 `generation_samples`、`priced_count`、`task_attempts`、`task_count`、`successful_tasks` 和 `task_success_rate`。明确同一任务的尝试可携带 `llm.task_id`，值为小写 UUID v4。
 

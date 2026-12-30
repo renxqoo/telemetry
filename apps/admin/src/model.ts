@@ -113,6 +113,7 @@ export const labels: Record<string, string> = {
   fingerprint: '错误指纹',
   event_id: '事件 ID',
   user_id: '用户 ID',
+  has_error: '关联错误',
   kind: '类型',
   baseline: '历史基线',
   correlation: '通知分组',

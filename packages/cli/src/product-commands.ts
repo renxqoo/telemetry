@@ -107,6 +107,8 @@ export const productCommandOptions: Record<string, string[]> = {
   'analytics visits': ['spec', 'environment', 'credentials'],
   'analytics visitors': ['spec', 'environment', 'credentials'],
   'analytics journey': ['spec', 'environment', 'credentials'],
+  'analytics preview': ['spec', 'environment', 'credentials'],
+  'analytics migration': ['spec', 'environment', 'credentials'],
   'analytics inventory': ['spec', 'environment', 'credentials'],
   'analytics model': [...taskOptions, 'spec', 'environment', 'credentials'],
   'analytics heatmap': [
@@ -646,6 +648,8 @@ export async function runProductCommand(
   if (
     [
       'analytics model',
+      'analytics preview',
+      'analytics migration',
       'analytics inventory',
       'analytics pages',
       'analytics visits',

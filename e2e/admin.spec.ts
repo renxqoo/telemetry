@@ -900,6 +900,8 @@ test.describe('页面运营', () => {
     await page.getByLabel('迟到宽限（秒）', { exact: true }).fill('60');
     await page.getByRole('button', { name: '保存草稿' }).click();
     await page.locator('summary').filter({ hasText: 'V1' }).click();
+    await page.getByRole('button', { name: '按当前范围试算' }).click();
+    await expect(page.getByText('当前版本引用', { exact: false })).toContainText('我的报告 0 份');
     await page.getByRole('button', { name: '发布 V1' }).click();
     await expect(page.locator('summary').filter({ hasText: '已发布' })).toBeVisible();
     await page.keyboard.press('Escape');
@@ -929,5 +931,28 @@ test.describe('页面运营', () => {
     await expect(
       page.getByRole('row').filter({ hasText: 'submitted' }).filter({ hasText: '实收未登记' }),
     ).toContainText('核对发送名称');
+    await navigate(page, '页面分析');
+    await page.getByRole('button', { name: '具体内容', exact: true }).click();
+    await page.getByRole('button', { name: '保存到看板', exact: true }).click();
+    await page.getByLabel('看板名称', { exact: true }).fill('浏览证据');
+    await page.getByRole('button', { name: '保存并打开看板' }).click();
+    await expect(page.locator('.board-grid')).toContainText('模型详情 · 模型 A');
+    await expect(page.locator('.board-grid')).toContainText('20 秒');
+    await page.getByRole('button', { name: '继续分析', exact: true }).click();
+    await expect(page.locator('article')).toContainText('模型详情 · 模型 A');
+    await page.getByRole('button', { name: '口径管理' }).click();
+    await page.getByRole('button', { name: '新建草稿' }).click();
+    await page.getByRole('button', { name: '保存草稿' }).click();
+    await page.locator('summary').filter({ hasText: 'V2' }).click();
+    await page.getByRole('button', { name: '发布 V2' }).click();
+    await expect(page.locator('summary').filter({ hasText: 'V2' })).toContainText('已发布');
+    await page.keyboard.press('Escape');
+    await page.goBack();
+    await page.getByText('迁移报告口径', { exact: true }).click();
+    await page.getByRole('button', { name: '按当前范围对账' }).click();
+    await expect(page.locator('.board-grid')).toContainText('V2 复算 1 次');
+    await page.getByRole('button', { name: '确认替换' }).click();
+    await expect(page.locator('.board-grid')).toContainText('20 秒');
+    await expect(page.locator('.board-grid')).toContainText('V2');
   });
 });

@@ -30,6 +30,7 @@ const kinds: Record<string, string> = {
   audience: '人群',
 };
 const states: Record<string, string> = {
+  archived: '历史快照',
   scheduled: '等待下次推送',
   completed: '已完成',
   queued: '排队中',
@@ -197,6 +198,124 @@ function InboxList({ close, latest }: { close: () => void; latest?: Row }) {
 const BehaviorReport = lazy(() =>
   import('./analytics').then((m) => ({ default: m.BehaviorReport })),
 );
+export function ReportMigration({ job }: { job: Row }) {
+  const { request, environment, go, notify, refresh } = useApp();
+  const [plan, setPlan] = useState<Row>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const history: Row[] = job.history ?? [];
+  const prior = history.find((h) => h.reversible);
+  async function change(action: string) {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const response = await request('analytics/migration', {}, 'POST', {
+        action,
+        environment,
+        id: job.id,
+        version: job.version,
+        ...(action === 'apply'
+          ? { digest: plan?.digest, definition_version: plan?.definition_version }
+          : {}),
+        ...(prior ? { source_version: prior.version } : {}),
+      });
+      if (action === 'preview') setPlan(response);
+      else {
+        setPlan(undefined);
+        notify(
+          action === 'seal'
+            ? '已关闭回退，历史快照继续保留'
+            : '已切换至第 ' + response.version + ' 期',
+        );
+        refresh();
+      }
+    } catch (e) {
+      setError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
+  if (job.state === 'archived')
+    return (
+      <>
+        <Button onClick={() => go('jobs', { id: job.id })}>返回当前报告</Button>
+        <details>
+          <summary>冻结的查询条件</summary>
+          <pre>{JSON.stringify(job.criteria, null, 2)}</pre>
+        </details>
+      </>
+    );
+  if (!['query', 'pages', 'indicators'].includes(job.kind)) return null;
+  return (
+    <div className="stack">
+      {!!history.length && (
+        <div className="row">
+          历史快照{' '}
+          {history.map((h) => (
+            <Button
+              key={h.version}
+              size="sm"
+              variant="outline"
+              onClick={() => go('jobs', { id: job.id, version: h.version })}
+            >
+              第 {h.version} 期 · {display(h.archived_at)}
+            </Button>
+          ))}
+        </div>
+      )}
+      {['completed', 'scheduled'].includes(job.state) && (
+        <details>
+          <summary>报告迁移与回退</summary>
+          {prior ? (
+            <div className="stack">
+              <p>回退将恢复第 {prior.version} 期的定义和结果。确认收口后仅保留历史结果。</p>
+              <div className="row">
+                <Button variant="outline" disabled={busy} onClick={() => void change('rollback')}>
+                  恢复第 {prior.version} 期
+                </Button>
+                <Button disabled={busy} onClick={() => void change('seal')}>
+                  确认收口并移除回退定义
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <p>按该报告最近一次的范围核对已发布口径。切换后保留原快照、订阅周期和到期时间。</p>
+              <Button disabled={busy} variant="outline" onClick={() => void change('preview')}>
+                预演迁移
+              </Button>
+              {plan &&
+                (plan.ready ? (
+                  <div className="stack">
+                    <p>
+                      原报告 {plan.before} 次 · V{plan.definition_version} 复算 {plan.after} 次 ·
+                      完整时长 {plan.quality.complete} 次 · 未识别 {plan.quality.unresolved} 次
+                    </p>
+                    <small>
+                      {plan.source_clock === 'received_at'
+                        ? '原报告按接收时间，迁移后按发生时间。'
+                        : '按发生时间。'}
+                      周期报告后续按新口径计算。
+                    </small>
+                    <Button disabled={busy} onClick={() => void change('apply')}>
+                      冻结原报告并切换到 V{plan.definition_version}
+                    </Button>
+                  </div>
+                ) : (
+                  <p className="warn">
+                    {plan.reason === 'incomparable'
+                      ? '对账未通过，保留原报告。差异项 ' + plan.differences.join('、')
+                      : '未发布可迁移版本，或统计条件没有等价映射。保留原报告。'}
+                  </p>
+                ))}
+            </>
+          )}
+          <Failure error={error} />
+        </details>
+      )}
+    </div>
+  );
+}
 export function JobReport({ job }: { job: Row }) {
   const d = job.result;
   return (

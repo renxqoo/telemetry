@@ -7,7 +7,7 @@ export function subject(f: Fact) {
   if (f.actor.startsWith('u:')) return f.actor;
   return JSON.stringify([f.actor, f.epoch ?? '0', f.actor.startsWith('s:') ? f.service : null]);
 }
-function session(f: Fact) {
+export function session(f: Fact) {
   const ctx = f.context;
   return ctx?.session_id
     ? JSON.stringify([subject(f), f.service, ctx.session_id, ctx.device_id, f.epoch ?? '0'])
@@ -23,7 +23,7 @@ export function duration(f: Fact) {
   const n = f.properties.duration_ms;
   return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
-function pageDirectory(defs: Definitions) {
+export function pageDirectory(defs: Definitions) {
   const byName = new Map(defs.pages.map((p) => [p.key, p]));
   const routes = new Map(defs.pages.map((p) => [p.route, p]));
   return (event: Fact) => {
@@ -81,6 +81,7 @@ export interface Visit {
   duration_ms: number | null;
   entry: boolean;
   last: boolean;
+  previous?: Visit;
   next?: Visit;
 }
 export function isAction(f: Fact, d: Definitions) {
@@ -192,7 +193,13 @@ export function reconstruct(
     if (id) index.set(id, v);
   }
   const byView = group(visits, (v) => v.start.context?.page_view_id ?? null);
-  const orphan: number[] = [];
+  visits.sort(
+    (a, b) =>
+      a.start.occurred_at.localeCompare(b.start.occurred_at) ||
+      (a.start.context?.tab_id ?? '').localeCompare(b.start.context?.tab_id ?? '') ||
+      compareTab(a.start, b.start),
+  );
+  const orphan: { start: Fact; page: Visit['page']; duration: number }[] = [];
   const unassigned: Fact[] = [];
   for (const f of facts) {
     if (starts.has(f)) continue;
@@ -217,7 +224,7 @@ export function reconstruct(
       if (inWindow(f)) {
         if (end) {
           const n = duration(f);
-          if (n !== null) orphan.push(n);
+          if (n !== null) orphan.push({ start: f, page: identify(f), duration: n });
         } else if (f.name !== 'page_checkpoint') unassigned.push(f);
       }
       continue;
@@ -287,8 +294,10 @@ export function reconstruct(
           next.status !== 'conflict' &&
           compareTab(prior.start, next.start) < 0 &&
           prior.status !== 'interrupted'
-        )
+        ) {
           prior.next = next;
+          next.previous = prior;
+        }
       }
     }
     const status = logout

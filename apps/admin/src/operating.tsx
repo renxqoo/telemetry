@@ -1,3 +1,4 @@
+import { SavePanel } from './report-tools';
 import { DefinitionEditor } from './definition-editor';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
@@ -27,10 +28,25 @@ import {
 import './styles/operating.css';
 
 function Publication() {
-  const { project, environment, request, refresh, go } = useApp();
+  const { project, environment, request, refresh, go, scope, range } = useApp();
+  const [version, inspect] = useState<number>();
   const path = 'admin/projects/' + project.id + '/definitions';
   const result = usePage(path, { limit: 50 });
   const { pager } = result;
+  const revision = result.data?.revision;
+  const preview = useQuery<Row>({
+    enabled: !!version && !!revision,
+    queryKey: [project.id, 'definition-preview', scope, range, revision, version],
+    queryFn: ({ signal }) =>
+      request(
+        'analytics/preview',
+        {},
+        'POST',
+        { ...scope, ...range, version, expected_revision: revision },
+        undefined,
+        signal,
+      ),
+  });
   const [draft, edit] = useState<string>();
   const [busy, set] = useState(false);
   const [error, fail] = useState<unknown>();
@@ -109,9 +125,52 @@ function Publication() {
                   复制为草稿
                 </Button>
                 {!r.published_at && r.version > (active?.version ?? 0) && (
-                  <Button disabled={busy} onClick={() => void submit(d.revision, r.version)}>
-                    发布 V{r.version}
-                  </Button>
+                  <>
+                    <div className="row">
+                      <Button variant="outline" onClick={() => inspect(r.version)}>
+                        按当前范围试算
+                      </Button>
+                      <Button disabled={busy} onClick={() => void submit(d.revision, r.version)}>
+                        发布 V{r.version}
+                      </Button>
+                    </div>
+                    {version === r.version && (
+                      <Result value={preview}>
+                        {(data) => (
+                          <>
+                            <p>
+                              当前版本引用 · 我的报告 {data.references.reports} 份，其中订阅{' '}
+                              {data.references.subscriptions} 份 · 我的看板面板{' '}
+                              {data.references.panels ?? '未知'} 个。已保存引用不会自动更新。
+                            </p>
+                            <DataTable
+                              rows={[data.active, data.candidate].map((x) => ({
+                                version: x.version,
+                                views: x.totals.values.views,
+                                coverage: rate(x.totals.quality.coverage),
+                                goals: x.goals.length,
+                                accounts: x.growth.registered_accounts,
+                              }))}
+                              cols="version views coverage goals accounts"
+                              headers={{
+                                version: '口径版本',
+                                views: '浏览',
+                                coverage: '时长覆盖',
+                                goals: '目标',
+                                accounts: '注册',
+                              }}
+                            />
+                            {[data.active, data.candidate].map((x) => (
+                              <details key={x.version}>
+                                <summary>V{x.version} · 目标、收入与队列明细</summary>
+                                <GoalRows data={{ rows: x.goals, growth: x.growth }} />
+                              </details>
+                            ))}
+                          </>
+                        )}
+                      </Result>
+                    )}
+                  </>
                 )}
               </details>
             ))}
@@ -176,9 +235,9 @@ function InventoryReport({ data }: { data: Row }) {
         )}
       </div>
       <small>
-        V{data.definition_version} · 接收时间 · 快照 {display(data.as_of)} · 授权服务{' '}
-        {data.services.join('、')} · 信号 {data.signals.join('、')} · 实收 {data.observed} 条 ·
-        本清单 {data.total} 项
+        V{data.definition_version} · {data.time_field === 'occurred_at' ? '发生时间' : '接收时间'} ·
+        快照 {display(data.as_of)} · 授权服务 {data.services.join('、')} · 信号{' '}
+        {data.signals.join('、')} · 实收 {data.observed} 条 · 本清单 {data.total} 项
       </small>
       {data.sheet === 'metrics' ? (
         <>
@@ -233,8 +292,10 @@ function InventoryReport({ data }: { data: Row }) {
           </small>
           <p>
             账号 {selected.with_account} · 设备 {selected.with_device} · 标签 {selected.with_tab} ·
-            路径 {selected.with_route} · 页面 {selected.with_page} · 内容 {selected.with_content} ·
-            时长 {selected.with_duration} · 收发相差超过 60 秒 {selected.late_60s}
+            路径 {selected.with_route} · 页面键 {selected.with_page} · 内容标识{' '}
+            {selected.with_content} · 匹配目录 {selected.resolved_pages} · 匹配具体内容{' '}
+            {selected.resolved_content} · 时长 {selected.with_duration} · 收发相差超过 60 秒{' '}
+            {selected.late_60s}
           </p>
           <DataTable
             rows={selected.fields}
@@ -282,6 +343,15 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
         </small>
         {aggregate && (
           <div className="row">
+            {!!data.definition_version && (
+              <SavePanel
+                panel={{
+                  metric: report,
+                  title: headings[report],
+                  operating: { ...filter, group_by: body.group_by, goal: body.goal },
+                }}
+              />
+            )}
             <select aria-label="报告周期" value={interval} onChange={(e) => change(e.target.value)}>
               <option value="">单次</option>
               <option value="3600">每小时</option>
@@ -340,6 +410,23 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
             同范围未配对离页有效样本 {data.orphan_leaves.count} · 离页样本 P50{' '}
             {elapsed(data.orphan_leaves.visible_p50_ms)} · 不计入访问时长
           </small>
+          {!!data.orphan_leaves.count && (
+            <details>
+              <summary>按页面查看未配对样本</summary>
+              <DataTable
+                rows={data.orphan_leaves.pages}
+                cols="label count visible_avg_ms visible_p50_ms visible_p95_ms"
+                headers={{
+                  label: '离页页面',
+                  count: '样本',
+                  visible_avg_ms: '平均',
+                  visible_p50_ms: 'P50',
+                  visible_p95_ms: 'P95',
+                }}
+                format={(k, r) => (k.endsWith('_ms') ? elapsed(r[k]) : undefined)}
+              />
+            </details>
+          )}
           {selected && (
             <Drawer
               name={selected.label}
@@ -423,20 +510,46 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                 {selected.values.exposed} 个浏览与控件组合 · 无曝光点击 {selected.values.unexposed}{' '}
                 次 · 存在连点或无响应信号 {selected.values.friction} 次浏览
               </p>
-              <h3>同标签页去向</h3>
-              <DataTable
-                rows={selected.successors}
-                cols="label count share coverage"
-                headers={{
-                  label: '后继页面',
-                  count: '次数',
-                  share: '已知中占比',
-                  coverage: '全部中占比',
-                }}
-                format={(key, r) =>
-                  ['share', 'coverage'].includes(key) ? rate(r[key]) : undefined
-                }
-              />
+              {!!selected.vitals.length && (
+                <>
+                  <h3>页面性能 · 每次浏览取最后上报值</h3>
+                  <DataTable
+                    rows={selected.vitals}
+                    cols="metric samples coverage p75"
+                    headers={{
+                      metric: '指标',
+                      samples: '样本浏览',
+                      coverage: '覆盖率',
+                      p75: 'P75',
+                    }}
+                    format={(k, r) =>
+                      k === 'coverage'
+                        ? rate(r.coverage)
+                        : k === 'p75'
+                          ? Number(r.p75.toFixed(4)) + (r.unit === 'ms' ? ' ms' : '')
+                          : undefined
+                    }
+                  />
+                </>
+              )}
+              {['predecessors', 'successors'].map((k) => (
+                <section key={k}>
+                  <h3>同标签页{k === 'successors' ? '去向' : '来源'}</h3>
+                  <DataTable
+                    rows={selected[k]}
+                    cols="label count share coverage"
+                    headers={{
+                      label: k === 'successors' ? '后继页面' : '前序页面',
+                      count: '次数',
+                      share: '已知中占比',
+                      coverage: '全部中占比',
+                    }}
+                    format={(key, r) =>
+                      ['share', 'coverage'].includes(key) ? rate(r[key]) : undefined
+                    }
+                  />
+                </section>
+              ))}
             </Drawer>
           )}
         </>
@@ -459,7 +572,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
       {report === 'visitors' && (
         <DataTable
           rows={data.rows.map((r: Row) => ({ ...r, ...r.values }))}
-          cols="subject_ref identity sessions views last_page last_at visible_sum_ms"
+          cols="subject_ref identity sessions views last_page last_at last_activity channel last_result visible_sum_ms"
           headers={{
             subject_ref: '访客代号',
             identity: '识别方式',
@@ -467,16 +580,21 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
             views: '浏览',
             last_page: '最近页面',
             last_at: '最近进入',
+            last_activity: '最近活动',
+            channel: '来源',
+            last_result: '最近结果',
             visible_sum_ms: '完整可见合计',
           }}
           format={(key, r) =>
-            key === 'subject_ref'
-              ? r.subject_ref.slice(0, 12)
-              : key === 'identity'
-                ? ({ u: '账号', d: '匿名设备', s: '会话' } as Row)[r.identity]
-                : key === 'visible_sum_ms'
-                  ? elapsed(r.visible_sum_ms)
-                  : undefined
+            key === 'last_result' && r.last_result
+              ? r.last_result.goal + ' · ' + states[r.last_result.status]
+              : key === 'subject_ref'
+                ? r.subject_ref.slice(0, 12)
+                : key === 'identity'
+                  ? ({ u: '账号', d: '匿名设备', s: '会话' } as Row)[r.identity]
+                  : key === 'visible_sum_ms'
+                    ? elapsed(r.visible_sum_ms)
+                    : undefined
           }
           open={(r) => go('visitors', { ...version, view: 'journey', subject_ref: r.subject_ref })}
         />
@@ -491,7 +609,7 @@ export default function Operating() {
   const [trail, set] = useState<{ id: string; items: string[] }>({ id: '', items: [] });
   const report =
     page === 'visitors' && ['visits', 'journey'].includes(filters.view) ? filters.view : page;
-  const { view: _view, ...selected } = filters;
+  const { view: _view, board: _board, revision: _revision, index: _index, ...selected } = filters;
   const body = { ...scope, ...range, ...selected };
   const path = 'analytics/' + report;
   const id = JSON.stringify([project.id, session.id, path, body]);
@@ -538,9 +656,30 @@ export default function Operating() {
       )}
       {page === 'visitors' && (
         <Filters
-          fields="user_id"
-          value={{ user_id: filters.user_id }}
-          apply={(f) => go('visitors', f.user_id ? { view: 'journey', user_id: f.user_id } : {})}
+          fields={
+            can('read:errors') ? 'user_id action release has_error' : 'user_id action release'
+          }
+          choices={{ has_error: ['true', 'false'] }}
+          value={filters}
+          apply={(f) => {
+            const {
+              user_id: _id,
+              action: _event,
+              release: _ver,
+              has_error: _flag,
+              ...keep
+            } = filters;
+            const context = f.user_id
+              ? { view: 'journey', definition_version: filters.definition_version }
+              : filters.user_id
+                ? {}
+                : keep;
+            go('visitors', {
+              ...context,
+              ...f,
+              has_error: f.has_error ? f.has_error === 'true' : undefined,
+            });
+          }}
         />
       )}
       {page === 'indicators' && (

@@ -1,3 +1,4 @@
+import { pageDirectory } from './visits.js';
 import type { Definitions } from './definitions.js';
 import { z } from 'zod';
 import { redactText, isSensitiveKey, isValidInstant } from '../../protocol/src/index.js';
@@ -65,11 +66,9 @@ export function operationalPage(
   };
 }
 
-function events(
-  facts: OperationalFact[],
-  project: ProjectConfiguration,
-  rules: Definitions['rules'],
-) {
+function events(facts: OperationalFact[], project: ProjectConfiguration, d: Definitions) {
+  const { rules } = d;
+  const lookup = pageDirectory(d);
   const suppressed = new Set(project.redact_keys?.map((k) => k.toLowerCase()));
   const groups = new Map<string, OperationalFact[]>();
   const unseen = new Set(Object.keys(project.events));
@@ -88,6 +87,7 @@ function events(
     if (fact.kind === 'event') unseen.delete(fact.name);
   }
   function summarize(name: string, group: OperationalFact[]) {
+    const pages = group.map(lookup);
     const first = group[0],
       kind = first?.kind ?? 'event';
     const isEvent = kind === 'event';
@@ -120,7 +120,15 @@ function events(
       source: first?.source,
       release: first?.release,
       late_60s: group.filter((f) => f.clock_skew_ms > 60000).length,
-      with_route: group.filter((f) => f.context?.route).length,
+      with_route: group.filter(
+        (f) =>
+          f.context?.route ||
+          (d.route_property &&
+            typeof f.properties[d.route_property] === 'string' &&
+            f.properties[d.route_property]),
+      ).length,
+      resolved_pages: pages.filter((p) => p.page_key).length,
+      resolved_content: pages.filter((p) => p.content_id).length,
       with_page: group.filter((f) => f.context?.page_key).length,
       with_tab: group.filter((f) => f.context?.tab_id).length,
       with_device: group.filter((f) => f.context?.device_id).length,
@@ -276,7 +284,53 @@ function metrics(rows: InventoryRow[], definition: Definitions, services: string
           ' 秒',
       };
     });
-  return [...result, ...goals];
+  const financial = definition.goals
+    .filter((g) => g.amount_property && services.includes(g.service))
+    .flatMap((g) => {
+      function metric(key: string, label: string, formula: string, names: (string | undefined)[]) {
+        const inputs = count(
+          rows.filter(
+            (r) =>
+              r.kind === 'event' &&
+              r.source === 'server' &&
+              r.service === g.service &&
+              names.includes(r.name),
+          ),
+        );
+        return {
+          key: key + '.' + g.key,
+          label: g.label + ' · ' + label,
+          formula,
+          inputs,
+          owner: g.owner,
+          service: g.service,
+          report: '经营目标',
+          source: names.filter(Boolean).join(' / '),
+        };
+      }
+      const names = [g.success, g.refund];
+      const rowsForGoal = [
+        metric(
+          'net',
+          '期间净额',
+          '按确认日、币种和业务键计算成交减退款，单位为最小货币单位',
+          names,
+        ),
+        metric('orders', '订单均额', '同币种成交额 / 去重订单数', [g.success]),
+        metric('repeat', '复购率', '同币种多次成交活跃账号数 / 付费活跃账号数', [g.success]),
+      ];
+      if (g.ltv_days)
+        rowsForGoal.push(
+          metric(
+            'ltv',
+            '注册队列价值',
+            '注册后 ' + g.ltv_days + ' 天同币种订单净额 / 全部初始注册账号数',
+            [g.registration, ...names],
+          ),
+        );
+      return rowsForGoal;
+    });
+  return [...result, ...goals, ...financial];
 }
 export function inventory(
   facts: OperationalFact[],
@@ -285,7 +339,7 @@ export function inventory(
   sheet: z.infer<typeof inventoryQuery>['sheet'],
   services: string[],
 ) {
-  const rows = events(facts, project, definition.rules);
+  const rows = events(facts, project, definition);
   if (sheet === 'metrics') return metrics(rows, definition, services);
   if (sheet === 'differences') return differences(rows);
   return rows;

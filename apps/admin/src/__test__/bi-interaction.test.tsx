@@ -1,10 +1,11 @@
+import { GoalRows } from '../operating-report';
 import { Geography } from '../geography';
 import { People } from '../operations';
 import { BoardTemplates } from '../board-templates';
 import { Overview } from '../dashboard';
 import { LlmObservability } from '../llm';
 import { createRoot } from 'react-dom/client';
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import { page } from 'vitest/browser';
 import { Inbox, JobReport } from '../report-inbox';
 import { QualityReport } from '../quality-report';
@@ -1948,5 +1949,74 @@ it('地域来源按浏览器事件统计，旧记录不能被当成解析失败'
         };
       },
     },
+  );
+});
+
+it('keeps registration LTV and confirmation-day losses separate in authorised CSV and hides the action for readers', async () => {
+  const report = (
+    <GoalRows
+      data={{
+        range: { from: '2026-02-01', to: '2026-02-02' },
+        definition_version: 5,
+        rows: [],
+        growth: {
+          activation: [],
+          periods: {},
+          revenue: [
+            {
+              key: 'sale',
+              label: '销售',
+              by_currency: [{ currency: 'CNY', orders: 0, net_minor: '-300' }],
+            },
+          ],
+          lifetime: [
+            {
+              key: 'sale',
+              label: '销售',
+              days: 7,
+              cohort: 3,
+              status: 'observed',
+              by_currency: [
+                { currency: 'CNY', ltv_minor: '333.67' },
+                { currency: 'USD', ltv_minor: '20.00' },
+              ],
+            },
+          ],
+        },
+      }}
+    />
+  );
+  const action = '导出期间收支与生命周期价值';
+  await withScreen(report, async (root) => {
+    expect(root.textContent).toContain('333.67');
+    expect(root.textContent).toContain('20.00');
+    expect(root.textContent).not.toContain(action);
+  });
+  await withScreen(
+    report,
+    async () => {
+      let file: Promise<string> | undefined;
+      const anchor = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        file = fetch(this.href).then((r) => r.text());
+      });
+      try {
+        await page.getByRole('button', { name: action }).click();
+        const text = await file;
+        expect(text).toBeDefined();
+        const rows = text!.trim().split('\r\n');
+        expect(rows).toHaveLength(4);
+        expect(rows[1]).toContain('"period"');
+        expect(rows[1]).toContain('-300');
+        expect(rows[2]).toContain('"registration","7","3"');
+        expect(rows[2]).toContain('"333.67"');
+        expect(rows[3]).toContain('"USD"');
+        expect(rows[3]).toContain('"20.00"');
+      } finally {
+        anchor.mockRestore();
+      }
+    },
+    { can: (permission: string) => permission === 'export:csv' },
   );
 });

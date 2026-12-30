@@ -37,7 +37,7 @@ export function Library() {
             b.definition.panels
               .filter(
                 (p: Row) =>
-                  (p.analysis || p.query || p.formula) &&
+                  (p.operating || p.analysis || p.query || p.formula) &&
                   (!q ||
                     [b.definition.name, p.title, p.description].some((text) =>
                       text?.toLowerCase().includes(q.toLowerCase()),
@@ -48,18 +48,25 @@ export function Library() {
                 口径:
                   p.description ||
                   [
-                    p.formula
-                      ? (
-                          { add: '加法', subtract: '减法', multiply: '乘法', divide: '除法' } as Row
-                        )[p.formula.operation] +
-                        ' · ' +
-                        p.formula.terms.length +
-                        ' 项'
-                      : p.metric === 'pivot'
-                        ? '交叉分析'
-                        : p.query
-                          ? metrics[p.query.metric]
-                          : behaviorSummary(p.metric, p.analysis, {}),
+                    p.operating
+                      ? '运营口径 V' + p.operating.definition_version
+                      : p.formula
+                        ? (
+                            {
+                              add: '加法',
+                              subtract: '减法',
+                              multiply: '乘法',
+                              divide: '除法',
+                            } as Row
+                          )[p.formula.operation] +
+                          ' · ' +
+                          p.formula.terms.length +
+                          ' 项'
+                        : p.metric === 'pivot'
+                          ? '交叉分析'
+                          : p.query
+                            ? metrics[p.query.metric]
+                            : behaviorSummary(p.metric, p.analysis, {}),
                     p.query?.event_name,
                     p.query?.group_by?.map((k: string) => dimensions[k] ?? k).join(' × '),
                     p.unit,
@@ -90,6 +97,7 @@ export function Library() {
                       onClick={() => {
                         select(r.service ?? '');
                         const p = r.panel;
+                        if (p.operating) return go(p.metric, p.operating);
                         go(
                           p.analysis
                             ? p.metric
