@@ -103,6 +103,9 @@ function Conditions({
   const [error, fail] = useState('');
   const update = (key: string, v: unknown) => set({ ...state, [key]: v });
   const rows: Row[] = state.filters;
+  const automatic = Array.isArray(rows)
+    ? rows.findIndex((r) => r?.field === 'ctx.device_type' && r.op === 'neq' && r.value === 'bot')
+    : -1;
   const groups: string[] = state.group_by;
   const { project } = useApp();
   const unsupported = Object.keys(state).filter(
@@ -162,6 +165,24 @@ function Conditions({
           <div className="formbox stack">
             <div className="between">
               <b>筛选条件</b>
+              {fields['ctx.device_type'] && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-pressed={automatic !== -1}
+                  disabled={automatic === -1 && rows.length >= 16}
+                  onClick={() =>
+                    update(
+                      'filters',
+                      automatic === -1
+                        ? [...rows, { field: 'ctx.device_type', op: 'neq', value: 'bot' }]
+                        : rows.filter((_, index) => index !== automatic),
+                    )
+                  }
+                >
+                  排除自动化
+                </Button>
+              )}
               <Button
                 variant="outline"
                 size="sm"

@@ -1,3 +1,4 @@
+import { collectionIntegrity } from './collection-integrity.js';
 import { pageRules } from '../../protocol/src/page.js';
 import { isSensitiveKey, redactText } from '../../protocol/src/index.js';
 import type { StoredEvent, IngestRejection, Properties } from '../../protocol/src/types.js';
@@ -299,6 +300,7 @@ export function qualityReport(
   if (pages.views)
     check('page_url_missing_rate', (pages.views - pages.reported - pages.backfilled) / pages.views);
   return {
+    collection: collectionIntegrity(rows, project),
     pages,
     geography,
     compliance: {

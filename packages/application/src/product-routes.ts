@@ -2691,7 +2691,20 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       assertProjectAdminScope(scopedProjectId, id);
       const patch = consoleParse(
         z
-          .strictObject({ display_name: credentialName, disabled: z.boolean().optional() })
+          .strictObject({
+            display_name: credentialName,
+            disabled: z.boolean().optional(),
+            ...(browser && {
+              allow_replay: z.boolean().optional(),
+              allow_visual_replay: z.boolean().optional(),
+            }),
+          })
+          .refine(
+            (v) =>
+              !browser ||
+              ((v.allow_replay === undefined) === (v.allow_visual_replay === undefined) &&
+                (!v.allow_visual_replay || v.allow_replay)),
+          )
           .refine((v) => Object.keys(v).length > 0),
         await runtime.readJson(request),
       );

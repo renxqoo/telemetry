@@ -781,8 +781,13 @@ test.describe('产品运营', () => {
     await expect(visits.locator('b')).toHaveText(['中国 / GD / Shenzhen', '中国 / SH / Shanghai']);
     await navigate(page, '质量巡检');
     await page.getByRole('button', { name: '执行查询', exact: true }).click();
-    await expect(page.locator('.geo-quality')).toContainText('75.00%');
-    await expect(page.locator('.geo-quality')).toContainText('缺少客户端地址 1 条');
+    const geography = page.getByRole('region', { name: '地域解析', exact: true });
+    await expect(geography).toContainText('75.00%');
+    await expect(geography).toContainText('缺少客户端地址 1 条');
+    const releases = page.getByRole('region', { name: '版本采集完整性' });
+    const browser = releases.getByRole('row').filter({ hasText: 'browser' });
+    await expect(browser.getByRole('cell').nth(3)).toHaveText('4');
+    await expect(browser.getByRole('cell').nth(5)).toHaveText('180,000');
   });
 });
 

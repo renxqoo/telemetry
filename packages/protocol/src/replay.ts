@@ -91,7 +91,7 @@ export const replayChunkSchema = z
     replay_id: uuid,
     started_at: z.optional(z.string().check(z.refine(isValidInstant))),
     session_id: uuid,
-    device_id: z.optional(uuid),
+    device_id: z.optional(z.union([uuid, z.string().check(z.regex(/^[0-9a-f]{64}$/))])),
     user_id: z.optional(user),
     seq,
     frames: z.array(replayFrameSchema).check(z.minLength(1), z.maxLength(replayLimits.frames)),

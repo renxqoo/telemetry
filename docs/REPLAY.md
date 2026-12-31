@@ -72,6 +72,8 @@ bun packages/cli/src/main.ts replays play --environment production --service web
 | `GET /v1/replays/:id`    | 必填相同范围。按序返回摘要和最多 16 片，将非空的 `next_after_seq` 传给 `after_seq` 续页。`replays get` 读取单页。                                                                                |
 | `DELETE /v1/replays/:id` | 必填相同范围。删除内容和身份字段，保留该范围内的录制 ID 及到期时间，阻止旧分片重新写入。                                                                                                         |
 
+回放与同一访问的事件必须使用一致的设备标识和会话 UUID。若提供设备标识，只能使用 UUID 或 64 位小写十六进制的匿名设备摘要，不能通过此字段传入账号或业务凭据。
+
 同一录制按零起始序号顺序提交，时间为从录制开始算起的整数毫秒。首帧为零时刻布局，结束帧只能出现在末尾。每片最多 32 KiB 和 64 帧，内存队列至多 8 片。达到 30 分钟、512 片或队列上限时自动结束。成功响应包含 `replay_id`、`seq` 和 `status`，首次存储为 `stored`，相同内容重试为 `already_present`。冲突、跳号或时间倒退返回 409，删除后在原保留期内重传返回 410。禁止复用录制 ID。
 
 回放独立存储，不参与业务事件和活跃用户计数。列表、明细和删除均记录审计。保留期从第一片接收时算起，取 7 天和 `retention.event_days` 中较短者，到期立即停止展示。`bun run db:maintain` 清理过期记录。账号遗忘覆盖关联的录制，详见[存储规则](../packages/storage-postgres/README.md#session-replay-persistence)。

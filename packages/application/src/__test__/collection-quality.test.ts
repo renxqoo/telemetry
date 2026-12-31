@@ -66,3 +66,40 @@ it('missing fields at the threshold alert independently and partitions conserve 
     expect(pages.missing).toBe(missing);
   }
 });
+
+it('separates delayed and automated events and accounts for missing, partial and final timing by release', () => {
+  const view = (id: string, name = 'arrived', duration?: number): StoredEvent => ({
+    ...visit({ page_view_id: id, device_id: 'd', session_id: 's', tab_id: 't' }, name),
+    id: crypto.randomUUID(),
+    release: 'v1',
+    occurred_at: new Date(duration ?? 0).toISOString(),
+    received_at: new Date(1000).toISOString(),
+    properties: duration ? { duration_ms: duration } : {},
+  });
+  const rows = [
+    view('a'),
+    view('a', 'page_checkpoint', 100),
+    view('a', 'left', 500),
+    view('b'),
+    view('b', 'page_checkpoint', 100),
+    view('b', 'page_checkpoint', 200),
+    view('c'),
+    { ...view('c', 'left', 100), service: 'elsewhere' },
+    visit({ device_type: 'bot' }),
+  ];
+  for (const input of [rows, rows.toReversed()]) {
+    const { collection } = inspect(input);
+    expect(collection.automated).toBe(1);
+    expect(collection.releases).toContainEqual(
+      expect.objectContaining({
+        service: 'web',
+        release: 'v1',
+        views: 3,
+        complete: 1,
+        lower_bound: 1,
+        missing: 1,
+        max_lag_ms: 1000,
+      }),
+    );
+  }
+});

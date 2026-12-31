@@ -118,6 +118,8 @@ it('keeps replay opt-in at key creation and separates consented browser writes, 
       { user_id: 'someone@example.com' },
       { user_id: 'secret-token' },
       { device_id: 'business-credential' },
+      { device_id: 'a'.repeat(63) },
+      { device_id: 'z'.repeat(64) },
       { frames: [{ ...first, url: 'private' }] },
       { frames: [{ ...first, boxes: [{ ...first.boxes[0], text: 'private' }] }] },
       { frames: [first, { type: 'input', t: 1, value: 'private' }] },
@@ -159,6 +161,37 @@ it('keeps replay opt-in at key creation and separates consented browser writes, 
     });
     expect((await query(item)).statusCode).toBe(404);
     expect((await upload(body)).statusCode).toBe(410);
+    const shared = { ...chunk, replay_id: randomUUID(), device_id: sha256Hex(randomUUID()) };
+    const withDevice = await upload({ ...body, chunk: shared });
+    expect(withDevice.statusCode, 'shared device replay rejected despite a matching digest').toBe(
+      200,
+    );
+    const sharedItem = item.replace(chunk.replay_id, shared.replay_id);
+    expect((await query(sharedItem)).json().summary.device_id).toBe(shared.device_id);
+    expect((await query(sharedItem, remove, 'DELETE')).statusCode).toBe(200);
+    const configure = (flags: Record<string, boolean>) =>
+      inject(api, {
+        method: 'PATCH',
+        url: '/v1/admin/projects/' + project.id + '/browser-keys/' + created.json().key,
+        headers: { authorization: 'Bearer ' + admin },
+        payload: flags,
+      });
+    expect((await configure({ allow_replay: false, allow_visual_replay: true })).statusCode).toBe(
+      400,
+    );
+    expect((await configure({ allow_replay: true, allow_visual_replay: true })).statusCode).toBe(
+      200,
+    );
+    expect(
+      (await upload({ ...visual, chunk: { ...visual.chunk, replay_id: randomUUID() } })).statusCode,
+    ).toBe(200);
+    expect((await configure({ allow_replay: false, allow_visual_replay: false })).statusCode).toBe(
+      200,
+    );
+    expect((await upload(visual)).statusCode).toBe(403);
+    expect((await configure({ allow_replay: true, allow_visual_replay: false })).statusCode).toBe(
+      200,
+    );
   } finally {
     await Promise.all([collector.close(), api.close()]);
     await Promise.all([reader.close(op()), writer.close(op())]);

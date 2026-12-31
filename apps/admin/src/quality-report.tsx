@@ -85,6 +85,33 @@ export function QualityReport({
       <small>
         质量分按已采集业务事件的合规占比计算。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本和地域覆盖率单独统计。
       </small>
+      {data.collection?.releases?.length > 0 && (
+        <section className="geo-quality" aria-label="版本采集完整性">
+          <b>版本采集完整性</b>
+          <small>
+            窗口内按入库时间统计，含已标记自动化事件 {display(data.collection.automated)}{' '}
+            条。日期范围外的离开或迟到记录可能造成缺口。仅检查点代表时长下界，未知时长不按零计算。
+          </small>
+          <DataTable
+            rows={data.collection.releases}
+            cols="service source release events automated max_lag_ms views complete lower_bound interrupted conflict missing"
+            headers={{
+              service: '服务',
+              source: '来源',
+              release: '版本',
+              events: '事件',
+              automated: '自动化',
+              max_lag_ms: '最大入库延迟（毫秒）',
+              views: '访问',
+              complete: '完整',
+              lower_bound: '仅检查点',
+              interrupted: '中断',
+              conflict: '冲突',
+              missing: '未知时长',
+            }}
+          />
+        </section>
+      )}
       {data.pages && <PageCoverage data={data.pages} />}
       {data.geography && <GeographyQuality data={data.geography} />}
       {detailed && (

@@ -2529,3 +2529,27 @@ it('shows current coverage incidents with the exact inspection window and separa
     },
   );
 });
+
+it('excluding marked automation keeps existing filters and can be undone', async () => {
+  await withScreen(
+    <EventReport catalog={{}} />,
+    async () => {
+      await page.getByRole('button', { name: '筛选 · 1', exact: true }).click();
+      const exclude = page.getByRole('button', { name: '排除自动化' });
+      await exclude.click();
+      await page.getByRole('button', { name: '高级模式' }).click();
+      const form = page.getByRole('textbox');
+      expect(JSON.parse((form.element() as HTMLTextAreaElement).value).filters).toEqual([
+        { field: 'service', op: 'eq', value: 'web' },
+        { field: 'ctx.device_type', op: 'neq', value: 'bot' },
+      ]);
+      await page.getByRole('button', { name: '表单模式' }).click();
+      await exclude.click();
+      await page.getByRole('button', { name: '高级模式' }).click();
+      expect(JSON.parse((form.element() as HTMLTextAreaElement).value).filters).toEqual([
+        { field: 'service', op: 'eq', value: 'web' },
+      ]);
+    },
+    { filters: { conditions: [{ field: 'service', op: 'eq', value: 'web' }] } },
+  );
+});
