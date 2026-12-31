@@ -1,5 +1,5 @@
 import { EventPicker } from './event-picker';
-import { lazy, useState } from 'react';
+import { lazy, useState, type ReactNode } from 'react';
 import { ArrowRight, Filter, Plus, RotateCcw, X, Timer } from 'lucide-react';
 import { Button, Input, Drawer, Failure, useApp, Result, useData, Empty } from './common';
 import { compact, JsonInput } from './editor';
@@ -365,38 +365,41 @@ export function BusinessOverview() {
   const mismatch = !!service && board.data && board.data.definition.service !== service;
   const events = overview || mismatch;
   const catalog = useData('analytics/catalog', { environment: scope.environment }, !!events);
+  const views = (
+    <div className="between bi-overview">
+      <div className="bi-switch" role="group" aria-label="概览视图">
+        <button aria-pressed={!events} onClick={() => change(false)} disabled={!!mismatch}>
+          业务概览
+        </button>
+        <button aria-pressed={!!events} onClick={() => change(true)}>
+          采集概览
+        </button>
+      </div>
+      {mismatch && <small>当前服务与首页看板范围不同，已切换至事件总览。</small>}
+      {id && (
+        <div className="row">
+          {board.data && (
+            <Button variant="outline" size="sm" onClick={() => go('boards', { id })}>
+              打开看板
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              localStorage.removeItem(key);
+              pin(null);
+            }}
+          >
+            取消业务首页
+          </Button>
+        </div>
+      )}
+    </div>
+  );
   return (
     <>
-      <div className="between">
-        <div className="bi-tabs" role="group" aria-label="概览视图">
-          <button aria-pressed={!events} onClick={() => change(false)} disabled={!!mismatch}>
-            业务概览
-          </button>
-          <button aria-pressed={!!events} onClick={() => change(true)}>
-            采集概览
-          </button>
-        </div>
-        {mismatch && <small>当前服务与首页看板范围不同，已切换至事件总览。</small>}
-        {id && (
-          <div className="row">
-            {board.data && (
-              <Button variant="outline" size="sm" onClick={() => go('boards', { id })}>
-                打开看板
-              </Button>
-            )}
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                localStorage.removeItem(key);
-                pin(null);
-              }}
-            >
-              取消业务首页
-            </Button>
-          </div>
-        )}
-      </div>
+      {(!events || !catalog.data || catalog.error) && views}
       {!events && !id ? (
         <div className="signal-help formbox">
           <b>为当前项目选择业务指标</b>
@@ -411,7 +414,13 @@ export function BusinessOverview() {
           </div>
         </div>
       ) : events ? (
-        <Result value={catalog}>{(d) => <EventReport home catalog={d} />}</Result>
+        <Result value={catalog}>
+          {(d) => (
+            <EventReport home catalog={d}>
+              {views}
+            </EventReport>
+          )}
+        </Result>
       ) : (
         <Result value={board}>
           {(d) => (
@@ -425,7 +434,15 @@ export function BusinessOverview() {
     </>
   );
 }
-export function EventReport({ home = false, catalog }: { home?: boolean; catalog: Row }) {
+export function EventReport({
+  home = false,
+  catalog,
+  children,
+}: {
+  home?: boolean;
+  catalog: Row;
+  children?: ReactNode;
+}) {
   const { go, range, filters, can, notify } = useApp();
   const labels = { ...catalog.event_labels, ...catalog.page_labels };
   function eventGroup(name: string) {
@@ -548,9 +565,8 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
     <>
       {home ? (
         <div className="bi-welcome">
-          <span>
-            事件采集概况 <small>包含技术上报 · 按接收时间统计 · 人数在时段内去重</small>
-          </span>
+          {children}
+          <small>包含技术上报 · 按接收时间统计 · 人数在时段内去重</small>
           <div className="row">
             {compare}
             <Button variant="outline" onClick={() => go('boards')}>

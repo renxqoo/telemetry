@@ -1,18 +1,32 @@
 .op-stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
+  gap: 10px;
   font-variant-numeric: tabular-nums;
 }
 .op-stats > div,
 .op-goal {
   display: grid;
+  border-radius: var(--radius);
+  min-width: 0;
+}
+.op-goal {
   gap: 10px;
   padding: 16px;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
   background: var(--background);
-  min-width: 0;
+}
+.op-stats > div {
+  align-content: start;
+  gap: 6px;
+  padding: 14px;
+  background: var(--canvas);
+  overflow-wrap: anywhere;
+}
+.op-stats small:first-child {
+  color: var(--ink-muted);
+  font-weight: 500;
+  font-size: 13px;
 }
 .op-stats strong {
   font-size: 23px;

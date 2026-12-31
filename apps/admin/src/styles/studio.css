@@ -1,7 +1,7 @@
 .space-tabs {
   display: flex;
   align-items: stretch;
-  gap: 4px;
+  gap: 8px;
   align-self: stretch;
   flex: none;
 }
@@ -11,8 +11,8 @@
   justify-content: center;
   gap: 7px;
   font-size: 14px;
-  font-weight: 500;
-  padding-inline: 10px;
+  font-weight: 450;
+  padding-inline: 9px;
   color: var(--ink-muted);
   white-space: nowrap;
   position: relative;
@@ -116,7 +116,7 @@
     font-size: 13px;
   }
   header select:first-of-type {
-    max-width: 118px;
+    max-width: 210px;
   }
   header select + select {
     max-width: 100px;
@@ -133,9 +133,6 @@
   }
   header .divide {
     display: none;
-  }
-  header select:first-of-type {
-    max-width: 100px;
   }
   header select + select {
     max-width: 80px;
@@ -162,8 +159,8 @@
     padding-inline: 6px;
   }
   .space-mobile button:is([aria-pressed='true'], :hover) {
-    color: white;
-    background: var(--sidebar-accent);
+    color: var(--sidebar-primary-foreground);
+    background: var(--sidebar-primary);
   }
 }
 

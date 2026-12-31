@@ -109,6 +109,24 @@ const test = base.extend<{ adminPage: Page; operations: boolean | 'pages' }>({
     }
   },
 });
+test('桌面侧栏开关和移动菜单不会同时显示，切换窗口后仍可导航', async ({ adminPage: page }) => {
+  const toggle = page.getByRole('button', { name: '折叠侧栏' });
+  const menu = page.getByRole('button', { name: '菜单', exact: true });
+  await page.setViewportSize({ width: 901, height: 768 });
+  await expect(toggle).toBeVisible();
+  await expect(menu).toBeHidden();
+  await expect(page.getByRole('navigation')).toBeVisible();
+  await page.setViewportSize({ width: 900, height: 768 });
+  await expect(toggle).toBeHidden();
+  await menu.click();
+  await expect(page.getByRole('navigation')).toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await expect(menu).toBeHidden();
+  await expect(toggle).toBeEnabled();
+  await navigate(page, '事件分析');
+  await expect(page.getByRole('heading', { name: '事件分析', exact: true })).toBeVisible();
+});
+
 test('operators can inspect populated dashboards, open project policy settings and save a board', async ({
   adminPage: page,
 }) => {

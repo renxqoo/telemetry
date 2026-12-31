@@ -323,9 +323,8 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
       if (e.key === 'Escape') close();
     };
     const target =
-      sidebar.current?.querySelector<HTMLButtonElement>(
-        '[aria-current=page],nav button[data-active=true]',
-      ) ?? sidebar.current?.querySelector<HTMLButtonElement>('button');
+      sidebar.current?.querySelector<HTMLButtonElement>('[aria-current=page]') ??
+      sidebar.current?.querySelector<HTMLButtonElement>('button');
     target?.focus();
     wide.addEventListener('change', close);
     window.addEventListener('keydown', escape);
@@ -581,7 +580,6 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                     title={name}
                     aria-label={name}
                     aria-current={key === page ? 'page' : undefined}
-                    data-active={key === page}
                     onClick={() => go(key)}
                   >
                     <Icon size={17} />

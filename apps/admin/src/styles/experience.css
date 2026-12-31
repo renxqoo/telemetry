@@ -104,7 +104,7 @@ header select + select {
 }
 aside .profile[aria-current='page'] {
   background: var(--sidebar-accent);
-  color: white;
+  color: var(--sidebar-primary-foreground);
 }
 .profile span {
   overflow: hidden;
@@ -119,14 +119,15 @@ aside .profile[aria-current='page'] {
 }
 .pagehead h1 {
   margin: 0 0 4px;
-  font-size: 24px;
-  font-weight: 680;
+  font-size: 22px;
+  font-weight: 650;
 }
 .pagehead small {
   display: flex;
   align-items: center;
   gap: 6px;
   overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 .pagehead small svg {
   flex: none;
@@ -183,10 +184,12 @@ aside .profile[aria-current='page'] {
 }
 .panel,
 .kpi,
-.filters {
+.filters,
+.bi-controls,
+.bi-kpi {
   border: 1px solid var(--line);
   background: var(--card);
-  border-radius: 12px;
+  border-radius: var(--radius);
   box-shadow: var(--surface-shadow);
 }
 .panelhead > div,
@@ -317,13 +320,9 @@ aside .profile[aria-current='page'] {
   overscroll-behavior-x: contain;
   scrollbar-gutter: auto;
 }
-.gridscroll table {
-  border-collapse: separate;
-  border-spacing: 0;
-}
 .gridscroll th,
 .gridscroll td {
-  padding: 11px 12px;
+  padding: 10px 14px;
 }
 .gridscroll th {
   font-weight: 600;
@@ -367,7 +366,7 @@ th:not([aria-sort='none']) .sorter svg {
 }
 .gridscroll th.actions,
 .catalog th:last-child {
-  background: var(--canvas);
+  background: var(--muted);
   z-index: 2;
 }
 .gridscroll td.actions .row,
@@ -393,7 +392,7 @@ th:not([aria-sort='none']) .sorter svg {
   vertical-align: middle;
 }
 tbody tr:hover {
-  background: color-mix(in srgb, var(--canvas) 70%, transparent);
+  background: color-mix(in srgb, var(--tone) 55%, transparent);
 }
 .tabletools {
   justify-content: space-between;
@@ -688,7 +687,7 @@ article[data-page='me'] form {
     min-height: 43px;
   }
 }
-@media (max-width: 1120px) {
+@media (max-width: 1000px) {
   .pagehead {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 6px 10px;
@@ -749,11 +748,6 @@ article[data-page='me'] form {
   .pagehead h1 {
     font-size: 20px;
     overflow-wrap: anywhere;
-  }
-  .panel,
-  .kpi,
-  .filters {
-    border-radius: 11px;
   }
   .panelhead {
     align-items: flex-start;

@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   ArrowUpRight,
+  Info,
   ChartColumn,
   ChartSpline,
   Download,
@@ -628,7 +629,12 @@ export function BiReport({
           });
         return (
           <>
-            {previousPartial && <p className="warn">对比期超出数据保留范围，已隐藏跨期对比。</p>}
+            {previousPartial && (
+              <p className="bi-notice">
+                <Info size={15} aria-hidden="true" />
+                对比期超出数据保留范围，已隐藏跨期对比。
+              </p>
+            )}
             {!home && (
               <div className="bi-result">
                 <h2>查询结果</h2>
@@ -653,7 +659,7 @@ export function BiReport({
                   title={'查看' + label + '趋势'}
                 >
                   <span>
-                    <Icon size={16} color={colors[i]} />
+                    <Icon size={16} style={{ color: colors[i] }} />
                     {label}
                   </span>
                   <strong>{display(amount)}</strong>
@@ -677,7 +683,7 @@ export function BiReport({
               {home && (
                 <button className="bi-kpi" onClick={() => go('analytics')}>
                   <span>
-                    <Layers color={colors[3]} size={16} />
+                    <Layers style={{ color: colors[3] }} size={16} />
                     活跃事件种类
                   </span>
                   <strong>
@@ -690,16 +696,6 @@ export function BiReport({
                 </button>
               )}
             </div>
-            {home && registered && (
-              <EventCoverage
-                rows={groups.rows}
-                registered={registered}
-                labels={labels}
-                total={totals?.event_count}
-                partial={partial}
-                open={(row) => onGroup(row, dims)}
-              />
-            )}
             <ChangeReview
               data={groups}
               dims={dims}
@@ -763,6 +759,16 @@ export function BiReport({
                 </Panel>
               )}
             </div>
+            {home && registered && (
+              <EventCoverage
+                rows={groups.rows}
+                registered={registered}
+                labels={labels}
+                total={totals?.event_count}
+                partial={partial}
+                open={(row) => onGroup(row, dims)}
+              />
+            )}
             {home && <Geography refreshKey={refreshKey} />}
             <Groups
               key={dims.join('|')}
