@@ -1,6 +1,11 @@
 import { definitionHistory, pageNames } from './definitions.js';
 import { replayLimits } from '../../protocol/src/replay.js';
-import { eventCatalogFields, validCatalog, validVisualTransition } from './event-catalog.js';
+import {
+  technicalPageEvents,
+  eventCatalogFields,
+  validCatalog,
+  validVisualTransition,
+} from './event-catalog.js';
 import { createHash } from 'node:crypto';
 import { audienceDefinitionSchema } from './audience.js';
 import { isIP } from 'node:net';
@@ -353,13 +358,6 @@ const schema = z
         issue();
       if (!validCatalog(item)) issue();
       if (item.page_names?.some((n) => !item.environments.includes(n.environment))) issue();
-      const reserved = new Set(['page_checkpoint', 'page_segment']);
-      if (
-        [...(item.page_events?.view ?? []), ...(item.page_events?.leave ?? [])].some((k) =>
-          reserved.has(k),
-        )
-      )
-        issue();
       for (const entry of item.definitions ?? []) {
         if (
           [
@@ -371,7 +369,7 @@ const schema = z
               g.refund,
               g.registration,
             ]),
-          ].some((k) => k && reserved.has(k))
+          ].some((k) => k && technicalPageEvents.has(k))
         )
           issue();
         if (!item.environments.includes(entry.environment)) issue();

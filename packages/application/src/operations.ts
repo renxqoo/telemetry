@@ -276,7 +276,7 @@ export async function operations(
     to,
     Date.parse(asOf),
   );
-  const views = model.visits.filter((v) => matches(v, input));
+  const views = model.visits.filter((v) => model.inWindow(v.start) && matches(v, input));
   const errors = !!access.allowedKinds?.includes('error');
   const base = {
     as_of: asOf,
@@ -344,18 +344,15 @@ export async function operations(
     };
   }
   const anchors = new Map<string, number>();
-  for (const v of views) {
-    if (
-      v.session &&
-      !v.continuation &&
-      model.sessions.get(v.session)?.anchored &&
-      !anchors.has(v.session)
-    )
-      anchors.set(v.session, Date.parse(v.start.occurred_at));
-  }
-  const journey = model.visits.filter(
-    (v) => v.session && Date.parse(v.start.occurred_at) >= (anchors.get(v.session) ?? Infinity),
-  );
+  const selectedViews = new Set(views);
+  const journey = model.visits.filter((v) => {
+    if (!v.session) return false;
+    if (anchors.has(v.session)) return true;
+    if (!selectedViews.has(v) || v.continuation || !model.sessions.get(v.session)?.anchored)
+      return false;
+    anchors.set(v.session, Date.parse(v.start.occurred_at));
+    return true;
+  });
   const results = goals.map((g) =>
     conversions(g, facts, journey, model.watermark, access, anchors, input.service),
   );
@@ -368,7 +365,8 @@ export async function operations(
     const population = populationScope
       ? growth(
           facts,
-          { ...d, goals },
+          d,
+          goals,
           model.inWindow,
           model.watermark,
           access.allowedServices,

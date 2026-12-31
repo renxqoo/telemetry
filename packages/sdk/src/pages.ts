@@ -117,7 +117,7 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       visible: visibleNow(),
       elapsed: 0,
     };
-    if (options.autoPageView || options.manualPages || options.resolvePage) {
+    if (options.autoPageView || options.manualPages) {
       if (continuation) return declared('page_segment') ? emit('page_segment', {}) : null;
       return emit(
         'page_view',
@@ -197,7 +197,14 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       if (typeof document !== 'undefined')
         document.addEventListener('visibilitychange', visibility);
       if (!options.manualPages) {
+        try {
+          stopNavigation = watchBrowserNavigation(automatic);
+        } catch {
+          automatic();
+          return;
+        }
         if (
+          options.autoPageView &&
           !options.resolvePage &&
           options.mode === 'standard' &&
           options.autoContext !== false &&
@@ -208,7 +215,6 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
           observer = new MutationObserver(updateTitle);
           observer.observe(document.head, { childList: true, subtree: true, characterData: true });
         }
-        stopNavigation = watchBrowserNavigation(automatic);
         automatic();
       }
     },

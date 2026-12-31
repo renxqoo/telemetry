@@ -1,3 +1,4 @@
+import { pageEventRules } from './event-catalog.js';
 import { publicPageUrl, pageRules, type VisitRules } from '../../protocol/src/page.js';
 import { z } from 'zod';
 import { isValidInstant, redactText, validPageField } from '../../protocol/src/index.js';
@@ -125,11 +126,24 @@ function unique(d: z.infer<typeof definition>) {
   );
 }
 export const publishDefinition = z.strictObject({ expected_revision: z.int().positive() });
-export const definitionDraft = definition.extend(publishDefinition.shape).refine(unique);
+export function publicMappings(d: z.infer<typeof definition>) {
+  return d.pages.every((p) => {
+    if (!p.url_template) return true;
+    if (!p.dynamic) return publicPageUrl(p.url_template);
+    return (
+      publicPageUrl(p.url_template.replace(slot, 'a')) &&
+      Object.keys(p.contents).every((id) => pageUrl(p, id) !== null)
+    );
+  });
+}
+export const definitionDraft = definition
+  .extend(publishDefinition.shape)
+  .refine(unique)
+  .refine(publicMappings);
 const saved = definition
   .extend({
     version: z.int().positive(),
-    rules: z.strictObject({ view: z.array(z.string()).min(1), leave: z.array(z.string()).min(1) }),
+    rules: pageEventRules(z.string().min(1).max(64)),
     author: z.string(),
     created_at: z.string().refine(isValidInstant),
     published_at: z.string().refine(isValidInstant).optional(),
@@ -148,10 +162,11 @@ export type Definitions = z.infer<typeof definition> & {
 type Page = Definitions['pages'][number];
 export function pageUrl(page: Page, id: string | null) {
   if (!page.url_template) return null;
-  if (!page.dynamic) return page.url_template;
-  return id && Object.hasOwn(page.contents, id)
-    ? page.url_template.replace(slot, encodeURIComponent(id))
-    : null;
+  if (page.dynamic && (!id || !Object.hasOwn(page.contents, id))) return null;
+  const url = page.dynamic
+    ? page.url_template.replace(slot, encodeURIComponent(id!))
+    : page.url_template;
+  return publicPageUrl(url) ? url : null;
 }
 export function resolveQueryPages(
   input: AnalyticsGenericQuery,
@@ -161,7 +176,7 @@ export function resolveQueryPages(
   if (!input.group_by?.includes('page_url') && !input.filters?.some((f) => f.field === 'page_url'))
     return input;
   const d = definitions(project, environment);
-  const pages = d.pages.filter((p) => p.url_template);
+  const pages = d.pages;
   return {
     ...input,
     page_directory: {
@@ -175,7 +190,9 @@ export function resolveQueryPages(
             route: p.route,
             content_property: p.content_property,
             url: pageUrl(p, null),
-            contents: Object.fromEntries(Object.keys(p.contents).map((id) => [id, pageUrl(p, id)])),
+            contents: p.url_template
+              ? Object.fromEntries(Object.keys(p.contents).map((id) => [id, pageUrl(p, id)]))
+              : {},
           },
         ]),
       ),

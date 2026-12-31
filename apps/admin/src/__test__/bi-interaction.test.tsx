@@ -1,3 +1,4 @@
+import Operating from '../operating';
 import { GoalRows } from '../operating-report';
 import { Geography } from '../geography';
 import { People } from '../operations';
@@ -1236,7 +1237,7 @@ it('regression: custom metric blocks execution and saving when a numeric aggrega
   );
 });
 
-it('交易模板不能把浏览时长当金额或混合币种生成看板', async () => {
+it.each(['CNY', 'USD'])('交易模板不能把浏览时长当金额或混合币种生成 %s 看板', async (currency) => {
   let draft: Record<string, any> = {};
   await withScreen(
     <BoardTemplates
@@ -1253,13 +1254,13 @@ it('交易模板不能把浏览时长当金额或混合币种生成看板', asyn
       await choice.selectOptions('paid');
       const apply = page.getByRole('button', { name: '使用模板并调整' });
       await expect.element(apply).toBeDisabled();
-      await page.getByLabelText('交易币种').selectOptions('CNY');
+      await page.getByLabelText('交易币种').selectOptions(currency);
       await expect.element(apply).toBeDisabled();
-      await expect.element(page.getByText(/预览.*2 笔.*88 CNY/)).toBeVisible();
+      await expect.element(page.getByText(new RegExp('预览.*2 笔.*88 ' + currency))).toBeVisible();
       await page.getByRole('checkbox', { name: /每笔成功交易/ }).click();
-      await page.getByLabelText('交易币种').selectOptions('USD');
+      await page.getByLabelText('交易币种').selectOptions(currency === 'CNY' ? 'USD' : 'CNY');
       await expect.element(apply).toBeDisabled();
-      await page.getByLabelText('交易币种').selectOptions('CNY');
+      await page.getByLabelText('交易币种').selectOptions(currency);
       await page.getByRole('checkbox', { name: /每笔成功交易/ }).click();
       await apply.click();
       expect(draft.panels).toHaveLength(4);
@@ -1268,9 +1269,9 @@ it('交易模板不能把浏览时长当金额或混合币种生成看板', asyn
         expect(panel.query.filters).toContainEqual({
           field: 'prop.currency',
           op: 'eq',
-          value: 'CNY',
+          value: currency,
         });
-        expect(panel.title).toContain('CNY');
+        expect(panel.title).toContain(currency);
         expect(panel.query.filters).toContainEqual({ field: 'prop.amount', op: 'gte', value: 0 });
       }
     },
@@ -2038,5 +2039,96 @@ it('keeps registration LTV and confirmation-day losses separate in authorised CS
       }
     },
     { can: (permission: string) => permission === 'export:csv' },
+  );
+});
+
+const article = {
+  label: '课程详情',
+  page_key: 'course',
+  content_id: 'math',
+  mapping: 'resolved',
+  page_url: 'https://school.example/course/%6Dath',
+  values: { views: 1 },
+  quality: { complete: 1 },
+  successors: [],
+  predecessors: [],
+  vitals: [],
+};
+const articleReport = {
+  definition_version: 8,
+  rows: [article],
+  total: 1,
+  totals: article,
+  orphan_leaves: { count: 0 },
+  rules: { view: ['page_view'], leave: ['page_leave'] },
+};
+
+it.each(['访问用户', '查看转化', '完整 · 1'])(
+  '按渠道筛选后从具体地址下钻到%s不能扩大范围',
+  async (name) => {
+    const go = vi.fn();
+    await withScreen(
+      <Operating />,
+      async () => {
+        await page.getByText(/课程详情/).click();
+        await page.getByRole('button', { name, exact: true }).click();
+        expect(go).toHaveBeenCalledWith(
+          name === '查看转化' ? 'indicators' : 'visitors',
+          expect.objectContaining({
+            channel: 'newsletter',
+            page_key: 'course',
+            content_id: 'math',
+            page_url: article.page_url,
+            mapping: 'resolved',
+            definition_version: 8,
+          }),
+        );
+      },
+      {
+        page: 'pages',
+        go,
+        can: () => true,
+        filters: { channel: 'newsletter' },
+        request: async () => articleReport,
+      },
+    );
+  },
+);
+
+it('其他环境的版本占满第一页后，新建草稿仍应沿用当前环境的最新发布版本', async () => {
+  const version = {
+    version: 8,
+    environment: 'test',
+    published_at: '2026-01-01T00:00:00Z',
+    pages: [{ key: 'course', label: '课程详情', route: '/courses' }],
+    goals: [],
+    actions: {},
+  };
+  await withScreen(
+    <Operating />,
+    async () => {
+      await page.getByRole('button', { name: '口径管理' }).click();
+      await page.getByRole('button', { name: '新建草稿' }).click();
+      await expect.element(page.getByLabelText('页面标识', { exact: true })).toHaveValue('course');
+    },
+    {
+      page: 'pages',
+      can: () => true,
+      environment: 'test',
+      request: async (path: string, q: Record<string, unknown>) => {
+        if (path === 'analytics/pages') return articleReport;
+        return q.cursor
+          ? { items: [version, { ...version, version: 5, pages: [] }], revision: 114 }
+          : {
+              items: Array.from({ length: Number(q.limit) }, (_, i) => ({
+                ...version,
+                version: 110 - i,
+                environment: 'preview',
+              })),
+              revision: 114,
+              next_cursor: 'next',
+            };
+      },
+    },
   );
 });

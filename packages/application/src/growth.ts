@@ -121,6 +121,7 @@ function activePeriods(accounts: Fact[], timeZone: string, from: number, to: num
 export function growth(
   facts: Fact[],
   d: Definitions,
+  goals: Goal[],
   inWindow: (f: Fact) => boolean,
   watermark: number | null,
   allowed: string[],
@@ -139,7 +140,7 @@ export function growth(
     if (d.actions[f.name] === 'activation') activated.add(f.actor!);
     if (d.actions[f.name] === 'registration') registered.add(f.actor!);
   }
-  const activation = d.goals
+  const activation = goals
     .filter(
       (g) =>
         g.registration &&
@@ -202,7 +203,7 @@ export function growth(
     registered_accounts: registered.size,
     activated_accounts: activated.size,
     activation,
-    revenue: d.goals
+    revenue: goals
       .filter(
         (g) =>
           g.amount_property && allowed.includes(g.service) && (!service || service === g.service),
@@ -221,7 +222,7 @@ export function growth(
         const sampled = records.some((f) => (f.sample_rate ?? 1) < 1);
         return { key: g.key, label: g.label, sampled, ...ledger };
       }),
-    lifetime: d.goals
+    lifetime: goals
       .filter(
         (g) => g.ltv_days && allowed.includes(g.service) && (!service || service === g.service),
       )

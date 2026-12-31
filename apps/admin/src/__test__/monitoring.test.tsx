@@ -99,26 +99,21 @@ function show({
   return result;
 }
 const button = (name: string) => page.getByRole('button', { name, exact: true });
-it('drilling into an operation retains the active error, duration and ranking filters', async () => {
-  const result = show({
-    filters: {
-      status_code: '2',
-      min_duration_ns: '25000001',
-      max_duration_ns: '50000000',
-      sort: 'p95_ms',
-    },
-  });
-  await button('GET /items').click();
-  expect(result.service).toBe('api');
-  expect(result.filters).toEqual({
-    name: 'GET /items',
-    status_code: '2',
-    min_duration_ns: '25000001',
-    max_duration_ns: '50000000',
-    sort: 'p95_ms',
-  });
-  expect(result.requests).not.toContain('monitoring/overview');
-});
+it.each([
+  ['2', '25000001', '50000000', 'p95_ms'],
+  ['0', '1', '1000000', 'error_count'],
+  ['1', '999999', '999999', 'count'],
+] as const)(
+  'operation drilldown retains status %s, nanosecond bounds and ranking',
+  async (status_code, min_duration_ns, max_duration_ns, sort) => {
+    const filters = { status_code, min_duration_ns, max_duration_ns, sort };
+    const result = show({ filters: { ...filters } });
+    await button('GET /items').click();
+    expect(result.service).toBe('api');
+    expect(result.filters).toEqual({ ...filters, name: 'GET /items' });
+    expect(result.requests).not.toContain('monitoring/overview');
+  },
+);
 it('the filtered service dependency opens both authorized sides of the example trace', async () => {
   const result = show({ view: 'dependencies', service: 'web' });
   await page.getByRole('button', { name: /次调用/ }).click();

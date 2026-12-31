@@ -148,6 +148,16 @@ const visual = z
       )
     );
   });
+export const technicalPageEvents = new Set(['page_checkpoint', 'page_segment']);
+export function pageEventRules(eventName: z.ZodString) {
+  const role = z.array(eventName).min(1).max(16);
+  return z.strictObject({ view: role, leave: role }).refine(({ view, leave }) => {
+    const names = [...view, ...leave];
+    return (
+      new Set(names).size === names.length && !names.some((name) => technicalPageEvents.has(name))
+    );
+  });
+}
 export const eventCatalogFields = {
   profile_rules: z
     .array(
@@ -162,13 +172,7 @@ export const eventCatalogFields = {
     .max(32)
     .optional(),
 
-  page_events: z
-    .strictObject({
-      view: z.array(id).min(1).max(16),
-      leave: z.array(id).min(1).max(16),
-    })
-    .refine(({ view, leave }) => new Set([...view, ...leave]).size === view.length + leave.length)
-    .nullish(),
+  page_events: pageEventRules(id).nullish(),
   event_metadata: z
     .record(
       id,

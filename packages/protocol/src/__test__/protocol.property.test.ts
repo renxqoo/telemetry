@@ -1,3 +1,4 @@
+import { pageRules } from '../page.js';
 import { describe, expect, it } from 'vitest';
 import {
   canonicalize,
@@ -672,3 +673,12 @@ it.each(['declared', 'streamed', 'pre-aborted', 'aborted'] as const)(
     );
   },
 );
+
+it('every default page role must be ingestible through the event protocol', () => {
+  const rules = pageRules();
+  forAll(validEventArb(), (event) => {
+    for (const name of [...rules.view, ...rules.leave]) {
+      expect(validateEvent({ ...event, name }).name).toBe(name);
+    }
+  });
+});

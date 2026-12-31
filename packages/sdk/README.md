@@ -129,7 +129,7 @@ import { createBrowserTelemetry } from '@oneaster/telemetry/browser';
 const client = createBrowserTelemetry({ dsn: 'https://pub_example@collector.example.com/production/web' });
 ```
 
-例如 `/courses/light?source=email#intro` 在页面分析中显示域名和 `/courses/light`，标题取自 `document.title`。SDK 丢弃查询串和锚点，多级路径默认取末段作为内容标识。自动过滤只能识别常见敏感路径和信息，不读取页面正文。含私人标题或私人地址的站点请使用 `resolvePage` 或 `manualPages` 限定公开描述。`autoPageView: false` 关闭默认页事件，`autoContext: false` 禁用自动环境与默认页面发现。
+例如 `/courses/light?source=email#intro` 在页面分析中显示域名和 `/courses/light`，标题取自 `document.title`。SDK 丢弃查询串和锚点，多级路径默认取末段作为内容标识。自动过滤只能识别常见敏感路径和信息，不读取页面正文。含私人标题或私人地址的站点请使用 `resolvePage` 或 `manualPages` 限定公开描述。`autoPageView: false` 关闭自动浏览和身份续段，配置 `resolvePage` 时也生效。`autoContext: false` 禁用自动环境与默认页面发现。
 
 多个项目请分别调用 `createBrowserTelemetry`。默认实例仅允许在同一采集端、公钥、环境和服务下重复初始化。不同接收端的离页发送和错误订阅相互独立。本地设备、会话、推广来源和离线队列按接收端、公钥和环境隔离。更换该范围会生成新匿名身份。
 
@@ -155,7 +155,7 @@ const client = createBrowserTelemetry({
 client.track('open_picker');
 ```
 
-解析函数只接收 pathname。未返回合法描述时跳过该次页面采集。配置前先核实应用可上报的业务标识及[页面目录](../../docs/OPERATING-ANALYTICS.md)。重复渲染同一描述不新建浏览，同模板切换内容会新建浏览。手动路由使用 `manualPages: true`，关闭自动浏览且不设置 resolvePage，路由提交后调用 `client.viewPage({ pageKey, route, contentId })`。返回值是该事件的 ID 或 null。
+解析函数只接收 pathname。未返回合法描述时跳过该次页面采集。配置前先核实应用可上报的业务标识及[页面目录](../../docs/OPERATING-ANALYTICS.md)。浏览器禁止修改 History 方法时仍采集首次进入和离页，无法自动观察相应的路由调用。重复渲染同一描述不新建浏览，同模板切换内容会新建浏览。手动路由使用 `manualPages: true`，关闭自动浏览且不设置 resolvePage，路由提交后调用 `client.viewPage({ pageKey, route, contentId })`。返回值是该事件的 ID 或 null。
 
 开启 `autoPageLeave` 后使用前台可见时间累计 `duration_ms`。`checkpointOnHide` 在转入隐藏时上报 `page_checkpoint`。检查点是累计值，传输不保证成功。换号或会话轮换结算旧段，开启追踪时新段使用 `page_segment`。离页原因有 route_change、pagehide、identity_change、session_rotate。关闭采集时释放追踪状态。页面退出不等于账号登出。
 

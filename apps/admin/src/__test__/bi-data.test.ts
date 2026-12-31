@@ -1,3 +1,4 @@
+import { forAll } from '../../../../tests/support/property.js';
 import { expect, it } from 'vitest';
 import { availableGrains, metricValue, timeline, reportQueries } from '../bi-data.js';
 
@@ -49,4 +50,44 @@ it('keeps the local audience and calendar comparison for both trend and full-win
     detail.time_zone,
   );
   expect(reportQueries({ ...query, compare: '' }, range, {}).summary.time_zone).toBeUndefined();
+});
+
+it('missing samples stay distinct from idle counts across clipping, partial periods and input permutations', () => {
+  forAll(
+    (rng) => ({
+      step: rng.pick([60000, 3600000]),
+      width: rng.int(3, 48),
+      partial: rng.bool(),
+      left: rng.int(0, 59999),
+      right: rng.int(0, 59999),
+    }),
+    ({ step, width, partial, left, right }, rng) => {
+      const base = new Date(2026, 1, 2).getTime();
+      const iso = (n: number) => new Date(n).toISOString();
+      const range = { from: iso(base + left), to: iso(base + step * width - right) };
+      const counts = Array.from({ length: width }, () => rng.int(0, 10));
+      const rows = rng.shuffle(
+        counts.flatMap((n, i) =>
+          n
+            ? [{ bucket: iso(base + i * step), event_count: n, unique_users: n % 3, value: -n }]
+            : [],
+        ),
+      );
+      const period = { range, rows, partial };
+      const grain = step === 60000 ? 'minute' : 'hour';
+      const result = timeline(period, grain, 'count');
+      expect(result.map((p) => p.触发次数)).toEqual(
+        counts.map((n) => (n === 0 && partial ? null : n)),
+      );
+      expect(timeline(period, grain, 'avg').map((p) => p.属性平均值)).toEqual(
+        counts.map((n) => (n ? -n : null)),
+      );
+      expect(timeline(period, grain, 'avg_per_user').map((p) => p.人均次数)).toEqual(
+        counts.map((n) => (!n && !partial ? 0 : n % 3 ? n / (n % 3) : null)),
+      );
+      expect(result[0]!.from).toBe(range.from);
+      expect(result.at(-1)!.to).toBe(range.to);
+      expect(result.slice(1).map((p) => p.from)).toEqual(result.slice(0, -1).map((p) => p.to));
+    },
+  );
 });

@@ -55,5 +55,5 @@ export interface VisitRules {
   leave: string[];
 }
 export function pageRules(rules?: VisitRules | null) {
-  return rules ?? { view: ['$pageview', 'page_view'], leave: ['page_leave'] };
+  return rules ?? { view: ['page_view'], leave: ['page_leave'] };
 }

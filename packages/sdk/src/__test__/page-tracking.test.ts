@@ -238,3 +238,52 @@ it('strict page_leave keeps recorded samples when the schema omits optional meta
     await client.close();
   }
 });
+
+it.each([true, false])(
+  'explicitly disabling page views must suppress resolver views and segments with leave=%s',
+  async (autoPageLeave) => {
+    const { win, events, options } = browser();
+    const client = createBrowserTelemetry({
+      ...options,
+      autoPageView: false,
+      autoPageLeave,
+      resolvePage: (route) => ({ pageKey: 'detail', route }),
+    });
+    try {
+      client.identify('next');
+      win.location.pathname = '/second';
+      win.history.pushState();
+      client.track('custom');
+      win.dispatchEvent(new Event('pagehide'));
+      expect(events.map((e) => e.name)).toEqual(
+        autoPageLeave ? ['page_leave', 'page_leave', 'custom', 'page_leave'] : ['custom'],
+      );
+      expect(events.find((e) => e.name === 'custom')?.context).toMatchObject({
+        page_key: 'detail',
+        route: '/second',
+      });
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+it.each(['pushState', 'replaceState'])(
+  'a read-only history.%s cannot break initialization or leave listeners after close',
+  async (key) => {
+    const { win, events, options } = browser();
+    const original = { ...win.history };
+    Object.defineProperty(win.history, key, { writable: false });
+    const client = createBrowserTelemetry(options);
+    try {
+      client.track('custom');
+      win.dispatchEvent(new Event('pagehide'));
+      expect(events.map((e) => e.name)).toEqual(['page_view', 'custom', 'page_leave']);
+    } finally {
+      await client.close();
+    }
+    expect(win.history).toEqual(original);
+    win.dispatchEvent(new Event('pagehide'));
+    expect(events).toHaveLength(3);
+  },
+);

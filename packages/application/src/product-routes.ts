@@ -16,6 +16,7 @@ import { governanceQuery, candidateProject, governanceReport } from './event-gov
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
 import {
   definitionDraft,
+  publicMappings,
   publishDefinition,
   renamePage,
   resolveQueryPages,
@@ -2605,6 +2606,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       )
     )
       throw new HttpError('config_conflict');
+    if (!publicMappings(entry)) throw new HttpError('invalid_request');
     const published_at = new Date(runtime.now()).toISOString();
     const definitions = entries.map((d) =>
       d === entry ? { ...d, published_at, publisher: actorKeyId } : d,

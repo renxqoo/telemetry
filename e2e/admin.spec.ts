@@ -860,7 +860,7 @@ test('账号关系查询不再整行拉伸，空别名就地提示并避免发�
     if (request.url().endsWith('/v1/accounts/query')) queries.push(request.postDataJSON().query);
   });
   await submit.waitFor();
-  for (const width of [1440, 920]) {
+  for (const width of [1440, 1200, 1024, 920]) {
     await page.setViewportSize({ width, height: 844 });
     const positions = await Promise.all(
       [type, namespace, external, submit].map((field) =>
@@ -873,12 +873,18 @@ test('账号关系查询不再整行拉伸，空别名就地提示并避免发�
   await expect(namespace).toHaveAccessibleDescription('请填写命名空间');
   await expect(external).toHaveAccessibleDescription('请填写外部标识');
   await expect(namespace).toBeFocused();
-  await namespace.fill('CRM');
-  await external.fill('中'.repeat(43));
-  await submit.click();
-  await expect(namespace).toHaveAccessibleDescription(/小写字母/);
-  await expect(external).toHaveAccessibleDescription(/128 字节/);
-  expect(queries).toEqual([]);
+  for (const [invalid, tooLong] of [
+    ['CRM', '中'.repeat(43)],
+    ['1crm', 'a'.repeat(129)],
+    ['crm!', '😀'.repeat(33)],
+  ] as const) {
+    await namespace.fill(invalid);
+    await external.fill(tooLong);
+    await submit.click();
+    await expect(namespace).toHaveAccessibleDescription(/小写字母/);
+    await expect(external).toHaveAccessibleDescription(/128 字节/);
+    expect(queries).toEqual([]);
+  }
   await namespace.fill('crm');
   await external.fill('no-match');
   await external.press('Enter');

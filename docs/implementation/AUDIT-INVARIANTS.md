@@ -238,3 +238,37 @@ HTTP 503 可能发生在提交前，也可能发生在提交之后。混合负�
 | 新 Issue 并发告警唯一性与跨发布回归守卫                        | **旧反例**：`fingerprint` 含 `release` 导致每次发布分裂新 Issue；并发写同一新指纹因 `ON CONFLICT DO UPDATE` 竞态可发出多条 `new_issue` Outbox；旧版本滞后错误会误触发已标注 `resolved_in_release` 的回归。**论证**：`fingerprint` 升级为 `v2:` 省略 `release`；`record_event_aggregates` 拆为三阶段——阶段 1 `INSERT ... ON CONFLICT DO NOTHING RETURNING` 仅由唯一插入赢家产出 `new_issue`；阶段 2 对已解决 Issue 依据修复版本和解决前的已知版本集合判定是否重开，只有更新成功者产出 `issue_regression`。阶段 3 刷新活跃 Issue 元数据，保留已解决 Issue 的版本基准。                                                                                                                                                  | [PostgreSQL 产品属性](../../packages/storage-postgres/src/__test__/product.integration.test.ts) · [数据库 Schema](../../packages/storage-postgres/src/product-schema.ts)                                                                                                                                                                                     |
 | 直方图样本守恒、链式间隔、UTC 时区无关性与共享设备隐私隔离     | **旧反例**：`distribution` 自动桶丢失下界/`< edges[0]` 样本、`interval` 忽略同事件链式相邻对（\(N\) 事件应产 \(N-1\) 对）、科学计数法溢出（`1e400`）引发 PG `22003`、`in` 过滤含 `null` 永假、`date_trunc('day', ...)` 随会话时区漂移、共享设备转绑后 `timeline` 泄漏前用户已识别事件。**论证**：`safeNumericSqlExpr` 解析有限十进制/科学计数法并拒绝指数超界；`distribution`/`interval` 为下溢与上溢桶完整计入使 \(\sum_i \text{bucket}_i = \text{total}\)；`eval_interval_stream` 同事件链式连续推进；所有日/小时聚合与 `event_drop`（仅比对已完结 UTC 小时）显式以 UTC 计算；`timeline` 仅对 `NULLIF(ctx_user_id,'') IS NULL` 的匿名事件按 `device_id` 归并。                                                      | [PostgreSQL 产品属性](../../packages/storage-postgres/src/__test__/product.integration.test.ts) · [产品存储](../../packages/storage-postgres/src/product.ts)                                                                                                                                                                                                 |
 | 脱敏、DSN、Profile、MMDB、日期、CLI 导入与 Go 并发安全         | **旧反例**：`redactText`（TS/Go）遗漏 `postgres://`/`redis://`/`mongodb+srv://` 等非 HTTP 凭证 URI；`parseDsn` 放行 `0x7f000001` 等非规范环回别名与查询串；`projectSpan` 丢弃 resource/scope 脱敏计数；`occurredAt` 受 JS `Date.parse('2026-02-31')` 静默滚月影响；`captureAdapted` 不识别 `telemetry`/`createTelemetry`；`UnifiedTelemetry.setEnabled(false)` 未停用链路；`CLI import` 以固定常量估算 32 KiB 并把所有 200 误计为 `accepted`；Go `mergeSuperProperties` 持锁调用回调可死锁、`sendProfile` 存在数据竞争、`telemetry.New` 拼接出 `/v1/ingest/server/v1/traces`。**论证**：全部统一收口到单套实现并附属性测试覆盖，其中 Go 经 `-race` 并发验证，MMDB 解析增加全量边界、4096 节点上限与空原型防污染保护。 | [协议属性](../../packages/protocol/src/__test__/protocol.property.test.ts) · [链路协议属性](../../packages/protocol/src/traces/__test__/traces.property.test.ts) · [SDK 属性](../../packages/sdk/src/__test__/sdk.property.test.ts) · [CLI 属性](../../packages/cli/src/__test__/cli.property.test.ts) · [Go 属性](../../sdk/go/regression_property_test.go) |
+
+## 页面、旅程与经营报告的性质
+
+审查对象为 `4eac012...d879926`。以下推导限于通过输入校验、在同一授权和保留范围下读取的有限事实集。时间按统一的 UTC 毫秒表示。跨请求的迟到数据、配置修订及过期可改变输入。生成测试可重放具体反例，不能替代对任意程序或所有并发调度的证明。
+
+### 采集与地址
+
+- **浏览角色。** 令 V、L 分别为进入、离页事件名集合。两组拼接后的长度等于去重后的大小，当且仅当组内无重复且 V ∩ L 为空。排除检查点和续段后，检查点不能进入 V，续段由单独分支识别且在计算 PV 时剔除。反例是将 `page_checkpoint` 保存为进入，隐藏一次就会多算一次浏览。默认名还须能通过真实接收协议，带美元前缀的旧默认名无法通过该检查。[协议属性](../../packages/protocol/src/__test__/protocol.property.test.ts)和[目录属性](../../packages/application/src/__test__/definitions.property.test.ts)分别检查接收与配置。
+- **公开地址。** 以已校验的上下文地址和目录为输入。显式键指向的页面与已给路径不符时，结果为空。其余按上下文地址、静态映射、动态映射依次选择。动态映射的定义域是该页已登记的字符串键。非字符串属性不在定义域内。固定及展开地址都经过与查询参数相同的公开地址判定，因此输出非空时可由地址过滤器接收。反例包括数字 42 被转成字符串、冲突的页面键与路径仍返回原始 URL、订单路径能展开却不能下钻。SQL 按 JSON 类型取值，事件分组和筛选复用同一表达式。[真实库对照](../../tests/system/operations.test.ts)同时检查下钻、路径编码和末尾斜杠。
+- **显式开关。** 在自动模式下，进入和续段只有一个发出点，均受归一化后的浏览开关控制。关闭时不能因提供解析器而发出浏览，仍按解析器决定业务事件的页面上下文。History 方法只读时撤销已安装的包装，页面追踪可保留首次进入和离页，回放插件仍报告注册失败并清理观察器。[页面生命周期](../../packages/sdk/src/__test__/page-tracking.test.ts)与[回放](../../packages/sdk/src/browser/__test__/replay.test.ts)覆盖这两个调用方。
+
+### 时间、转化与账本
+
+令 S 是某会话按发生时间排序的全部可见浏览，同一标签同毫秒有序号时按序号排序。令 i 为区间内第一个匹配筛选的真实浏览下标，要求会话已归窗。若无 i，锚点始终不存在。否则扫描到 i 前没有元素能创建锚点，扫描到 i 时记录一次，后续元素只读取它。对前缀长度归纳可得，候选恰为从 i 开始的后缀。每个目标再按锚点时刻加观察长度截断提交和结果。跨标签相同毫秒没有可证明的因果顺序，稳定排序只提供可复现的取舍。
+
+- **时序反例。** 同标签在同毫秒依次进入首页、提交、进入详情，若只比较毫秒，详情会获得此前的成交。即便提交引用详情的浏览 ID，已知序号早于该浏览也须归入未关联记录。另一个反例是查询第 10 秒截止，第 11 秒换页、第 12 秒提交、第 13 秒成交。120 秒观察窗内的提交不应随换页消失。浏览计数及动作列表仍只使用查询区间内的事实。
+- **重试稳定性。** 固定会话、主体、键和匹配窗口，令 t 为最早提交时间。加入同键、无冲突、时间大于 t 的重试后，最小值仍为 t，成功候选集和成功延迟不变。反例是先开的标签在第 4 秒重试，后开的标签在第 2 秒提交并于第 3 秒成交。按打开标签的先后选提交会丢失成交。冲突主体和冲突金额不满足前提。
+- **计数守恒。** 每个真实浏览恰有一个状态，完整、下界、未知、冲突和中断的数量之和等于 PV。检查点存累计下界，增加合法检查点不改变已有终值。按币种分别将一致成功键和退款键划分成等价类，每类只取一个代表。重复同一证据不改变各类的金额，故净额不变。注册队列的分母取不同账号数，未付费者仍在分母内。单选目标只改变输出目标集，活跃集合仍由全部已发布动作判定。曾有两个账号分别提交两个目标，单选第一个后 110 分的成交被算成每人 110 分，正确值是 55 分。
+- **报告切换。** 对相同任务及期号，行锁串行化检查与更新。首次切换提交后期号加一，等待者再检查原期号必然失败。回退和封存均在同一锁内消耗可回退引用，重复请求不能再使用原引用。该结论依赖 PostgreSQL 事务、行锁和作用域策略，未覆盖数据库外投递的恰好一次语义。
+
+上述反例和随机重排见[经营分析集成用例](../../tests/system/operations.test.ts)。用 `bun run test:integration tests/system/operations.test.ts --no-coverage` 重放。定向命令不核算覆盖率，门禁由完整的 `bun run test` 执行。
+
+### 历史修复核查补充
+
+在 `d879926` 的 86 个可达提交中，19 个非合并提交的标题以 `fix:` 或 `fix(范围):` 开头。前文已索引其中 13 个。下表补齐其余 6 个的验证入口。一个提交可修复多个症状，表中区分生成、有限枚举与固定回归。没有历史记录的故障无法从提交标题还原。
+
+| 提交      | 可执行性质与边界                                                                                                                                                                                                                                                 |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `9b86745` | [首个浏览身份](../../packages/sdk/src/__test__/browser-identity.property.test.ts)按初始化前的身份决定生成输入。[行为模型](../../tests/system/behavior-models.test.ts)对照穷举子序列。[导出](../../packages/cli/src/__test__/cli.test.ts)保留部分输出和确认边界。 |
+| `49746aa` | [配置请求](../../apps/admin/src/__test__/model.test.ts)枚举弱、缺失、过时的 ETag 和非法 JSON 修订号，合法请求依据 JSON 修订号写入。                                                                                                                              |
+| `17599de` | [趋势](../../apps/admin/src/__test__/bi-data.test.ts)生成时间边界、输入排列和缺样，检查相邻区间无缝、零与未知区分、部分结果不补零。                                                                                                                              |
+| `99d62cb` | [交易看板](../../apps/admin/src/__test__/bi-interaction.test.tsx)枚举两种币种，切换后须重新确认，每个面板的币种、金额条件一致。漏斗草稿和过期结果保留浏览器操作回归。                                                                                            |
+| `623c177` | [链路筛选](../../apps/admin/src/__test__/monitoring.test.tsx)覆盖三种状态、排序和纳秒边界。服务权限和 [AI 费用](../../apps/admin/src/__test__/llm.test.tsx)另有固定场景。                                                                                        |
+| `42bb2ba` | [管理端浏览器测试](../../e2e/admin.spec.ts)在开发和生产模式枚举宽度、命名空间以及单字节、三字节、四字节字符的越界输入，检查无效提交不会发送请求。                                                                                                                |

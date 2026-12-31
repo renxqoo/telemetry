@@ -1,3 +1,4 @@
+import { forAllAsync } from '../support/property.js';
 import { Client } from 'pg';
 import { startPostgres } from '../support/postgres.js';
 import { runAnalysisJob } from '../../packages/application/src/analytics-jobs.js';
@@ -197,7 +198,7 @@ const draft = {
       label: '模型详情',
       url_template: 'https://example.org/models/{content_id}',
       content_property: 'model_slug',
-      contents: { a: '模型 A', b: '模型 B' },
+      contents: { a: '模型 A', b: '模型 B', '42': '数字', true: '布尔' },
     },
     {
       key: 'studio',
@@ -339,6 +340,266 @@ it('event groups separate concrete URLs under one route and drill down without e
     filters: [{ field: 'page_url', op: 'eq', value: 'https://example.org/models/a' }],
   });
   expect(selected.rows).toMatchObject([{ group: { name: 'detail_open' }, event_count: 2 }]);
+});
+it.each([
+  ['numeric', { model_slug: 42 }, {}, null, 5000000],
+  ['boolean', { model_slug: true }, {}, null, 5000010],
+  ['string', { model_slug: '42' }, {}, 'https://example.org/models/42', 5000020],
+  ['explicit', { model_slug: false }, { content_id: 'b' }, 'https://example.org/models/b', 5000030],
+  ['conflict', {}, { page_key: 'home', page_url: 'https://example.org/news' }, null, 5000040],
+] as const)(
+  'URL grouping, filtering and visit evidence disagree for %s input',
+  async (_key, props, extra, url, seconds) => {
+    await send([event('page_view', seconds, { route: '/models/[modelId]', ...extra }, props)]);
+    const scope = { ...range, from: at(seconds), to: at(seconds + 1) };
+    const query = {
+      ...scope,
+      event_name: 'page_view',
+      metric: 'count',
+      time_field: 'occurred_at',
+      group_by: ['page_url'],
+    };
+    const grouped = await request('analytics/query', query);
+    expect((await request('analytics/visits', scope)).rows).toMatchObject([{ page_url: url }]);
+    expect(grouped.rows).toMatchObject([{ group: { page_url: url ?? 'unknown' }, event_count: 1 }]);
+    const filtered = await request('analytics/query', {
+      ...query,
+      filters: [
+        {
+          field: 'page_url',
+          op: 'eq',
+          value:
+            url ??
+            ('page_url' in extra
+              ? extra.page_url
+              : 'https://example.org/models/' + String(Object.values(props)[0])),
+        },
+      ],
+    });
+    expect(filtered.rows).toHaveLength(url ? 1 : 0);
+  },
+);
+
+it.each([true, false])(
+  'same-millisecond actions before a selected page cannot convert it, reversed delivery %s',
+  async (reverse) => {
+    const start = 5100000 + Number(reverse) * 1000;
+    const user_id = 'ordered-' + start;
+    const home = page({ user_id }, 'home');
+    const model = page(home);
+    const events = [
+      event('page_view', start, { ...home, tab_seq: 1 }),
+      event('submit', start, { ...home, tab_seq: 2 }, { order_id: user_id }),
+      event('page_view', start, { ...model, tab_seq: 3 }),
+    ];
+    await send(reverse ? events.reverse() : events);
+    await send(
+      [event('paid', start + 1, { user_id }, { order_id: user_id, currency: 'USD', minor: 10 })],
+      'api',
+    );
+    const input = { ...range, from: at(start), to: at(start + 2) };
+    expect((await request('analytics/indicators', input)).rows[0]).toMatchObject({ succeeded: 1 });
+    expect(
+      (await request('analytics/indicators', { ...input, page_key: 'model' })).rows[0],
+    ).toMatchObject({ attempts: 0, succeeded: 0 });
+  },
+);
+
+it.each([5, 10, 11, 115])(
+  'a page change at +%is cannot hide an in-window conversion after the report cutoff',
+  async (delay) => {
+    const start = 5200000 + delay * 1000;
+    const user_id = 'follow-' + delay;
+    const home = page({ user_id }, 'home');
+    const model = page(home);
+    await send([
+      event('page_view', start, home),
+      event('page_view', start + delay, model),
+      event('submit', start + 116, model, { order_id: user_id }),
+    ]);
+    await send(
+      [event('paid', start + 117, { user_id }, { order_id: user_id, currency: 'USD', minor: 10 })],
+      'api',
+    );
+    const input = { ...range, from: at(start), to: at(start + 10), page_key: 'home' };
+    const result = await request('analytics/indicators', input);
+    expect(result.totals.values.views).toBe(1);
+    expect(result.rows[0]).toMatchObject({ attempts: 1, succeeded: 1, overall_rate: 1 });
+    expect(
+      (await request('analytics/visits', { ...input, goal: 'paid', outcome: 'success' })).rows,
+    ).toMatchObject([{ page_key: 'model', actions: [] }]);
+  },
+);
+
+it.each([0, 1, 3])(
+  'a later retry on another tab cannot erase an earlier success or move its drilldown (%i retries)',
+  async (retries) => {
+    const start = 5400000 + retries * 1000;
+    const user_id = 'retry-' + retries;
+    const home = page({ user_id }, 'home');
+    const model = page({ ...home, tab_id: randomUUID() });
+    await send([
+      event('page_view', start, home),
+      event('page_view', start + 1, model),
+      event('submit', start + 2, model, { order_id: user_id }),
+      ...Array.from({ length: retries }, (_, i) =>
+        event('submit', start + 4 + i, home, { order_id: user_id }),
+      ),
+    ]);
+    await send(
+      [event('paid', start + 3, { user_id }, { order_id: user_id, currency: 'USD', minor: 10 })],
+      'api',
+    );
+    const input = { ...range, from: at(start), to: at(start + 30) };
+    const result = await request('analytics/indicators', input);
+    expect(result.rows[0]).toMatchObject({
+      attempts: 1 + retries,
+      succeeded: 1,
+      mean_success_ms: 1000,
+    });
+    expect(
+      (await request('analytics/visits', { ...input, goal: 'paid', outcome: 'success' })).rows,
+    ).toMatchObject([{ page_key: 'model' }]);
+  },
+);
+
+it('an action ordered before its claimed page view cannot create a conversion at the same millisecond', async () => {
+  for (const seq of [1, 3]) {
+    const start = 5800000 + seq * 1000;
+    const actor = { user_id: 'seq-' + seq };
+    const v = page(actor);
+    await send([
+      event('submit', start, { ...v, tab_seq: seq }, { order_id: actor.user_id }),
+      event('page_view', start, { ...v, tab_seq: 2 }),
+    ]);
+    await send(
+      [event('paid', start + 1, actor, { order_id: actor.user_id, minor: 100, currency: 'USD' })],
+      'api',
+    );
+    const input = { ...range, from: at(start), to: at(start + 2) };
+    const journey = await request('analytics/journey', { ...input, ...actor });
+    expect(journey.rows[0].actions).toHaveLength(seq === 1 ? 0 : 1);
+    expect(journey.unassigned_total).toBe(seq === 1 ? 2 : 1);
+    expect(journey.unassigned.map((f: { name: string }) => f.name)).toEqual(
+      seq === 1 ? ['submit', 'paid'] : ['paid'],
+    );
+    expect((await request('analytics/indicators', input)).rows[0].succeeded).toBe(
+      seq === 1 ? 0 : 1,
+    );
+  }
+});
+
+it('duration evidence partitions real views and exact URL drilldowns preserve the complete sample', async () => {
+  let start = 6000000;
+  await forAllAsync(
+    (rng) => ({
+      visible: rng.int(0, 9000),
+      delay: rng.int(10, 25),
+      slug: rng.pick(['blue', '%62lue', 'blue/', 'red', '%72ed']),
+    }),
+    async ({ visible, delay, slug }, rng) => {
+      start += 1000;
+      const url = 'https://shop.example/items/' + slug;
+      const ctx = {
+        ...page({ user_id: 'reader-' + start }),
+        page_key: undefined,
+        page_url: url,
+        route: '/items/[content]',
+        content_id: decodeURIComponent(slug.replace('/', '')),
+      };
+      const other = { ...ctx, page_view_id: randomUUID() };
+      const evidence = [
+        event('page_view', start, { ...ctx, tab_seq: 1 }),
+        event('page_checkpoint', start + 10, { ...ctx, tab_seq: 2 }, { duration_ms: visible }),
+        event('page_leave', start + delay, { ...ctx, tab_seq: 3 }, { duration_ms: visible }),
+        event('page_view', start + 30, { ...other, tab_seq: 4 }),
+        event('page_checkpoint', start + 40, { ...other, tab_seq: 5 }, { duration_ms: 9000 }),
+        event('page_leave', start + 50, { ...other, tab_seq: 6 }, { duration_ms: 1 }),
+        event('page_leave', start + 1, page({}, 'studio'), { duration_ms: 8000 }),
+      ];
+      await send(rng.shuffle(evidence));
+      const scope = {
+        ...range,
+        from: at(start),
+        to: at(start + 60),
+        group_by: 'content',
+        page_url: url,
+      };
+      const report = await request('analytics/pages', scope);
+      expect(report.rows).toMatchObject([
+        {
+          page_url: url,
+          values: { views: 2, visitors: 1, visible_sum_ms: visible, visible_p50_ms: visible },
+          quality: { complete: 1, conflict: 1, coverage: 0.5 },
+        },
+      ]);
+      expect(report.orphan_leaves.count).toBe(0);
+      const { page_key, content_id, mapping, page_url } = report.rows[0];
+      const details = await request('analytics/visits', {
+        ...scope,
+        page_key,
+        content_id,
+        mapping,
+        page_url,
+      });
+      expect(details.rows).toMatchObject([
+        { page_url: url, status: 'complete', duration_ms: visible },
+        { page_url: url, status: 'conflict', duration_ms: null },
+      ]);
+    },
+    { runs: 12 },
+  );
+});
+
+it('reordered duplicate confirmations conserve per-currency net and cohort value, excluding the end instant', async () => {
+  let start = 6500000;
+  await forAllAsync(
+    (rng) => ({
+      gross: rng.int(20, 100000),
+      refund: rng.int(0, 20),
+      copies: rng.int(1, 4),
+      currency: rng.pick(['CNY', 'USD', 'JPY']),
+    }),
+    async ({ gross, refund, copies, currency }, rng) => {
+      start += 1000;
+      const actor = { user_id: 'cohort-' + start };
+      const order = { order_id: actor.user_id, minor: gross, currency };
+      const events = [
+        event('registered', start, actor),
+        event('registered', start + 1, actor),
+        event('registered', start, { user_id: 'unpaid-' + start }),
+        ...Array.from({ length: copies }, (_, i) => event('paid', start + i + 2, actor, order)),
+        ...Array.from({ length: copies }, (_, i) =>
+          event('refund', start + i + 10, actor, {
+            ...order,
+            minor: refund,
+            refund_id: actor.user_id,
+          }),
+        ),
+        event('paid', start + 7 * 86400, actor, { ...order, order_id: 'late-' + start }),
+      ];
+      await send(rng.shuffle(events), 'api');
+      const data = await request('analytics/indicators', {
+        ...range,
+        from: at(start),
+        to: at(start + 20),
+      });
+      const balance = {
+        currency,
+        orders: 1,
+        gross_minor: String(gross),
+        refund_minor: String(refund),
+        net_minor: String(gross - refund),
+      };
+      expect(data.growth.revenue[0].by_currency).toMatchObject([balance]);
+      expect(data.growth.lifetime[0]).toMatchObject({
+        status: 'observed',
+        cohort: 2,
+        by_currency: [{ ...balance, ltv_minor: ((gross - refund) / 2).toFixed(2) }],
+      });
+    },
+    { runs: 12 },
+  );
 });
 it('unconfigured URLs do not collapse across content, titles, domains or drilldowns', async () => {
   const viewed = (slug: string, host = 'shop.example') => ({
@@ -1031,7 +1292,7 @@ it('owned historical reports migrate atomically, preserve frozen counts, reject 
     {
       ...window,
       kind: 'event',
-      event_names: ['page_view', '$pageview'],
+      event_name: 'page_view',
       metric: 'count',
       time_field: 'occurred_at',
     },
@@ -1106,19 +1367,19 @@ it('owned historical reports migrate atomically, preserve frozen counts, reject 
     version: 5,
     result: { definition_version: 1, totals: { values: { views: 1 } } },
   });
-  const subset = await request(
+  const superset = await request(
     'analytics/query?async=true',
     {
       ...window,
       kind: 'event',
-      event_name: 'page_view',
+      event_names: ['page_view', 'other_view'],
       time_field: 'occurred_at',
       metric: 'count',
     },
     202,
   );
   await execute();
-  expect((await request(path, { ...q, id: subset.id })).ready).toBe(false);
+  expect((await request(path, { ...q, id: superset.id })).ready).toBe(false);
   const raw = await request(
     'analytics/query?async=true',
     { ...window, kind: 'event', event_name: 'submit', metric: 'count' },
@@ -1430,4 +1691,42 @@ it('editing a discovered address cannot rename another project or environment or
   expect(result.rows).toMatchObject([{ page_title: '观鸟入门', event_count: 1, unique_users: 1 }]);
   await request(path(project.id), { ...input, label: null, expected_revision: saved.revision });
   expect((await pages()).rows).toEqual(before.rows);
+});
+
+it('selecting a goal cannot shrink the active population or inflate revenue per active account', async () => {
+  const scope = { environment: 'preview', from: at(5700000), to: at(5700100) };
+  const { revision } = await request('analytics/pages', scope);
+  const saved = await request(
+    catalog,
+    {
+      ...draft,
+      environment: scope.environment,
+      expected_revision: revision,
+      goals: [
+        ...draft.goals,
+        { ...draft.goals[0], key: 'second', entry: 'another_submit', success: 'another_paid' },
+      ],
+    },
+    201,
+  );
+  await request(catalog + '/' + saved.version + '/publish', { expected_revision: saved.revision });
+  await send(
+    [
+      event('submit', 5700000, { user_id: 'one' }),
+      event('another_submit', 5700001, { user_id: 'two' }),
+      event('paid', 5700002, { user_id: 'one' }, { minor: 110, currency: 'CNY', order_id: 'one' }),
+    ],
+    'api',
+    project.id,
+    scope.environment,
+  );
+  for (const goal of [undefined, 'paid', 'second']) {
+    const { growth } = await request('analytics/indicators', { ...scope, goal });
+    expect(growth.active_accounts).toBe(2);
+    expect(growth.revenue).toHaveLength(goal ? 1 : 2);
+    if (goal !== 'second')
+      expect(growth.revenue[0].by_currency).toMatchObject([
+        { active_accounts: 2, arpu_minor: '55.00' },
+      ]);
+  }
 });

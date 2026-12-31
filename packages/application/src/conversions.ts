@@ -39,6 +39,7 @@ export function conversions(
       )
       .map((f) => ({ f, visit })),
   );
+  attempts.sort((a, b) => a.f.occurred_at.localeCompare(b.f.occurred_at));
   const active = new Set(attempts.flatMap(({ f }) => (f.actor?.startsWith('u:') ? [f.actor] : [])));
   const withoutKey = attempts.filter(({ f }) => !businessKey(f, goal.join_property));
   for (const { visit } of withoutKey) outcomes.set(visit, ['missing_key']);

@@ -14,14 +14,10 @@ function pageLabels(project: ProjectConfiguration, environment: string) {
   return Object.fromEntries(
     d.pages.flatMap((p) => [
       ['ctx.route:' + p.route, p.label],
-      ...(p.url_template
-        ? p.dynamic
-          ? Object.entries(p.contents).map(([id, title]) => [
-              'page_url:' + pageUrl(p, id),
-              p.label + ' · ' + title,
-            ])
-          : [['page_url:' + p.url_template, p.label]]
-        : []),
+      ...(p.dynamic ? Object.keys(p.contents) : [null]).flatMap((id) => {
+        const url = pageUrl(p, id);
+        return url ? [['page_url:' + url, id ? p.label + ' · ' + p.contents[id] : p.label]] : [];
+      }),
       ['ctx.page_key:' + p.key, p.label],
       ...(d.route_property ? [['prop.' + d.route_property + ':' + p.route, p.label]] : []),
     ]),

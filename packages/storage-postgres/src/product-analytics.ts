@@ -84,10 +84,12 @@ type PageDirectory = AnalyticsGenericQuery['page_directory'];
 function pageUrlExpr(directory: NonNullable<PageDirectory>, params: unknown[]) {
   if (!Object.keys(directory.pages).length) return "e.context->>'page_url'";
   const catalog = `$${params.push({ routes: directory.routes, pages: directory.pages, route_property: directory.route_property })}::jsonb`;
-  return `COALESCE(e.context->>'page_url',(SELECT COALESCE(page->>'url',page->'contents'->>COALESCE(e.context->>'content_id',e.properties->>(page->>'content_property')))
- FROM (SELECT COALESCE(e.context->>'route',e.properties->>(${catalog}->>'route_property')) AS route) r
- CROSS JOIN LATERAL (SELECT ${catalog}->'pages'->COALESCE(e.context->>'page_key',${catalog}->'routes'->>r.route) AS page) p
- WHERE r.route IS NULL OR page->>'route'=r.route))`;
+  return `(SELECT COALESCE(e.context->>'page_url',page->>'url',page->'contents'->>COALESCE(
+    e.context->>'content_id', CASE WHEN jsonb_typeof(content)='string' THEN content #>> '{}' END))
+ FROM (SELECT COALESCE(e.context->'route',NULLIF(e.properties->(${catalog}->>'route_property'),'null'::jsonb)) AS route) r
+ CROSS JOIN LATERAL (SELECT ${catalog}->'pages'->COALESCE(e.context->>'page_key',${catalog}->'routes'->>(r.route #>> '{}')) AS page) p
+ CROSS JOIN LATERAL (SELECT e.properties->(page->>'content_property') AS content) c
+ WHERE page IS NULL OR r.route IS NULL OR page->'route'=r.route)`;
 }
 export function resolveFieldExpr(
   field: string,

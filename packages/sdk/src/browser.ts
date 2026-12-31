@@ -159,7 +159,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
   const pageOptions = {
     ...options,
     mode: config.mode,
-    autoPageView: options.autoPageView ?? automatic,
+    autoPageView: options.autoPageView ?? (automatic || !!options.resolvePage),
     autoPageLeave:
       options.autoPageLeave ??
       ((automatic || (config.mode === 'standard' && !!options.resolvePage)) &&

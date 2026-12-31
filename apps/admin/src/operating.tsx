@@ -14,7 +14,6 @@ import {
   Result,
   Tabs,
   useApp,
-  usePage,
 } from './common';
 import { display, pick, type Row } from './model';
 import { downloadCsv } from './bi-data';
@@ -30,15 +29,35 @@ import {
 import './styles/operating.css';
 
 function Publication({ reload }: { reload: () => Promise<unknown> }) {
-  const { project, environment, request, go, scope, range } = useApp();
+  const { project, environment, request, go, scope, range, session } = useApp();
   const [version, inspect] = useState<number>();
   const path = 'admin/projects/' + project.id + '/definitions';
-  const result = usePage(path, { limit: 50 });
-  const { pager } = result;
+  const result = useQuery({
+    queryKey: [session.id, project.id, path, environment],
+    queryFn: async ({ signal }) => {
+      const items: Row[] = [];
+      let cursor: string | undefined;
+      let revision: number;
+      do {
+        const data = await request(
+          path,
+          { limit: 100, cursor },
+          'GET',
+          undefined,
+          undefined,
+          signal,
+        );
+        items.push(...data.items.filter((item: Row) => item.environment === environment));
+        revision = data.revision;
+        cursor = data.next_cursor;
+      } while (cursor);
+      return { items, revision };
+    },
+  });
   const revision = result.data?.revision;
   const preview = useQuery<Row>({
     enabled: !!version && !!revision,
-    queryKey: [project.id, 'definition-preview', scope, range, revision, version],
+    queryKey: [session.id, project.id, 'definition-preview', scope, range, revision, version],
     queryFn: ({ signal }) =>
       request(
         'analytics/preview',
@@ -93,7 +112,7 @@ function Publication({ reload }: { reload: () => Promise<unknown> }) {
   return (
     <Result value={result}>
       {(d) => {
-        const items = d.items.filter((r: Row) => r.environment === environment);
+        const items = d.items;
         const active = items.find((r: Row) => r.published_at);
         return (
           <>
@@ -177,7 +196,6 @@ function Publication({ reload }: { reload: () => Promise<unknown> }) {
                 )}
               </details>
             ))}
-            {pager}
           </>
         );
       }}
@@ -382,10 +400,13 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
   const { page_key, content_id, page_url, mapping, channel } = body;
   const filter = { page_key, content_id, page_url, mapping, channel, ...version };
   const selection = selected && {
+    ...filter,
     page_key: selected.page_key,
-    content_id: selected.content_id,
-    page_url: body.group_by === 'content' ? (selected.page_url ?? undefined) : undefined,
-    mapping: selected.mapping,
+    mapping: selected.mapping ?? mapping,
+    ...(body.group_by === 'content' && {
+      content_id: selected.content_id,
+      page_url: selected.page_url ?? page_url,
+    }),
   };
   async function save() {
     set(true);
@@ -512,9 +533,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                   <Button
                     onClick={() =>
                       go('pages', {
-                        ...version,
-                        page_key: selected.page_key,
-                        mapping: selected.mapping,
+                        ...selection,
                         group_by: 'content',
                       })
                     }
@@ -526,7 +545,6 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                   variant="outline"
                   onClick={() =>
                     go('indicators', {
-                      ...version,
                       ...selection,
                     })
                   }
@@ -538,7 +556,6 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                     variant="outline"
                     onClick={() =>
                       go('visitors', {
-                        ...version,
                         ...selection,
                       })
                     }
@@ -555,9 +572,8 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                     disabled={!detail || !selected.quality[status]}
                     onClick={() =>
                       go('visitors', {
-                        ...version,
-                        view: 'visits',
                         ...selection,
+                        view: 'visits',
                         status,
                       })
                     }
@@ -723,7 +739,9 @@ export default function Operating() {
         <Tabs
           values={['页面模板', '具体内容']}
           current={body.group_by === 'content' ? '具体内容' : '页面模板'}
-          change={(v) => go(page, { group_by: v === '具体内容' ? 'content' : 'template' })}
+          change={(v) =>
+            go(page, { ...selected, group_by: v === '具体内容' ? 'content' : 'template' })
+          }
         />
       )}
       {page === 'visitors' && (

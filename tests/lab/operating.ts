@@ -138,7 +138,7 @@ try {
       environment: 'test',
       service: 'web',
       kind: 'event',
-      event_names: ['$pageview', 'page_view'],
+      event_name: 'page_view',
       metric: 'count',
       time_field: 'occurred_at',
       from: day(1),

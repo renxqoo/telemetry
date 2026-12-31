@@ -38,7 +38,7 @@ export function pageDirectory(defs: Definitions) {
         : undefined;
     const id =
       ctx?.content_id ?? (page?.content_property ? event.properties[page.content_property] : null);
-    const conflict = !!(page && route && route !== page.route);
+    const conflict = !!page && route != null && route !== page.route;
     if (ctx?.page_url && !conflict) {
       const address = new URL(ctx.page_url);
       const template = ctx.route || address.pathname;
@@ -262,7 +262,12 @@ export function reconstruct(
       (ctx?.page_key && ctx.page_key !== a?.page_key) ||
       (!serverView && ctx?.route && ctx.route !== a?.route) ||
       (!serverView && ctx?.page_url && ctx.page_url !== a?.page_url) ||
-      Date.parse(f.occurred_at) < Date.parse(v.start.occurred_at)
+      f.occurred_at < v.start.occurred_at ||
+      (!serverView &&
+        f.occurred_at === v.start.occurred_at &&
+        ctx?.tab_seq !== undefined &&
+        a?.tab_seq !== undefined &&
+        ctx.tab_seq <= a.tab_seq)
     ) {
       if (end || f.name === 'page_checkpoint') v.status = 'conflict';
       if (inWindow(f)) unassigned.push(f);
@@ -370,7 +375,7 @@ export function reconstruct(
     });
   }
   return {
-    visits: visits.filter((v) => inWindow(v.start)),
+    visits,
     sessions,
     orphan,
     unassigned,
