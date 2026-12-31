@@ -80,7 +80,9 @@ Collector 仍接收符合本节约束的结构化 ErrorFrame，CLI 仍可对该�
 
 ## 3. SDK 公共能力与生命周期
 
-SDK 包名为 `@oneaster/telemetry`，工作区与 dist/telemetry-sdk 均提供构建入口，尚未发布到公共包仓库。browser、server、react、next/client、next/server 分入口导出。
+在业务项目中运行 `npm install @oneaster/telemetry`。浏览器、回放和服务端分别从 `@oneaster/telemetry/browser`、`@oneaster/telemetry/browser/replay` 和 `@oneaster/telemetry/server` 导入。React 与 Next.js 的接入方式见 [SDK 说明](../packages/sdk/README.md)。
+
+SDK 使用 `packages/sdk/package.json` 中的独立版本号。发布前同步更新 `bun.lock`，运行 `bun run build`，再用 `npm pack ./dist/telemetry-sdk` 打包。核对归档的名称、版本、类型声明和入口，先在独立项目安装验证。发布时对同一份归档执行 `npm publish <归档路径> --access public`，最后用 `npm view @oneaster/telemetry version dist.integrity` 核对版本和完整性。仓库根目录及 SDK 源码工作区均为私有包。
 
 ```ts
 const telemetry = createBrowserClient({
