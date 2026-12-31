@@ -768,7 +768,7 @@ export function Visual({
   tab: string;
   drill: (v: Row) => void;
 }) {
-  const { go, project } = useApp();
+  const { go, project, can } = useApp();
   const [save, open] = useState(false);
   const rows: Row[] =
     d.points ??
@@ -832,13 +832,32 @@ export function Visual({
             rows={d.members.items}
             actions={(r) =>
               r.user_id && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => go('people', { user_id: r.user_id })}
-                >
-                  行为轨迹
-                </Button>
+                <div className="row">
+                  {can('read:journeys') && can('read:events') && (
+                    <Button
+                      size="sm"
+                      onClick={() => go('visitors', { user_id: r.user_id, view: 'journey' })}
+                    >
+                      用户旅程
+                    </Button>
+                  )}
+                  {can('read:replays') && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => go('replays', { account_id: r.user_id })}
+                    >
+                      会话回放
+                    </Button>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => go('people', { user_id: r.user_id })}
+                  >
+                    行为轨迹
+                  </Button>
+                </div>
               )
             }
           />

@@ -70,3 +70,5 @@ bun packages/cli/src/main.ts replays play --environment production --service web
 ## 从账号与错误定位
 
 使用 [统一行为分析](ACTIVITY.md) 中的 `--account_id` 解析当前账号归属，或使用 `--error_id` 从浏览器错误定位播放时间。首片可带 `started_at`，采用浏览器 UTC 毫秒时间。未提供时仍可按录制 ID 查看。
+
+布局方框的可选字段 tone 表示量化至 64 色的纯色背景，radius 为限制在 0 到 64 的圆角像素，fixed 标记固定定位。管理台和 CLI 播放器使用这些几何信息并兼容缺失样式的录制。管理台可按点击与切页时间跳转。布局不包含样式表、背景图、正文或输入值。

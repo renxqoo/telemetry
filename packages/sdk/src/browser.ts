@@ -187,6 +187,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
   const internal = createClient(config, queuePersistence);
   const session: NonNullable<InternalClient['browserSession']> = {
     config,
+    controls: { clicks: 0, exposures: 0 },
     plugins: new Map(),
     track: internal.captureInteraction,
   };
@@ -298,10 +299,24 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
         options.manualPages ||
         options.resolvePage)
     ) {
-      pages = trackPages(pageOptions, client, () => {
-        identityManager.touchSession();
-        session.notify?.();
-      });
+      pages = trackPages(
+        pageOptions,
+        client,
+        () => {
+          identityManager.touchSession();
+          session.notify?.();
+        },
+        automatic && pageOptions.autoPageView && options.autoJourney !== false
+          ? {
+              owner: session.controls!,
+              scope:
+                persistence === 'localStorage' && config.debug !== 'dry_run'
+                  ? JSON.stringify([scope, config.envelope.service])
+                  : undefined,
+              endpoints: config.endpoints,
+            }
+          : undefined,
+      );
       pages.start();
     }
   }

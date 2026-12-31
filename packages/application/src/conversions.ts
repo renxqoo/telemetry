@@ -21,6 +21,8 @@ export function conversions(
     owner: goal.owner,
     window_seconds: goal.window_seconds,
   };
+  type Confirmation = { service: string; event: string; at: string; duration_ms: number };
+  const confirmations = new Map<Visit, Map<number, Confirmation>>();
   const outcomes = new Map<Visit, string[]>();
   if (!enabled) return { summary: { ...summary, available: false }, outcomes };
   const windowMs = goal.window_seconds * 1000;
@@ -110,6 +112,22 @@ export function conversions(
       }
     }
     const list = outcomes.get(visit) ?? [];
+    const confirmation =
+      outcome === 'success'
+        ? first
+        : outcome === 'failure'
+          ? matched.find((r) => r.name === goal.failure)
+          : undefined;
+    if (confirmation) {
+      const evidence = confirmations.get(visit) ?? new Map<number, Confirmation>();
+      evidence.set(list.length, {
+        service: confirmation.service,
+        event: confirmation.name,
+        at: confirmation.occurred_at,
+        duration_ms: Date.parse(confirmation.occurred_at) - Date.parse(f.occurred_at),
+      });
+      confirmations.set(visit, evidence);
+    }
     list.push(outcome);
     outcomes.set(visit, list);
   }
@@ -139,6 +157,7 @@ export function conversions(
       money: ledger,
     },
     outcomes,
+    confirmations,
     won,
     sessions,
   };

@@ -66,6 +66,7 @@ export function registerOperatingRoutes(
       if (report === 'journey' && !q.user_id && !q.subject_ref && !q.session_ref)
         throw new HttpError('invalid_request');
       const access = buildProductAccess(request, configuration, identity, q.environment, q.service);
+      access.readReplays = !aggregate && identity.permissions.has('read:replays');
       access.readLogs = !aggregate && identity.permissions.has('read:logs');
       const project = identity.project;
       const definition = definitions(project, q.environment, q.definition_version);

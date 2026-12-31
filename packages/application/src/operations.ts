@@ -1,3 +1,5 @@
+import { journeyFlow } from './flow.js';
+import { validPageTitle } from '../../protocol/src/page.js';
 import { growth } from './growth.js';
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
@@ -287,6 +289,30 @@ export async function operations(
     watermark: model.watermark === null ? null : new Date(model.watermark).toISOString(),
     errors_available: errors,
   };
+  const anchors = new Map<string, number>();
+  const selectedViews = new Set(
+    report === 'pages' ? model.visits.filter((v) => model.inWindow(v.start)) : views,
+  );
+  const journey = model.visits.filter((v) => {
+    if (!v.session) return false;
+    if (anchors.has(v.session)) return true;
+    if (!selectedViews.has(v) || v.continuation || !model.sessions.get(v.session)?.anchored)
+      return false;
+    anchors.set(v.session, Date.parse(v.start.occurred_at));
+    return true;
+  });
+  const results = goals.map((g) =>
+    conversions(g, facts, journey, model.watermark, access, anchors, input.service),
+  );
+  const won = new Set<Visit>();
+  for (const result of results)
+    for (const [v, status] of result.outcomes) if (status.includes('success')) won.add(v);
+  const flow = journeyFlow(
+    model,
+    Date.parse(asOf),
+    results.some((r) => r.summary.available) ? won : undefined,
+    (f) => isAction(f, d),
+  );
   if (report === 'pages') {
     const content = input.group_by === 'content';
     function grouping(page: Visit['page']) {
@@ -298,7 +324,7 @@ export async function operations(
       };
     }
     const orphan = model.orphan.filter((v) => matches(v, input));
-    const totals = stats(views, model, errors);
+    const totals = { ...stats(views, model, errors), flow: flow.report(views) };
     const alerts = [];
     if (
       d.min_coverage !== undefined &&
@@ -321,6 +347,7 @@ export async function operations(
           page_url: content || p.mapping === 'static' ? p.page_url : null,
           label: content ? p.title : p.label,
           ...stats(list, model, errors),
+          flow: flow.report(list),
         };
       },
     ).sort((a, b) => b.values.views - a.values.views);
@@ -344,19 +371,6 @@ export async function operations(
       },
     };
   }
-  const anchors = new Map<string, number>();
-  const selectedViews = new Set(views);
-  const journey = model.visits.filter((v) => {
-    if (!v.session) return false;
-    if (anchors.has(v.session)) return true;
-    if (!selectedViews.has(v) || v.continuation || !model.sessions.get(v.session)?.anchored)
-      return false;
-    anchors.set(v.session, Date.parse(v.start.occurred_at));
-    return true;
-  });
-  const results = goals.map((g) =>
-    conversions(g, facts, journey, model.watermark, access, anchors, input.service),
-  );
   if (report === 'indicators') {
     const rows = results.map((r) => r.summary);
     const channels = Array.from(
@@ -396,7 +410,11 @@ export async function operations(
   }
   function outcomes(v: Visit) {
     return results.flatMap((r) =>
-      (r.outcomes.get(v) ?? []).map((status) => ({ goal: r.summary.key, status })),
+      (r.outcomes.get(v) ?? []).map((status, index) => ({
+        goal: r.summary.key,
+        status,
+        confirmation: r.confirmations?.get(v)?.get(index),
+      })),
     );
   }
   if (q.has_error !== undefined && !errors) throw new HttpError('forbidden');
@@ -442,7 +460,13 @@ export async function operations(
       service: f.service,
       source: f.source,
       role: f.kind !== 'event' ? f.kind : isAction(f, d) ? 'action' : 'observed',
-      label: project.event_metadata?.[f.name]?.display_name ?? f.name,
+      label:
+        (f.name === 'element_click' || f.name === 'element_expose') &&
+        validPageTitle(f.properties.element_name)
+          ? f.properties.element_name
+          : (project.event_metadata?.[f.name]?.display_name ?? f.name),
+      properties: f.kind === 'event' ? f.properties : undefined,
+      destination: flow.destination(f),
       error_id: f.kind === 'error' && errors ? f.id : undefined,
       fingerprint: f.kind === 'error' && errors ? f.fingerprint : undefined,
       trace_id: access.allowedKinds?.includes('span') ? f.context?.trace_id : undefined,
@@ -454,6 +478,8 @@ export async function operations(
     return {
       subject_ref: reference('visitor', v.subject),
       session_ref: reference('session', v.session),
+      ...flow.details(v),
+      replay_session_id: access.readReplays ? v.start.context?.session_id : undefined,
       tab_ref: reference('tab', v.start.context?.tab_id ?? null),
       service: v.start.service,
       label: v.page.title,
@@ -503,6 +529,17 @@ export async function operations(
     ...base,
     rows,
     summary: stats(selection, model, errors),
+    overview: {
+      ...flow.overview(selection),
+      ...(report === 'journey' &&
+        selection.length && {
+          first_page: selection[0]!.page.title,
+          recent_page: selection.at(-1)!.page.title,
+          successes: selection.filter((v) => won.has(v)).length,
+          failures: selection.filter((v) => outcomes(v).some((o) => o.status === 'failure')).length,
+          goals_available: results.some((r) => r.summary.available),
+        }),
+    },
     unassigned_total: unassigned?.length,
     unassigned: unassigned?.slice(0, q.limit).map(action),
   };

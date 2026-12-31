@@ -283,3 +283,226 @@ test('browser optional plugins capture data-telemetry-click, data-telemetry-expo
   const vitalEv = received.find((e) => e.name === 'web_vital');
   expect(vitalEv?.properties.metric).toBe('TTFB');
 });
+
+test('standard capture follows a control into the next view without exposing private controls or duplicating plugins', async ({
+  page,
+}) => {
+  await page.route('https://shop.example/**', (route) =>
+    route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: '<a data-telemetry-name="首页推荐" href="/models/flux?token=private" data-telemetry-props=\'{"position":3}\'>private text</a><button data-telemetry-mask>hidden</button><form><button type="button">private</button></form>',
+    }),
+  );
+  await page.goto('https://shop.example/');
+  await page.addScriptTag({ content: bundleSource });
+  await page.addScriptTag({ content: pluginsBundleSource });
+  const events = await page.evaluate(async () => {
+    const sdk = (
+      globalThis as unknown as { TelemetrySDK: typeof import('../packages/sdk/src/browser.js') }
+    ).TelemetrySDK;
+    const plugins = (
+      globalThis as unknown as {
+        TelemetryPlugins: typeof import('../packages/sdk/src/browser/plugins.js');
+      }
+    ).TelemetryPlugins;
+    const events: import('../packages/sdk/src/types.js').CaptureEvent[] = [];
+    const client = sdk.createBrowserTelemetry({
+      dsn: 'https://pub_dx@shop.example/production/web',
+      persistence: 'memory',
+      eventFilter(e) {
+        events.push(e);
+        return true;
+      },
+      transport: async () => new Response('', { status: 400 }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    for (const b of document.querySelectorAll('button')) b.click();
+    const link = document.querySelector('a')!;
+    link.onclick = (e) => {
+      e.preventDefault();
+      history.pushState({}, '', '/models/flux');
+    };
+    link.click();
+    const stop = plugins.installAutoClickPlugin(client, { explicitOnly: false });
+    link.onclick = (e) => e.preventDefault();
+    link.click();
+    stop();
+    client.setEnabled(false);
+    link.click();
+    await client.close();
+    return events;
+  });
+  const clicks = events.filter((e) => e.name === 'element_click');
+  expect(clicks).toHaveLength(2);
+  const first = clicks[0]!;
+  expect(first.properties).toMatchObject({
+    element_name: '首页推荐',
+    position: 3,
+    href_path: '/models/flux',
+  });
+  expect(events.find((e) => e.name === 'element_expose')?.properties.element_id).toBe(
+    first.properties.element_id,
+  );
+  expect(events.filter((e) => e.name === 'page_view')[1]?.properties).toMatchObject({
+    navigation_id: first.properties.navigation_id,
+    trigger_event_id: first.id,
+    source_page_view_id: first.context?.page_view_id,
+    navigation_type: 'click',
+  });
+  expect(JSON.stringify(events)).not.toContain('private');
+});
+test('same-origin documents retain the tab across reload and label a separate tab without changing links', async ({
+  page,
+}) => {
+  const context = page.context();
+  await context.route('https://journey.example/**', (r) =>
+    r.fulfill({
+      contentType: 'text/html',
+      body: '<a id="go" href="/detail">Inside</a><a id="out" target="_blank" href="/other">Popup</a>',
+    }),
+  );
+  async function boot(tab: typeof page) {
+    await tab.addScriptTag({ content: bundleSource });
+    return tab.evaluate(() => {
+      const sdk = (
+        window as unknown as { TelemetrySDK: typeof import('../packages/sdk/src/browser.js') }
+      ).TelemetrySDK;
+      const records: import('../packages/sdk/src/types.js').CaptureEvent[] = [];
+      sdk.telemetry.init({
+        dsn: 'https://pub_test@journey.example/production/web',
+        offlineQueue: false,
+        transport: async () => new Response('', { status: 400 }),
+        eventFilter(e) {
+          records.push(e);
+          return true;
+        },
+      });
+      return records[0]!;
+    });
+  }
+  await page.goto('https://journey.example/');
+  const first = await boot(page);
+  const popup = page.waitForEvent('popup');
+  await page.locator('#out').click();
+  const other = await popup;
+  await other.waitForLoadState();
+  const second = await boot(other);
+  expect(other.url()).toBe('https://journey.example/other');
+  expect(second.properties).toMatchObject({
+    navigation_type: 'new_tab',
+    source_page_view_id: first.context?.page_view_id,
+    trigger_element_id: 'out',
+  });
+  expect(second.context?.tab_id).not.toBe(first.context?.tab_id);
+  await other.close();
+  await page.locator('#go').click();
+  await page.waitForURL('https://journey.example/detail');
+  const third = await boot(page);
+  expect(third.context?.tab_id).toBe(first.context?.tab_id);
+  expect(third.properties).toMatchObject({
+    navigation_type: 'document',
+    trigger_element_id: 'go',
+    source_page_view_id: first.context?.page_view_id,
+  });
+  await page.reload();
+  const fourth = await boot(page);
+  expect(fourth.context?.tab_id).toBe(first.context?.tab_id);
+  expect(fourth.properties).toMatchObject({
+    navigation_type: 'reload',
+    source_page_view_id: third.context?.page_view_id,
+  });
+  expect(fourth.properties.trigger_event_id).toBeUndefined();
+});
+test('control metadata cannot leak private paths, drop a full payload, or bind unrelated navigation errors', async ({
+  page,
+}) => {
+  await page.route('https://safe.example/**', (r) =>
+    r.fulfill({
+      contentType: 'text/html',
+      body: '<button>Go</button><a href="/users/alice" data-telemetry-click="profile">user</a><a href="/go" data-telemetry-click="go">go</a>',
+    }),
+  );
+  await page.goto('https://safe.example/');
+  await page.addScriptTag({ content: bundleSource });
+  await page.addScriptTag({ content: pluginsBundleSource });
+  const events = await page.evaluate(async () => {
+    const sdk = (
+      window as unknown as { TelemetrySDK: typeof import('../packages/sdk/src/browser.js') }
+    ).TelemetrySDK;
+    const plugins = (
+      window as unknown as {
+        TelemetryPlugins: typeof import('../packages/sdk/src/browser/plugins.js');
+      }
+    ).TelemetryPlugins;
+    const records: import('../packages/sdk/src/types.js').CaptureEvent[] = [];
+    const client = sdk.createBrowserTelemetry({
+      dsn: 'https://pub_test@safe.example/production/web',
+      persistence: 'memory',
+      transport: async () => new Response('', { status: 400 }),
+      eventFilter(e) {
+        records.push(e);
+        return true;
+      },
+    });
+    document.querySelector('button')!.click();
+    (window as Window & { navigation: EventTarget }).navigation.dispatchEvent(
+      new Event('navigateerror'),
+    );
+    const stop = plugins.installAutoClickPlugin(client);
+    const anchors = document.querySelectorAll('a');
+    anchors[1]!.dataset.telemetryProps = JSON.stringify(
+      Object.fromEntries(Array.from({ length: 24 }, (_, i) => ['key' + i, i])),
+    );
+    for (const a of anchors) {
+      a.onclick = (e) => e.preventDefault();
+      a.click();
+    }
+    await fetch('/api/search/alice/history');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    stop();
+    client.setEnabled(false);
+    await client.close();
+    return records;
+  });
+  expect.soft(events.map((e) => e.name)).not.toContain('navigation_failed');
+  expect.soft(events.filter((e) => e.name === 'element_click')).toHaveLength(3);
+  expect.soft(events.map((e) => e.name)).toContain('api_timing');
+  expect(JSON.stringify(events)).not.toContain('alice');
+});
+test('exposures continue past the observation budget and opt out stops every automatic control', async ({
+  page,
+}) => {
+  await page.route('https://many.example/**', (r) =>
+    r.fulfill({
+      contentType: 'text/html',
+      body:
+        '<style>button{position:absolute;top:0;left:0}</style>' +
+        Array.from({ length: 257 }, (_, i) => '<button id="ctl' + i + '">go</button>').join(''),
+    }),
+  );
+  await page.goto('https://many.example/');
+  await page.addScriptTag({ content: bundleSource });
+  const counts = await page.evaluate(async () => {
+    const sdk = (
+      window as unknown as { TelemetrySDK: typeof import('../packages/sdk/src/browser.js') }
+    ).TelemetrySDK;
+    const ids: string[] = [];
+    for (const autoJourney of [false, true]) {
+      const client = sdk.createBrowserTelemetry({
+        autoJourney,
+        dsn: 'https://pub_test@many.example/production/web',
+        persistence: 'memory',
+        eventFilter(e) {
+          if (e.name.startsWith('element_')) ids.push(String(e.properties.element_id));
+          return false;
+        },
+      });
+      if (!autoJourney) document.querySelector('button')!.click();
+      await new Promise((resolve) => setTimeout(resolve, autoJourney ? 1250 : 420));
+      await client.close();
+    }
+    return ids;
+  });
+  expect(counts).toHaveLength(257);
+  expect(new Set(counts).size).toBe(257);
+});

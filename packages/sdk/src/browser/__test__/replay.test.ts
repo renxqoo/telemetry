@@ -606,3 +606,21 @@ describe('optional session replay', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 });
+it('keeps fixed shapes and coarse color in consented replay without serializing styles or text', async () => {
+  const { client, win, requests } = setup();
+  Object.assign(win, {
+    getComputedStyle() {
+      return {
+        position: 'fixed',
+        backgroundColor: 'rgb(170, 85, 255)',
+        borderTopLeftRadius: '12px',
+        backgroundImage: 'url(/private)',
+      };
+    },
+  });
+  const replay = startSessionReplay(client, { consent: true });
+  await replay.stop();
+  const frame = requests[0]!.payload.chunk.frames[0];
+  expect(frame).toMatchObject({ boxes: [{ kind: 'button', tone: 39, radius: 12, fixed: true }] });
+  expect(JSON.stringify(frame)).not.toMatch(/private|rgb|background/);
+});

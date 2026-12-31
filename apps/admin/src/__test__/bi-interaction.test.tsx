@@ -1,6 +1,6 @@
 import { arb, samples } from '../../../../tests/support/property.js';
 import Operating from '../operating';
-import { GoalRows } from '../operating-report';
+import { JourneyRows, GoalRows } from '../operating-report';
 import { Geography } from '../geography';
 import { People } from '../operations';
 import { BoardTemplates } from '../board-templates';
@@ -2315,3 +2315,60 @@ it.each([true, false])(
     }
   },
 );
+
+it('shows the entrance, expands the clicked control, and scopes replay to this visit', async () => {
+  const go = vi.fn(),
+    select = vi.fn();
+  const transition = {
+    status: 'confirmed',
+    source: '首页',
+    target: '课程详情',
+    label: '推荐卡片',
+    type: 'click',
+    duration_ms: 230,
+  };
+  const entered_at = '2026-12-11T10:10:00Z';
+  await withScreen(
+    <JourneyRows
+      data={{
+        summary: { values: { views: 1 }, quality: { coverage: 0 } },
+        overview: {
+          first_page: '首页',
+          recent_page: '课程详情',
+          clicks: 1,
+          arrived: 1,
+          exposures: 2,
+          inferred: 0,
+        },
+        rows: [
+          {
+            service: 'web',
+            label: '课程详情',
+            entered_at,
+            replay_session_id: 'selected-session',
+            arrival: transition,
+            actions: [
+              {
+                at: entered_at,
+                name: 'element_click',
+                label: '开始学习',
+                properties: { position: 5, element_id: 'study_button' },
+              },
+            ],
+            outcomes: [],
+          },
+        ],
+      }}
+    />,
+    async (host) => {
+      expect(host.textContent).toContain('首页 → 推荐卡片 → 课程详情');
+      expect(host.textContent).toContain('确认到达 · 230 ms');
+      await page.getByText('点击 开始学习').click();
+      await expect.poll(() => host.textContent).toContain('study_button');
+      await page.getByRole('button', { name: '本次会话回放' }).click();
+      expect(select).toHaveBeenCalledWith('web');
+      expect(go).toHaveBeenCalledWith('replays', { session_id: 'selected-session' });
+    },
+    { can: () => true, go, select },
+  );
+});

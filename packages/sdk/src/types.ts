@@ -131,6 +131,7 @@ export interface BrowserOptions extends CommonOptions {
   captureGlobalErrors?: boolean;
   persistence?: BrowserPersistence;
   autoContext?: boolean;
+  autoJourney?: boolean;
   autoPageView?: boolean;
   resolvePage?: (pathname: string) => PageDescriptor | undefined;
   manualPages?: boolean;
@@ -225,6 +226,7 @@ export interface InternalClient extends TelemetryClient {
       'limits' | 'debug' | 'endpoints' | 'transport' | 'envelope'
     >;
     notify?: (reason?: 'closed' | 'disabled') => void;
+    controls?: import('./browser/controls.js').Controls;
     plugins: Map<string, () => void>;
     track(this: void, name: string, properties: TrackProperties): string | null;
   };

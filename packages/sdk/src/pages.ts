@@ -1,3 +1,4 @@
+import { observeJourney, type JourneyOptions } from './browser/journey.js';
 import { publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
 import { redactText, validPageField } from '../../protocol/src/index.js';
 import { currentBrowserRoute, watchBrowserNavigation } from './browser-env.js';
@@ -55,10 +56,23 @@ function visibleNow() {
     ? performance.now()
     : null;
 }
-export function trackPages(options: BrowserOptions, client: BrowserClient, touch: () => void) {
-  const tabId = crypto.randomUUID();
+export function trackPages(
+  options: BrowserOptions,
+  client: BrowserClient,
+  touch: () => void,
+  optionsJourney?: JourneyOptions,
+) {
+  let tabId = crypto.randomUUID();
   let sequence = 0;
   let active: Visit | undefined;
+  const journey =
+    optionsJourney &&
+    typeof document !== 'undefined' &&
+    document.documentElement &&
+    typeof document.querySelectorAll === 'function'
+      ? observeJourney(client, optionsJourney, () => active)
+      : undefined;
+  let initial = true;
   let suspended: Page | undefined;
   let stopNavigation: (() => void) | undefined;
   let staleTitle: string | undefined;
@@ -98,16 +112,25 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
   function close(reason: string, next?: Page) {
     const visit = active;
     if (!visit) return;
+    let evidence: TrackProperties | undefined;
+    emitting = true;
+    try {
+      evidence = journey?.end();
+    } finally {
+      emitting = false;
+    }
     pause(visit);
     if (options.autoPageLeave)
       emit('page_leave', {
+        ...evidence,
         duration_ms: Math.round(visit.elapsed),
         ...(declared('page_leave', 'leave_reason') ? { leave_reason: reason } : {}),
         ...(next && declared('page_leave', 'next_route') ? { next_route: next.route } : {}),
       });
+    if (reason === 'pagehide') journey?.nav.hide(visit, tabId, sequence);
     active = undefined;
   }
-  function enter(page: Page, continuation = false, from?: string) {
+  function enter(page: Page, continuation = false, from?: string, link?: TrackProperties) {
     if (stopped || !client.isEnabled()) return null;
     if (!continuation) touch();
     active = {
@@ -117,12 +140,27 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       visible: visibleNow(),
       elapsed: 0,
     };
+    const first = initial;
+    initial = false;
+    if (first) {
+      const restored = journey?.nav.initial(active.identity, page.pageUrl);
+      if (restored?.entry) {
+        tabId = restored.entry.tab;
+        sequence = restored.entry.sequence;
+      }
+      link = restored?.properties;
+    }
     if (options.autoPageView || options.manualPages) {
-      if (continuation) return declared('page_segment') ? emit('page_segment', {}) : null;
-      return emit(
-        'page_view',
-        from && declared('page_view', 'from_route') ? { from_route: from } : {},
-      );
+      const result = continuation
+        ? declared('page_segment')
+          ? emit('page_segment', {})
+          : null
+        : emit('page_view', {
+            ...(from && declared('page_view', 'from_route') ? { from_route: from } : {}),
+            ...link,
+          });
+      if (!stopped) journey?.begin(first);
+      return result;
     }
     return null;
   }
@@ -138,8 +176,9 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       previous.contentId === next.contentId
     )
       return null;
+    const link = active ? journey?.nav.arrive(active, next?.pageUrl) : undefined;
     close('route_change', next);
-    if (next) return enter(next, false, previous?.route);
+    if (next) return enter(next, false, previous?.route, link);
     return null;
   }
   function automatic() {
@@ -230,6 +269,7 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
     },
     rotate(reason: 'identity_change' | 'session_rotate') {
       if (!active || emitting) return;
+      journey?.nav.clear();
       const { page } = active;
       if (declared('page_leave', 'leave_reason')) close(reason);
       else active = undefined;
@@ -247,6 +287,7 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
     },
     stop() {
       stopped = true;
+      journey?.stop();
       active = undefined;
       suspended = undefined;
       observer?.disconnect();

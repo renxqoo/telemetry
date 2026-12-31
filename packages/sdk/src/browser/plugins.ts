@@ -1,3 +1,4 @@
+import { parseDataProps, controls } from './controls.js';
 import type { PropertyValue } from '../../../protocol/src/types.js';
 import { getDefaultBrowserClient } from '../singleton.js';
 import type { TelemetryClient, TrackProperties } from '../types.js';
@@ -38,35 +39,6 @@ function resolveTarget(client?: PluginTarget | null): PluginTarget | null {
   return client ?? getDefaultBrowserClient();
 }
 
-function parseDataProps(element: Element): Record<string, PropertyValue> {
-  const raw = element.getAttribute('data-telemetry-props');
-  if (!raw || raw.length > 2048) return {};
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, PropertyValue> = {};
-    let count = 0;
-    for (const [key, value] of Object.entries(parsed)) {
-      if (count >= 24) break;
-      if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/.test(key)) continue;
-      if (typeof value === 'string') {
-        out[key] = value.slice(0, 128);
-        count += 1;
-      } else if (
-        (typeof value === 'number' && Number.isFinite(value)) ||
-        typeof value === 'boolean' ||
-        value === null
-      ) {
-        out[key] = value;
-        count += 1;
-      }
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
 function sanitizeText(raw: string | null | undefined, maxLen = 64): string | undefined {
   if (!raw) return undefined;
   const compact = raw.replace(/\s+/g, ' ').trim();
@@ -77,7 +49,7 @@ function sanitizeText(raw: string | null | undefined, maxLen = 64): string | und
 function isSensitiveElement(element: Element): boolean {
   return (
     element.closest(
-      '[data-telemetry-ignore], input[type="password"], [autocomplete*="cc-"], [autocomplete="current-password"], [autocomplete="new-password"]',
+      '[data-telemetry-mask],[data-telemetry-sensitive],[data-telemetry-ignore], input[type="password"], [autocomplete*="cc-"], [autocomplete="current-password"], [autocomplete="new-password"]',
     ) !== null
   );
 }
@@ -100,6 +72,7 @@ export function installExposurePlugin(
   ) {
     return () => undefined;
   }
+  const owner = controls(client);
   const attribute = options.attribute ?? 'data-telemetry-expose';
   const eventName = options.eventName ?? 'element_expose';
   const threshold = Math.min(1, Math.max(0.01, options.threshold ?? 0.5));
@@ -107,6 +80,10 @@ export function installExposurePlugin(
   const once = options.once ?? true;
   const selector = `[${attribute}]`;
 
+  if (owner) {
+    owner.exposures++;
+    owner.refresh?.();
+  }
   const exposed = new WeakMap<Element, string>();
   let stopped = false;
 
@@ -203,6 +180,10 @@ export function installExposurePlugin(
   function stop() {
     if (stopped) return;
     stopped = true;
+    if (owner) {
+      owner.exposures--;
+      owner.refresh?.();
+    }
     document.removeEventListener?.('visibilitychange', visibilityChanged);
     mo?.disconnect();
     visibilityChanged();
@@ -254,6 +235,7 @@ export function installAutoClickPlugin(
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return () => undefined;
   }
+  const owner = controls(client);
   const attribute = options.attribute ?? 'data-telemetry-click';
   const eventName = options.eventName ?? 'element_click';
   const explicitOnly = options.explicitOnly ?? true;
@@ -267,7 +249,7 @@ export function installAutoClickPlugin(
       element = rawTarget.closest('a, button, [role="button"]');
     }
     if (!element) return;
-    if (isSensitiveElement(element)) return;
+    if (isSensitiveElement(rawTarget) || isSensitiveElement(element)) return;
     if (options.allowElement && !options.allowElement(element)) return;
     const target = resolveTarget(client);
     if (!target) return;
@@ -296,11 +278,18 @@ export function installAutoClickPlugin(
       const text = sanitizeText(element.textContent, 64);
       if (text) props.text = text;
     }
-    target.track(eventName, props as TrackProperties);
+    const capture = controls(client)?.capture;
+    if (capture) capture(event, element, eventName, props);
+    else target.track(eventName, props as TrackProperties);
   };
 
   document.addEventListener('click', onClick, true);
+  if (owner) owner.clicks++;
+  let stopped = false;
   return () => {
+    if (stopped) return;
+    stopped = true;
+    if (owner) owner.clicks--;
     document.removeEventListener('click', onClick, true);
   };
 }

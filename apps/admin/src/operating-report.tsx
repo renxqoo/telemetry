@@ -1,3 +1,4 @@
+import { FlowSummary, ActionDetail, Arrival } from './flow-report';
 import { downloadCsv } from './bi-data';
 import { Button, DataTable, Empty, useApp } from './common';
 import { display, type Row } from './model';
@@ -374,6 +375,7 @@ export function JourneyRows({ data }: { data: Row }) {
         {elapsed(data.summary.values.visible_sum_ms)} · 时长覆盖{' '}
         {rate(data.summary.quality.coverage)}
       </div>
+      {data.overview && <FlowSummary flow={data.overview} />}
       <ol className="op-timeline">
         {data.rows.map((r: Row, i: number) => (
           <li key={i}>
@@ -403,6 +405,7 @@ export function JourneyRows({ data }: { data: Row }) {
                   : '离页时间未知'}
                 {r.next ? ' → ' + r.next : ''}
               </small>
+              <Arrival row={r} />
               <details>
                 <summary>
                   自然经过 {elapsed(r.elapsed_ms)} · 来源 {r.channel ?? '未知'} · 数据时间
@@ -415,10 +418,7 @@ export function JourneyRows({ data }: { data: Row }) {
               </details>
               {r.actions.map((a: Row, k: number) => (
                 <div key={k} className="row">
-                  <small title={'接收 ' + display(a.received_at)}>{display(a.at)}</small> {a.label}{' '}
-                  <small>
-                    {a.service} · {a.source}
-                  </small>
+                  <ActionDetail action={a} />
                   {a.fingerprint && can('read:errors') && (
                     <Button
                       size="sm"
@@ -465,10 +465,28 @@ export function JourneyRows({ data }: { data: Row }) {
               ))}
               {r.outcomes.map((o: Row, k: number) => (
                 <b key={k}>
-                  {o.goal} · {states[o.status]}
+                  {o.goal} · {states[o.status]}{' '}
+                  {o.confirmation && (
+                    <small>
+                      {display(o.confirmation.at)} · {o.confirmation.service} ·{' '}
+                      {o.confirmation.event} · 提交后 {elapsed(o.confirmation.duration_ms)}
+                    </small>
+                  )}
                 </b>
               ))}
               <div className="row">
+                {r.replay_session_id && can('read:replays') && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      select(r.service);
+                      go('replays', { session_id: r.replay_session_id });
+                    }}
+                  >
+                    本次会话回放
+                  </Button>
+                )}
                 {r.session_ref && (
                   <button
                     className="link"

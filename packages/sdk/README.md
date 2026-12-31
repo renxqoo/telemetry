@@ -160,3 +160,19 @@ client.track('open_picker');
 开启 `autoPageLeave` 后使用前台可见时间累计 `duration_ms`。`checkpointOnHide` 在转入隐藏时上报 `page_checkpoint`。检查点是累计值，传输不保证成功。换号或会话轮换结算旧段，开启追踪时新段使用 `page_segment`。离页原因有 route_change、pagehide、identity_change、session_rotate。关闭采集时释放追踪状态。页面退出不等于账号登出。
 
 严格模式需在 SDK 和项目两端登记启用的事件与属性。`page_view` 的 from_route 为字符串，`page_leave` 的 duration_ms 为数字，leave_reason 和 next_route 为字符串。需要身份分段时登记 leave_reason 和 page_segment。启用检查点时登记 page_checkpoint 的数值属性 duration_ms。属性定义须匹配实际发出的公共属性。客户端初始化一次，销毁时调用 `client.close()`。
+
+## 自动用户旅程
+
+允许采集公开页面及控件的站点，使用标准入口初始化即可。缺省的自动页面发现启用 `autoJourney`，设置 `autoJourney: false` 保留页面统计并关闭自动交互。严格模式、手动页面、自定义路由与关闭自动页面发现时使用显式插件或业务埋点。停用或关闭客户端释放自动监听与计时器。行为回放需要独立授权。
+
+普通链接、按钮、具有 link 或 button 角色的控件及显式标记元素可自动记录点击和曝光。自动曝光要求前台可见至少 50% 并持续 300 毫秒，同一页最多同时观察 256 个元素。显式安装同类插件期间以插件选择范围为准。自动发现优先取公开控件标记和安全格式的元素 ID，再用 DOM 位置生成代号，布局变化会影响自动代号。列表项自动取位置，业务可声明稳定标识、公开名称、区域及位置。
+
+```html
+<section data-telemetry-region="search">
+  <a href="/models/flux" data-telemetry-click="model_card" data-telemetry-name="搜索结果卡片" data-telemetry-props='{"position":3}'>Flux</a>
+</section>
+```
+
+请勿把私人标识放入控件属性。自动采集跳过表单、输入、可编辑区和标记 data-telemetry-ignore、data-telemetry-sensitive、data-telemetry-mask 的区域。无需在普通控件上重复调用 track。链接仅关联同源公开路径，跨文档交接依赖存储及来源信息，不改写链接。仅变更查询参数或锚点不产生新浏览。普通业务按钮触发异步跳转又没有可核对的链接时，点击单独展示。
+
+自动记录 element_expose、element_click、滚动最深位置 scroll_depth、同源请求 api_timing、长任务 ui_stall、资源异常 resource_failure、页面响应异常 page_load_failure 和可匹配的 navigation_failed。每个浏览片段最多 20 条性能及加载信号，超额在离页时通过 journey_limit 计数。接口计时不记录请求地址、正文或响应正文。滚动仅统计窗口。浏览器支持、采样、事件策略、配额和页面退出方式都会影响覆盖。服务端结果通过已定义的目标与业务键核对，客户端不会猜测支付或生成成功。

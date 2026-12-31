@@ -67,11 +67,11 @@ const states = indexFrames();
 
 function drawBox(box, offsetX, offsetY) {
   const {kind, w, h} = box;
-  const x = box.x + offsetX;
-  const y = box.y + offsetY;
-  ctx.fillStyle = colors[kind];
+  const x = box.x + (box.fixed?0:offsetX);
+  const y = box.y + (box.fixed?0:offsetY);
+  ctx.fillStyle = box.tone==null||kind==='masked'?colors[kind]:'rgb('+[16,4,1].map(k=>(Math.floor(box.tone/k)%4)*85).join(',')+')';
   ctx.beginPath();
-  ctx.roundRect(x, y, w, h, Math.min(6, w / 4, h / 4));
+  ctx.roundRect(x, y, w, h, box.radius??Math.min(6, w / 4, h / 4));
   ctx.fill();
   if (kind === 'field' || kind === 'block') {
     ctx.lineWidth = kind === 'field' ? 2 : 1;

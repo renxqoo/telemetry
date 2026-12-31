@@ -21,6 +21,9 @@ const scroll = z.int().check(z.gte(0), z.lte(replayLimits.scroll));
 const size = z.int().check(z.gte(1), z.lte(replayLimits.viewport));
 export const replayBoxSchema = z.strictObject({
   kind: z.enum(['block', 'text', 'button', 'link', 'media', 'field', 'nav', 'heading', 'masked']),
+  tone: z.optional(z.int().check(z.gte(0), z.lte(63))),
+  radius: z.optional(z.int().check(z.gte(0), z.lte(64))),
+  fixed: z.optional(z.literal(true)),
   x: coord,
   y: coord,
   w: size,

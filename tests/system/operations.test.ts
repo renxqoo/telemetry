@@ -80,6 +80,7 @@ async function send(
   service = 'web',
   projectId = fixture.projectId,
   environment = 'test',
+  source: 'browser' | 'server' = service === 'web' ? 'browser' : 'server',
 ) {
   await writer.writer.appendBatch(
     {
@@ -87,7 +88,7 @@ async function send(
         projectId,
         environment,
         service,
-        source: service === 'web' ? 'browser' : 'server',
+        source,
         release: 'r',
         buildId: 'b',
         policyVersion: '1',
@@ -1822,4 +1823,261 @@ it('server events named like checkpoints or leaves cannot corrupt a browser dura
     },
     { runs: 6 },
   );
+});
+
+it('follows the exact control to a verified purchase and keeps a failed or missing destination separate', async () => {
+  const h = page(
+    {
+      user_id: 'journey-flow',
+      device_id: 'dev-flow',
+      page_url: 'https://example.org/',
+      route: '/',
+    },
+    'home',
+  );
+  const m = { ...page(h), page_url: 'https://example.org/models/a', route: '/models/[modelId]' };
+  const props = {
+    element_id: 'card',
+    element_name: '首屏推荐',
+    position: 3,
+    region: 'search',
+    href_path: '/models/a',
+    href_host: 'example.org',
+    navigation_target: 'same_tab',
+  };
+  const click = event('element_click', 80202, h, { ...props, navigation_id: randomUUID() });
+  const failed = event('element_click', 80204, m, {
+    ...props,
+    element_id: 'checkout',
+    navigation_id: randomUUID(),
+  });
+  await send([
+    event('page_view', 80200, h),
+    event('element_expose', 80201, h, props),
+    click,
+    event('page_view', 80203, m, {
+      source_page_view_id: h.page_view_id,
+      navigation_id: click.properties.navigation_id,
+      trigger_event_id: click.id,
+      trigger_element_id: 'card',
+      navigation_type: 'click',
+    }),
+    failed,
+    event('navigation_failed', 80205, m, {
+      navigation_id: failed.properties.navigation_id,
+      trigger_event_id: failed.id,
+    }),
+    event('scroll_depth', 80206, m, { depth: 75 }),
+    event('api_timing', 80207, m, { duration_ms: 1700, status_code: 504 }),
+    event('ui_stall', 80208, m, { duration_ms: 340 }),
+    event('submit', 80209, m, { order_id: 'flow-purchase' }),
+    event('element_click', 80212, m, { ...props, element_id: 'back', navigation_id: randomUUID() }),
+  ]);
+  await send(
+    [
+      event(
+        'paid',
+        80211,
+        { user_id: 'journey-flow' },
+        { order_id: 'flow-purchase', minor: 100, currency: 'CNY' },
+      ),
+    ],
+    'api',
+  );
+  const q = { ...range, definition_version: 1, from: at(80200), to: at(80230) };
+  const j = await request('analytics/journey', { ...q, user_id: 'journey-flow' });
+  expect(j.rows[0].actions[1]).toMatchObject({
+    label: '首屏推荐',
+    properties: { position: 3 },
+    destination: { status: 'confirmed', duration_ms: 1000 },
+  });
+  expect(j.rows[1].arrival).toMatchObject({
+    element_id: 'card',
+    status: 'confirmed',
+    source: '首页',
+  });
+  expect(j.rows[1].actions[0].destination.status).toBe('failed');
+  expect(j.rows[1].actions.at(-1).destination.status).toBe('unobserved');
+  expect(j.rows[1].signals).toMatchObject({ depth: 75, stalls: 1, api_errors: 1 });
+  expect(j.overview).toMatchObject({ arrived: 1, failed: 1, unobserved: 1 });
+  expect(j.rows[1].outcomes).toMatchObject([
+    { status: 'success', confirmation: { service: 'api', event: 'paid', duration_ms: 2000 } },
+  ]);
+  const summary = await request('analytics/pages', q);
+  expect(summary.rows.find((r: { route: string }) => r.route === '/').flow.exits[0]).toMatchObject({
+    element_id: 'card',
+    exposures: 1,
+    clicks: 1,
+    confirmed: 1,
+    converted: 1,
+    position: 3,
+  });
+  expect(summary.totals.flow.entries[0]).toMatchObject({ conversion_rate: 1 });
+  expect(JSON.stringify(summary)).not.toContain('journey-flow');
+});
+it('keeps exits on the signed-in segment without attributing them to the previous user or adding a page view', async () => {
+  const old = page({ user_id: 'outgoing' }, 'home');
+  const signed = { ...page(old, 'home'), user_id: 'incoming' };
+  const target = page(signed);
+  const click = event('element_click', 80303, signed, {
+    element_id: 'go',
+    navigation_id: randomUUID(),
+  });
+  await send([
+    event('page_view', 80300, old),
+    event('page_leave', 80302, old, { duration_ms: 2000, leave_reason: 'identity_change' }),
+    event('page_segment', 80302, signed),
+    click,
+    event('page_view', 80304, target, {
+      navigation_type: 'click',
+      source_page_view_id: signed.page_view_id,
+      trigger_element_id: 'go',
+      navigation_id: click.properties.navigation_id,
+      trigger_event_id: click.id,
+    }),
+  ]);
+  const q = { ...range, definition_version: 1, from: at(80300), to: at(80320) };
+  const pages = await request('analytics/pages', q);
+  expect(pages.totals.values.views).toBe(2);
+  expect(pages.totals.flow.exits).toMatchObject([{ element_id: 'go', confirmed: 1 }]);
+  expect((await request('analytics/journey', { ...q, user_id: 'outgoing' })).overview.clicks).toBe(
+    0,
+  );
+  expect((await request('analytics/journey', { ...q, user_id: 'incoming' })).overview.arrived).toBe(
+    1,
+  );
+});
+it.each(['subject', 'destination', 'age', 'duplicate', 'tab', 'service'])(
+  'does not assign ambiguous clicks across a different %s',
+  async (problem) => {
+    const i = ['subject', 'destination', 'age', 'duplicate', 'tab', 'service'].indexOf(problem);
+    const t = 81000 + 100 * i;
+    const h = page(
+      {
+        user_id: 'origin-' + i,
+        device_id: 'device-' + i,
+        page_url: 'https://example.org/',
+        route: '/',
+      },
+      'home',
+    );
+    const click = event('element_click', t + 1, h, {
+      element_id: 'card',
+      navigation_id: randomUUID(),
+      navigation_target: 'same_tab',
+      href_host: 'example.org',
+      href_path: '/models/a',
+    });
+    const m = {
+      ...page(h),
+      route: '/models/[modelId]',
+      page_url: 'https://example.org/models/' + (problem === 'destination' ? 'b' : 'a'),
+      ...(problem === 'tab' ? { tab_id: randomUUID() } : {}),
+      ...(problem === 'subject' ? { user_id: 'other-' + i } : {}),
+    };
+    const props = {
+      source_page_view_id: h.page_view_id,
+      trigger_element_id: 'card',
+      navigation_id: click.properties.navigation_id,
+      trigger_event_id: click.id,
+      navigation_type: 'click',
+    };
+    await send([event('page_view', t, h), click]);
+    await send(
+      [
+        event('page_view', t + (problem === 'age' ? 20 : 2), m, props),
+        ...(problem === 'duplicate' ? [event('page_view', t + 3, page(m), props)] : []),
+      ],
+      problem === 'service' ? 'api' : 'web',
+      fixture.projectId,
+      'test',
+      'browser',
+    );
+    const r = await request('analytics/pages', {
+      ...range,
+      from: at(t),
+      to: at(t + 30),
+      definition_version: 1,
+    });
+    expect(r.totals.flow).toMatchObject({ arrived: 0, unobserved: 1, entries: [] });
+  },
+);
+it('isolates identical navigation and event IDs between authorized services', async () => {
+  const h = page({ user_id: 'service-flow' }, 'home');
+  const m = page(h);
+  const click = event('element_click', 82001, h, {
+    element_id: 'card',
+    navigation_id: randomUUID(),
+  });
+  for (const service of ['web', 'api']) {
+    await send(
+      [
+        event('page_view', 82000, h),
+        click,
+        event('page_view', 82002, m, {
+          source_page_view_id: h.page_view_id,
+          navigation_id: click.properties.navigation_id,
+          trigger_event_id: click.id,
+          trigger_element_id: 'card',
+          navigation_type: 'click',
+        }),
+      ],
+      service,
+      fixture.projectId,
+      'test',
+      'browser',
+    );
+  }
+  const report = await request('analytics/pages', {
+    ...range,
+    definition_version: 1,
+    from: at(82000),
+    to: at(82010),
+  });
+  expect(report.totals.flow).toMatchObject({ arrived: 2, unmatched: 0 });
+});
+it('keeps direct and later confirmed conversions distinct when the user submits on a third page', async () => {
+  const home = page({ user_id: 'chain' }, 'home');
+  const detail = page(home);
+  const studio = page(detail, 'studio');
+  const step = (view: EventContext, next: EventContext, control: string, t: number) => {
+    const click = event('element_click', t, view, {
+      navigation_id: randomUUID(),
+      element_id: control,
+    });
+    return [
+      click,
+      event('page_view', t + 1, next, {
+        source_page_view_id: view.page_view_id!,
+        trigger_event_id: click.id,
+        navigation_type: 'click',
+        navigation_id: click.properties.navigation_id,
+        trigger_element_id: control,
+      }),
+    ];
+  };
+  await send([
+    event('page_view', 83000, home),
+    ...step(home, detail, 'recommend', 83001),
+    ...step(detail, studio, 'create', 83003),
+    event('submit', 83005, studio, { order_id: 'chain' }),
+  ]);
+  await send(
+    [
+      event(
+        'paid',
+        83007,
+        { user_id: 'chain' },
+        { order_id: 'chain', minor: 250, currency: 'CNY' },
+      ),
+    ],
+    'api',
+  );
+  const q = { ...range, definition_version: 1, from: at(83000), to: at(83020) };
+  const report = await request('analytics/pages', q);
+  expect(report.totals.flow.exits).toMatchObject([
+    { element_id: 'recommend', assisted: 1, converted: 0 },
+    { element_id: 'create', assisted: 1, converted: 1 },
+  ]);
+  expect(report.totals.flow.tails).toEqual([{ sequence: 'recommend → create → submit', count: 1 }]);
 });

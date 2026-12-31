@@ -133,7 +133,13 @@ function Player({ id, offset }: { id: string; offset: number }) {
   useEffect(() => {
     if (position >= end) play(false);
   }, [position, end]);
-  const frame = frames.findLast((f) => f.type === 'layout' && f.t <= position);
+  const navigation = frames.findLast((f) => f.type === 'navigate' && f.t <= position);
+  const visibility = frames.findLast(
+    (f) => ['hidden', 'visible'].includes(f.type) && f.t <= position,
+  );
+  const frame = frames.findLast(
+    (f) => f.type === 'layout' && f.t <= position && f.t >= (navigation?.t ?? 0),
+  );
   const pointer = frames.findLast(
     (f) => (f.type === 'move' || f.type === 'click') && f.t <= position && f.t >= frame?.t,
   );
@@ -151,18 +157,32 @@ function Player({ id, offset }: { id: string; offset: number }) {
         {(d) => (
           <>
             {d.missing && <p className="warn">缺少分片，时间线可能不完整</p>}
-            {frame ? (
+            {visibility?.type === 'hidden' ? (
+              <Empty text="页面在后台" />
+            ) : frame ? (
               <svg viewBox={'0 0 ' + frame.width + ' ' + frame.height} className="replay">
                 {frame.boxes.map((b: Row, i: number) => (
                   <rect
                     key={i}
-                    x={b.x + (scroll ? frame.scroll_x - scroll.x : 0)}
-                    y={b.y + (scroll ? frame.scroll_y - scroll.y : 0)}
+                    x={b.x + (scroll && !b.fixed ? frame.scroll_x - scroll.x : 0)}
+                    y={b.y + (scroll && !b.fixed ? frame.scroll_y - scroll.y : 0)}
                     width={b.w}
                     height={b.h}
-                    rx="3"
+                    rx={b.radius ?? 3}
                     fill={
-                      b.kind === 'masked' ? '#374152' : b.kind === 'button' ? '#5397ee' : '#c9d6e6'
+                      b.kind === 'masked'
+                        ? '#374152'
+                        : b.tone != null
+                          ? 'rgb(' +
+                            [16, 4, 1].map((k) => (Math.floor(b.tone / k) % 4) * 85).join(',') +
+                            ')'
+                          : b.kind === 'button'
+                            ? '#5397ee'
+                            : b.kind === 'link'
+                              ? '#39a396'
+                              : b.kind === 'heading'
+                                ? '#7b96af'
+                                : '#c9d6e6'
                     }
                     stroke="#fff"
                   />
@@ -218,6 +238,26 @@ function Player({ id, offset }: { id: string; offset: number }) {
               <small title={`${Math.min(position, end)} / ${end} ms`}>
                 {elapsed(Math.min(position, end))} / {elapsed(end)}
               </small>
+              <details>
+                <summary>点击与切页</summary>
+                <div className="row">
+                  {frames
+                    .filter((f) => f.type === 'click' || f.type === 'navigate')
+                    .map((f, i) => (
+                      <Button
+                        key={i}
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          play(false);
+                          seek(f.t);
+                        }}
+                      >
+                        {elapsed(f.t)} · {f.type === 'click' ? '点击' : '切页'}
+                      </Button>
+                    ))}
+                </div>
+              </details>
               {can('delete:replays') && (
                 <Button
                   variant="destructive"

@@ -1,3 +1,4 @@
+import { FlowReport } from './flow-report';
 import { SavePanel } from './report-tools';
 import { DefinitionEditor } from './definition-editor';
 import { useState } from 'react';
@@ -486,6 +487,12 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
             {data.totals.quality.interrupted}
           </small>
           <p>按浏览器上报的页面地址和标题自动发现。点击具体页面可查看采集标题与停留明细。</p>
+          {data.totals.flow && (
+            <details className="flow-panel">
+              <summary>所选范围的控件排行、流失与人群路径</summary>
+              <FlowReport flow={data.totals.flow} />
+            </details>
+          )}
           <PageRows data={data} inspect={choose} />
           <small>
             完整样本才计入时长分布。下界 {data.totals.quality.lower_bound} · 未知{' '}
@@ -593,6 +600,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                 {selected.values.exposed} 个浏览与控件组合 · 无曝光点击 {selected.values.unexposed}{' '}
                 次 · 存在连点或无响应信号 {selected.values.friction} 次浏览
               </p>
+              <FlowReport flow={selected.flow} />
               {!!selected.vitals.length && (
                 <>
                   <h3>页面性能 · 每次浏览取最后上报值</h3>

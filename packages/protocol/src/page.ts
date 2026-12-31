@@ -57,3 +57,4 @@ export interface VisitRules {
 export function pageRules(rules?: VisitRules | null) {
   return rules ?? { view: ['page_view'], leave: ['page_leave'] };
 }
+export const navigationWindowMs = 15000;

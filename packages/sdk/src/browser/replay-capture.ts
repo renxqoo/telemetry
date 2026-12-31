@@ -57,6 +57,16 @@ function scrollPosition() {
 
 type Layout = Extract<ReplayFrame, { type: 'layout' }>;
 
+function geometry(node: Element) {
+  if (typeof window.getComputedStyle !== 'function') return;
+  const style = window.getComputedStyle(node);
+  const color = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(style.backgroundColor);
+  const tone = color
+    ? color.slice(1).reduce((value, v) => value * 4 + Math.round(Number(v) / 85), 0)
+    : undefined;
+  const radius = pixel(parseFloat(style.borderTopLeftRadius), 64);
+  return { tone, radius, fixed: style.position === 'fixed' ? (true as const) : undefined };
+}
 export function captureLayout(t: number): Layout {
   const width = Math.max(1, pixel(window.innerWidth, replayLimits.viewport));
   const height = Math.max(1, pixel(window.innerHeight, replayLimits.viewport));
@@ -78,7 +88,7 @@ export function captureLayout(t: number): Layout {
         if (w > 0 && h > 0) {
           const tag = node.tagName.toUpperCase();
           const kind = kinds.get(tag) ?? (/^H[1-6]$/.test(tag) ? 'heading' : 'block');
-          boxes.push({ kind, x, y, w, h });
+          boxes.push({ kind, x, y, w, h, ...geometry(node) });
         }
       }
       if (node.firstElementChild) {
@@ -164,6 +174,9 @@ export function observeReplay({
           const next = frame.boxes[index]!;
           return (
             box.kind === next.kind &&
+            box.tone === next.tone &&
+            box.fixed === next.fixed &&
+            box.radius === next.radius &&
             box.x === next.x &&
             box.y === next.y &&
             box.w === next.w &&

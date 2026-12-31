@@ -118,3 +118,63 @@
   display: flex;
   align-items: center;
 }
+.flow-overview,
+.flow-panel {
+  background: var(--canvas);
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.flow-overview,
+.flow-panel[open] {
+  display: grid;
+  gap: 10px;
+}
+.flow-stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+}
+.flow-stages div {
+  display: grid;
+  padding: 10px 14px;
+  background: var(--tone);
+  border-radius: 6px;
+  gap: 4px;
+}
+.flow-stages strong {
+  font-size: 21px;
+  font-variant-numeric: tabular-nums;
+}
+.op-action {
+  flex: 1;
+  min-width: min(260px, 100%);
+  overflow-wrap: anywhere;
+}
+.op-action summary,
+.flow-panel summary {
+  cursor: pointer;
+  padding: 7px 0;
+}
+.flow-link {
+  color: var(--success);
+  font-weight: 500;
+  line-height: 1.65;
+  margin-inline: 6px;
+}
+.flow-link small {
+  display: block;
+}
+.flow-link[data-status='inferred'],
+.flow-link[data-status='observing'] {
+  color: var(--ink-muted);
+}
+.flow-alert,
+.flow-link[data-status='failed'],
+.flow-link[data-status='unobserved'] {
+  background: color-mix(in srgb, #ed9220 12%, transparent);
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: var(--ink);
+}
