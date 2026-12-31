@@ -325,7 +325,7 @@ export function reconstruct(
       !!logout || (watermark !== null && Date.parse(last.occurred_at) + timeout <= watermark);
     const atStart = real[0];
     const atEnd = real.at(-1);
-    const anchored = !!atStart && atStart === items[0] && inWindow(atStart.start);
+    const anchored = !!atStart && inWindow(atStart.start);
     if (anchored) atStart.entry = true;
 
     for (const tab of group(real, (v) => v.start.context?.tab_id ?? null).values()) {

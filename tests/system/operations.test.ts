@@ -1915,7 +1915,7 @@ it('follows the exact control to a verified purchase and keeps a failed or missi
   expect(summary.totals.flow.entries[0]).toMatchObject({ conversion_rate: 1 });
   expect(JSON.stringify(summary)).not.toContain('journey-flow');
 });
-it('keeps exits on the signed-in segment without attributing them to the previous user or adding a page view', async () => {
+it('keeps signed-in clicks and does not lose later conversions after identity rotation or credit the previous account', async () => {
   const old = page({ user_id: 'outgoing' }, 'home');
   const signed = { ...page(old, 'home'), user_id: 'incoming' };
   const target = page(signed);
@@ -1935,17 +1935,43 @@ it('keeps exits on the signed-in segment without attributing them to the previou
       navigation_id: click.properties.navigation_id,
       trigger_event_id: click.id,
     }),
+    event('submit', 80305, target, { order_id: 'signed-declined' }),
+    event('submit', 80307, target, { order_id: 'signed-confirmed' }),
+    event('page_view', 80310, page(target, 'studio')),
   ]);
+  const actor = { user_id: 'incoming' };
+  await send(
+    [
+      event('failed', 80306, actor, { order_id: 'signed-declined' }),
+      event('paid', 80308, actor, { order_id: 'signed-confirmed', minor: 3990, currency: 'CNY' }),
+    ],
+    'api',
+  );
   const q = { ...range, definition_version: 1, from: at(80300), to: at(80320) };
   const pages = await request('analytics/pages', q);
-  expect(pages.totals.values.views).toBe(2);
-  expect(pages.totals.flow.exits).toMatchObject([{ element_id: 'go', confirmed: 1 }]);
-  expect((await request('analytics/journey', { ...q, user_id: 'outgoing' })).overview.clicks).toBe(
-    0,
-  );
-  expect((await request('analytics/journey', { ...q, user_id: 'incoming' })).overview.arrived).toBe(
-    1,
-  );
+  expect(pages.totals.values.views).toBe(3);
+  expect(pages.totals.flow.exits).toMatchObject([{ element_id: 'go', confirmed: 1, converted: 1 }]);
+  expect(
+    (await request('analytics/journey', { ...q, user_id: 'outgoing' })).overview,
+  ).toMatchObject({
+    clicks: 0,
+    successes: 0,
+    failures: 0,
+  });
+  const journey = await request('analytics/journey', { ...q, ...actor });
+  expect(journey.overview).toMatchObject({ arrived: 1, successes: 1, failures: 1 });
+  expect(journey.rows[1].outcomes).toMatchObject([
+    { status: 'failure', confirmation: { event: 'failed' } },
+    { status: 'success', confirmation: { event: 'paid' } },
+  ]);
+  expect((await request('analytics/indicators', q)).rows[0]).toMatchObject({
+    attempts: 2,
+    succeeded: 1,
+    failed: 1,
+    success_rate: 0.5,
+  });
+  const carry = await request('analytics/pages', { ...q, from: at(80305) });
+  expect(carry.totals).toMatchObject({ values: { sessions: 0 }, quality: { carry_in: 1 } });
 });
 it.each(['subject', 'destination', 'age', 'duplicate', 'tab', 'service'])(
   'does not assign ambiguous clicks across a different %s',
