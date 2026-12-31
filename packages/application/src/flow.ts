@@ -198,6 +198,68 @@ function signals(v: Visit, inWindow: JourneyModel['inWindow']) {
     skipped,
   };
 }
+function predecessors(visits: Visit[], arrivals: Map<Visit, Transition>) {
+  const parents = new Map<Visit, Visit>();
+  const roots = new Map<Visit, Visit>();
+  const previous = new Map<string, Visit>();
+  for (const v of visits) {
+    const b = v.start.context;
+    if (!v.session || !v.subject || !b?.tab_id) continue;
+    const key = JSON.stringify([v.session, b.tab_id]);
+    const prior = previous.get(key);
+    previous.set(key, v);
+    const direct = arrivals.get(v);
+    if (direct) {
+      parents.set(v, direct.source);
+      continue;
+    }
+    const p = v.start.properties;
+    if (
+      !prior ||
+      v.status === 'conflict' ||
+      prior.status === 'conflict' ||
+      !b.device_id ||
+      !b.page_view_id ||
+      !p.source_page_view_id ||
+      p.source_page_view_id !== prior.start.context?.page_view_id ||
+      (b.tab_seq !== undefined &&
+        prior.terminal?.context?.tab_seq !== undefined &&
+        b.tab_seq <= prior.terminal.context.tab_seq)
+    )
+      continue;
+    const samePage =
+      v.page.page_url === prior.page.page_url &&
+      v.page.page_key === prior.page.page_key &&
+      v.page.content_id === prior.page.content_id &&
+      v.page.route === prior.page.route;
+    const end = prior.terminal;
+    if (!end) continue;
+    const gap = Date.parse(v.start.occurred_at) - Date.parse(end.occurred_at);
+    if (gap < 0 || gap > navigationWindowMs) continue;
+    if (v.continuation) {
+      if (
+        samePage &&
+        (v.page.page_key || v.page.page_url) &&
+        end.properties.leave_reason === 'identity_change' &&
+        p.segment_reason === 'login' &&
+        b.user_id &&
+        !prior.start.context?.user_id &&
+        v.start.actor?.startsWith('u:')
+      ) {
+        parents.set(v, prior);
+        roots.set(v, prior);
+      }
+    } else if (
+      end.properties.leave_reason === 'pagehide' &&
+      !p.trigger_event_id &&
+      (p.navigation_type === 'document' ||
+        p.navigation_type === 'history' ||
+        (p.navigation_type === 'reload' && samePage))
+    )
+      parents.set(v, prior);
+  }
+  return { parents, roots };
+}
 export function journeyFlow(
   model: JourneyModel,
   asOf: number,
@@ -205,13 +267,28 @@ export function journeyFlow(
   isAction: (f: Fact) => boolean,
 ) {
   const { arrivals, destinations, failed } = transitions(model);
+  const { parents, roots } = predecessors(model.visits, arrivals);
+  function combined(visits: Visit[]) {
+    const parts = new Map<Visit, Visit>();
+    for (const v of visits) {
+      const root = roots.get(v);
+      if (root) parts.set(root, v);
+    }
+    return (v: Visit) => {
+      const part = parts.get(v);
+      return part ? { ...v, related: [...v.related, ...part.related] } : v;
+    };
+  }
+  const credited = new Set<Visit>();
   const assisted = new Set<Visit>();
   for (const visit of converted ?? []) {
-    let current: Visit | undefined = visit;
+    const landing = roots.get(visit) ?? visit;
+    credited.add(landing);
+    let current: Visit | undefined = landing;
     while (current && !assisted.has(current)) {
       assisted.add(current);
       const via: Transition | undefined = arrivals.get(current);
-      current = via?.status === 'confirmed' ? via.source : undefined;
+      current = via?.status === 'confirmed' ? (roots.get(via.source) ?? via.source) : undefined;
     }
   }
   const lastActions = new Map<Visit, string[]>();
@@ -239,7 +316,7 @@ export function journeyFlow(
       };
   }
   function details(v: Visit) {
-    const arrival = arrivals.get(v);
+    const arrival = arrivals.get(roots.get(v) ?? v);
     const type = v.start.properties.navigation_type;
     return {
       arrival: arrival ? describe(arrival) : undefined,
@@ -329,6 +406,7 @@ export function journeyFlow(
     };
   }
   function report(views: Visit[]) {
+    const join = combined(views);
     function row(source: Visit, f: Fact) {
       return {
         ...control(f),
@@ -389,10 +467,11 @@ export function journeyFlow(
         if (arrival) {
           const entry = find(entries, arrival.source, arrival.click);
           entry[arrival.status]++;
-          if (arrival.status === 'confirmed' && converted?.has(v)) entry.converted++;
+          if (arrival.status === 'confirmed' && credited.has(v)) entry.converted++;
           if (arrival.status === 'confirmed' && assisted.has(v)) entry.assisted++;
         }
-        const m = metrics.get(v)!;
+        const full = join(v);
+        const m = full === v ? metrics.get(v)! : signals(full, model.inWindow);
         if (m.depth !== undefined) {
           depth_count++;
           depth_sum += m.depth;
@@ -445,7 +524,7 @@ export function journeyFlow(
         )
           exit[status]++;
         const dest = destinations.get(f);
-        if (dest?.status === 'confirmed' && converted?.has(dest.target)) exit.converted++;
+        if (dest?.status === 'confirmed' && credited.has(dest.target)) exit.converted++;
         if (dest?.status === 'confirmed' && assisted.has(dest.target)) exit.assisted++;
       }
       if (v.last && actions.length) {
@@ -492,5 +571,5 @@ export function journeyFlow(
       })),
     };
   }
-  return { destination, details, overview, report };
+  return { destination, details, overview, report, parents, combined };
 }

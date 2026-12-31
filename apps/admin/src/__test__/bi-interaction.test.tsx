@@ -2372,3 +2372,76 @@ it('shows the entrance, expands the clicked control, and scopes replay to this v
     { can: () => true, go, select },
   );
 });
+
+it('isolates tab details, explains linked origins and jumps to the matched operation in a recording', async () => {
+  const at = '2026-12-11T10:10:00Z',
+    go = vi.fn();
+  const base = { entered_at: at, service: 'web', outcomes: [], actions: [] };
+  await withScreen(
+    <JourneyRows
+      data={{
+        summary: { values: { views: 2 }, quality: {} },
+        overview: {
+          first_at: at,
+          recent_at: at,
+          tabs: 2,
+          session_count: 2,
+          linked_views: 1,
+          repeated_submissions: 1,
+        },
+        rows: [
+          { ...base, step: 1, tab_number: 1, label: '书城', identity: 'linked', route: '/shelf' },
+          {
+            ...base,
+            step: 2,
+            tab_number: 2,
+            parent_tab: 1,
+            parent_step: 1,
+            label: '书目',
+            navigation_type: 'new_tab',
+            identity: 'account',
+            actions: [
+              {
+                at,
+                service: 'web',
+                source: 'browser',
+                name: 'request_started',
+                label: 'request_started',
+                trigger_label: '预订',
+                request_ref: 'abc',
+                replay_event_id: 'action',
+              },
+              {
+                at,
+                service: 'api',
+                source: 'server',
+                name: 'paid',
+                label: '付款成功',
+                request_ref: 'abc',
+              },
+            ],
+          },
+        ],
+      }}
+    />,
+    async (host) => {
+      expect(host.textContent).toContain('匿名访问 · 已关联');
+      expect(host.textContent).toContain('同业务键重复提交 1 次');
+      expect(host.textContent).toContain('点击「预订」 → 发起请求 → api · 付款成功');
+      await page.getByRole('button', { name: '标签 2', exact: true }).click();
+      await expect.poll(() => host.textContent).not.toContain('/shelf');
+      expect(host.textContent).toContain('承接步骤 #1 · 来自标签 1');
+      await page.getByRole('button', { name: '回放此刻' }).click();
+      await expect.poll(() => go.mock.calls).toEqual([['replays', { id: 'clip', offset: 320 }]]);
+    },
+    {
+      can: () => true,
+      go,
+      select: vi.fn(),
+      request: async (path: string, q: Record<string, string>) =>
+        path === 'replays/locate' && q.event_id === 'action' && q.service === 'web'
+          ? { status: 'matched', replay_id: 'clip', offset_ms: 320 }
+          : {},
+    },
+  );
+});

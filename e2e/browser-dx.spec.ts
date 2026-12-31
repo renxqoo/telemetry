@@ -506,3 +506,85 @@ test('exposures continue past the observation budget and opt out stops every aut
   expect(counts).toHaveLength(257);
   expect(new Set(counts).size).toBe(257);
 });
+
+test('login keeps the landing page, propagates only same-origin request correlation and logs out other tabs', async ({
+  page,
+  context,
+}) => {
+  const origin = 'https://journey.example';
+  await context.route(origin + '/**', (r) =>
+    r.fulfill({ contentType: 'text/html', body: '<button id="buy">Purchase</button>' }),
+  );
+  const other = await context.newPage();
+  for (const tab of [page, other]) {
+    await tab.goto(origin + '/book');
+    await tab.addScriptTag({ content: bundleSource });
+    await tab.evaluate((known) => {
+      const { telemetry } = (
+        window as unknown as { TelemetrySDK: typeof import('../packages/sdk/src/browser.js') }
+      ).TelemetrySDK;
+      const records: import('../packages/sdk/src/types.js').CaptureEvent[] = [];
+      Object.assign(window, { records });
+      telemetry.init({
+        dsn: 'https://pub_test@journey.example/production/web',
+        initialUserId: known ? 'first' : undefined,
+        eventFilter(e) {
+          records.push(e);
+          return true;
+        },
+        transport: async () => new Response(null, { status: 400 }),
+      });
+      if (!known) telemetry.identify('first');
+      document.querySelector('button')!.onclick = () => {
+        void telemetry.journeyFetch('/checkout', { method: 'POST' });
+      };
+    }, tab === other);
+  }
+  const inspect = () => {
+    const w = window as unknown as {
+      records: import('../packages/sdk/src/types.js').CaptureEvent[];
+      TelemetrySDK: typeof import('../packages/sdk/src/browser.js');
+    };
+    return { identity: w.TelemetrySDK.telemetry.getIdentity(), records: w.records };
+  };
+  const before = await other.evaluate(inspect);
+  expect(before.records[0]?.context?.user_id).toBe('first');
+  const pending = page.waitForRequest(origin + '/checkout');
+  await page.locator('#buy').click();
+  const headers = await (await pending).allHeaders();
+  const { records } = await page.evaluate(inspect);
+  const segment = records.find((e) => e.name === 'page_segment')!;
+  expect(segment.properties).toMatchObject({
+    segment_reason: 'login',
+    source_page_view_id: records[0]?.context?.page_view_id,
+  });
+  const start = records.find((e) => e.name === 'request_started')!;
+  expect(start.properties.trigger_event_id).toBe(
+    records.find((e) => e.name === 'element_click')!.id,
+  );
+  expect(headers).toMatchObject({
+    'x-telemetry-page': segment.context?.page_view_id,
+    'x-telemetry-session': segment.context?.session_id,
+    'x-telemetry-request': start.context?.request_id,
+  });
+  expect(Object.keys(headers).filter((k) => k.startsWith('x-telemetry-'))).toHaveLength(3);
+  const denied = await page.evaluate(async () => {
+    const { telemetry } = (
+      window as unknown as { TelemetrySDK: typeof import('../packages/sdk/src/browser.js') }
+    ).TelemetrySDK;
+    telemetry.logout();
+    return telemetry.journeyFetch('https://external.example/').then(
+      () => false,
+      (e: Error) => e.message.includes('same origin'),
+    );
+  });
+  expect(denied).toBe(true);
+  await expect.poll(async () => (await other.evaluate(inspect)).identity.userId).toBeUndefined();
+  const after = await other.evaluate(inspect);
+  expect(after.identity.deviceId).not.toBe(before.identity.deviceId);
+  expect(after.identity.deviceId).toBe((await page.evaluate(inspect)).identity.deviceId);
+  expect(after.identity.sessionId).not.toBe(before.identity.sessionId);
+  expect(after.records.findLast((e) => e.name === 'page_segment')?.properties).toEqual({
+    segment_reason: 'logout',
+  });
+});

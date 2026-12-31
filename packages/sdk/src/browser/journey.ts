@@ -177,7 +177,7 @@ export function observeJourney(
 ) {
   const nav = navigation(scope);
   let attempts = 0;
-  let prior: { id: string; control: string; at: number } | undefined;
+  let prior: { event: WeakRef<MouseEvent>; id: string; control: string; at: number } | undefined;
   let drops = 0;
   function dropped() {
     return Object.values(client.getDiagnostics().dropped).reduce((sum, count) => sum + count, 0);
@@ -236,19 +236,19 @@ export function observeJourney(
       element instanceof HTMLAnchorElement && !element.download && !element.hasAttribute('download')
         ? URL.parse(element.href)
         : null;
-    const target =
-      url &&
-      url.origin === location.origin &&
-      publicPageUrl(url.origin + url.pathname) &&
-      url.pathname !== location.pathname
-        ? url.origin + url.pathname
-        : undefined;
     const newTab =
       event.ctrlKey ||
       event.metaKey ||
       event.shiftKey ||
       event.button === 1 ||
       element.getAttribute('target')?.toLowerCase() === '_blank';
+    const target =
+      url &&
+      url.origin === location.origin &&
+      publicPageUrl(url.origin + url.pathname) &&
+      (newTab || url.pathname !== location.pathname)
+        ? url.origin + url.pathname
+        : undefined;
     const navId = crypto.randomUUID();
     const control =
       typeof properties.element_id === 'string' && validPageTitle(properties.element_id)
@@ -276,7 +276,8 @@ export function observeJourney(
     if (name === 'element_click') attempts++;
     const time = performance.now();
     const id = client.track(name, compact(payload as TrackProperties));
-    if (id && name === 'element_click') prior = { id, control, at: time };
+    if (id && name === 'element_click')
+      prior = { event: new WeakRef(event), id, control, at: time };
     const live = current();
     if (id && live?.page.pageUrl && name === 'element_click' && (!url || target))
       nav.click(event, live, { nav: navId, id, at, target, control }, newTab);
@@ -333,6 +334,9 @@ export function observeJourney(
   );
   return {
     nav,
+    trigger() {
+      return prior?.event.deref()?.eventPhase ? prior.id : undefined;
+    },
     begin(initial: boolean) {
       if (!current()?.page.pageUrl) return;
       start = performance.now();

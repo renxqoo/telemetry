@@ -51,6 +51,7 @@ export const operationsQuery = z
       .optional(),
     subject_ref: ref.optional(),
     session_ref: ref.optional(),
+    history_window: z.int().min(1).max(122).optional(),
     user_id: filter.optional(),
     action: filter.optional(),
     release: filter.optional(),
@@ -78,8 +79,13 @@ function distribution(times: number[]) {
     visible_p95_ms: percentile(times, 0.95),
   };
 }
-function stats(visits: Visit[], model: JourneyModel, errors: boolean) {
-  const views = visits.filter((v) => !v.continuation);
+function stats(
+  visits: Visit[],
+  model: JourneyModel,
+  errors: boolean,
+  flow: ReturnType<typeof journeyFlow>,
+) {
+  const views = visits.filter((v) => !v.continuation).map(flow.combined(visits));
   const subjects = group(views, (v) => v.subject);
   const allSessions = group(views, (v) => v.session);
   const sessions = new Map([...allSessions].filter(([id]) => model.sessions.get(id)?.anchored));
@@ -324,7 +330,7 @@ export async function operations(
       };
     }
     const orphan = model.orphan.filter((v) => matches(v, input));
-    const totals = { ...stats(views, model, errors), flow: flow.report(views) };
+    const totals = { ...stats(views, model, errors, flow), flow: flow.report(views) };
     const alerts = [];
     if (
       d.min_coverage !== undefined &&
@@ -346,7 +352,7 @@ export async function operations(
           route: p.route,
           page_url: content || p.mapping === 'static' ? p.page_url : null,
           label: content ? p.title : p.label,
-          ...stats(list, model, errors),
+          ...stats(list, model, errors, flow),
           flow: flow.report(list),
         };
       },
@@ -375,7 +381,7 @@ export async function operations(
     const rows = results.map((r) => r.summary);
     const channels = Array.from(
       group(views, (v) => JSON.stringify(channel(v))).values(),
-      (list) => ({ channel: channel(list[0]!), ...stats(list, model, errors).values }),
+      (list) => ({ channel: channel(list[0]!), ...stats(list, model, errors, flow).values }),
     );
     const population = populationScope
       ? growth(
@@ -390,14 +396,20 @@ export async function operations(
           input.service,
         )
       : undefined;
-    return { ...base, rows, totals: stats(views, model, errors), channels, growth: population };
+    return {
+      ...base,
+      rows,
+      totals: stats(views, model, errors, flow),
+      channels,
+      growth: population,
+    };
   }
   if (!detail) throw new HttpError('forbidden');
   const { query: q, secret } = detail;
   function reference(type: string, id: string | null) {
     return id
       ? createHmac('sha256', secret)
-          .update(JSON.stringify([type, access.jobScope, input.from, input.to, id]))
+          .update(JSON.stringify([type, access.jobScope, q.from, q.to, id]))
           .digest('hex')
           .slice(0, 32)
       : null;
@@ -445,14 +457,20 @@ export async function operations(
           return activity > at ? activity : at;
         }, list[0]!.start.occurred_at),
         last_result: list.flatMap(outcomes).at(-1),
-        ...stats(list, model, errors),
+        ...stats(list, model, errors, flow),
       }),
     ).sort((a, b) => b.last_at.localeCompare(a.last_at));
     return { ...base, rows };
   }
+  const triggers = new Map<Fact, string>();
+  function viewRef(v?: Visit) {
+    return reference('view', v?.start.id ?? null);
+  }
   function action(f: Fact) {
     return {
       at: f.occurred_at,
+      request_ref: reference('request', f.context?.request_id ?? null),
+      trigger_label: triggers.get(f),
       received_at: f.received_at,
       release: f.release,
       kind: f.kind,
@@ -467,15 +485,60 @@ export async function operations(
           : (project.event_metadata?.[f.name]?.display_name ?? f.name),
       properties: f.kind === 'event' ? f.properties : undefined,
       destination: flow.destination(f),
+      replay_event_id:
+        access.readReplays && f.source === 'browser' && f.kind === 'event' ? f.id : undefined,
       error_id: f.kind === 'error' && errors ? f.id : undefined,
       fingerprint: f.kind === 'error' && errors ? f.fingerprint : undefined,
       trace_id: access.allowedKinds?.includes('span') ? f.context?.trace_id : undefined,
     };
   }
-  const rows = selection.map((v) => {
+  const order = new Map<Visit, number>();
+  const tabs = new Map<string, number>();
+  const sessions = new Map<string, number>();
+  function ordinal(map: Map<string, number>, key: string | null) {
+    if (!key) return;
+    if (!map.has(key)) map.set(key, map.size + 1);
+    return map.get(key);
+  }
+  const rows = selection.map((v, index) => {
+    order.set(v, index + 1);
+    const parent = flow.parents.get(v);
+    const tab = v.start.context?.tab_id ?? null;
     const s = v.session ? model.sessions.get(v.session) : undefined;
     const end = v.terminal;
+    const clicks = new Map<string, string>();
+    for (const f of v.related) {
+      if (!model.inWindow(f) || f.source !== 'browser' || f.kind !== 'event') continue;
+      if (f.name === 'element_click') {
+        const name = f.properties.element_name ?? f.properties.element_id;
+        if (validPageTitle(name)) clicks.set(f.id, name);
+      }
+      if (f.name === 'request_started' && typeof f.properties.trigger_event_id === 'string') {
+        const label = clicks.get(f.properties.trigger_event_id);
+        if (label) triggers.set(f, label);
+      }
+    }
+    const segment = v.start.properties.segment_reason;
     return {
+      identity: v.start.context?.user_id
+        ? 'account'
+        : v.start.actor?.startsWith('u:')
+          ? 'linked'
+          : 'anonymous',
+      segment_reason:
+        v.continuation &&
+        typeof segment === 'string' &&
+        ['login', 'logout', 'switch', 'session_rotate'].includes(segment)
+          ? segment
+          : undefined,
+      view_ref: viewRef(v),
+      parent_ref: viewRef(parent),
+      step: index + 1,
+      parent_step: parent && order.get(parent),
+      session_number: ordinal(sessions, v.session),
+      tab_number: ordinal(tabs, tab),
+      parent_tab: parent && tabs.get(parent.start.context?.tab_id ?? ''),
+      repeated_submissions: results.reduce((n, r) => n + (r.repeated?.get(v) ?? 0), 0),
       subject_ref: reference('visitor', v.subject),
       session_ref: reference('session', v.session),
       ...flow.details(v),
@@ -528,11 +591,31 @@ export async function operations(
   return {
     ...base,
     rows,
-    summary: stats(selection, model, errors),
+    summary: stats(selection, model, errors, flow),
     overview: {
       ...flow.overview(selection),
       ...(report === 'journey' &&
         selection.length && {
+          first_at: rows[0]!.entered_at,
+          recent_at: rows.at(-1)!.entered_at,
+          tabs: tabs.size,
+          session_count: sessions.size,
+          returning_sessions: selection.filter(
+            (v) =>
+              v.entry &&
+              v.session !== selection[0]?.session &&
+              !v.continuation &&
+              v.start.properties.navigation_type !== 'new_tab',
+          ).length,
+          repeated_submissions: rows.reduce((sum, r) => sum + r.repeated_submissions, 0),
+          pending: rows.flatMap((r) => r.outcomes).filter((o) => o.status === 'pending').length,
+          missing: rows.flatMap((r) => r.outcomes).filter((o) => o.status === 'unobserved').length,
+          ended_without_goal:
+            results.some((r) => r.summary.available) &&
+            selection.every(
+              (v) => !outcomes(v).length && v.session && model.sessions.get(v.session)?.mature,
+            ),
+          linked_views: rows.filter((r) => !r.continuation && r.identity === 'linked').length,
           first_page: selection[0]!.page.title,
           recent_page: selection.at(-1)!.page.title,
           successes: selection.filter((v) => won.has(v)).length,

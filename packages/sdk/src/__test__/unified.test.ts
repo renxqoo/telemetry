@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBrowserTelemetry, telemetry } from '../browser.js';
 import { detectBrowser, detectDeviceType, detectOS } from '../browser-env.js';
-import { createTelemetry, deterministicEventId } from '../server.js';
+import { createTelemetry, deterministicEventId, readJourneyContext } from '../server.js';
 import {
   initNextTelemetry,
   TelemetryErrorBoundary,
@@ -822,4 +822,43 @@ describe('structured logs across adapters', () => {
       }
     },
   );
+});
+
+it('binds and unlinks a device through authenticated profile mutations without attaching user properties', async () => {
+  const ack = ackTransport();
+  const srv = createTelemetry({
+    dsn: 'https://writer.0123456789abcdef0123456789abcdef@telemetry.example.com/production/core-api',
+    transport: ack.transport,
+  });
+  expect(await srv.bindDevice('buyer', 'first')).toBe(true);
+  expect(await srv.unlinkDevice('buyer', 'first')).toBe(true);
+  expect(await srv.bindDevice('buyer', '')).toBe(false);
+  expect(ack.requests.map((r) => r.body)).toEqual(
+    [{}, { unlink: true }].map((patch) => ({
+      schema_version: '1',
+      environment: 'production',
+      service: 'core-api',
+      user_id: 'buyer',
+      device_id: 'first',
+      ...patch,
+    })),
+  );
+  await srv.close();
+});
+
+it('ignores partial and forged identities in journey request headers', () => {
+  const sessionId = crypto.randomUUID(),
+    pageViewId = crypto.randomUUID(),
+    requestId = crypto.randomUUID();
+  const h = new Headers({
+    'x-telemetry-session': sessionId,
+    'x-telemetry-page': pageViewId,
+    'x-telemetry-user': 'forged',
+    'x-telemetry-device': 'untrusted',
+  });
+  expect(readJourneyContext(h)).toEqual({});
+  h.set('x-telemetry-request', requestId);
+  expect(readJourneyContext(h)).toEqual({ sessionId, pageViewId, requestId });
+  h.append('x-telemetry-request', requestId);
+  expect(readJourneyContext(h)).toEqual({});
 });

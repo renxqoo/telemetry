@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import { JourneyMap, ReplayAction, RequestChains, identityLabel, stage } from './journey-map';
 import { FlowSummary, ActionDetail, Arrival } from './flow-report';
 import { downloadCsv } from './bi-data';
 import { Button, DataTable, Empty, useApp } from './common';
@@ -365,7 +367,9 @@ export function GoalRows({ data, drill }: { data: Row; drill?: (filters: Row) =>
   );
 }
 export function JourneyRows({ data }: { data: Row }) {
-  const { go, select, can } = useApp();
+  const { go, select, can, filters } = useApp();
+  const [tab, choose] = useState<number>();
+  const history = filters?.history_window ? { history_window: filters.history_window } : {};
   const version = { definition_version: data.definition_version };
   if (!data.rows.length && !data.unassigned?.length) return <Empty text="当前范围没有匹配的浏览" />;
   return (
@@ -375,165 +379,192 @@ export function JourneyRows({ data }: { data: Row }) {
         {elapsed(data.summary.values.visible_sum_ms)} · 时长覆盖{' '}
         {rate(data.summary.quality.coverage)}
       </div>
+      {data.overview?.first_at && <JourneyMap data={data} tab={tab} choose={choose} />}
       {data.overview && <FlowSummary flow={data.overview} />}
       <ol className="op-timeline">
-        {data.rows.map((r: Row, i: number) => (
-          <li key={i}>
-            <time>
-              {display(r.entered_at)}
-              <small>
-                {r.service} · {r.tab_ref ? '标签 ' + r.tab_ref.slice(0, 6) : '标签未知'}
-              </small>
-            </time>
-            <div className="stack">
-              <div className="between">
-                <b>
-                  {r.label}
-                  {r.continuation ? ' · 技术续段' : ''}
-                </b>
-                <strong>
-                  {r.status === 'lower_bound' ? '至少 ' : ''}
-                  {elapsed(r.duration_ms)} · {states[r.status]}
-                </strong>
-              </div>
-              <small>
-                {r.previous && r.previous + ' → '}
-                {r.page_url ?? r.route}　{r.entry ? '入口 ' : ''}
-                {r.last ? '末页 ' : ''}
-                {r.ended_at
-                  ? (states[r.leave_reason] ?? '离页') + ' ' + display(r.ended_at)
-                  : '离页时间未知'}
-                {r.next ? ' → ' + r.next : ''}
-              </small>
-              <Arrival row={r} />
-              <details>
-                <summary>
-                  自然经过 {elapsed(r.elapsed_ms)} · 来源 {r.channel ?? '未知'} · 数据时间
-                </summary>
+        {data.rows
+          .filter((r: Row) => !tab || tab === r.tab_number)
+          .map((r: Row, i: number) => (
+            <li key={r.view_ref ?? i} id={'journey-' + r.step}>
+              <time>
+                {r.step && (
+                  <b>
+                    #{r.step} · {stage(r)}
+                  </b>
+                )}
+                {display(r.entered_at)}
                 <small>
-                  进入接收 {display(r.received_at)} · 离页接收{' '}
-                  {r.leave_received_at ? display(r.leave_received_at) : '未知'} · 版本{' '}
-                  {r.release ?? '未知'}
+                  {r.service} · 会话 {r.session_number ?? '未知'} · 标签 {r.tab_number ?? '未知'}
                 </small>
-              </details>
-              {r.actions.map((a: Row, k: number) => (
-                <div key={k} className="row">
-                  <ActionDetail action={a} />
-                  {a.fingerprint && can('read:errors') && (
+              </time>
+              <div className="stack">
+                <div className="between">
+                  <b>
+                    {r.label}
+                    {r.identity && ' · ' + identityLabel(r)}
+                  </b>
+                  <strong>
+                    {r.status === 'lower_bound' ? '至少 ' : ''}
+                    {elapsed(r.duration_ms)} · {states[r.status]}
+                  </strong>
+                </div>
+                <small>
+                  {r.previous && r.previous + ' → '}
+                  {r.page_url ?? r.route}　{r.entry ? '入口 ' : ''}
+                  {r.last ? '末页 ' : ''}
+                  {r.ended_at
+                    ? (states[r.leave_reason] ?? '离页') + ' ' + display(r.ended_at)
+                    : '离页时间未知'}
+                  {r.next ? ' → ' + r.next : ''}
+                </small>
+                {r.parent_step && (
+                  <small>
+                    承接步骤 #{r.parent_step}
+                    {r.parent_tab !== r.tab_number ? ' · 来自标签 ' + r.parent_tab : ''}
+                  </small>
+                )}
+                <Arrival row={r} />
+                <RequestChains actions={r.actions} />
+                <details>
+                  <summary>
+                    自然经过 {elapsed(r.elapsed_ms)} · 来源 {r.channel ?? '未知'} · 数据时间
+                  </summary>
+                  <small>
+                    进入接收 {display(r.received_at)} · 离页接收{' '}
+                    {r.leave_received_at ? display(r.leave_received_at) : '未知'} · 版本{' '}
+                    {r.release ?? '未知'}
+                  </small>
+                </details>
+                {r.actions.map((a: Row, k: number) => (
+                  <div key={k} className="row">
+                    <ActionDetail action={a} />
+                    {a.replay_event_id && can('read:replays') && <ReplayAction action={a} />}
+                    {a.fingerprint && can('read:errors') && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          select(a.service);
+                          go('errors', { fingerprint: a.fingerprint });
+                        }}
+                      >
+                        同类错误
+                      </Button>
+                    )}
+                    {a.error_id && a.source === 'browser' && can('read:replays') && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          select(a.service);
+                          go('replays', { error_id: a.error_id });
+                        }}
+                      >
+                        查找回放
+                      </Button>
+                    )}
+                    {a.trace_id && can('read:traces') && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => go('traces', { trace_id: a.trace_id })}
+                      >
+                        链路
+                      </Button>
+                    )}
+                    {a.trace_id && can('read:logs') && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => go('logs', { trace_id: a.trace_id })}
+                      >
+                        日志
+                      </Button>
+                    )}
+                  </div>
+                ))}
+                {r.outcomes.map((o: Row, k: number) => (
+                  <b key={k}>
+                    {o.goal} · {states[o.status]}{' '}
+                    {o.confirmation && (
+                      <small>
+                        {display(o.confirmation.at)} · {o.confirmation.service} ·{' '}
+                        {o.confirmation.event} · 提交后 {elapsed(o.confirmation.duration_ms)}
+                      </small>
+                    )}
+                  </b>
+                ))}
+                <div className="row">
+                  {r.replay_session_id && can('read:replays') && (
                     <Button
                       size="sm"
                       variant="outline"
                       onClick={() => {
-                        select(a.service);
-                        go('errors', { fingerprint: a.fingerprint });
+                        select(r.service);
+                        go('replays', { session_id: r.replay_session_id });
                       }}
                     >
-                      同类错误
+                      本次会话回放
                     </Button>
                   )}
-                  {a.error_id && a.source === 'browser' && can('read:replays') && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        select(a.service);
-                        go('replays', { error_id: a.error_id });
-                      }}
+                  {r.session_ref && (
+                    <button
+                      className="link"
+                      onClick={() =>
+                        go('visitors', {
+                          ...version,
+                          view: 'journey',
+                          ...history,
+                          subject_ref: r.subject_ref ?? undefined,
+                          session_ref: r.session_ref,
+                        })
+                      }
                     >
-                      查找回放
-                    </Button>
+                      会话 {r.session_ref.slice(0, 8)}
+                    </button>
                   )}
-                  {a.trace_id && can('read:traces') && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => go('traces', { trace_id: a.trace_id })}
+                  {r.subject_ref && (
+                    <button
+                      className="link"
+                      onClick={() =>
+                        go('visitors', {
+                          ...version,
+                          view: 'journey',
+                          ...history,
+                          subject_ref: r.subject_ref,
+                        })
+                      }
                     >
-                      链路
-                    </Button>
+                      访客 {r.subject_ref.slice(0, 8)}
+                    </button>
                   )}
-                  {a.trace_id && can('read:logs') && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => go('logs', { trace_id: a.trace_id })}
+                  {r.page_key && (
+                    <button
+                      className="link"
+                      onClick={() =>
+                        go('pages', {
+                          ...version,
+                          page_key: r.page_key,
+                          content_id: r.content_id,
+                          page_url: r.page_url ?? undefined,
+                          mapping: r.mapping,
+                          group_by: 'content',
+                        })
+                      }
                     >
-                      日志
-                    </Button>
+                      查看页面
+                    </button>
                   )}
                 </div>
-              ))}
-              {r.outcomes.map((o: Row, k: number) => (
-                <b key={k}>
-                  {o.goal} · {states[o.status]}{' '}
-                  {o.confirmation && (
-                    <small>
-                      {display(o.confirmation.at)} · {o.confirmation.service} ·{' '}
-                      {o.confirmation.event} · 提交后 {elapsed(o.confirmation.duration_ms)}
-                    </small>
-                  )}
-                </b>
-              ))}
-              <div className="row">
-                {r.replay_session_id && can('read:replays') && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => {
-                      select(r.service);
-                      go('replays', { session_id: r.replay_session_id });
-                    }}
-                  >
-                    本次会话回放
-                  </Button>
-                )}
-                {r.session_ref && (
-                  <button
-                    className="link"
-                    onClick={() =>
-                      go('visitors', { ...version, view: 'journey', session_ref: r.session_ref })
-                    }
-                  >
-                    会话 {r.session_ref.slice(0, 8)}
-                  </button>
-                )}
-                {r.subject_ref && (
-                  <button
-                    className="link"
-                    onClick={() =>
-                      go('visitors', { ...version, view: 'journey', subject_ref: r.subject_ref })
-                    }
-                  >
-                    访客 {r.subject_ref.slice(0, 8)}
-                  </button>
-                )}
-                {r.page_key && (
-                  <button
-                    className="link"
-                    onClick={() =>
-                      go('pages', {
-                        ...version,
-                        page_key: r.page_key,
-                        content_id: r.content_id,
-                        page_url: r.page_url ?? undefined,
-                        mapping: r.mapping,
-                        group_by: 'content',
-                      })
-                    }
-                  >
-                    查看页面
-                  </button>
+                {r.session_status && (
+                  <small>
+                    {states[r.session_status]} · 最后活动 {display(r.last_activity)}
+                    {r.logout_at ? ' · 登出 ' + display(r.logout_at) : ' · 实际退出时间未知'}
+                  </small>
                 )}
               </div>
-              {r.session_status && (
-                <small>
-                  {states[r.session_status]} · 最后活动 {display(r.last_activity)}
-                  {r.logout_at ? ' · 登出 ' + display(r.logout_at) : ' · 实际退出时间未知'}
-                </small>
-              )}
-            </div>
-          </li>
-        ))}
+            </li>
+          ))}
       </ol>
       {!!data.unassigned?.length && (
         <>

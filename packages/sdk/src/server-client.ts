@@ -7,7 +7,10 @@ import { safeProperties } from './normalize.js';
 import { sendProfileMutation } from './transport.js';
 import type { ServerClient, ServerOptions, TrackProperties } from './types.js';
 
-type ProfilePatch = Pick<ProfileMutationRequest, 'set' | 'set_once' | 'increment'> & {
+type ProfilePatch = Pick<
+  ProfileMutationRequest,
+  'set' | 'set_once' | 'increment' | 'device_id' | 'unlink'
+> & {
   unset?: readonly string[];
 };
 
@@ -79,6 +82,12 @@ export function createServerClient(options: ServerOptions): ServerClient {
       else if (profileLifetime.signal.aborted) profileLifetime = new AbortController();
     },
     isEnabled: internal.isEnabled,
+    bindDevice(userId, deviceId) {
+      return mutateProfile(userId, () => ({ device_id: deviceId }));
+    },
+    unlinkDevice(userId, deviceId) {
+      return mutateProfile(userId, () => ({ device_id: deviceId, unlink: true }));
+    },
     profileSet(userId, properties) {
       return profileProperties(userId, properties, false);
     },

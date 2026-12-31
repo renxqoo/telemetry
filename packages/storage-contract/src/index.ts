@@ -281,7 +281,7 @@ export interface TraceStore {
 
 export interface ReplayStore {
   locate(
-    input: { service: string; error_id: string },
+    input: { service: string; kind: 'event' | 'error'; id: string },
     access: ProductAccess,
     op: OperationOptions,
   ): Promise<ReplayLocation>;

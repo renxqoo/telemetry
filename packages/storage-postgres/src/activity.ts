@@ -80,7 +80,7 @@ async function activityRows(
 
 export async function locateReplay(
   runtime: ProductStoreRuntime,
-  input: { service: string; error_id: string },
+  input: { service: string; kind: 'event' | 'error'; id: string },
   access: ProductAccess,
   op: OperationOptions,
 ): Promise<ReplayLocation> {
@@ -89,13 +89,13 @@ export async function locateReplay(
     access,
     op,
     input.service,
-    ['error', 'replay'],
+    [input.kind, 'replay'],
     `
  WITH fault AS (
  SELECT e.ctx_session_id AS session_id,e.ctx_device_id AS device_id,${accountIdSql} AS account_id,e.occurred_at
  FROM telemetry.telemetry_events e ${identityJoinSql}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[]) AND e.event_id=$4
- AND e.source='browser' AND e.kind='error' AND e.retain_until>transaction_timestamp()
+ AND e.source='browser' AND e.kind=$5 AND e.retain_until>transaction_timestamp()
  ), recordings AS (
  SELECT f.session_id,r.replay_id,r.started_at,r.duration_ms,
  round(extract(epoch from (f.occurred_at-r.started_at))*1000)::bigint AS offset_ms
@@ -105,7 +105,7 @@ export async function locateReplay(
  AND ${replayAccountSql} IS NOT DISTINCT FROM f.account_id
  )
  SELECT * FROM recordings ORDER BY (offset_ms BETWEEN 0 AND duration_ms) DESC NULLS LAST, replay_id LIMIT 2`,
-    [input.error_id],
+    [input.id, input.kind],
   );
   const row = rows[0];
   if (!row) throw new StoreError('not_found');

@@ -36,6 +36,22 @@ import type { PropertyValue } from '../../protocol/src/types.js';
 
 export { createServerClient };
 
+export function readJourneyContext(headers: Pick<Headers, 'get'>): CaptureContext {
+  const [requestId, sessionId, pageViewId] = ['request', 'session', 'page'].map((k) =>
+    headers.get('x-telemetry-' + k),
+  );
+  if (
+    !requestId ||
+    !sessionId ||
+    !pageViewId ||
+    ![requestId, sessionId, pageViewId].every((id) =>
+      /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(id),
+    )
+  )
+    return {};
+  return { requestId, sessionId, pageViewId };
+}
+
 export function deterministicEventId(businessKey: string): string {
   const hash = createHash('sha256').update(businessKey, 'utf8').digest();
   hash[6] = (hash[6]! & 0x0f) | 0x40;
@@ -104,6 +120,8 @@ export interface UnifiedTelemetry extends LogMethods {
     properties?: TrackProperties,
     context?: CaptureContext,
   ): string | null;
+  bindDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
+  unlinkDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
   profileSet(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileSetOnce(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileIncrement(
@@ -224,6 +242,8 @@ export function createTelemetry(options: UnifiedTelemetryOptions): UnifiedTeleme
     trackTimerPause: eventClient.trackTimerPause,
     trackTimerResume: eventClient.trackTimerResume,
     trackTimerEnd: eventClient.trackTimerEnd,
+    bindDevice: eventClient.bindDevice,
+    unlinkDevice: eventClient.unlinkDevice,
     profileSet: eventClient.profileSet,
     profileSetOnce: eventClient.profileSetOnce,
     profileIncrement: eventClient.profileIncrement,

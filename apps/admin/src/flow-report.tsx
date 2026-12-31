@@ -6,10 +6,12 @@ function percent(value: number | null) {
   return value == null ? '—' : Number((value * 100).toFixed(1)) + '%';
 }
 const actionNames: Record<string, string> = {
+  account_logout: '退出登录',
   element_click: '点击',
   element_expose: '曝光',
   scroll_depth: '滚动',
-  api_timing: '接口请求',
+  api_timing: '接口耗时',
+  request_started: '发起请求',
   resource_failure: '资源加载失败',
   page_load_failure: '页面加载失败',
   navigation_failed: '跳转失败',
@@ -265,6 +267,7 @@ export function ActionDetail({ action: a }: { action: Row }) {
           {kind} {label}
         </b>
         {p.position != null && ' · 第 ' + p.position + ' 位'}
+        {a.request_ref && ' · 请求 ' + a.request_ref.slice(0, 8)}
         {p.operation && ' · ' + p.operation}
         {a.name === 'api_timing' &&
           p.after_element_id &&

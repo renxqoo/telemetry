@@ -132,6 +132,7 @@ export interface BrowserOptions extends CommonOptions {
   persistence?: BrowserPersistence;
   autoContext?: boolean;
   autoJourney?: boolean;
+  initialUserId?: string;
   autoPageView?: boolean;
   resolvePage?: (pathname: string) => PageDescriptor | undefined;
   manualPages?: boolean;
@@ -195,6 +196,8 @@ export interface TelemetryClient extends LogMethods {
   isEnabled(this: void): boolean;
 }
 export interface ServerClient extends TelemetryClient {
+  bindDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
+  unlinkDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
   profileSet(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileSetOnce(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileIncrement(
@@ -206,6 +209,8 @@ export interface ServerClient extends TelemetryClient {
 }
 export interface BrowserClient extends TelemetryClient {
   viewPage(this: void, page: PageDescriptor): string | null;
+  journeyFetch(this: void, input: string | URL, init?: RequestInit): Promise<Response>;
+  logout(this: void): void;
   identify(this: void, id: string | null): void;
   reset(this: void, options?: ResetOptions): void;
   getIdentity(this: void): BrowserIdentity;

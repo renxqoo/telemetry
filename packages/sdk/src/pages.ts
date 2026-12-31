@@ -153,7 +153,7 @@ export function trackPages(
     if (options.autoPageView || options.manualPages) {
       const result = continuation
         ? declared('page_segment')
-          ? emit('page_segment', {})
+          ? emit('page_segment', options.mode === 'standard' ? (link ?? {}) : {})
           : null
         : emit('page_view', {
             ...(from && declared('page_view', 'from_route') ? { from_route: from } : {}),
@@ -267,13 +267,35 @@ export function trackPages(
       suspended = active.page;
       close('pagehide');
     },
+    request() {
+      if (!active?.page.pageUrl || !journey || stopped || emitting) return;
+      touch();
+      return { page: active.id, trigger: journey.trigger() };
+    },
     rotate(reason: 'identity_change' | 'session_rotate') {
       if (!active || emitting) return;
       journey?.nav.clear();
-      const { page } = active;
+      const { page, identity, id } = active;
+      const next = client.getIdentity();
+      const login =
+        reason === 'identity_change' &&
+        !identity.userId &&
+        next.userId &&
+        next.deviceId === identity.deviceId &&
+        next.sessionId === identity.sessionId;
       if (declared('page_leave', 'leave_reason')) close(reason);
       else active = undefined;
-      enter(page, true);
+      enter(page, true, undefined, {
+        segment_reason:
+          reason === 'session_rotate'
+            ? 'session_rotate'
+            : login
+              ? 'login'
+              : next.userId
+                ? 'switch'
+                : 'logout',
+        ...(login ? { source_page_view_id: id } : {}),
+      });
     },
     context(): Partial<CaptureContext> {
       if (!active) return { route: undefined };

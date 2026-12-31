@@ -44,7 +44,7 @@ await telemetry.close({ timeoutMs: 2000 });
 
 关闭 `captureStackFrames` 时 SDK 不从文本生成栈帧。Collector 的结构化 ErrorFrame 协议和 CLI 本地符号化能力独立保留。原始栈不属于 SDK 采集字段，省略它不设置 `truncated`；上下文发生裁剪时仍设置该标记。
 
-服务端创建函数为 `createServerClient`，使用 `writeToken`，不接受 `projectKey`，不安装进程错误监听，不提供 identify/reset。每次调用显式传入用户或请求上下文。浏览器 `identify` 只接受不透明标识，帐号切换或退出调用 `reset()`（默认清空 `user_id` 并轮换 `session_id`，保留持久化 `device_id`；传 `reset({ resetDevice: true })` 可一并轮换 `device_id`）；已排队事件保留原用户与会话快照。单例在首个自动页面事件前应用初始化前缓存的身份。手动和自动采集共用滚动会话，包括全局异常和框架适配器。
+服务端创建函数为 `createServerClient`，使用 `writeToken`，不接受 `projectKey`，不安装进程错误监听，不提供 identify/reset。每次调用显式传入用户或请求上下文。浏览器 `identify` 只接受不透明标识，共享终端退出或换号时先由服务端解绑，再调用 `logout()` 清空账号并轮换会话和设备。`reset()` 用于保留设备的软重置，服务端关联仍然有效，`reset({ resetDevice: true })` 也轮换设备；已排队事件保留原用户与会话快照。单例在首个自动页面事件前应用初始化前缓存的身份。手动和自动采集共用滚动会话，包括全局异常和框架适配器。
 
 日志与普通事件使用同一上报地址。每个请求只发送日志，或发送普通事件和异常。单批最多 20 条、32 KiB，每条最多 8 KiB。普通事件和日志分别达到批次阈值（`batchSize` 或 `batchBytes`）时立即调度，余量按默认 1 秒间隔合并。异常立即调度。每实例同一时刻最多一个常规请求，优先发送到期的异常和普通事件。`limits` 只允许在协议上界内调整队列、批次和重试预算。
 
@@ -176,3 +176,42 @@ client.track('open_picker');
 请勿把私人标识放入控件属性。自动采集跳过表单、输入、可编辑区和标记 data-telemetry-ignore、data-telemetry-sensitive、data-telemetry-mask 的区域。无需在普通控件上重复调用 track。链接仅关联同源公开路径，跨文档交接依赖存储及来源信息，不改写链接。仅变更查询参数或锚点不产生新浏览。普通业务按钮触发异步跳转又没有可核对的链接时，点击单独展示。
 
 自动记录 element_expose、element_click、滚动最深位置 scroll_depth、同源请求 api_timing、长任务 ui_stall、资源异常 resource_failure、页面响应异常 page_load_failure 和可匹配的 navigation_failed。每个浏览片段最多 20 条性能及加载信号，超额在离页时通过 journey_limit 计数。接口计时不记录请求地址、正文或响应正文。滚动仅统计窗口。浏览器支持、采样、事件策略、配额和页面退出方式都会影响覆盖。服务端结果通过已定义的目标与业务键核对，客户端不会猜测支付或生成成功。
+
+## 串联匿名访问和登录购买
+
+标准自动页面模式记录公开页面、可识别控件、导航和接口性能。应用提供登录状态和交易结果。刷新或新标签页打开时，从业务会话取得当前账号作为 `initialUserId`。SDK 不向持久化存储写入登录账号来恢复登录。登录前把 `client.getIdentity().deviceId` 与业务会话安全关联，在服务端验证设备归属和登录凭据。
+
+```ts
+import { createBrowserTelemetry } from '@oneaster/telemetry/browser';
+
+const client = createBrowserTelemetry({ ...browserOptions, initialUserId: session?.userId });
+
+function onLogin(userId: string) {
+  client.identify(userId);
+}
+
+async function submit(orderId: string) {
+  client.track('submit', { order_id: orderId });
+  return client.journeyFetch('/checkout', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ orderId }),
+  });
+}
+```
+
+服务端在登录成功后执行 `await server.bindDevice(user.id, verifiedDeviceId)`。退出时执行 `await server.unlinkDevice(user.id, verifiedDeviceId)` 并通知浏览器调用 `client.logout()`。两个方法均返回布尔值，表示画像请求是否得到成功响应。处理失败时保持业务登录和支付逻辑独立，不要重发过期身份变更。详情见[身份归属](../../docs/IDENTITY.md)。
+
+```ts
+import { readJourneyContext } from '@oneaster/telemetry/server';
+
+function recordPaid(request: Request, order: PaidOrder) {
+  server.track(
+    'paid',
+    { order_id: order.id, minor: order.amountMinor, currency: order.currency },
+    { ...readJourneyContext(request.headers), userId: order.buyerId },
+  );
+}
+```
+
+由可信订单服务确认交易。后台登记提交事件、订单键和权威服务。异步支付时将关联上下文随订单保存，回调仍需验签并按业务键去重。普通 fetch 保留原行为。需要关联的同源请求可统一在请求层调用 `journeyFetch`，该方法使用同源模式并拒绝重定向。传递的三个请求头为 `x-telemetry-request`、`x-telemetry-session` 和 `x-telemetry-page`。未开启自动旅程、没有可采集的页面或请求开始事件未能入队时，不注入这些头。服务端仅在三个标识均为 UUID 时提取关联字段，不采信来访用户或设备头。

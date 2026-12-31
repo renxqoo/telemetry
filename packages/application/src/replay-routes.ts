@@ -52,7 +52,7 @@ export function registerReplayRoutes(
     environment: string,
     service: string,
     permission: 'read:replays' | 'delete:replays',
-    additional?: 'read:errors' | 'read:events',
+    additional?: 'read:errors' | 'read:events' | 'read:journeys',
   ) => ProductAccess,
 ) {
   const { app, store } = runtime;
@@ -74,8 +74,22 @@ export function registerReplayRoutes(
   });
   app.get('/v1/replays/locate', async (c) => {
     const request = c.req.raw;
-    const { environment, ...input } = parameters(request, scope.extend({ error_id: id }));
-    const access = authorize(request, environment, input.service, 'read:replays', 'read:errors');
+    const query = parameters(
+      request,
+      z.union([scope.extend({ error_id: id }), scope.extend({ event_id: id })]),
+    );
+    const { environment, service } = query;
+    const input =
+      'event_id' in query
+        ? { service, kind: 'event' as const, id: query.event_id }
+        : { service, kind: 'error' as const, id: query.error_id };
+    const access = authorize(
+      request,
+      environment,
+      service,
+      'read:replays',
+      input.kind === 'event' ? 'read:journeys' : 'read:errors',
+    );
     if (!store.replays?.locate) throw new HttpError('storage_unavailable');
     return jsonResponse(
       await runtime.operation(request, (op) => store.replays!.locate(input, access, op)),

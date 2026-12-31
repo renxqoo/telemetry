@@ -178,3 +178,55 @@
   font-size: 12px;
   color: var(--ink);
 }
+.journey-map {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  min-width: 0;
+}
+.journey-lane {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+}
+.journey-lane > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.journey-lane button {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: inherit;
+  background: var(--background);
+  padding: 9px 12px;
+  font: inherit;
+  cursor: pointer;
+}
+.journey-lane button:hover,
+.journey-lane button[aria-pressed='true'],
+.journey-node[data-won='true'] {
+  background: color-mix(in srgb, var(--success) 9%, var(--background));
+  border-color: var(--success);
+}
+.journey-node {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.journey-request {
+  padding: 10px 14px;
+  border-left: 3px solid var(--success);
+  background: var(--canvas);
+  line-height: 1.65;
+}
+.journey-request small {
+  display: block;
+}

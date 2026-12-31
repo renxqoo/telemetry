@@ -65,15 +65,18 @@ export function registerOperatingRoutes(
         throw new HttpError('invalid_request');
       if (report === 'journey' && !q.user_id && !q.subject_ref && !q.session_ref)
         throw new HttpError('invalid_request');
+      if (q.history_window && (report !== 'journey' || (!q.user_id && !q.subject_ref)))
+        throw new HttpError('invalid_request');
       const access = buildProductAccess(request, configuration, identity, q.environment, q.service);
       access.readReplays = !aggregate && identity.permissions.has('read:replays');
       access.readLogs = !aggregate && identity.permissions.has('read:logs');
       const project = identity.project;
       const definition = definitions(project, q.environment, q.definition_version);
+      const earlier = (n: number) => new Date(Date.parse(q.from) - n * 30 * 86400000).toISOString();
       const input = {
         environment: q.environment,
-        from: q.from,
-        to: q.to,
+        from: q.history_window ? earlier(q.history_window) : q.from,
+        to: q.history_window ? earlier(q.history_window - 1) : q.to,
         service: q.service,
         group_by: q.group_by,
         page_key: q.page_key,

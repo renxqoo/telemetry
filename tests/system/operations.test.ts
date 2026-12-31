@@ -2107,3 +2107,146 @@ it('keeps direct and later confirmed conversions distinct when the user submits 
   ]);
   expect(report.totals.flow.tails).toEqual([{ sequence: 'recommend → create → submit', count: 1 }]);
 });
+
+it('keeps the anonymous detail click credited when login splits the same page before payment', async () => {
+  const device_id = randomUUID();
+  const h = page({ device_id }, 'home');
+  const m = page(h);
+  const signed = page({ ...m, user_id: 'linked-buyer' });
+  const request_id = randomUUID();
+  const click = event('element_click', 80331, h, {
+    element_id: 'offer',
+    navigation_id: randomUUID(),
+  });
+  const buy = event('element_click', 80334, signed, { element_id: 'buy' });
+  await send([
+    event('page_view', 80330, h),
+    click,
+    event('page_view', 80332, m, {
+      source_page_view_id: h.page_view_id,
+      trigger_event_id: click.id,
+      trigger_element_id: 'offer',
+      navigation_type: 'click',
+      navigation_id: click.properties.navigation_id,
+    }),
+    event('page_leave', 80333, m, { duration_ms: 1000, leave_reason: 'identity_change' }),
+  ]);
+  await send([event('login', 80333, { device_id, user_id: 'linked-buyer' })], 'api');
+  await send([
+    event('page_segment', 80333, signed, {
+      source_page_view_id: m.page_view_id,
+      segment_reason: 'login',
+    }),
+    buy,
+    event('request_started', 80335, { ...signed, request_id }, { trigger_event_id: buy.id }),
+    event('submit', 80336, signed, { order_id: 'linked-sale' }),
+  ]);
+  await send(
+    [
+      event(
+        'paid',
+        80337,
+        {
+          user_id: 'linked-buyer',
+          request_id,
+          page_view_id: signed.page_view_id,
+          session_id: signed.session_id,
+        },
+        { order_id: 'linked-sale', minor: 3990, currency: 'CNY' },
+      ),
+    ],
+    'api',
+  );
+  const q = { ...range, definition_version: 1, from: at(80330), to: at(80350) };
+  const p = await request('analytics/pages', q);
+  expect(p.totals.values.views).toBe(2);
+  expect(p.totals.flow.exits).toContainEqual(
+    expect.objectContaining({ element_id: 'offer', converted: 1, assisted: 1 }),
+  );
+  expect(p.totals.flow.entries).toMatchObject([{ element_id: 'offer', converted: 1 }]);
+  const j = await request('analytics/journey', { ...q, user_id: 'linked-buyer' });
+  expect(j.rows.map((v: { identity: string }) => v.identity)).toEqual([
+    'linked',
+    'linked',
+    'account',
+  ]);
+  expect(j.rows[2]).toMatchObject({
+    parent_ref: j.rows[1].view_ref,
+    segment_reason: 'login',
+    arrival: { element_id: 'offer' },
+    actions: [
+      { label: 'element_click' },
+      { request_ref: expect.any(String), trigger_label: 'buy' },
+      { name: 'submit' },
+      { name: 'paid', request_ref: expect.any(String) },
+    ],
+  });
+  expect(j.rows[2].actions[1].request_ref).toBe(j.rows[2].actions[3].request_ref);
+  expect(j.overview).toMatchObject({ successes: 1, linked_views: 2 });
+  const later = { ...q, from: at(80400), to: at(80500) };
+  await send([event('page_view', 80401, page({ user_id: 'linked-buyer' }))]);
+  const visitors = await request('analytics/visitors', later);
+  const previous = await request('analytics/journey', {
+    ...later,
+    subject_ref: visitors.rows.find(
+      (r: { identity: string; first_at: string }) => r.identity === 'u' && r.first_at === at(80401),
+    ).subject_ref,
+    history_window: 1,
+  });
+  expect(previous.rows.map((r: { entered_at: string }) => r.entered_at)).toEqual([
+    at(80330),
+    at(80332),
+    at(80333),
+  ]);
+  await request('analytics/pages', { ...later, history_window: 1 }, 400);
+});
+
+it('does not lose control exposure or errors on the login portion of a page or count logout as a return visit', async () => {
+  const base = page({ device_id: randomUUID() });
+  const h = page(base, 'home');
+  const m = page(h);
+  const signed = page({ ...m, user_id: 'segment-errors' });
+  await send([
+    event('page_segment', 80600, base, { segment_reason: 'logout' }),
+    event('page_view', 80601, h),
+    event('page_view', 80602, m),
+    event('page_leave', 80603, m, { duration_ms: 1000, leave_reason: 'identity_change' }),
+  ]);
+  await send(
+    [event('login', 80603, { device_id: base.device_id, user_id: signed.user_id })],
+    'api',
+  );
+  await send([
+    event('page_segment', 80604, signed, {
+      segment_reason: 'login',
+      source_page_view_id: m.page_view_id,
+    }),
+    event('element_expose', 80605, signed, { element_id: 'send' }),
+    event('element_click', 80606, signed, { element_id: 'send' }),
+    event('api_timing', 80607, signed, { duration_ms: 220, status_code: 503 }),
+  ]);
+  await send(
+    [
+      {
+        ...event('exception', 80608, {
+          user_id: signed.user_id,
+          page_view_id: signed.page_view_id,
+        }),
+        kind: 'error',
+        error: { type: 'Exception', handled: true, mechanism: 'manual', frames: [] },
+      },
+    ],
+    'api',
+  );
+  const input = { ...range, from: at(80600), to: at(80610) };
+  const r = await request('analytics/pages', input);
+  expect
+    .soft(r.totals.values)
+    .toMatchObject({ views: 2, sessions: 1, error_sessions: 1, exposed: 1, clicked: 1 });
+  expect
+    .soft(r.totals.flow.experiences)
+    .toContainEqual(expect.objectContaining({ label: '接口错误', views: 1 }));
+  expect(
+    (await request('analytics/journey', { ...input, user_id: signed.user_id })).overview,
+  ).toMatchObject({ session_count: 1, returning_sessions: 0 });
+});

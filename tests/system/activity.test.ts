@@ -30,6 +30,7 @@ p.service_accounts[1]!.permissions.push(
   'read:logs',
   'read:traces',
   'read:replays',
+  'read:journeys',
   'delete:replays',
 );
 p.audiences = {
@@ -176,7 +177,8 @@ it('paginates tied events, logs, errors, trace spans and recordings without expo
       safe_message: 'not-for-timeline',
     },
   });
-  await append([item('visit', user_id, 10, { context }), fault], 'browser');
+  const visit = item('visit', user_id, 10, { context });
+  await append([visit, fault], 'browser');
   await append([
     item('warn', user_id, 100, {
       context,
@@ -281,6 +283,15 @@ it('paginates tied events, logs, errors, trace spans and recordings without expo
     basis: 'client_clock',
   });
   await request(locate, undefined, 403, 'restricted.' + limited);
+  const byEvent = 'replays/locate?environment=test&service=web&event_id=';
+  expect(await request(byEvent + visit.id)).toMatchObject({
+    status: 'matched',
+    offset_ms: 10,
+    replay_id: rec.replay_id,
+  });
+  await request(byEvent + visit.id, undefined, 403, 'restricted.' + limited);
+  await request(byEvent + fault.id, undefined, 404);
+  await request(locate + '&event_id=' + visit.id, undefined, 400);
   const dir = await mkdtemp(join(tmpdir(), 'oa-fault-'));
   try {
     const file = join(dir, 'play.html');

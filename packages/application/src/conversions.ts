@@ -22,6 +22,7 @@ export function conversions(
     window_seconds: goal.window_seconds,
   };
   type Confirmation = { service: string; event: string; at: string; duration_ms: number };
+  const repeated = new Map<Visit, number>();
   const confirmations = new Map<Visit, Map<number, Confirmation>>();
   const outcomes = new Map<Visit, string[]>();
   if (!enabled) return { summary: { ...summary, available: false }, outcomes };
@@ -91,6 +92,8 @@ export function conversions(
       conflicts++;
       outcome = 'conflict';
     } else {
+      for (const extra of entries.slice(1))
+        repeated.set(extra.visit, (repeated.get(extra.visit) ?? 0) + 1);
       if (visit.session) sessions.add(visit.session);
       if (first) {
         if (visit.session) won.add(visit.session);
@@ -158,6 +161,7 @@ export function conversions(
     },
     outcomes,
     confirmations,
+    repeated,
     won,
     sessions,
   };

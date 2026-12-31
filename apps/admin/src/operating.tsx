@@ -690,6 +690,46 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
           open={(r) => go('visitors', { ...version, view: 'journey', subject_ref: r.subject_ref })}
         />
       )}
+      {report === 'journey' && (body.user_id || body.subject_ref) && (
+        <div className="row">
+          <small>
+            旅程范围　{display(data.range.from)} 至 {display(data.range.to)}
+          </small>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={body.history_window >= 122}
+            onClick={() =>
+              go('visitors', {
+                view: 'journey',
+                ...version,
+                user_id: body.user_id,
+                subject_ref: body.subject_ref,
+                history_window: (body.history_window ?? 0) + 1,
+              })
+            }
+          >
+            查看此前 30 天
+          </Button>
+          {body.history_window && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                go('visitors', {
+                  view: 'journey',
+                  ...version,
+                  user_id: body.user_id,
+                  subject_ref: body.subject_ref,
+                  history_window: body.history_window > 1 ? body.history_window - 1 : undefined,
+                })
+              }
+            >
+              返回较新时段
+            </Button>
+          )}
+        </div>
+      )}
       {['journey', 'visits'].includes(report) && <JourneyRows data={data} />}
     </>
   );

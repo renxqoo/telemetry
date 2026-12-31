@@ -949,13 +949,15 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
   registerReplayRoutes(runtime, (request, environment, service, permission, additional) => {
     const { configuration, identity } = authorizeAny(request, [permission]);
     if (additional && !identity.permissions.has(additional)) throw new HttpError('forbidden');
+    if (additional === 'read:journeys' && !identity.permissions.has('read:events'))
+      throw new HttpError('forbidden');
     const access = buildProductAccess(
       request,
       configuration,
       identity,
       environment,
       service,
-      additional === 'read:errors' ? ['error'] : [],
+      additional === 'read:errors' ? ['error'] : additional === 'read:journeys' ? ['event'] : [],
     );
     if (permission === 'read:replays') access.readReplays = true;
     return access;

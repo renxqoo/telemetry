@@ -76,6 +76,7 @@ export interface BrowserIdentityManager {
   getSessionId(): string;
   touchSession(): string;
   rotateSession(): string;
+  observeDevice(change: () => void): () => void;
   rotateDevice(): string | undefined;
 }
 
@@ -148,6 +149,25 @@ export function createBrowserIdentityManager(options: {
       session = { id: crypto.randomUUID(), at: now() };
       if (useStorage) writeStorage('session', sessionStorageKey, JSON.stringify(session));
       return session.id;
+    },
+    observeDevice(change) {
+      if (!useStorage || !options.enableDeviceId || typeof window === 'undefined')
+        return () => undefined;
+      function sync() {
+        const value = readStorage('local', deviceStorageKey);
+        if (!validId(value) || value === deviceId) return;
+        deviceId = value;
+        change();
+      }
+      function storage(event: StorageEvent) {
+        if (event.key === deviceStorageKey) sync();
+      }
+      window.addEventListener('storage', storage);
+      window.addEventListener('pageshow', sync);
+      return () => {
+        window.removeEventListener('storage', storage);
+        window.removeEventListener('pageshow', sync);
+      };
     },
     rotateDevice() {
       if (!options.enableDeviceId) return undefined;

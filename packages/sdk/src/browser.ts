@@ -150,6 +150,14 @@ function browserScope(config: Pick<ReturnType<typeof configuration>, 'endpoints'
 function startBrowserClient(options: BrowserOptions, asDefault: boolean): BrowserClient {
   if (options.manualPages && (options.autoPageView || options.resolvePage))
     throw new Error('Choose automatic or manual page tracking');
+  if (
+    options.initialUserId !== undefined &&
+    (typeof options.initialUserId !== 'string' ||
+      !options.initialUserId ||
+      options.initialUserId.includes('\0') ||
+      utf8Bytes(options.initialUserId) > 128)
+  )
+    throw new Error('Invalid telemetry user ID');
   const config = configuration(options, 'browser');
   const automatic =
     config.mode === 'standard' &&
@@ -206,7 +214,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     sessionTimeoutMs: options.sessionTimeoutMs,
   });
   const utmTracker = autoContext ? createUtmTracker(persistence, scope) : undefined;
-  let userId: string | undefined;
+  let userId = options.initialUserId;
 
   function getIdentity(): BrowserIdentity {
     const deviceId = identityManager.getDeviceId();
@@ -262,11 +270,41 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
       if (before !== internal.isEnabled()) refreshPageTracking();
     },
     isEnabled: internal.isEnabled,
+    async journeyFetch(input, init) {
+      const url = new URL(input, window.location.href);
+      if (url.origin !== window.location.origin || !['http:', 'https:'].includes(url.protocol))
+        throw new TypeError('Journey requests require the same origin');
+      const headers = new Headers(init?.headers);
+      const previous = identityManager.getSessionId();
+      if (internal.isEnabled() && identityManager.touchSession() !== previous)
+        pages?.rotate('session_rotate');
+      const current = internal.isEnabled() ? pages?.request() : undefined;
+      if (current) {
+        const id = crypto.randomUUID();
+        const sent = internal.track(
+          'request_started',
+          { trigger_event_id: current.trigger },
+          { requestId: id },
+        );
+        if (sent && config.debug !== 'dry_run') {
+          headers.set('x-telemetry-request', id);
+          headers.set('x-telemetry-session', identityManager.getSessionId());
+          headers.set('x-telemetry-page', current.page);
+        }
+      }
+      return window.fetch(url, { ...init, headers, redirect: 'error', mode: 'same-origin' });
+    },
+    logout() {
+      if (userId && automatic && pageOptions.autoPageView && options.autoJourney !== false)
+        internal.track('account_logout');
+      client.reset({ resetDevice: true });
+    },
     identify(id) {
       if (id !== null && (typeof id !== 'string' || id.includes('\0') || utf8Bytes(id) > 128))
         throw new Error('Invalid telemetry user ID');
       const changed = userId !== (id ?? undefined);
       if (changed) stopPlugins();
+      if (changed && userId !== undefined) identityManager.rotateSession();
       userId = id ?? undefined;
       const previous = identityManager.getSessionId();
       identityManager.touchSession();
@@ -285,6 +323,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     getIdentity,
   };
   registerClient(client, internal);
+  internal.onClose(identityManager.observeDevice(() => client.reset()));
   function stopPageTracking() {
     pages?.stop();
     pages = undefined;
@@ -416,6 +455,16 @@ export const telemetry: DefaultTelemetry = {
   },
   trackTimerEnd(eventName, properties, context) {
     return getDefaultBrowserClient()?.trackTimerEnd(eventName, properties, context) ?? null;
+  },
+  journeyFetch(input, init) {
+    const client = getDefaultBrowserClient();
+    return client
+      ? client.journeyFetch(input, init)
+      : window.fetch(input, { ...init, mode: 'same-origin', redirect: 'error' });
+  },
+  logout() {
+    setPendingDefaultUser(null);
+    getDefaultBrowserClient()?.logout();
   },
   identify(id) {
     const client = getDefaultBrowserClient();
