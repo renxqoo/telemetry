@@ -94,6 +94,23 @@ it('keeps the last comparison bucket when only the preceding period crosses an h
     },
   );
 });
+it('defaults page events to concrete URL grouping and keeps route totals selectable', async () => {
+  await withScreen(
+    <EventReport
+      catalog={{
+        page_events: { view: ['read_article'], leave: [] },
+        page_labels: { 'page_url:https://example.org/blog/news': '技术文章 · 新闻' },
+      }}
+    />,
+    async () => {
+      const group = page.getByLabelText('分组', { exact: true });
+      await expect.element(group).toHaveValue('page_url');
+      await group.selectOptions('ctx.route');
+      await expect.element(group).toHaveValue('ctx.route');
+    },
+    { filters: { event_name: 'read_article' }, can: () => true },
+  );
+});
 it('does not offer a forbidden background job to an error-only reader', async () => {
   await withScreen(<EventReport catalog={{}} />, async (root) => {
     expect(root.querySelector('button[aria-label="订阅报告"]')).toBeNull();

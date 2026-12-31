@@ -1,5 +1,5 @@
 import type { OperationalFact as Fact } from '../../storage-contract/src/index.js';
-import type { Definitions } from './definitions.js';
+import { pageUrl, type Definitions } from './definitions.js';
 
 import type { VisitRules } from '../../protocol/src/page.js';
 export function subject(f: Fact) {
@@ -60,6 +60,7 @@ export function pageDirectory(defs: Definitions) {
         : label;
     return {
       page_key: conflict ? null : (page?.key ?? null),
+      page_url: page && !conflict ? pageUrl(page, content_id) : null,
       route: conflict ? null : (page?.route ?? null),
       content_id: conflict ? null : content_id,
       mapping,

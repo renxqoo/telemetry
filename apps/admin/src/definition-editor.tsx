@@ -18,7 +18,12 @@ const goalFields = {
   refund: '退款事件',
   refund_key: '退款键属性',
 };
-const pageFields = { key: '页面标识', label: '页面名称', route: '路由模板' };
+const pageFields = {
+  key: '页面标识',
+  label: '页面名称',
+  route: '路由模板',
+  url_template: '公开 URL（动态路径用 {content_id}）',
+};
 const roles = {
   action: '主动操作',
   activation: '确认激活',

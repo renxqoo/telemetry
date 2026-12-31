@@ -181,10 +181,26 @@ const draft = {
       route: '/models/[modelId]',
       dynamic: true,
       label: '模型详情',
+      url_template: 'https://example.org/models/{content_id}',
+      content_property: 'model_slug',
       contents: { a: '模型 A', b: '模型 B' },
     },
-    { key: 'studio', route: '/studio', label: '工作台' },
+    {
+      key: 'studio',
+      route: '/studio',
+      label: '工作台',
+      url_template: 'https://example.org/studio',
+    },
     { key: 'home', route: '/', label: '首页' },
+    {
+      key: 'article',
+      route: '/blog/[slug]',
+      label: '技术文章',
+      dynamic: true,
+      content_property: 'article_slug',
+      url_template: 'https://example.org/blog/{content_id}',
+      contents: { 文章: '文章标题' },
+    },
   ],
   actions: {
     registered: 'registration',
@@ -229,6 +245,16 @@ function page(
 }
 beforeAll(async () => {
   await request(catalog, { ...draft, pages: [...draft.pages, draft.pages[0]] }, 400);
+  for (const url_template of [
+    'https://example.org/?token=secret',
+    'https://user@example.org/{content_id}',
+    'https://example.org/{content_id}/../profile',
+    'https://example.org/static',
+    'https://example.org/{content_id}#frag',
+    'javascript:alert(1)',
+  ]) {
+    await request(catalog, { ...draft, pages: [{ ...draft.pages[0], url_template }] }, 400);
+  }
   const saved = await request(catalog, draft, 201);
   expect(saved).toMatchObject({ version: 1, revision: 2 });
   await request(catalog, draft, 409);
@@ -245,9 +271,60 @@ it('publication is idempotent, the live environment catalog resolves the configu
     page_labels: {
       'prop.page_path:/models/[modelId]': '模型详情',
       'ctx.page_key:studio': '工作台',
+      'page_url:https://example.org/models/b': '模型详情 · 模型 B',
     },
   });
   await request('analytics/pages', { ...range, definition_version: 999 }, 404);
+});
+it('event groups separate concrete URLs under one route and drill down without exposing unknown content', async () => {
+  const route = '/models/[modelId]';
+  await send([
+    event('detail_open', 6100, { route, user_id: 'reader-a', content_id: 'a' }),
+    event('detail_open', 6101, { page_key: 'model', user_id: 'reader-a', content_id: 'a' }),
+    event('detail_open', 6102, { user_id: 'reader-b' }, { page_path: route, model_slug: 'b' }),
+    event('detail_open', 6103, { route, content_id: 'private-token' }),
+    event('detail_open', 6104, { route, page_key: 'studio', content_id: 'a' }),
+    event('detail_open', 6105, { route: '/studio' }),
+    event('detail_open', 6106, { route: '/blog/[slug]' }, { article_slug: '文章' }),
+  ]);
+  const query = {
+    ...range,
+    event_name: 'detail_open',
+    time_field: 'occurred_at',
+    metric: 'unique_users',
+    group_by: ['page_url'],
+  };
+  const result = await request('analytics/query', query);
+  expect(result.rows).toHaveLength(5);
+  expect(result.rows).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        group: { page_url: 'https://example.org/models/a' },
+        event_count: 2,
+        unique_users: 1,
+      }),
+      expect.objectContaining({
+        group: { page_url: 'https://example.org/models/b' },
+        event_count: 1,
+        unique_users: 1,
+      }),
+      expect.objectContaining({
+        group: { page_url: 'https://example.org/studio' },
+        event_count: 1,
+      }),
+      expect.objectContaining({
+        group: { page_url: 'https://example.org/blog/%E6%96%87%E7%AB%A0' },
+        event_count: 1,
+      }),
+      expect.objectContaining({ group: { page_url: 'unknown' }, event_count: 2 }),
+    ]),
+  );
+  const selected = await request('analytics/query', {
+    ...query,
+    group_by: ['name'],
+    filters: [{ field: 'page_url', op: 'eq', value: 'https://example.org/models/a' }],
+  });
+  expect(selected.rows).toMatchObject([{ group: { name: 'detail_open' }, event_count: 2 }]);
 });
 it('A: late leave replaces the cumulative lower bound, missing duration is not zero', async () => {
   const a = page({ user_id: 'private-one' }),
@@ -271,6 +348,8 @@ it('A: late leave replaces the cumulative lower bound, missing duration is not z
   expect(report.rows).toHaveLength(1);
   expect(report.rows[0]).toMatchObject({
     label: '模型详情 · 模型 A',
+    route: '/models/[modelId]',
+    page_url: 'https://example.org/models/a',
     values: {
       views: 4,
       visitors: 3,
@@ -288,6 +367,9 @@ it('A: late leave replaces the cumulative lower bound, missing duration is not z
   const query = { ...range, from: at(90), to: at(500), page_key: 'model', content_id: 'a' };
   const sample = await request('analytics/visits', { ...query, status: 'complete', limit: 1 });
   expect(sample.total).toBe(2);
+  expect(sample.rows[0].page_url).toBe('https://example.org/models/a');
+  const templates = await request('analytics/pages', { ...input, group_by: 'template' });
+  expect(templates.rows[0].page_url).toBeNull();
   expect(JSON.stringify(sample)).not.toContain('private-one');
   const more = await request('analytics/visits', {
     ...query,

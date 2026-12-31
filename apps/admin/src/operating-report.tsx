@@ -85,7 +85,7 @@ export function PageRows({ data, inspect }: { data: Row; inspect?: (item: Row) =
           return (
             <span className="op-title">
               {r.label}
-              <small>{r.route ?? '请检查页面目录'}</small>
+              <small>{r.page_url ?? r.route ?? '请检查页面目录'}</small>
             </span>
           );
         if (key.startsWith('visible')) return elapsed(r[key]);
@@ -396,7 +396,7 @@ export function JourneyRows({ data }: { data: Row }) {
               </div>
               <small>
                 {r.previous && r.previous + ' → '}
-                {r.route}　{r.entry ? '入口 ' : ''}
+                {r.page_url ?? r.route}　{r.entry ? '入口 ' : ''}
                 {r.last ? '末页 ' : ''}
                 {r.ended_at
                   ? (states[r.leave_reason] ?? '离页') + ' ' + display(r.ended_at)

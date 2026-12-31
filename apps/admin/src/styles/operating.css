@@ -24,6 +24,11 @@
   gap: 5px;
   text-align: left;
 }
+.op-title small,
+.op-timeline {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .op-title meter {
   height: 8px;
   width: 100%;

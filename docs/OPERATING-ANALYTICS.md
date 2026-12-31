@@ -29,6 +29,7 @@
       "key": "model",
       "label": "模型详情",
       "route": "/models/[modelId]",
+      "url_template": "https://example.org/models/{content_id}",
       "dynamic": true,
       "content_property": "model_id",
       "contents": { "a": "模型 A", "b": "模型 B" }
@@ -67,6 +68,10 @@
   "min_coverage": 0.7
 }
 ```
+
+在页面目录的 `url_template` 填写公开的 HTTPS 规范地址。静态页填写固定地址，动态页用单独的路径段 `{content_id}` 代入已登记的公开内容标识。只有标识确实是地址中的公开片段时才应配置。模型、博客等页面可分别指定 `content_property` 为 `model_slug`、`article_slug`。通过公开内容属性解析的中文标识在 URL 中按 UTF-8 编码。禁止使用订单号、工单号、凭证、查询串或片段。地址按发布目录解析，不还原浏览器地址栏里的语言前缀、来源参数或重定向。缺少内容、未登记、模板冲突和未配置地址均不推测 URL。
+
+事件查询按 `page_url` 分组和筛选具体地址，无法解析时归入未知组。按 `ctx.route` 查看模板合计。页面分析的具体内容行、访问明细及旅程以 `page_url` 返回规范地址，`route` 保持模板含义。目录发布后可重新查询仍有公开标识的历史明细，已生成的报告快照保持原值。撤销地址映射时复制目录、清除地址并重新发布。
 
 旧记录存在独立的路径或内容属性时，显式配置 `route_property` 和每页的 `content_property`。上下文优先。新接入用受控的 `page_key`、`route`、`content_id`。不要将完整网址、搜索串、私人内容标题、账号或订单号作为页面名称。页面键与模板各自唯一，内容 ID 在该页的 contents 内唯一。目录最多 256 个页面、32 个目标，每项目最多 128 个版本。复制已发布定义后可按当前项目的页面角色重新发布。版本 0 表示无发布定义，按当前项目规则统计浏览。
 

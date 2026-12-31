@@ -25,7 +25,8 @@ export const dimensions: Record<string, string> = {
   'ctx.device_type': '设备类型',
   'ctx.browser': '浏览器',
   'ctx.os': '操作系统',
-  'ctx.route': '页面路径',
+  page_url: '具体页面 URL',
+  'ctx.route': '页面路由模板',
   'ctx.page_key': '页面标识',
   'ctx.content_id': '内容标识',
   'ctx.country': '国家',
@@ -60,11 +61,14 @@ export function availableGrains(range: Range) {
     (k) => k === 'day' || (k === 'hour' ? hours : hours * 60) <= maxRows - 1,
   );
 }
+export function hasPageUrls(catalog: Row) {
+  return Object.keys(catalog.page_labels ?? {}).some((key) => key.startsWith('page_url:'));
+}
 export function eventLabel(name: string, labels: Record<string, string>) {
   return Object.hasOwn(labels, name) ? labels[name] : name;
 }
 export function groupLabel(k: string, v: string, labels: Record<string, string>) {
-  if (v === 'unknown') return '未知';
+  if (v === 'unknown') return k === 'page_url' ? '未解析具体 URL' : '未知';
   if (k === 'name') return eventLabel(v, labels);
   const path = k + ':' + v;
   if (Object.hasOwn(labels, path)) return labels[path] + ' · ' + v;

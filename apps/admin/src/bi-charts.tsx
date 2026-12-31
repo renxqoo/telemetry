@@ -213,7 +213,7 @@ function Groups({
   home: boolean;
 }) {
   const { can, go } = useApp();
-  const [limit, setLimit] = useState(10);
+  const [limit, setLimit] = useState(dims.includes('page_url') ? maxRows : 10);
   const [trends, plot] = useState(false);
   const [expanded, expand] = useState(false);
   const key = (row: Row) => JSON.stringify(dims.map((k) => row.group[k]));
@@ -765,6 +765,7 @@ export function BiReport({
             </div>
             {home && <Geography refreshKey={refreshKey} />}
             <Groups
+              key={dims.join('|')}
               query={detail}
               data={groups}
               home={home}

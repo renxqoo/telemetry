@@ -1,6 +1,7 @@
 import { pageRules, type VisitRules } from '../../protocol/src/page.js';
 import { z } from 'zod';
 import { isValidInstant, redactText, validPageField } from '../../protocol/src/index.js';
+import type { AnalyticsGenericQuery } from '../../storage-contract/src/index.js';
 import type { ProjectConfiguration } from './config.js';
 import { HttpError } from './errors.js';
 
@@ -14,7 +15,28 @@ const text = z
   .min(1)
   .max(128)
   .refine((v) => !/[\p{Cc}<>]/u.test(v) && !redactText(v).redacted);
-const content = z.string().refine((v) => validPageField('content_id', v));
+const content = z
+  .string()
+  .max(128)
+  .refine(
+    (v) =>
+      validPageField('content_id', v) ||
+      (/^[\p{L}\p{N}_~-][\p{L}\p{M}\p{N}_-]*$/u.test(v) &&
+        !Object.hasOwn(Object.prototype, v) &&
+        !redactText(v).redacted),
+  );
+const slot = '{content_id}';
+function validTemplate(template: string, dynamic: boolean) {
+  const url = URL.parse(template);
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
+    return false;
+  const parts = template.slice(url.origin.length).split('/');
+  return (
+    template.startsWith(url.origin + '/') &&
+    parts.filter((p) => p === slot).length === Number(dynamic) &&
+    parts.every((p) => p === slot || (/^[a-zA-Z0-9_.~-]*$/.test(p) && p !== '.' && p !== '..'))
+  );
+}
 const page = z
   .strictObject({
     key: name,
@@ -24,9 +46,11 @@ const page = z
       .regex(/^\/[a-zA-Z0-9_./:[\]-]{0,255}$/)
       .refine((v) => !redactText(v).redacted),
     dynamic: z.boolean().default(false),
+    url_template: z.string().min(1).max(384).optional(),
     content_property: name.optional(),
     contents: z.record(content, text).default({}),
   })
+  .refine((p) => !p.url_template || validTemplate(p.url_template, p.dynamic))
   .refine((p) => p.dynamic || (!p.content_property && !Object.keys(p.contents).length));
 const goal = z
   .strictObject({
@@ -109,6 +133,42 @@ export const definitionHistory = z
   .max(128)
   .refine((ds) => ds.every((d, i) => d.version > (ds[i - 1]?.version ?? 0)));
 export type Definitions = z.infer<typeof definition> & { version: number; rules: VisitRules };
+type Page = Definitions['pages'][number];
+export function pageUrl(page: Page, id: string | null) {
+  if (!page.url_template) return null;
+  if (!page.dynamic) return page.url_template;
+  return id && Object.hasOwn(page.contents, id)
+    ? page.url_template.replace(slot, encodeURIComponent(id))
+    : null;
+}
+export function resolveQueryPages(
+  input: AnalyticsGenericQuery,
+  project: ProjectConfiguration,
+  environment: string,
+): AnalyticsGenericQuery {
+  if (!input.group_by?.includes('page_url') && !input.filters?.some((f) => f.field === 'page_url'))
+    return input;
+  const d = definitions(project, environment);
+  const pages = d.pages.filter((p) => p.url_template);
+  return {
+    ...input,
+    page_directory: {
+      route_property: d.route_property,
+      routes: Object.fromEntries(pages.map((p) => [p.route, p.key])),
+      pages: Object.fromEntries(
+        pages.map((p) => [
+          p.key,
+          {
+            route: p.route,
+            content_property: p.content_property,
+            url: pageUrl(p, null),
+            contents: Object.fromEntries(Object.keys(p.contents).map((id) => [id, pageUrl(p, id)])),
+          },
+        ]),
+      ),
+    },
+  };
+}
 export function definitions(
   project: ProjectConfiguration,
   environment: string,

@@ -14,7 +14,7 @@ import {
 import { isAnalysisKind } from '../../protocol/src/analysis-alert.js';
 import { governanceQuery, candidateProject, governanceReport } from './event-governance.js';
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
-import { definitionDraft, publishDefinition } from './definitions.js';
+import { definitionDraft, publishDefinition, resolveQueryPages } from './definitions.js';
 import { pageRules } from '../../protocol/src/page.js';
 import { registerOperatingRoutes } from './operating-routes.js';
 import { registerReplayRoutes } from './replay-routes.js';
@@ -257,6 +257,14 @@ const retentionOptions = z.strictObject({
   granularity: z.enum(['day', 'week', 'month']).optional(),
 });
 
+const urlValue = z.string().max(2048);
+const queryFilter = z.union([
+  analyticsFilterSchema,
+  analyticsFilterSchema.extend({
+    field: z.literal('page_url'),
+    value: z.union([urlValue, z.array(urlValue).min(1).max(64)]),
+  }),
+]);
 export const analyticsQuerySchema = z.strictObject({
   ...audienceFields,
   compare: z
@@ -287,7 +295,7 @@ export const analyticsQuerySchema = z.strictObject({
     ])
     .default('count'),
   metric_property: z.string().min(1).max(128).optional(),
-  filters: z.array(analyticsFilterSchema).max(16).optional(),
+  filters: z.array(queryFilter).max(16).optional(),
   group_by: z.array(z.string().min(1).max(128)).max(3).optional(),
   granularity: z.enum(['minute', 'hour', 'day']).optional(),
   limit: z.number().int().min(1).max(200).default(50),
@@ -1475,7 +1483,11 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     const queued = await enqueueAnalysis(runtime, request, { kind: 'query', input }, access);
     if (queued) return queued;
     const response = await runHeavyAnalytics(request, configuration, (op) =>
-      store.analytics!.query(input, access, op),
+      store.analytics!.query(
+        resolveQueryPages(input, identity.project, body.environment),
+        access,
+        op,
+      ),
     );
     return jsonResponse(
       withConsoleRetention(response, identity, configuration.retention.event_days, runtime.now()),

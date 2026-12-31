@@ -430,7 +430,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
           {selected && (
             <Drawer
               name={selected.label}
-              desc={selected.route ?? '未映射到已发布的页面目录'}
+              desc={selected.page_url ?? selected.route ?? '未映射到已发布的页面目录'}
               close={() => choose(undefined)}
             >
               <PageNumbers data={{ ...data, totals: selected }} />
@@ -610,7 +610,12 @@ export default function Operating() {
   const report =
     page === 'visitors' && ['visits', 'journey'].includes(filters.view) ? filters.view : page;
   const { view: _view, board: _board, revision: _revision, index: _index, ...selected } = filters;
-  const body = { ...scope, ...range, ...selected };
+  const body = {
+    ...scope,
+    ...range,
+    ...(page === 'pages' && { group_by: 'content' }),
+    ...selected,
+  };
   const path = 'analytics/' + report;
   const id = JSON.stringify([project.id, session.id, path, body]);
   const items = id === trail.id ? trail.items : [];
@@ -650,7 +655,7 @@ export default function Operating() {
       {page === 'pages' && (
         <Tabs
           values={['页面模板', '具体内容']}
-          current={filters.group_by === 'content' ? '具体内容' : '页面模板'}
+          current={body.group_by === 'content' ? '具体内容' : '页面模板'}
           change={(v) => go(page, { group_by: v === '具体内容' ? 'content' : 'template' })}
         />
       )}

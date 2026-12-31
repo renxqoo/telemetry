@@ -209,6 +209,7 @@ export function groupFields(catalog: Row, event?: string) {
     ),
   };
   delete opts.error_code;
+  delete opts.page_url;
   return opts;
 }
 export function BehaviorForm({

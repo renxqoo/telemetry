@@ -1,4 +1,4 @@
-import { definitions } from './definitions.js';
+import { definitions, pageUrl } from './definitions.js';
 import { z } from 'zod';
 import { isValidInstant } from '../../protocol/src/index.js';
 import { logLevels } from '../../protocol/src/types.js';
@@ -14,6 +14,14 @@ function pageLabels(project: ProjectConfiguration, environment: string) {
   return Object.fromEntries(
     d.pages.flatMap((p) => [
       ['ctx.route:' + p.route, p.label],
+      ...(p.url_template
+        ? p.dynamic
+          ? Object.entries(p.contents).map(([id, title]) => [
+              'page_url:' + pageUrl(p, id),
+              p.label + ' · ' + title,
+            ])
+          : [['page_url:' + p.url_template, p.label]]
+        : []),
       ['ctx.page_key:' + p.key, p.label],
       ...(d.route_property ? [['prop.' + d.route_property + ':' + p.route, p.label]] : []),
     ]),
@@ -216,6 +224,7 @@ export function registerMonitoring(
       ...(p.has('read:events') && {
         events: project.events,
         page_labels: pageLabels(project, q.environment),
+        page_events: definitions(project, q.environment).rules,
         event_labels: Object.fromEntries(
           Object.entries(project.event_metadata ?? {}).map(([name, meta]) => [
             name,

@@ -2165,7 +2165,7 @@ LIMIT $10`,
           whereParts.push(`e.name=ANY($${params.push(input.event_names)}::text[])`);
         if (cohort)
           whereParts.push(`(${audienceAccountSql} IN (SELECT user_id FROM cohort)) IS TRUE`);
-        const filterBuilt = buildFilterClauses(input.filters, params);
+        const filterBuilt = buildFilterClauses(input.filters, params, input.page_directory);
         whereParts.push(...filterBuilt.clauses);
         let needsProfile = filterBuilt.needsProfile;
 
@@ -2193,7 +2193,7 @@ LIMIT $10`,
         const groupAliases: { alias: string; field: string }[] = [];
         for (let i = 0; i < groupBy.length; i += 1) {
           const field = groupBy[i]!;
-          const resolved = resolveFieldExpr(field, params);
+          const resolved = resolveFieldExpr(field, params, input.page_directory);
           needsProfile ||= resolved.needsProfile;
           const alias = `g_${i}`;
           innerGroupSelects.push(`COALESCE(NULLIF(${resolved.expr},''), 'unknown') AS ${alias}`);

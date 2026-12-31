@@ -1,6 +1,6 @@
 import { accountJoinSql, accountIdSql } from './accounts-sql.js';
 import type { AnalyticsFilter } from '../../protocol/src/types.js';
-import { StoreError } from '../../storage-contract/src/index.js';
+import { StoreError, type AnalyticsGenericQuery } from '../../storage-contract/src/index.js';
 import { sqlRelationCatalog } from '../../protocol/src/sql-schema.js';
 
 export function analyticsActorSql(account: string, device: string, session: string) {
@@ -80,7 +80,21 @@ export interface ResolvedField {
   needsProfile: boolean;
 }
 
-export function resolveFieldExpr(field: string, params: unknown[]): ResolvedField {
+type PageDirectory = AnalyticsGenericQuery['page_directory'];
+function pageUrlExpr(directory: NonNullable<PageDirectory>, params: unknown[]) {
+  const catalog = `$${params.push(directory)}::jsonb`;
+  return `(SELECT COALESCE(page->>'url',page->'contents'->>COALESCE(e.context->>'content_id',e.properties->>(page->>'content_property')))
+ FROM (SELECT COALESCE(e.context->>'route',e.properties->>(${catalog}->>'route_property')) AS route) r
+ CROSS JOIN LATERAL (SELECT ${catalog}->'pages'->COALESCE(e.context->>'page_key',${catalog}->'routes'->>r.route) AS page) p
+ WHERE r.route IS NULL OR page->>'route'=r.route)`;
+}
+export function resolveFieldExpr(
+  field: string,
+  params: unknown[],
+  directory?: PageDirectory,
+): ResolvedField {
+  if (field === 'page_url' && directory)
+    return { expr: pageUrlExpr(directory, params), needsProfile: false };
   if (field === 'service') return { expr: 'e.service', needsProfile: false };
   if (field === 'source') return { expr: 'e.source', needsProfile: false };
   if (field === 'release') return { expr: 'e.release', needsProfile: false };
@@ -121,13 +135,14 @@ export function resolveFieldExpr(field: string, params: unknown[]): ResolvedFiel
 export function buildFilterClauses(
   filters: AnalyticsFilter[] | undefined,
   params: unknown[],
+  directory?: PageDirectory,
 ): { clauses: string[]; needsProfile: boolean } {
   if (!filters || filters.length === 0) return { clauses: [], needsProfile: false };
   if (filters.length > 16) throw new StoreError('invalid_request');
   const clauses: string[] = [];
   let needsProfile = false;
   for (const filter of filters) {
-    const resolved = resolveFieldExpr(filter.field, params);
+    const resolved = resolveFieldExpr(filter.field, params, directory);
     needsProfile ||= resolved.needsProfile;
     const { expr, jsonExpr } = resolved;
     const jsonNumber = jsonExpr

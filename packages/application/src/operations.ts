@@ -311,6 +311,7 @@ export async function operations(
         return {
           ...grouping(p),
           route: p.route,
+          page_url: content || p.mapping === 'static' ? p.page_url : null,
           label: content ? p.title : p.label,
           ...stats(list, model, errors),
         };
@@ -454,6 +455,7 @@ export async function operations(
       page_key: v.page.page_key,
       content_id: v.page.content_id,
       route: v.page.route,
+      page_url: v.page.page_url,
       mapping: v.page.mapping,
       continuation: v.continuation,
       entered_at: v.start.occurred_at,

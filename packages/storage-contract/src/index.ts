@@ -603,6 +603,19 @@ export interface AnalyticsFunnelQuery extends AudienceSelection {
 }
 
 export interface AnalyticsGenericQuery extends AudienceSelection {
+  page_directory?: {
+    route_property?: string;
+    routes: Record<string, string>;
+    pages: Record<
+      string,
+      {
+        route: string;
+        content_property?: string;
+        url: string | null;
+        contents: Record<string, string | null>;
+      }
+    >;
+  };
   event_names?: string[];
   time_field?: AnalyticsTimeField;
   time_zone?: string;

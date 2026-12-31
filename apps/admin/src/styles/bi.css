@@ -323,8 +323,9 @@
 }
 .bi-groupname {
   display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 .bi-bar {
   position: relative;

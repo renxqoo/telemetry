@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { resolveQueryPages } from './definitions.js';
 import { operations } from './operations.js';
 import { governanceReport } from './event-governance.js';
 import {
@@ -179,7 +180,11 @@ async function compute(
   if (task.kind === 'query')
     return {
       result: withConsoleRetention(
-        await store.analytics.query(task.input, access, op),
+        await store.analytics.query(
+          resolveQueryPages(task.input, owner.project, access.environment),
+          access,
+          op,
+        ),
         owner,
         days,
         Date.now(),

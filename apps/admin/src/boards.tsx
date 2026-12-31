@@ -458,7 +458,7 @@ export function BoardPlots({ board }: { board: Row }) {
     return () => window.removeEventListener('keydown', escape);
   }, [presenting]);
   if (!valid) return <Empty text="请切换到看板绑定的环境和服务" />;
-  const labels = catalog.data?.event_labels ?? {};
+  const labels = { ...catalog.data?.event_labels, ...catalog.data?.page_labels };
   function open(p: Row, drill?: Row) {
     select(d.service ?? '');
     if (p.operating)

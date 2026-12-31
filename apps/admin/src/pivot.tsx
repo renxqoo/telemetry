@@ -3,7 +3,16 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Button, Panel, Result, DataTable, Empty, useApp, useData } from './common';
 import { EventChoice, FieldSelect, groupFields } from './behavior';
-import { metrics, metricValue, maxRows, groupLabel, downloadCsv, basic } from './bi-data';
+import {
+  metrics,
+  dimensions,
+  hasPageUrls,
+  metricValue,
+  maxRows,
+  groupLabel,
+  downloadCsv,
+  basic,
+} from './bi-data';
 import { type Row, display } from './model';
 import { compact } from './editor';
 import { SavePanel } from './report-tools';
@@ -63,6 +72,7 @@ export function Pivot() {
   const [conditions, changeConditions] = useState<Row[]>(initial?.filters ?? []);
   const [a, b] = axes;
   const fields = groupFields(catalog.data ?? {}, event);
+  if (hasPageUrls(catalog.data ?? {})) fields.page_url = dimensions.page_url;
   const def = compact({
     kind: 'event',
     metric,
@@ -73,7 +83,7 @@ export function Pivot() {
   });
   useRememberAnalysis(draft, { def });
   const result = useGrouped(def);
-  const labels = catalog.data?.event_labels ?? {};
+  const labels = { ...catalog.data?.event_labels, ...catalog.data?.page_labels };
   const axis = (k: string, x: string) => groupLabel(k, x, labels);
   function dimension(i: number) {
     return (

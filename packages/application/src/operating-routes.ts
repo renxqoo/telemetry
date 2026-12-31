@@ -8,7 +8,7 @@ import { parse } from './console-page.js';
 import { HttpError } from './errors.js';
 import { hash } from './security.js';
 import { queryParam, jsonResponse } from './http.js';
-import { definitions, publishDefinition } from './definitions.js';
+import { definitions, publishDefinition, resolveQueryPages } from './definitions.js';
 import type { ProductRoutesRuntime, analyticsQuerySchema } from './product-routes.js';
 import { migrationRequest, previewMigration } from './report-migration.js';
 import { operations, operationsQuery, operationalFilters } from './operations.js';
@@ -193,7 +193,13 @@ export function registerOperatingRoutes(
           const input = { ...query, ...range };
           return compare(
             { kind: 'query', input },
-            { ...(await analytics.query(input, access, op)) },
+            {
+              ...(await analytics.query(
+                resolveQueryPages(input, project, q.environment),
+                access,
+                op,
+              )),
+            },
           );
         }
         if (panel.operating && (panel.metric === 'pages' || panel.metric === 'indicators')) {

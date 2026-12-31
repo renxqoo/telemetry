@@ -6,7 +6,15 @@ import { compact, JsonInput } from './editor';
 import { useAnalysisDraft, useRememberAnalysis } from './analysis-draft';
 import { homePreference, encode, type Row } from './model';
 import { BiReport } from './bi-charts';
-import { basic, dimensions, eventLabel, metrics, comparisons, availableGrains } from './bi-data';
+import {
+  basic,
+  dimensions,
+  hasPageUrls,
+  eventLabel,
+  metrics,
+  comparisons,
+  availableGrains,
+} from './bi-data';
 import { SavePanel, Subscription } from './report-tools';
 import { MetricShelf, Presets, dragMetric } from './analysis-presets';
 
@@ -64,7 +72,7 @@ function validFilter(row: Row) {
     return false;
   const scalar = (v: unknown) =>
     typeof v === 'string'
-      ? !!v.trim() && v.length <= 256
+      ? !!v.trim() && v.length <= (row.field === 'page_url' ? 2048 : 256)
       : typeof v === 'boolean' || Number.isFinite(v) || v === null;
   if (row.op === 'exists') return true;
   if (row.op === 'in')
@@ -428,6 +436,14 @@ export function BusinessOverview() {
 export function EventReport({ home = false, catalog }: { home?: boolean; catalog: Row }) {
   const { go, range, filters, can, notify } = useApp();
   const labels = { ...catalog.event_labels, ...catalog.page_labels };
+  const hasUrls = hasPageUrls(catalog);
+  function eventGroup(name: string) {
+    if (!name) return 'name';
+    const events = catalog.page_events;
+    return hasUrls && (events?.view?.includes(name) || events?.leave?.includes(name))
+      ? 'page_url'
+      : 'service';
+  }
 
   const defaults = {
     kind: can('read:events') ? 'event' : 'error',
@@ -450,7 +466,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
       compare: filters.compare ?? (filters.report ? '' : defaults.compare),
       event_name: filters.event_name ?? '',
       filters: filters.conditions ?? [],
-      group_by: filters.event_name ? ['service'] : defaults.group_by,
+      group_by: [eventGroup(filters.event_name)],
       ...filters.report,
     },
   );
@@ -476,10 +492,11 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
     ...Object.fromEntries(properties.map((k) => ['prop.' + k, '属性 · ' + k])),
   };
   if (value.kind === 'event') delete fields.error_code;
+  if (!hasUrls || value.kind !== 'event') delete fields.page_url;
   const changeEvent = (v: string) => {
     update({
       event_name: v,
-      group_by: [v ? 'service' : 'name'],
+      group_by: [eventGroup(v)],
       metric_property: '',
       metric: basic.includes(value.metric) ? value.metric : 'count',
     });
@@ -529,7 +546,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
       return;
     }
     if (dims.length === 1 && dims[0] === 'name') {
-      update({ event_name: row.group.name, group_by: ['service'] });
+      update({ event_name: row.group.name, group_by: [eventGroup(row.group.name)] });
       return;
     }
     if (value.filters.length + conditions.length > 16) {
