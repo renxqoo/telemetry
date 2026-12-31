@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -17,9 +18,20 @@ import (
 	"time"
 )
 
+func propertyInts(seed uint64, runs, low, high int, edges ...int) []int {
+	rng := rand.New(rand.NewPCG(seed, seed+1))
+	for range runs {
+		n := low + rng.IntN(high-low+1)
+		if !slices.Contains(edges, n) {
+			edges = append(edges, n)
+		}
+	}
+	return edges
+}
+
 func TestPropertyQueuedReplaysDoNotInvalidateBatch(t *testing.T) {
-	for _, copies := range []int{2, 3, 7} {
-		for _, batchSize := range []int{2, 5} {
+	for _, copies := range propertyInts(120, 3, 2, 10, 2, 3, 7) {
+		for _, batchSize := range propertyInts(121, 2, 2, 20, 2, 5) {
 			t.Run(fmt.Sprintf("copies=%d/batch=%d", copies, batchSize), func(t *testing.T) {
 				var invalid, matches atomic.Int32
 				id := DeterministicEventID(t.Name())
@@ -64,21 +76,62 @@ func TestPropertyQueuedReplaysDoNotInvalidateBatch(t *testing.T) {
 }
 
 func TestPropertyProfileMutationDoesNotReplayUnknownOutcome(t *testing.T) {
-	for _, outcome := range []string{"disconnect", "proxy", "unknown", "not_committed"} {
-		t.Run(outcome, func(t *testing.T) {
-			var firstCalls, nextCalls atomic.Int32
-			first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				firstCalls.Add(1)
-				if outcome == "disconnect" {
-					panic(http.ErrAbortHandler)
-				}
-				if outcome == "proxy" {
-					w.WriteHeader(http.StatusBadGateway)
-					return
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = fmt.Fprintf(w, `{"request_id":"00000000-0000-4000-8000-000000000001","error":{"code":"storage_unavailable","message":"Unavailable","retryable":true,"outcome":%q}}`, outcome)
+	for _, delta := range propertyInts(122, 3, 2, 5000, 1) {
+		t.Run(fmt.Sprint(delta), func(t *testing.T) {
+			for _, outcome := range []string{"disconnect", "proxy", "unknown", "not_committed"} {
+				t.Run(outcome, func(t *testing.T) {
+					var firstCalls, nextCalls atomic.Int32
+					first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						firstCalls.Add(1)
+						if outcome == "disconnect" {
+							panic(http.ErrAbortHandler)
+						}
+						if outcome == "proxy" {
+							w.WriteHeader(http.StatusBadGateway)
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = fmt.Fprintf(w, `{"request_id":"00000000-0000-4000-8000-000000000001","error":{"code":"storage_unavailable","message":"Unavailable","retryable":true,"outcome":%q}}`, outcome)
+					}))
+					defer first.Close()
+					next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						nextCalls.Add(1)
+						w.WriteHeader(http.StatusOK)
+					}))
+					defer next.Close()
+					options := baseClientOpts(first.URL)
+					options.Endpoints = append(options.Endpoints, next.URL)
+					client, err := NewClient(options)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer client.Close(context.Background())
+					err = client.ProfileIncrement(context.Background(), "person", map[string]float64{"visits": float64(delta)})
+					wantNext := int32(0)
+					if outcome == "not_committed" {
+						wantNext = 1
+					}
+					if firstCalls.Load() != 1 || nextCalls.Load() != wantNext || (err == nil) != (wantNext == 1) {
+						t.Fatalf("first calls %d, next calls %d, error %v", firstCalls.Load(), nextCalls.Load(), err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPropertyClosingCancelsProfileRequests(t *testing.T) {
+	for _, delta := range propertyInts(123, 2, 2, 5000, 1) {
+		t.Run(fmt.Sprint(delta), func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			canceled := make(chan struct{}, 1)
+			var nextCalls atomic.Int32
+			first := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				_, _ = readTestRequestBody(r)
+				started <- struct{}{}
+				<-r.Context().Done()
+				canceled <- struct{}{}
 			}))
 			defer first.Close()
 			next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -92,71 +145,38 @@ func TestPropertyProfileMutationDoesNotReplayUnknownOutcome(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer client.Close(context.Background())
-			err = client.ProfileIncrement(context.Background(), "person", map[string]float64{"visits": 1})
-			wantNext := int32(0)
-			if outcome == "not_committed" {
-				wantNext = 1
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			defer first.CloseClientConnections()
+			result := make(chan error, 1)
+			go func() {
+				result <- client.ProfileIncrement(context.Background(), "person", map[string]float64{"visits": float64(delta)})
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("profile request did not start")
 			}
-			if firstCalls.Load() != 1 || nextCalls.Load() != wantNext || (err == nil) != (wantNext == 1) {
-				t.Fatalf("first calls %d, next calls %d, error %v", firstCalls.Load(), nextCalls.Load(), err)
+			client.Close(ctx)
+			select {
+			case <-canceled:
+			case <-ctx.Done():
+				t.Fatal("closing did not cancel the active request")
+			}
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) || nextCalls.Load() != 0 {
+					t.Fatalf("profile error %v, follow-up calls %d", err, nextCalls.Load())
+				}
+			case <-ctx.Done():
+				t.Fatal("canceled profile call did not exit")
 			}
 		})
 	}
 }
 
-func TestPropertyClosingCancelsProfileRequests(t *testing.T) {
-	started := make(chan struct{}, 1)
-	canceled := make(chan struct{}, 1)
-	var nextCalls atomic.Int32
-	first := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		_, _ = readTestRequestBody(r)
-		started <- struct{}{}
-		<-r.Context().Done()
-		canceled <- struct{}{}
-	}))
-	defer first.Close()
-	next := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		nextCalls.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer next.Close()
-	options := baseClientOpts(first.URL)
-	options.Endpoints = append(options.Endpoints, next.URL)
-	client, err := NewClient(options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	defer first.CloseClientConnections()
-	result := make(chan error, 1)
-	go func() {
-		result <- client.ProfileIncrement(context.Background(), "person", map[string]float64{"visits": 1})
-	}()
-	select {
-	case <-started:
-	case <-ctx.Done():
-		t.Fatal("profile request did not start")
-	}
-	client.Close(ctx)
-	select {
-	case <-canceled:
-	case <-ctx.Done():
-		t.Fatal("closing did not cancel the active request")
-	}
-	select {
-	case err := <-result:
-		if !errors.Is(err, context.Canceled) || nextCalls.Load() != 0 {
-			t.Fatalf("profile error %v, follow-up calls %d", err, nextCalls.Load())
-		}
-	case <-ctx.Done():
-		t.Fatal("canceled profile call did not exit")
-	}
-}
-
 func TestPropertyConcurrentCaptureOfSameErrorHasOneIdentity(t *testing.T) {
-	for _, count := range []int{2, 3, 8, 17} {
+	for _, count := range propertyInts(124, 6, 2, 31, 2, 3, 8, 17) {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			var sent atomic.Int32
 			server := httptest.NewServer(makeAckHandler(t, newUUIDv4(), func(env wireEnvelope, _ http.Header) {
@@ -233,7 +253,11 @@ func TestPropertyMissingOrPanickingErrorMetadataDoesNotPanic(t *testing.T) {
 			t.Errorf("missing error was assigned identity %q", id)
 		}
 	}
-	for _, err := range []error{&failingErrorMetadata{}, fmt.Errorf("wrapped: %w", &failingErrorMetadata{})} {
+	for _, depth := range propertyInts(125, 5, 2, 20, 0, 1) {
+		var err error = &failingErrorMetadata{}
+		for range depth {
+			err = fmt.Errorf("wrapped: %w", err)
+		}
 		if id := client.CaptureError(context.Background(), err, nil); id == "" {
 			t.Errorf("error without usable metadata was dropped")
 		}
@@ -272,7 +296,7 @@ func startPropertyTracer(t *testing.T, inspect func([]byte)) *Tracer {
 }
 
 func TestPropertyClosedTracerHandlesCannotRetainUpdates(t *testing.T) {
-	for _, count := range []int{1, 3, 12} {
+	for _, count := range propertyInts(126, 5, 2, 23, 1, 3, 12) {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			tracer := startPropertyTracer(t, nil)
 			spans := make([]*Span, count)
@@ -304,7 +328,8 @@ func TestPropertyRejectedAttributesDoNotAllocateProportionalToInputSize(t *testi
 	bodies := make(chan string, 1)
 	tracer := startPropertyTracer(t, func(body []byte) { bodies <- string(body) })
 	_, span := tracer.StartSpan(context.Background(), StartSpanOptions{Name: "bounded"})
-	for _, size := range []int{1 << 15, 1 << 16} {
+	sizes := propertyInts(127, 2, 1<<14, 1<<16, 1<<15, 1<<16)
+	for _, size := range sizes {
 		binary := make([]byte, size*256)
 		elements := make([]AttributeValue, size)
 		for _, attribute := range []func() Attribute{
@@ -324,39 +349,43 @@ func TestPropertyRejectedAttributesDoNotAllocateProportionalToInputSize(t *testi
 	if flushed := tracer.Flush(context.Background()); flushed.ConfirmedSpans != 1 {
 		t.Fatalf("expected one exported span: %+v", flushed)
 	}
-	if body := <-bodies; !strings.Contains(body, `"droppedAttributesCount":4`) {
+	if body := <-bodies; !strings.Contains(body, fmt.Sprintf(`"droppedAttributesCount":%d`, 2*len(sizes))) {
 		t.Errorf("oversized attributes were not all rejected: %s", body)
 	}
 }
 
 func TestPropertyReturnedErrorsAndSpecialDoublesReachOTLPWithoutErrorText(t *testing.T) {
-	for kind, value := range map[string]float64{"NaN": math.NaN(), "Infinity": math.Inf(1), "-Infinity": math.Inf(-1)} {
-		t.Run(kind, func(t *testing.T) {
-			bodies := make(chan string, 1)
-			tracer := startPropertyTracer(t, func(body []byte) { bodies <- string(body) })
-			expected := errors.New("callback error text")
-			err := tracer.WithSpan(context.Background(), StartSpanOptions{Name: "work"}, func(_ context.Context, span *Span) error {
-				span.SetAttribute(Float64Attr("counter", value))
-				return expected
-			})
-			if err != expected {
-				t.Fatalf("callback error identity changed: %v", err)
-			}
-			if flushed := tracer.Flush(context.Background()); flushed.ConfirmedSpans != 1 {
-				t.Fatalf("expected one exported span: %+v", flushed)
-			}
-			body := <-bodies
-			if !strings.Contains(body, `"status":{"code":2`) ||
-				!strings.Contains(body, fmt.Sprintf(`"doubleValue":%q`, kind)) ||
-				strings.Contains(body, expected.Error()) {
-				t.Errorf("invalid OTLP status, special value or privacy: %s", body)
+	for _, extra := range propertyInts(128, 3, 1, 255, 0) {
+		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+			for kind, value := range map[string]float64{"NaN": math.NaN(), "Infinity": math.Inf(1), "-Infinity": math.Inf(-1)} {
+				t.Run(kind, func(t *testing.T) {
+					bodies := make(chan string, 1)
+					tracer := startPropertyTracer(t, func(body []byte) { bodies <- string(body) })
+					expected := errors.New("callback error text" + strings.Repeat("x", extra))
+					err := tracer.WithSpan(context.Background(), StartSpanOptions{Name: "work"}, func(_ context.Context, span *Span) error {
+						span.SetAttribute(Float64Attr("counter", value))
+						return expected
+					})
+					if err != expected {
+						t.Fatalf("callback error identity changed: %v", err)
+					}
+					if flushed := tracer.Flush(context.Background()); flushed.ConfirmedSpans != 1 {
+						t.Fatalf("expected one exported span: %+v", flushed)
+					}
+					body := <-bodies
+					if !strings.Contains(body, `"status":{"code":2`) ||
+						!strings.Contains(body, fmt.Sprintf(`"doubleValue":%q`, kind)) ||
+						strings.Contains(body, expected.Error()) {
+						t.Errorf("invalid OTLP status, special value or privacy: %s", body)
+					}
+				})
 			}
 		})
 	}
 }
 
 func TestPropertyFlushingHTTPResponsePreservesItsCommittedStatus(t *testing.T) {
-	for _, lateStatus := range []int{http.StatusCreated, http.StatusNotFound, http.StatusServiceUnavailable, 0} {
+	for _, lateStatus := range propertyInts(129, 6, 201, 599, http.StatusCreated, http.StatusNotFound, http.StatusServiceUnavailable, 0) {
 		t.Run(fmt.Sprint(lateStatus), func(t *testing.T) {
 			bodies := make(chan string, 1)
 			tracer := startPropertyTracer(t, func(body []byte) { bodies <- string(body) })
@@ -392,157 +421,165 @@ func TestPropertyFlushingHTTPResponsePreservesItsCommittedStatus(t *testing.T) {
 }
 
 func TestPropertyGoProxyNonJSON400DropsImmediately(t *testing.T) {
-	for _, body := range []string{"<html>400 Bad Request</html>", "plain bad request", `{"unexpected":true}`} {
-		t.Run(body, func(t *testing.T) {
-			var calls atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				calls.Add(1)
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(body))
-			}))
-			defer srv.Close()
-			client, err := NewClient(ClientOptions{
-				Endpoints:   []string{srv.URL, srv.URL},
-				WriteToken:  "writer.01234567890123456789012345678901",
-				Environment: "production",
-				Service:     "api",
-				Release:     "1.0.0",
-				BuildID:     "b1",
-				Events:      map[string]PropertyDefinitions{"evt": {}},
-				Limits:      Limits{MaxAttempts: 4, RetryBase: time.Millisecond, RetryMax: 2 * time.Millisecond},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer client.Close(context.Background())
-			client.Track(context.Background(), "evt", nil, nil)
-			res := client.Flush(context.Background())
-			if calls.Load() != 1 || res.DroppedCount != 1 {
-				t.Fatalf("expected single terminal 400 drop, got calls=%d dropped=%d", calls.Load(), res.DroppedCount)
+	for _, padding := range propertyInts(130, 3, 1, 3000, 0) {
+		t.Run(fmt.Sprint(padding), func(t *testing.T) {
+			for _, body := range []string{"<html>400 Bad Request</html>", "plain bad request", `{"unexpected":true}`} {
+				t.Run(body, func(t *testing.T) {
+					var calls atomic.Int32
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						calls.Add(1)
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(body + strings.Repeat(" ", padding)))
+					}))
+					defer srv.Close()
+					client, err := NewClient(ClientOptions{
+						Endpoints:   []string{srv.URL, srv.URL},
+						WriteToken:  "writer.01234567890123456789012345678901",
+						Environment: "production",
+						Service:     "api",
+						Release:     "1.0.0",
+						BuildID:     "b1",
+						Events:      map[string]PropertyDefinitions{"evt": {}},
+						Limits:      Limits{MaxAttempts: 4, RetryBase: time.Millisecond, RetryMax: 2 * time.Millisecond},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer client.Close(context.Background())
+					client.Track(context.Background(), "evt", nil, nil)
+					res := client.Flush(context.Background())
+					if calls.Load() != 1 || res.DroppedCount != 1 {
+						t.Fatalf("expected single terminal 400 drop, got calls=%d dropped=%d", calls.Load(), res.DroppedCount)
+					}
+				})
 			}
 		})
 	}
 }
 
 func TestPropertyGoRunFilterDeepRecursionAndCrossClientIsolation(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, err := readTestRequestBody(r)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var env wireEnvelope
-		if err := json.Unmarshal(raw, &env); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		acks := make([]wireAckItem, len(env.Events))
-		for i, ev := range env.Events {
-			acks[i] = wireAckItem{
-				ID:          ev.ID,
-				Status:      "stored",
-				ReceivedAt:  "2026-11-01T00:00:00.000Z",
-				RetainUntil: "2026-12-01T00:00:00.000Z",
+	for _, depth := range propertyInts(131, 4, 2, 120, 45) {
+		t.Run(fmt.Sprint(depth), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := readTestRequestBody(r)
+				if err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var env wireEnvelope
+				if err := json.Unmarshal(raw, &env); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				acks := make([]wireAckItem, len(env.Events))
+				for i, ev := range env.Events {
+					acks[i] = wireAckItem{
+						ID:          ev.ID,
+						Status:      "stored",
+						ReceivedAt:  "2026-11-01T00:00:00.000Z",
+						RetainUntil: "2026-12-01T00:00:00.000Z",
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(wireIngestResponse{
+					RequestID:    "00000000-0000-4000-8000-000000000001",
+					ProjectID:    "11111111-1111-4111-8111-111111111111",
+					Environment:  env.Environment,
+					Source:       "server",
+					Service:      env.Service,
+					Acknowledged: acks,
+				})
+			}))
+			defer srv.Close()
+
+			var selfClient *Client
+			var deepRecurse func(depth int) string
+			deepRecurse = func(depth int) string {
+				if depth == 0 {
+					return selfClient.Track(context.Background(), "evt", nil, nil)
+				}
+				return deepRecurse(depth - 1)
 			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(wireIngestResponse{
-			RequestID:    "00000000-0000-4000-8000-000000000001",
-			ProjectID:    "11111111-1111-4111-8111-111111111111",
-			Environment:  env.Environment,
-			Source:       "server",
-			Service:      env.Service,
-			Acknowledged: acks,
+			var err error
+			selfClient, err = NewClient(ClientOptions{
+				Endpoints:   []string{srv.URL},
+				WriteToken:  "writer.01234567890123456789012345678901",
+				Environment: "production",
+				Service:     "api",
+				Release:     "1.0.0",
+				BuildID:     "b1",
+				Events:      map[string]PropertyDefinitions{"evt": {}},
+				EventFilter: func(CaptureEvent) bool {
+					return deepRecurse(depth) == ""
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer selfClient.Close(context.Background())
+			if id := selfClient.Track(context.Background(), "evt", nil, nil); id == "" {
+				t.Fatal("expected outer event to succeed while deep recursion dropped")
+			}
+			if got := selfClient.Diagnostics().Dropped["filter_failure"]; got != 1 {
+				t.Fatalf("expected 1 filter_failure from 45-frame deep recursion, got %d", got)
+			}
+
+			enteredB := make(chan struct{})
+			releaseB := make(chan struct{})
+			var clientB *Client
+			clientB, err = NewClient(ClientOptions{
+				Endpoints:   []string{srv.URL},
+				WriteToken:  "writer.01234567890123456789012345678901",
+				Environment: "production",
+				Service:     "api",
+				Release:     "1.0.0",
+				BuildID:     "b1",
+				Events:      map[string]PropertyDefinitions{"evt": {}, "hold": {}},
+				EventFilter: func(e CaptureEvent) bool {
+					if e.Name == "hold" {
+						close(enteredB)
+						<-releaseB
+					}
+					return true
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientB.Close(context.Background())
+
+			var crossID string
+			clientA, err := NewClient(ClientOptions{
+				Endpoints:   []string{srv.URL},
+				WriteToken:  "writer.01234567890123456789012345678901",
+				Environment: "production",
+				Service:     "api",
+				Release:     "1.0.0",
+				BuildID:     "b1",
+				Events:      map[string]PropertyDefinitions{"evt": {}},
+				EventFilter: func(CaptureEvent) bool {
+					crossID = clientB.Track(context.Background(), "evt", nil, nil)
+					return true
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer clientA.Close(context.Background())
+
+			doneHold := make(chan struct{})
+			go func() {
+				defer close(doneHold)
+				clientB.Track(context.Background(), "hold", nil, nil)
+			}()
+			<-enteredB
+			clientA.Track(context.Background(), "evt", nil, nil)
+			close(releaseB)
+			<-doneHold
+			if crossID == "" {
+				t.Fatal("cross-client Track from another client's EventFilter falsely triggered re-entrancy guard")
+			}
 		})
-	}))
-	defer srv.Close()
-
-	var selfClient *Client
-	var deepRecurse func(depth int) string
-	deepRecurse = func(depth int) string {
-		if depth == 0 {
-			return selfClient.Track(context.Background(), "evt", nil, nil)
-		}
-		return deepRecurse(depth - 1)
-	}
-	var err error
-	selfClient, err = NewClient(ClientOptions{
-		Endpoints:   []string{srv.URL},
-		WriteToken:  "writer.01234567890123456789012345678901",
-		Environment: "production",
-		Service:     "api",
-		Release:     "1.0.0",
-		BuildID:     "b1",
-		Events:      map[string]PropertyDefinitions{"evt": {}},
-		EventFilter: func(CaptureEvent) bool {
-			return deepRecurse(45) == ""
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer selfClient.Close(context.Background())
-	if id := selfClient.Track(context.Background(), "evt", nil, nil); id == "" {
-		t.Fatal("expected outer event to succeed while deep recursion dropped")
-	}
-	if got := selfClient.Diagnostics().Dropped["filter_failure"]; got != 1 {
-		t.Fatalf("expected 1 filter_failure from 45-frame deep recursion, got %d", got)
-	}
-
-	enteredB := make(chan struct{})
-	releaseB := make(chan struct{})
-	var clientB *Client
-	clientB, err = NewClient(ClientOptions{
-		Endpoints:   []string{srv.URL},
-		WriteToken:  "writer.01234567890123456789012345678901",
-		Environment: "production",
-		Service:     "api",
-		Release:     "1.0.0",
-		BuildID:     "b1",
-		Events:      map[string]PropertyDefinitions{"evt": {}, "hold": {}},
-		EventFilter: func(e CaptureEvent) bool {
-			if e.Name == "hold" {
-				close(enteredB)
-				<-releaseB
-			}
-			return true
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clientB.Close(context.Background())
-
-	var crossID string
-	clientA, err := NewClient(ClientOptions{
-		Endpoints:   []string{srv.URL},
-		WriteToken:  "writer.01234567890123456789012345678901",
-		Environment: "production",
-		Service:     "api",
-		Release:     "1.0.0",
-		BuildID:     "b1",
-		Events:      map[string]PropertyDefinitions{"evt": {}},
-		EventFilter: func(CaptureEvent) bool {
-			crossID = clientB.Track(context.Background(), "evt", nil, nil)
-			return true
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer clientA.Close(context.Background())
-
-	doneHold := make(chan struct{})
-	go func() {
-		defer close(doneHold)
-		clientB.Track(context.Background(), "hold", nil, nil)
-	}()
-	<-enteredB
-	clientA.Track(context.Background(), "evt", nil, nil)
-	close(releaseB)
-	<-doneHold
-	if crossID == "" {
-		t.Fatal("cross-client Track from another client's EventFilter falsely triggered re-entrancy guard")
 	}
 }
 
@@ -560,6 +597,15 @@ func TestPropertyGoMiddlewareUnwrapHijackNullMethodInjectAndParity(t *testing.T)
 		"traceparent": []string{"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"},
 		"TRACEPARENT": []string{"00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01"},
 		"tracestate":  []string{"vendor=old"},
+	}
+	for _, mask := range propertyInts(132, 10, 1, 2046, 0) {
+		key := []byte("traceparent")
+		for i := range key {
+			if mask&(1<<i) != 0 {
+				key[i] -= 32
+			}
+		}
+		headers[string(key)] = []string{"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"}
 	}
 	ctx := SpanContext{
 		TraceID:    "11111111111111111111111111111111",
@@ -663,48 +709,54 @@ func TestPropertyGoMiddlewareUnwrapHijackNullMethodInjectAndParity(t *testing.T)
 }
 
 func TestPropertyUnifiedTelemetryNormalizesIngestEndpointForTracing(t *testing.T) {
-	var eventPath, tracePath atomic.Value
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/ingest/server":
-			eventPath.Store(r.URL.Path)
-			makeAckHandler(t, newUUIDv4(), nil).ServeHTTP(w, r)
-		case "/v1/traces":
-			tracePath.Store(r.URL.Path)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte("{}"))
-		default:
-			t.Errorf("unexpected request path: %s", r.URL.Path)
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+	for _, count := range propertyInts(133, 3, 2, 8, 1) {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			var eventPath, tracePath atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/ingest/server":
+					eventPath.Store(r.URL.Path)
+					makeAckHandler(t, newUUIDv4(), nil).ServeHTTP(w, r)
+				case "/v1/traces":
+					tracePath.Store(r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte("{}"))
+				default:
+					t.Errorf("unexpected request path: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
 
-	for _, ep := range []string{srv.URL, srv.URL + "/v1/ingest/server"} {
-		rate := 1.0
-		tel, err := New(Options{
-			Endpoint:        ep,
-			WriteToken:      "writer.01234567890123456789012345678901",
-			Environment:     "production",
-			Service:         "api",
-			Release:         "1.0.0",
-			BuildID:         "b1",
-			TraceSampleRate: &rate,
+			for _, ep := range []string{srv.URL, srv.URL + "/v1/ingest/server"} {
+				rate := 1.0
+				tel, err := New(Options{
+					Endpoint:        ep,
+					WriteToken:      "writer.01234567890123456789012345678901",
+					Environment:     "production",
+					Service:         "api",
+					Release:         "1.0.0",
+					BuildID:         "b1",
+					TraceSampleRate: &rate,
+				})
+				if err != nil {
+					t.Fatalf("New(%s) failed: %v", ep, err)
+				}
+				for range count {
+					tel.Track(context.Background(), "order_created", map[string]any{"ok": true}, nil)
+					_, sp := tel.StartSpan(context.Background(), StartSpanOptions{Name: "op"})
+					sp.End()
+				}
+				res := tel.Flush(context.Background())
+				if len(res.Events.AcknowledgedIDs) != count || res.Traces == nil || res.Traces.ConfirmedSpans != count {
+					t.Fatalf("unexpected flush result for %s: %+v", ep, res)
+				}
+				tel.Close(context.Background())
+			}
+			if eventPath.Load() != "/v1/ingest/server" || tracePath.Load() != "/v1/traces" {
+				t.Fatalf("unexpected endpoints hit: event=%v trace=%v", eventPath.Load(), tracePath.Load())
+			}
 		})
-		if err != nil {
-			t.Fatalf("New(%s) failed: %v", ep, err)
-		}
-		tel.Track(context.Background(), "order_created", map[string]any{"ok": true}, nil)
-		_, sp := tel.StartSpan(context.Background(), StartSpanOptions{Name: "op"})
-		sp.End()
-		res := tel.Flush(context.Background())
-		if len(res.Events.AcknowledgedIDs) != 1 || res.Traces == nil || res.Traces.ConfirmedSpans != 1 {
-			t.Fatalf("unexpected flush result for %s: %+v", ep, res)
-		}
-		tel.Close(context.Background())
-	}
-	if eventPath.Load() != "/v1/ingest/server" || tracePath.Load() != "/v1/traces" {
-		t.Fatalf("unexpected endpoints hit: event=%v trace=%v", eventPath.Load(), tracePath.Load())
 	}
 }
 
@@ -719,6 +771,9 @@ func TestPropertyContextValidationAndNoFalseTruncation(t *testing.T) {
 		{Viewport: "1440X900"},
 		{Region: "   "},
 		{City: "\t\n"},
+	}
+	for _, n := range propertyInts(134, 8, 1, 9999) {
+		badCases = append(badCases, CaptureContext{Viewport: fmt.Sprintf("0x%d", n)}, CaptureContext{Platform: fmt.Sprintf("%dbad", n)})
 	}
 	for _, tc := range badCases {
 		if _, _, err := buildEventContext(context.Background(), &tc); err == nil {
@@ -749,36 +804,42 @@ func TestPropertyContextValidationAndNoFalseTruncation(t *testing.T) {
 }
 
 func TestPropertySuperPropertiesReentrancyAndPanicNoDeadlock(t *testing.T) {
-	srv := httptest.NewServer(makeAckHandler(t, newUUIDv4(), nil))
-	defer srv.Close()
-	opts := baseClientOpts(srv.URL)
-	opts.Mode = PolicyStandard
-	client, err := NewClient(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close(context.Background())
+	for _, repeats := range propertyInts(135, 3, 2, 10, 1) {
+		t.Run(fmt.Sprint(repeats), func(t *testing.T) {
+			srv := httptest.NewServer(makeAckHandler(t, newUUIDv4(), nil))
+			defer srv.Close()
+			opts := baseClientOpts(srv.URL)
+			opts.Mode = PolicyStandard
+			client, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(context.Background())
 
-	client.RegisterProperties(map[string]any{
-		"reentrant": func() any {
-			client.RegisterProperties(map[string]any{"nested": "ok"})
-			return "safe"
-		},
-		"boom": func() any {
-			panic("callback exploded")
-		},
-	})
-	done := make(chan string, 1)
-	go func() {
-		done <- client.Track(context.Background(), "ev", map[string]any{"x": 1}, nil)
-	}()
-	select {
-	case id := <-done:
-		if id == "" {
-			t.Fatal("expected event to be tracked despite panicking/reentrant super-property")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("deadlock in mergeSuperProperties")
+			client.RegisterProperties(map[string]any{
+				"reentrant": func() any {
+					for range repeats {
+						client.RegisterProperties(map[string]any{"nested": "ok"})
+					}
+					return "safe"
+				},
+				"boom": func() any {
+					panic("callback exploded")
+				},
+			})
+			done := make(chan string, 1)
+			go func() {
+				done <- client.Track(context.Background(), "ev", map[string]any{"x": 1}, nil)
+			}()
+			select {
+			case id := <-done:
+				if id == "" {
+					t.Fatal("expected event to be tracked despite panicking/reentrant super-property")
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("deadlock in mergeSuperProperties")
+			}
+		})
 	}
 }
 
@@ -793,7 +854,8 @@ func TestPropertyConcurrentProfileMutationsAndCloseRaceFree(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	for run := range 6 {
+	counts := slices.Repeat([]int{6}, 6)
+	for run, count := range append(counts, propertyInts(136, 6, 2, 20)...) {
 		opts := baseClientOpts(srv.URL)
 		opts.Mode = PolicyStandard
 		client, err := NewClient(opts)
@@ -804,7 +866,7 @@ func TestPropertyConcurrentProfileMutationsAndCloseRaceFree(t *testing.T) {
 			t.Fatal("expected unsafe integer in ProfileIncrement to fail")
 		}
 		var wg sync.WaitGroup
-		for g := range 6 {
+		for g := range count {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
@@ -820,49 +882,55 @@ func TestPropertyConcurrentProfileMutationsAndCloseRaceFree(t *testing.T) {
 }
 
 func TestPropertyRedactTextNonHTTPCredentialURIs(t *testing.T) {
-	schemes := []string{"postgres", "postgresql", "mysql", "redis", "rediss", "mongodb", "mongodb+srv", "amqp", "amqps", "kafka", "ftp", "sftp", "ldap", "ldaps", "nats", "smtp", "clickhouse", "mssql", "ws", "wss"}
-	for i, scheme := range schemes {
-		secretPass := fmt.Sprintf("Sup3rS3cretPass_%02d", i)
-		secretToken := fmt.Sprintf("Tok3nVal_%02d", i)
-		uri := fmt.Sprintf("%s://dbuser:%s@db-%d.internal:5432/prod?token=%s#hash_%s", scheme, secretPass, i, secretToken, secretToken)
-		out, redacted, _ := RedactText("connect error "+uri+" end", 512)
-		if !redacted {
-			t.Fatalf("expected %s URI to be redacted: %s", scheme, out)
-		}
-		if strings.Contains(out, secretPass) || strings.Contains(out, secretToken) || strings.Contains(out, "dbuser") {
-			t.Fatalf("secret leaked in redacted %s URI: %s", scheme, out)
-		}
-		wantPrefix := fmt.Sprintf("%s://[REDACTED]@db-%d.internal:5432/prod", scheme, i)
-		if !strings.Contains(out, wantPrefix) {
-			t.Fatalf("expected %q in %q", wantPrefix, out)
-		}
+	for _, extra := range propertyInts(137, 6, 1, 150, 0) {
+		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+			schemes := []string{"postgres", "postgresql", "mysql", "redis", "rediss", "mongodb", "mongodb+srv", "amqp", "amqps", "kafka", "ftp", "sftp", "ldap", "ldaps", "nats", "smtp", "clickhouse", "mssql", "ws", "wss"}
+			for i, scheme := range schemes {
+				secretPass := fmt.Sprintf("Sup3rS3cretPass_%02d", i) + strings.Repeat("z", extra)
+				secretToken := fmt.Sprintf("Tok3nVal_%02d", i)
+				uri := fmt.Sprintf("%s://dbuser:%s@db-%d.internal:5432/prod?token=%s#hash_%s", scheme, secretPass, i, secretToken, secretToken)
+				out, redacted, _ := RedactText("connect error "+uri+" end", 512)
+				if !redacted {
+					t.Fatalf("expected %s URI to be redacted: %s", scheme, out)
+				}
+				if strings.Contains(out, secretPass) || strings.Contains(out, secretToken) || strings.Contains(out, "dbuser") {
+					t.Fatalf("secret leaked in redacted %s URI: %s", scheme, out)
+				}
+				wantPrefix := fmt.Sprintf("%s://[REDACTED]@db-%d.internal:5432/prod", scheme, i)
+				if !strings.Contains(out, wantPrefix) {
+					t.Fatalf("expected %q in %q", wantPrefix, out)
+				}
+			}
+		})
 	}
 }
 
-func TestPropertyNonJSONErrorsAndCloseSliceIsolation(t *testing.T) {
-	for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusRequestEntityTooLarge} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/plain")
-			w.WriteHeader(status)
-			_, _ = w.Write([]byte("plain text error gateway"))
-		}))
-		opts := baseClientOpts(srv.URL)
-		opts.Mode = PolicyStandard
-		opts.Limits.MaxAttempts = 1
-		client, err := NewClient(opts)
-		if err != nil {
-			srv.Close()
-			t.Fatal(err)
-		}
-		client.Track(context.Background(), "ev", map[string]any{"k": "v"}, nil)
-		res := client.Flush(context.Background())
-		if len(res.AcknowledgedIDs) != 0 {
-			t.Fatalf("status %d must not acknowledge events: %+v", status, res)
-		}
-		closeRes := client.Close(context.Background())
-		if len(closeRes.PendingIDs) > 0 {
-			closeRes.PendingIDs[0] = "mutated"
-		}
-		srv.Close()
+func TestPropertyNonJSONErrorsNeverAcknowledgeRejectedEvents(t *testing.T) {
+	for _, extra := range propertyInts(138, 4, 1, 2000, 0) {
+		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+			for _, status := range []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusRequestEntityTooLarge} {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "text/plain")
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte("plain text error gateway" + strings.Repeat("x", extra)))
+				}))
+				defer srv.Close()
+				opts := baseClientOpts(srv.URL)
+				opts.Mode = PolicyStandard
+				opts.Limits.MaxAttempts = 1
+				client, err := NewClient(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close(context.Background())
+				if id := client.Track(context.Background(), "ev", map[string]any{"k": "v"}, nil); id == "" {
+					t.Fatal("event was not queued")
+				}
+				res := client.Flush(context.Background())
+				if len(res.AcknowledgedIDs) != 0 || res.DroppedCount != 1 {
+					t.Fatalf("status %d must not acknowledge events: %+v", status, res)
+				}
+			}
+		})
 	}
 }

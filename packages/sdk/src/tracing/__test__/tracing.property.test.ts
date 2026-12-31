@@ -3,7 +3,13 @@ import { decodeTraces } from '../../../../protocol/src/traces/codec.js';
 import type { SpanLink } from '../../../../protocol/src/traces/types.js';
 import { extractTraceContext, injectTraceContext, sampled } from '../propagation.js';
 import { createTracer } from '../server.js';
-import { arb, forAll, forAllAsync } from '../../../../../tests/support/property.js';
+import {
+  sampleCases,
+  samples,
+  arb,
+  forAll,
+  forAllAsync,
+} from '../../../../../tests/support/property.js';
 
 function exactSampledThreshold(rate: number): bigint {
   if (rate <= 0) return 0n;
@@ -27,7 +33,7 @@ function traceWithLow64(prefix: string, low64: bigint): string {
 }
 
 describe('tracing SDK property invariants and bug regressions', () => {
-  it.each([1, 2, 4])(
+  it.each(sampleCases(7056, 7, arb.int(3, 23), 1, 2, 4))(
     'property: reentrant creation cannot exceed %i active spans',
     async (maxActiveSpans) => {
       const tracer = createTracer({
@@ -61,9 +67,15 @@ describe('tracing SDK property invariants and bug regressions', () => {
     },
   );
 
-  it.each(['attribute', 'event'])(
-    'property: ending a span during %s normalization cannot re-charge released bytes',
-    async (method) => {
+  it.each(
+    (['attribute', 'event'] as const).flatMap((method) =>
+      [...new Set(['ok', ...samples(7057, 2, arb.string('abc', 3, 100))])].map(
+        (text) => [method, text] as const,
+      ),
+    ),
+  )(
+    'property: ending a span during %s normalization cannot re-charge released bytes (%s)',
+    async (method, text) => {
       const tracer = createTracer({
         endpoints: ['https://collector.example'],
         service: 'web',
@@ -78,7 +90,7 @@ describe('tracing SDK property invariants and bug regressions', () => {
           type: 'string' as const,
           get value() {
             span.end();
-            return 'ok';
+            return text;
           },
         };
         if (method === 'attribute') span.setAttribute('field', value);
@@ -713,9 +725,15 @@ describe('tracing SDK property invariants and bug regressions', () => {
 it.each(['span', 'nested', 'kvlist', 'resource', 'scope'] as const)(
   'property: sparse %s attributes cannot poison delivery of adjacent valid spans',
   async (location) => {
-    for (const hole of [0, 1, 2]) {
+    for (const { hole, width } of [
+      ...[0, 1, 2].map((hole) => ({ hole, width: 3 })),
+      ...samples(7034, 5, (rng) => {
+        const width = rng.int(4, 30);
+        return { width, hole: rng.int(0, width - 1) };
+      }),
+    ]) {
       const items: { key: string; value: { type: 'string'; value: string } }[] = [];
-      items.length = 3;
+      items.length = width;
       for (let i = 0; i < items.length; i++) {
         if (i !== hole) items[i] = { key: 'key' + i, value: { type: 'string', value: 'ok' } };
       }
@@ -767,7 +785,7 @@ it.each(['span', 'nested', 'kvlist', 'resource', 'scope'] as const)(
         expect(decoded.rejected).toBe(0);
         expect(decoded.candidates.map(({ span }) => span.name)).toEqual(['good', 'other']);
         expect(decoded.candidates[1]!.span.dropped_attributes_count).toBe(
-          location === 'span' ? 3 : 1,
+          location === 'span' ? width : 1,
         );
       } finally {
         await tracer.close();
@@ -776,9 +794,13 @@ it.each(['span', 'nested', 'kvlist', 'resource', 'scope'] as const)(
   },
 );
 
-it.each(['disabled', 'reentrant', 'enableInParent'] as const)(
-  'property: a %s start cannot reactivate a discarded trace context after enabling',
-  async (stage) => {
+it.each(
+  (['disabled', 'reentrant', 'enableInParent'] as const).flatMap((stage) =>
+    sampleCases(7035, 2, arb.int(2, 6), 1).map((cycles) => [stage, cycles] as const),
+  ),
+)(
+  'property: a %s start cannot reactivate a discarded trace context after enabling (%s)',
+  async (stage, cycles) => {
     const tracer = createTracer({
       endpoints: ['https://collector.example'],
       service: 'web',
@@ -788,6 +810,10 @@ it.each(['disabled', 'reentrant', 'enableInParent'] as const)(
       transport: async () => Response.json({}),
     });
     try {
+      for (let i = 1; i < cycles; i++) {
+        tracer.setEnabled(false);
+        tracer.setEnabled(true);
+      }
       if (stage !== 'reentrant') tracer.setEnabled(false);
       await tracer.withSpan(
         {

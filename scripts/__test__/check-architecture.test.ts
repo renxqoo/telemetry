@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { arb, forAllAsync } from '../../tests/support/property.js';
+import { samples, arb, forAllAsync } from '../../tests/support/property.js';
 
 const checker = fileURLToPath(new URL('../check-architecture.ts', import.meta.url));
 const names = {
@@ -117,6 +117,12 @@ it('ignores regular expressions and template text while checking real imports', 
 });
 
 it.each([
+  ...samples(
+    7073,
+    6,
+    (rng) =>
+      'import {createServerClient as client_' + arb.hex(6)(rng) + "} from './server-client.js';",
+  ),
   "import { createServerClient } from './server-client.js';",
   "export { createServerClient } from './server-client.js';",
   "await import('./server-client.js');",
@@ -198,6 +204,17 @@ it('property: every browser SDK entry rejects bare builtins and relative or expo
       return path.startsWith('.') ? path : './' + path;
     });
     const source = referencesFromFile.map((reference) => `import ${JSON.stringify(reference)};`);
+    const dynamic = samples(7107, 1, (rng) =>
+      rng.shuffle(referencesFromFile).slice(0, rng.int(2, 5)),
+    )[0]!;
+    const imports = await check(
+      'sdk',
+      dynamic.map((name) => 'await import(' + JSON.stringify(name) + ');').join('\n'),
+      file,
+    );
+    expect(imports.status).not.toBe(0);
+    for (const name of dynamic)
+      expect(imports.stderr).toContain('SDK browser graph imports ' + name);
     const result = await check('sdk', source.join('\n'), file);
     expect(result.status).not.toBe(0);
     for (const reference of referencesFromFile)

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { runCli, symbolicateEvent, type CliIO } from '../index.js';
 import type { StoredEvent } from '../../../protocol/src/types.js';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { sampleCases, arb, forAllAsync, samples } from '../../../../tests/support/property.js';
 const directories: string[] = [];
 afterEach(async () => {
   await Promise.all(
@@ -204,10 +204,10 @@ it('records partial exports with exit 3 after a later-page failure', async () =>
     complete: false,
   });
 });
-it.each(['', ' ', '\t'])(
+it.each(['', ' ', '\t', ...samples(610, 4, arb.string(' \t\n\r', 2, 12))])(
   'property: a blank cursor %j cannot certify a complete event export',
   async (cursor) => {
-    for (const pages of [0, 1, 3]) {
+    for (const pages of new Set([0, 1, 3, ...samples(609, 5, arb.int(2, 8))])) {
       const output = join(await temp(), 'events.ndjson');
       let calls = 0;
       const io = ioFixture(async () => {
@@ -668,45 +668,52 @@ it('regression: CLI rejects symlink credentials and symlink symbolicate inputs, 
   expect(await runCli(['export', ...filters, '--out', exportOut], stickyIo)).toBe(0);
   expect(hosts).toEqual(['dead-a.example', 'live-b.example', 'live-b.example']);
 
-  let traceStep = 0;
-  const cycleIo = ioFixture(
-    vi.fn<typeof fetch>(async () => {
-      traceStep += 1;
-      const cursor = traceStep % 2 === 1 ? 'cur-a' : 'cur-b';
-      const ts = `2026-11-01T00:00:0${Math.max(0, 9 - traceStep)}.000Z`;
-      return Response.json({
-        items: [
-          {
-            trace_id: 'a'.repeat(32),
-            span_id: `${traceStep}`.padStart(16, '0'),
-            environment: 'production',
-            service: 'api',
-            received_at: ts,
-            duration_ns: '10',
-            attributes: [],
-            events: [],
-            links: [],
-          },
-        ],
-        next_cursor: cursor,
-        scope: 'authorized_services',
-        consistency: 'primary_committed',
-        pagination: 'live-pagination',
-        range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
-        query_id: 'q1',
-      });
-    }),
-  );
-  expect(
-    await runCli(['traces', 'list', '--environment', 'production', '--format', 'ndjson'], cycleIo),
-  ).toBe(3);
-  expect(traceStep).toBeLessThanOrEqual(4);
+  for (const period of new Set([2, ...samples(7095, 6, arb.int(1, 7))])) {
+    let traceStep = 0;
+    const cycleIo = ioFixture(
+      vi.fn<typeof fetch>(async () => {
+        traceStep += 1;
+        const cursor = 'cur-' + String.fromCharCode(97 + ((traceStep - 1) % period));
+        const ts = `2026-11-01T00:00:0${Math.max(0, 9 - traceStep)}.000Z`;
+        return Response.json({
+          items: [
+            {
+              project_id: '0fcff045-b764-4f86-a82d-5b999b4b8a4f',
+              trace_id: 'a'.repeat(32),
+              span_id: `${traceStep}`.padStart(16, '0'),
+              environment: 'production',
+              service: 'api',
+              received_at: ts,
+              duration_ns: '10',
+              attributes: [],
+              events: [],
+              links: [],
+            },
+          ],
+          next_cursor: cursor,
+          scope: 'authorized_services',
+          consistency: 'primary_committed',
+          pagination: 'live-pagination',
+          range: { from: '2026-11-01T00:00:00.000Z', to: '2026-11-02T00:00:00.000Z' },
+          query_id: 'q1',
+        });
+      }),
+    );
+    expect(
+      await runCli(
+        ['traces', 'list', '--environment', 'production', '--format', 'ndjson'],
+        cycleIo,
+      ),
+    ).toBe(3);
+    expect(traceStep).toBe(period + 1);
+  }
 
   const badInstantIo = ioFixture(
     vi.fn<typeof fetch>(async () =>
       Response.json({
         items: [
           {
+            project_id: '0fcff045-b764-4f86-a82d-5b999b4b8a4f',
             trace_id: 'a'.repeat(32),
             span_id: '1'.repeat(16),
             environment: 'production',
@@ -730,9 +737,13 @@ it('regression: CLI rejects symlink credentials and symlink symbolicate inputs, 
   expect(await runCli(['traces', 'list', '--environment', 'production'], badInstantIo)).toBe(1);
 });
 
-it.each([429, 503])(
-  'property: a pending cancellation on HTTP %i cannot block the CLI',
-  async (status) => {
+it.each(
+  ([429, 503] as const).flatMap((status) =>
+    sampleCases(7031, 2, arb.int(1, 1024), 0).map((queued) => [status, queued] as const),
+  ),
+)(
+  'property: a pending cancellation on HTTP %i cannot block the CLI (%s)',
+  async (status, queued) => {
     let finish!: () => void;
     const cancelling = new Promise<void>((resolve) => {
       finish = resolve;
@@ -740,7 +751,17 @@ it.each([429, 503])(
     const cancel = vi.fn(() => cancelling);
     const fetcher = vi
       .fn<typeof fetch>()
-      .mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status }))
+      .mockResolvedValueOnce(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              if (queued) controller.enqueue(new Uint8Array(queued));
+            },
+            cancel,
+          }),
+          { status },
+        ),
+      )
       .mockResolvedValueOnce(Response.json({ api_version: '1', project_id: 'healthy-project' }));
     const io = ioFixture(fetcher);
     io.env.TELEMETRY_ENDPOINTS = 'https://zone-a.example,https://zone-b.example';
@@ -776,89 +797,99 @@ it.each([
 ] as const)(
   'property: mismatched %s stops export before any row from the offending page',
   async (field) => {
-    const valid = { ...event(), occurred_at: filters[5]!, context: { user_id: 'customer' } };
-    const bad = { ...valid, id: 'a0000000-0000-4000-8000-000000000001' };
-    const final = { ...page(null, []), items: [valid, bad] };
-    switch (field) {
-      case 'environment':
-        bad.environment = 'staging';
-        break;
-      case 'service':
-        bad.service = 'api';
-        break;
-      case 'source':
-        bad.source = 'server';
-        break;
-      case 'project':
-        bad.project_id = 'a0000000-0000-4000-8000-000000000002';
-        break;
-      case 'before':
-        bad.received_at = '2026-10-31T23:59:59.999Z';
-        break;
-      case 'end':
-        bad.received_at = filters[5]!;
-        break;
-      case 'range':
-        final.range.to = '2026-11-01T17:00:00.000Z';
-        break;
-      case 'invalid':
-        final.range.from = 'invalid';
-        break;
-      case 'release':
-        bad.release = 'other';
-        break;
-      case 'name':
-        bad.name = 'worker.task';
-        break;
-      case 'user_id':
-        bad.context = { user_id: 'another' };
-        break;
+    for (const { before, after } of [
+      { before: 1, after: 0 },
+      ...samples(612, 4, arb.record({ before: arb.int(0, 10), after: arb.int(1, 10) })),
+    ]) {
+      const valid = { ...event(), occurred_at: filters[5]!, context: { user_id: 'customer' } };
+      const bad = { ...valid, id: 'a0000000-0000-4000-8000-000000000001' };
+      const items = Array.from({ length: before + after }, (_, i) => ({
+        ...valid,
+        id: 'a0000000-0000-4000-8001-' + String(i).padStart(12, '0'),
+      }));
+      items.splice(before, 0, bad);
+      const final = { ...page(null, []), items };
+      switch (field) {
+        case 'environment':
+          bad.environment = 'staging';
+          break;
+        case 'service':
+          bad.service = 'api';
+          break;
+        case 'source':
+          bad.source = 'server';
+          break;
+        case 'project':
+          bad.project_id = 'a0000000-0000-4000-8000-000000000002';
+          break;
+        case 'before':
+          bad.received_at = '2026-10-31T23:59:59.999Z';
+          break;
+        case 'end':
+          bad.received_at = filters[5]!;
+          break;
+        case 'range':
+          final.range.to = '2026-11-01T17:00:00.000Z';
+          break;
+        case 'invalid':
+          final.range.from = 'invalid';
+          break;
+        case 'release':
+          bad.release = 'other';
+          break;
+        case 'name':
+          bad.name = 'worker.task';
+          break;
+        case 'user_id':
+          bad.context = { user_id: 'another' };
+          break;
+      }
+      const io = ioFixture(
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValueOnce(
+            Response.json({
+              ...page('next', []),
+              items: [
+                {
+                  ...valid,
+                  id: 'a0000000-0000-4000-8000-000000000003',
+                  received_at: '2026-11-01T23:59:59.999Z',
+                },
+              ],
+            }),
+          )
+          .mockResolvedValueOnce(Response.json(final)),
+      );
+      const file = join(await temp(), 'events.ndjson');
+      expect(
+        await runCli(
+          [
+            'export',
+            ...filters,
+            '--source',
+            'browser',
+            '--service',
+            'web',
+            '--release',
+            'v1',
+            '--name',
+            valid.name,
+            '--user_id',
+            'customer',
+            '--out',
+            file,
+          ],
+          io,
+        ),
+      ).toBe(3);
+      expect((await readFile(file, 'utf8')).trim().split('\n')).toHaveLength(1);
+      expect(JSON.parse(await readFile(file + '.manifest.json', 'utf8'))).toMatchObject({
+        complete: false,
+        count: 1,
+        range: page(null, []).range,
+      });
     }
-    const io = ioFixture(
-      vi
-        .fn<typeof fetch>()
-        .mockResolvedValueOnce(
-          Response.json({
-            ...page('next', []),
-            items: [
-              {
-                ...valid,
-                id: 'a0000000-0000-4000-8000-000000000003',
-                received_at: '2026-11-01T23:59:59.999Z',
-              },
-            ],
-          }),
-        )
-        .mockResolvedValueOnce(Response.json(final)),
-    );
-    const file = join(await temp(), 'events.ndjson');
-    expect(
-      await runCli(
-        [
-          'export',
-          ...filters,
-          '--source',
-          'browser',
-          '--service',
-          'web',
-          '--release',
-          'v1',
-          '--name',
-          valid.name,
-          '--user_id',
-          'customer',
-          '--out',
-          file,
-        ],
-        io,
-      ),
-    ).toBe(3);
-    expect((await readFile(file, 'utf8')).trim().split('\n')).toHaveLength(1);
-    expect(JSON.parse(await readFile(file + '.manifest.json', 'utf8'))).toMatchObject({
-      complete: false,
-      count: 1,
-      range: page(null, []).range,
-    });
   },
 );
 it('browser export preserves server-enriched location evidence and page keys without accepting arbitrary context', async () => {

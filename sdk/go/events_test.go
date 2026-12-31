@@ -503,141 +503,186 @@ func TestClientRetryFailoverRedirectPartialItemsAndSplit(t *testing.T) {
 	}
 }
 
-func TestClient413SplitAnd401PermanentStop(t *testing.T) {
-	projectID := newUUIDv4()
-	var splitTriggered atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := readTestRequestBody(r)
-		var env wireEnvelope
-		_ = json.Unmarshal(raw, &env)
-		if len(env.Events) > 1 {
-			splitTriggered.Store(true)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-			_ = json.NewEncoder(w).Encode(wireErrorBody{
-				RequestID: newUUIDv4(),
-				Error: &wireErrorDetail{
-					Code:      strPtr("payload_too_large"),
-					Message:   strPtr("batch too large"),
-					Retryable: boolPtr(false),
-					Outcome:   "not_committed",
-				},
-			})
-			return
-		}
-		writeAckEnvelope(w, projectID, env)
-	}))
-	defer srv.Close()
+func TestPropertyClient413SplitForJSONAndHTML(t *testing.T) {
+	for _, count := range propertyInts(147, 6, 3, 18, 2) {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			for _, plain := range []bool{true, false} {
+				projectID := newUUIDv4()
+				var splitTriggered atomic.Bool
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := readTestRequestBody(r)
+					var env wireEnvelope
+					_ = json.Unmarshal(raw, &env)
+					if len(env.Events) > (count+1)/2 {
+						splitTriggered.Store(true)
+						if plain {
+							w.WriteHeader(http.StatusRequestEntityTooLarge)
+							_, _ = w.Write([]byte("<html>413</html>"))
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusRequestEntityTooLarge)
+						_ = json.NewEncoder(w).Encode(wireErrorBody{
+							RequestID: newUUIDv4(),
+							Error: &wireErrorDetail{
+								Code:      strPtr("payload_too_large"),
+								Message:   strPtr("batch too large"),
+								Retryable: boolPtr(false),
+								Outcome:   "not_committed",
+							},
+						})
+						return
+					}
+					writeAckEnvelope(w, projectID, env)
+				}))
+				defer srv.Close()
 
-	client, err := NewClient(baseClientOpts(srv.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close(context.Background())
+				opts := baseClientOpts(srv.URL)
+				opts.Limits.FlushInterval = time.Minute
+				client, err := NewClient(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close(context.Background())
 
-	client.Track(context.Background(), "order.created", map[string]any{"tier": "free"}, nil)
-	client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
-	res := client.Flush(context.Background())
-	if !splitTriggered.Load() || len(res.AcknowledgedIDs) != 2 {
-		t.Fatalf("expected 413 split to acknowledge both events, got %+v", res)
-	}
+				client.Track(context.Background(), "order.created", map[string]any{"tier": "free"}, nil)
+				for i := 1; i < count; i++ {
+					client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+				}
+				res := client.Flush(context.Background())
+				if !splitTriggered.Load() || len(res.AcknowledgedIDs) != count {
+					t.Fatalf("expected 413 split to acknowledge %d events (plain=%t), got %+v", count, plain, res)
+				}
 
-	unauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusUnauthorized)
-		_ = json.NewEncoder(w).Encode(wireErrorBody{
-			RequestID: newUUIDv4(),
-			Error: &wireErrorDetail{
-				Code:      strPtr("unauthenticated"),
-				Message:   strPtr("bad token"),
-				Retryable: boolPtr(false),
-				Outcome:   "not_committed",
-			},
+			}
 		})
-	}))
-	defer unauthSrv.Close()
-
-	client2, err := NewClient(baseClientOpts(unauthSrv.URL))
-	if err != nil {
-		t.Fatal(err)
 	}
-	defer client2.Close(context.Background())
+}
 
-	client2.Track(context.Background(), "order.created", map[string]any{"tier": "free"}, nil)
-	client2.Flush(context.Background())
-	if id := client2.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil); id != "" {
-		t.Fatal("expected client to stop accepting after 401 authorization failure")
-	}
-	if client2.Diagnostics().Dropped["authorization"] != 2 {
-		t.Fatalf("expected authorization drop count 2 (queued + post-auth), got %+v", client2.Diagnostics().Dropped)
+func TestPropertyClient401RejectsQueuedAndSubsequentEvents(t *testing.T) {
+	for _, count := range propertyInts(149, 3, 2, 12, 1) {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			unauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(wireErrorBody{
+					RequestID: newUUIDv4(),
+					Error: &wireErrorDetail{
+						Code:      strPtr("unauthenticated"),
+						Message:   strPtr("bad token"),
+						Retryable: boolPtr(false),
+						Outcome:   "not_committed",
+					},
+				})
+			}))
+			defer unauthSrv.Close()
+
+			client, err := NewClient(baseClientOpts(unauthSrv.URL))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(context.Background())
+
+			for range count {
+				client.Track(context.Background(), "order.created", map[string]any{"tier": "free"}, nil)
+			}
+			client.Flush(context.Background())
+			if id := client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil); id != "" {
+				t.Fatal("expected client to stop accepting after 401 authorization failure")
+			}
+			if client.Diagnostics().Dropped["authorization"] != count+1 {
+				t.Fatalf("expected authorization drop count %d (queued + post-auth), got %+v", count+1, client.Diagnostics().Dropped)
+			}
+		})
 	}
 }
 
 func TestClientConcurrentCloseCoalescingAndForcedFlushTimeout(t *testing.T) {
-	started := make(chan struct{})
-	release := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-started:
-		default:
-			close(started)
-		}
-		select {
-		case <-release:
-			w.WriteHeader(http.StatusServiceUnavailable)
-		case <-r.Context().Done():
-		}
-	}))
-	defer srv.Close()
-	defer close(release)
+	for _, count := range propertyInts(148, 3, 2, 10, 1) {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				select {
+				case <-release:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case <-r.Context().Done():
+				}
+			}))
+			defer srv.Close()
+			defer close(release)
 
-	opts := baseClientOpts(srv.URL)
-	opts.Limits.FlushInterval = 5 * time.Millisecond
-	opts.Limits.RequestTimeout = 5 * time.Second
-	client, err := NewClient(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
+			opts := baseClientOpts(srv.URL)
+			opts.Limits.FlushInterval = 5 * time.Millisecond
+			opts.Limits.RequestTimeout = 5 * time.Second
+			client, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
-	<-started
+			firstID := client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("request did not start")
+			}
+			ids := []string{firstID}
+			for i := 1; i < count; i++ {
+				ids = append(ids, client.Track(context.Background(), "order.created", nil, nil))
+			}
 
-	if client.Diagnostics().State != "flushing" {
-		t.Fatalf("expected state flushing while request is in flight, got %q", client.Diagnostics().State)
-	}
+			if client.Diagnostics().State != "flushing" {
+				t.Fatalf("expected state flushing while request is in flight, got %q", client.Diagnostics().State)
+			}
 
-	flushResCh := make(chan FlushResult, 1)
-	go func() {
-		flushResCh <- client.Flush(context.Background())
-	}()
-	time.Sleep(15 * time.Millisecond)
+			flushResCh := make(chan FlushResult, 1)
+			go func() {
+				flushResCh <- client.Flush(context.Background())
+			}()
+			time.Sleep(15 * time.Millisecond)
 
-	close1Ch := make(chan FlushResult, 1)
-	close2Ch := make(chan FlushResult, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		defer cancel()
-		close1Ch <- client.Close(ctx)
-	}()
-	time.Sleep(10 * time.Millisecond)
-	go func() {
-		close2Ch <- client.Close(context.Background())
-	}()
+			close1Ch := make(chan FlushResult, 1)
+			close2Ch := make(chan FlushResult, 1)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+				defer cancel()
+				close1Ch <- client.Close(ctx)
+			}()
+			time.Sleep(10 * time.Millisecond)
+			go func() {
+				close2Ch <- client.Close(context.Background())
+			}()
 
-	r1 := <-close1Ch
-	r2 := <-close2Ch
-	rf := <-flushResCh
-	if !r1.TimedOut || !r2.TimedOut {
-		t.Fatalf("expected coalesced timed-out Close results, got r1=%+v r2=%+v", r1, r2)
-	}
-	if !rf.TimedOut {
-		t.Fatalf("expected waiting Flush observer to report TimedOut=true on forced Close, got %+v", rf)
-	}
-	if id := client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil); id != "" {
-		t.Fatal("expected post-close Track to drop")
-	}
-	if client.Diagnostics().Dropped["closed"] < 2 {
-		t.Fatalf("expected closed drop counts, got %+v", client.Diagnostics().Dropped)
+			r1 := <-close1Ch
+			r2 := <-close2Ch
+			rf := <-flushResCh
+			if !r1.TimedOut || !r2.TimedOut {
+				t.Fatalf("expected coalesced timed-out Close results, got r1=%+v r2=%+v", r1, r2)
+			}
+			sortedIDs := func(input []string) []string { out := slices.Clone(input); slices.Sort(out); return out }
+			slices.Sort(ids)
+			if !slices.Equal(sortedIDs(r1.PendingIDs), ids) || !slices.Equal(sortedIDs(r2.PendingIDs), ids) {
+				t.Fatalf("missing pending IDs after shutdown: %+v %+v", r1, r2)
+			}
+			r1.PendingIDs[0] = "mutated"
+			if !slices.Equal(sortedIDs(r2.PendingIDs), ids) || !slices.Equal(sortedIDs(client.Close(context.Background()).PendingIDs), ids) {
+				t.Fatal("Close shared the pending ID slice")
+			}
+			if !rf.TimedOut {
+				t.Fatalf("expected waiting Flush observer to report TimedOut=true on forced Close, got %+v", rf)
+			}
+			if id := client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil); id != "" {
+				t.Fatal("expected post-close Track to drop")
+			}
+			if client.Diagnostics().Dropped["closed"] < count+1 {
+				t.Fatalf("expected closed drop counts, got %+v", client.Diagnostics().Dropped)
+			}
+		})
 	}
 }
 
@@ -695,6 +740,9 @@ func TestPropertyUTF8ClipInstantsAndRetryAfterBounds(t *testing.T) {
 		"a😀b😀c😀d",
 		strings.Repeat("\xff", 128),
 		"ok\xfe\xfftail",
+	}
+	for _, n := range propertyInts(142, 40, 1, 250) {
+		samples = append(samples, strings.Repeat("a", n%21)+"中🌍"+string([]byte{byte(n)})+"tail")
 	}
 	for _, s := range samples {
 		for maxLen := 0; maxLen <= 20; maxLen++ {
@@ -819,131 +867,157 @@ func TestClient409And413WithItemsAndStrictAckRejection(t *testing.T) {
 }
 
 func TestRegressionEventFilterReentrantDropsWithoutStackOverflow(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-	var client *Client
-	var calls atomic.Int32
-	opts := baseClientOpts(srv.URL)
-	opts.EventFilter = func(ev CaptureEvent) bool {
-		if calls.Add(1) < 4 {
-			if id := client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil); id != "" {
-				t.Errorf("re-entrant Track must be rejected")
+	for _, nested := range propertyInts(143, 4, 2, 12, 1) {
+		t.Run(fmt.Sprint(nested), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			var client *Client
+			var calls atomic.Int32
+			opts := baseClientOpts(srv.URL)
+			opts.EventFilter = func(ev CaptureEvent) bool {
+				if calls.Add(1) < 4 {
+					for range nested {
+						if id := client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil); id != "" {
+							t.Errorf("re-entrant Track must be rejected")
+						}
+					}
+				}
+				return true
 			}
-		}
-		return true
-	}
-	var err error
-	client, err = NewClient(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close(context.Background())
-	client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
-	if calls.Load() != 1 {
-		t.Fatalf("expected EventFilter to run once without re-entry, ran %d times", calls.Load())
-	}
-	if client.Diagnostics().Dropped["filter_failure"] != 1 {
-		t.Fatalf("expected 1 filter_failure for re-entrant Track, got %+v", client.Diagnostics().Dropped)
+			var err error
+			client, err = NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(context.Background())
+			client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+			if calls.Load() != 1 {
+				t.Fatalf("expected EventFilter to run once without re-entry, ran %d times", calls.Load())
+			}
+			if client.Diagnostics().Dropped["filter_failure"] != nested {
+				t.Fatalf("expected %d filter_failure for re-entrant Track, got %+v", nested, client.Diagnostics().Dropped)
+			}
+		})
 	}
 }
 
 func TestRegressionLowRateEventsCoalesceIntoSingleBatch(t *testing.T) {
-	var requests atomic.Int32
-	var mu sync.Mutex
-	var batchSizes []int
-	srv := httptest.NewServer(makeAckHandler(t, newUUIDv4(), func(env wireEnvelope, _ http.Header) {
-		requests.Add(1)
-		mu.Lock()
-		batchSizes = append(batchSizes, len(env.Events))
-		mu.Unlock()
-	}))
-	defer srv.Close()
+	for _, count := range propertyInts(144, 4, 3, 18, 2) {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			var requests atomic.Int32
+			var mu sync.Mutex
+			var batchSizes []int
+			srv := httptest.NewServer(makeAckHandler(t, newUUIDv4(), func(env wireEnvelope, _ http.Header) {
+				requests.Add(1)
+				mu.Lock()
+				batchSizes = append(batchSizes, len(env.Events))
+				mu.Unlock()
+			}))
+			defer srv.Close()
 
-	opts := baseClientOpts(srv.URL)
-	opts.Limits.FlushInterval = 60 * time.Millisecond
-	opts.Limits.BatchSize = 20
-	client, err := NewClient(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close(context.Background())
+			opts := baseClientOpts(srv.URL)
+			opts.Limits.FlushInterval = 60 * time.Millisecond
+			opts.Limits.BatchSize = 20
+			client, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close(context.Background())
 
-	client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
-	time.Sleep(20 * time.Millisecond)
-	client.Track(context.Background(), "order.created", map[string]any{"tier": "free"}, nil)
-	time.Sleep(90 * time.Millisecond)
+			client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+			time.Sleep(20 * time.Millisecond)
+			for i := 1; i < count; i++ {
+				client.Track(context.Background(), "order.created", map[string]any{"tier": "free"}, nil)
+			}
+			time.Sleep(90 * time.Millisecond)
 
-	mu.Lock()
-	sizes := slices.Clone(batchSizes)
-	mu.Unlock()
-	if requests.Load() != 1 || !slices.Equal(sizes, []int{2}) {
-		t.Fatalf("expected 1 coalesced batch of 2 events, got requests=%d sizes=%v", requests.Load(), sizes)
+			mu.Lock()
+			sizes := slices.Clone(batchSizes)
+			mu.Unlock()
+			if requests.Load() != 1 || !slices.Equal(sizes, []int{count}) {
+				t.Fatalf("expected 1 coalesced batch of %d events, got requests=%d sizes=%v", count, requests.Load(), sizes)
+			}
+		})
 	}
 }
 
-func TestRegressionProxyNonCollector401And413And404(t *testing.T) {
-	var authCalls atomic.Int32
-	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authCalls.Add(1)
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte("<html>401 Unauthorized</html>"))
-	}))
-	defer authSrv.Close()
-	opts := baseClientOpts(authSrv.URL)
-	opts.Limits.RetryBase = time.Millisecond
-	opts.Limits.MaxAttempts = 5
-	cAuth, err := NewClient(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cAuth.Close(context.Background())
-	cAuth.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
-	cAuth.Flush(context.Background())
-	if authCalls.Load() != 1 || cAuth.Diagnostics().Dropped["authorization"] != 1 {
-		t.Fatalf("expected 1 call and auth latch on HTML 401, got calls=%d dropped=%+v", authCalls.Load(), cAuth.Diagnostics().Dropped)
-	}
+func TestPropertyProxyNonCollector401And404(t *testing.T) {
+	for _, attempts := range propertyInts(145, 4, 2, 5, 5) {
+		t.Run(fmt.Sprint(attempts), func(t *testing.T) {
+			var authCalls atomic.Int32
+			authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				authCalls.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte("<html>401 Unauthorized</html>"))
+			}))
+			defer authSrv.Close()
+			opts := baseClientOpts(authSrv.URL)
+			opts.Limits.RetryBase = time.Millisecond
+			opts.Limits.MaxAttempts = attempts
+			cAuth, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cAuth.Close(context.Background())
+			cAuth.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+			cAuth.Flush(context.Background())
+			if authCalls.Load() != 1 || cAuth.Diagnostics().Dropped["authorization"] != 1 {
+				t.Fatalf("expected 1 call and auth latch on HTML 401, got calls=%d dropped=%+v", authCalls.Load(), cAuth.Diagnostics().Dropped)
+			}
 
-	var nfCalls atomic.Int32
-	nfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		nfCalls.Add(1)
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte("<html>404</html>"))
-	}))
-	defer nfSrv.Close()
-	opts2 := baseClientOpts(nfSrv.URL)
-	opts2.Limits.RetryBase = time.Millisecond
-	opts2.Limits.MaxAttempts = 5
-	cNF, err := NewClient(opts2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cNF.Close(context.Background())
-	cNF.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
-	cNF.Flush(context.Background())
-	if nfCalls.Load() != 1 {
-		t.Fatalf("expected 1 call on HTML 404, got %d", nfCalls.Load())
+			var nfCalls atomic.Int32
+			nfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				nfCalls.Add(1)
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("<html>404</html>"))
+			}))
+			defer nfSrv.Close()
+			opts2 := baseClientOpts(nfSrv.URL)
+			opts2.Limits.RetryBase = time.Millisecond
+			opts2.Limits.MaxAttempts = attempts
+			cNF, err := NewClient(opts2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cNF.Close(context.Background())
+			cNF.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+			cNF.Flush(context.Background())
+			if nfCalls.Load() != 1 {
+				t.Fatalf("expected 1 call on HTML 404, got %d", nfCalls.Load())
+			}
+		})
 	}
 }
 
 func TestRegressionCloseReturnsIndependentSliceCopies(t *testing.T) {
-	srv := httptest.NewServer(makeAckHandler(t, newUUIDv4(), nil))
-	defer srv.Close()
-	client, err := NewClient(baseClientOpts(srv.URL))
-	if err != nil {
-		t.Fatal(err)
-	}
-	client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
-	first := client.Close(context.Background())
-	if len(first.AcknowledgedIDs) != 1 {
-		t.Fatalf("expected 1 acknowledged id, got %+v", first)
-	}
-	orig := first.AcknowledgedIDs[0]
-	first.AcknowledgedIDs[0] = "mutated"
-	second := client.Close(context.Background())
-	if len(second.AcknowledgedIDs) != 1 || second.AcknowledgedIDs[0] != orig {
-		t.Fatalf("Close returned aliased slice: expected %q, got %+v", orig, second.AcknowledgedIDs)
+	for _, count := range propertyInts(146, 4, 2, 15, 1) {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			srv := httptest.NewServer(makeAckHandler(t, newUUIDv4(), nil))
+			defer srv.Close()
+			opts := baseClientOpts(srv.URL)
+			opts.Limits.FlushInterval = time.Minute
+			client, err := NewClient(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range count {
+				client.Track(context.Background(), "order.created", map[string]any{"tier": "pro"}, nil)
+			}
+			first := client.Close(context.Background())
+			if len(first.AcknowledgedIDs) != count {
+				t.Fatalf("expected %d acknowledged IDs, got %+v", count, first)
+			}
+			orig := slices.Clone(first.AcknowledgedIDs)
+			for i := range first.AcknowledgedIDs {
+				first.AcknowledgedIDs[i] = "mutated"
+			}
+			second := client.Close(context.Background())
+			if !slices.Equal(second.AcknowledgedIDs, orig) {
+				t.Fatalf("Close returned aliased slice: expected %v, got %+v", orig, second.AcknowledgedIDs)
+			}
+		})
 	}
 }
 

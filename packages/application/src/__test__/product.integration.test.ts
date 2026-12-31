@@ -1,9 +1,9 @@
 import { inject } from './inject.js';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { arb, forAllAsync, samples } from '../../../../tests/support/property.js';
 import { startPostgres } from '../../../../tests/support/postgres.js';
 import { createHmac, randomUUID } from 'node:crypto';
 import { Client } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   createAlertWorker,
   createCollector,
@@ -139,22 +139,29 @@ beforeAll(async () => {
   await migrate(database.url);
 });
 
-afterAll(async () => {
-  for (const app of apps) await app.close();
+afterEach(async () => {
   try {
-    for (const s of stores) await s.close(operation());
+    await Promise.all(apps.splice(0).map((app) => app.close()));
   } finally {
-    await database?.stop();
+    await Promise.all(stores.splice(0).map((store) => store.close(operation())));
   }
+});
+afterAll(async () => {
+  await database?.stop();
 });
 
 describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and HA alert worker', () => {
   it.each([
-    ['browser', 'server'],
-    ['server', 'browser'],
+    ['browser', 'server', 1, 1],
+    ['server', 'browser', 1, 1],
+    ...samples(806, 3, (rng) =>
+      rng.bool()
+        ? (['browser', 'server', rng.int(2, 12), rng.int(2, 12)] as const)
+        : (['server', 'browser', rng.int(2, 12), rng.int(2, 12)] as const),
+    ),
   ] as const)(
-    'property: default alert rules exclude browser signals with arrival order %s then %s',
-    async (first, second) => {
+    'property: default alert rules exclude browser signals with arrival order %s then %s (%i browser, %i server)',
+    async (first, second, browserCount, serverCount) => {
       const settings = makeConfig();
       settings.projects[0]!.id = randomUUID();
       const config = createConfigManager(settings);
@@ -199,102 +206,109 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
           return new Response(null, { status: 204 });
         },
       });
-      const expectedDeliveries: string[] = [];
-      for (const source of [first, second]) {
-        const response = await inject(collector, {
+      try {
+        const expectedDeliveries: string[] = [];
+        for (const source of [first, second]) {
+          const response = await inject(collector, {
+            method: 'POST',
+            url: `/v1/ingest/${source}`,
+            headers: {
+              'content-type': 'application/json',
+              ...(source === 'browser'
+                ? { origin: 'https://app.example.com' }
+                : { authorization: `Bearer writer.${writeSecret}` }),
+            },
+            payload: {
+              schema_version: '1',
+              ...(source === 'browser' ? { project_key: 'pub_demo' } : {}),
+              environment: 'production',
+              service: 'web',
+              release: '1',
+              build_id: '1',
+              events: [
+                ...Array.from(
+                  { length: source === 'browser' ? browserCount : serverCount },
+                  () => ({
+                    id: randomUUID(),
+                    occurred_at: new Date().toISOString(),
+                    kind: 'event',
+                    name: 'checkout',
+                    properties: {},
+                  }),
+                ),
+                {
+                  id: randomUUID(),
+                  occurred_at: new Date().toISOString(),
+                  kind: 'error',
+                  name: 'error',
+                  properties: {},
+                  error: { type: 'Error', handled: true, mechanism: 'manual', frames: [] },
+                },
+              ],
+            },
+          });
+          expect(response.statusCode).toBe(200);
+          await worker.runOnce();
+          if (source === 'browser') expectedDeliveries.push('/browser_issue');
+          else expectedDeliveries.push('/trusted_issue', '/trusted_threshold');
+          expect(sent).toEqual(expectedDeliveries);
+        }
+
+        const result = await inject(query, {
           method: 'POST',
-          url: `/v1/ingest/${source}`,
-          headers: {
-            'content-type': 'application/json',
-            ...(source === 'browser'
-              ? { origin: 'https://app.example.com' }
-              : { authorization: `Bearer writer.${writeSecret}` }),
-          },
+          url: '/v1/analytics/query',
+          headers: operator,
           payload: {
-            schema_version: '1',
-            ...(source === 'browser' ? { project_key: 'pub_demo' } : {}),
             environment: 'production',
             service: 'web',
-            release: '1',
-            build_id: '1',
-            events: [
-              {
-                id: randomUUID(),
-                occurred_at: new Date().toISOString(),
-                kind: 'event',
-                name: 'checkout',
-                properties: {},
-              },
-              {
-                id: randomUUID(),
-                occurred_at: new Date().toISOString(),
-                kind: 'error',
-                name: 'error',
-                properties: {},
-                error: { type: 'Error', handled: true, mechanism: 'manual', frames: [] },
-              },
-            ],
+            event_name: 'checkout',
+            metric: 'count',
+            filters: [{ field: 'source', op: 'eq', value: 'server' }],
           },
         });
-        expect(response.statusCode).toBe(200);
-        await worker.runOnce();
-        if (source === 'browser') expectedDeliveries.push('/browser_issue');
-        else expectedDeliveries.push('/trusted_issue', '/trusted_threshold');
-        expect(sent).toEqual(expectedDeliveries);
-      }
+        expect(result.statusCode).toBe(200);
+        expect(result.json().rows).toEqual([expect.objectContaining({ value: serverCount })]);
 
-      const result = await inject(query, {
-        method: 'POST',
-        url: '/v1/analytics/query',
-        headers: operator,
-        payload: {
-          environment: 'production',
-          service: 'web',
-          event_name: 'checkout',
-          metric: 'count',
-          filters: [{ field: 'source', op: 'eq', value: 'server' }],
-        },
-      });
-      expect(result.statusCode).toBe(200);
-      expect(result.json().rows).toEqual([expect.objectContaining({ value: 1 })]);
+        const changedRule = await inject(query, {
+          method: 'PATCH',
+          headers: operator,
+          url: `/v1/alerts/rules/${rules.get('browser_issue')}?environment=production`,
+          payload: { source: 'all' },
+        });
+        expect(changedRule.statusCode).toBe(200);
+        expect(changedRule.json().source).toBe('all');
 
-      const changedRule = await inject(query, {
-        method: 'PATCH',
-        headers: operator,
-        url: `/v1/alerts/rules/${rules.get('browser_issue')}?environment=production`,
-        payload: { source: 'all' },
-      });
-      expect(changedRule.statusCode).toBe(200);
-      expect(changedRule.json().source).toBe('all');
-
-      const databaseClient = new Client({ connectionString: database.url });
-      await databaseClient.connect();
-      try {
-        await databaseClient.query(
-          `INSERT INTO telemetry.alert_outbox
+        const databaseClient = new Client({ connectionString: database.url });
+        await databaseClient.connect();
+        try {
+          await databaseClient.query(
+            `INSERT INTO telemetry.alert_outbox
           (id,project_id,environment,service,kind,payload,created_at)
          VALUES ($1::uuid,$2,'production','web','new_issue','{}'::jsonb,clock_timestamp())`,
-          [randomUUID(), settings.projects[0]!.id],
-        );
-      } finally {
-        await databaseClient.end();
-      }
-      sent.length = 0;
-      await worker.runOnce();
-      expect(sent).toEqual(['/browser_issue']);
+            [randomUUID(), settings.projects[0]!.id],
+          );
+        } finally {
+          await databaseClient.end();
+        }
+        sent.length = 0;
+        await worker.runOnce();
+        expect(sent).toEqual(['/browser_issue']);
 
-      for (const id of rules.values()) {
-        const response = await inject(query, {
-          method: 'DELETE',
-          headers: operator,
-          url: `/v1/alerts/rules/${id}?environment=production`,
-        });
-        expect(response.statusCode).toBe(200);
+        for (const id of rules.values()) {
+          const response = await inject(query, {
+            method: 'DELETE',
+            headers: operator,
+            url: `/v1/alerts/rules/${id}?environment=production`,
+          });
+          expect(response.statusCode).toBe(200);
+        }
+      } finally {
+        await worker.stop();
       }
     },
   );
 
-  it.each([60, 120, 300])(
+  it.each([60, 120, 300, ...samples(807, 3, arb.int(61, 580))])(
     'property: crossing a %i second evaluation window cannot cancel an active threshold cooldown',
     async (windowSeconds) => {
       const settings = makeConfig();

@@ -1,3 +1,4 @@
+import { arb, forAllAsync, samples } from '../../../../tests/support/property.js';
 import { it, expect, vi, afterEach } from 'vitest';
 import { initNextTelemetry } from '../next/client.js';
 import { createBrowserTelemetry, type CaptureEvent } from '../browser.js';
@@ -242,35 +243,62 @@ it('strict page_leave keeps recorded samples when the schema omits optional meta
 it.each([true, false])(
   'explicitly disabling page views must suppress resolver views and segments with leave=%s',
   async (autoPageLeave) => {
-    const { win, events, options } = browser();
-    const client = createBrowserTelemetry({
-      ...options,
-      autoPageView: false,
-      autoPageLeave,
-      resolvePage: (route) => ({ pageKey: 'detail', route }),
-    });
-    try {
-      client.identify('next');
-      win.location.pathname = '/second';
-      win.history.pushState();
-      client.track('custom');
-      win.dispatchEvent(new Event('pagehide'));
-      expect(events.map((e) => e.name)).toEqual(
-        autoPageLeave ? ['page_leave', 'page_leave', 'custom', 'page_leave'] : ['custom'],
-      );
-      expect(events.find((e) => e.name === 'custom')?.context).toMatchObject({
-        page_key: 'detail',
-        route: '/second',
+    async function check(actions: string[]) {
+      const { win, events, options } = browser();
+      const client = createBrowserTelemetry({
+        ...options,
+        autoPageView: false,
+        autoPageLeave,
+        resolvePage: (route) => ({ pageKey: 'detail', route }),
       });
-    } finally {
-      await client.close();
+      try {
+        let route = win.location.pathname;
+        for (const [i, action] of actions.entries()) {
+          if (action === 'identity') client.identify('next-' + i);
+          else {
+            route = '/second-' + i;
+            win.location.pathname = route;
+            if (action === 'pushState') win.history.pushState();
+            else win.history.replaceState();
+          }
+        }
+        client.track('custom');
+        win.dispatchEvent(new Event('pagehide'));
+        expect(events.map((e) => e.name)).toEqual(
+          autoPageLeave ? [...actions.map(() => 'page_leave'), 'custom', 'page_leave'] : ['custom'],
+        );
+        expect(events.find((e) => e.name === 'custom')?.context).toMatchObject({
+          page_key: 'detail',
+          route,
+        });
+      } finally {
+        await client.close();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+      }
     }
+    await check(['identity', 'pushState']);
+    await forAllAsync(
+      (rng) =>
+        rng.shuffle([
+          'identity',
+          'pushState',
+          'replaceState',
+          ...arb.array(arb.constantFrom('pushState', 'replaceState', 'identity'), 0, 6)(rng),
+        ]),
+      check,
+      { runs: 12 },
+    );
   },
 );
 
-it.each(['pushState', 'replaceState'])(
-  'a read-only history.%s cannot break initialization or leave listeners after close',
-  async (key) => {
+it.each(
+  ['pushState', 'replaceState'].flatMap((key) =>
+    [0, ...samples(771, 3, arb.int(1, 10))].map((changes) => ({ key, changes })),
+  ),
+)(
+  'a read-only history.$key cannot break initialization or leave listeners after $changes changes',
+  async ({ key, changes }) => {
     const { win, events, options } = browser();
     const original = { ...win.history };
     Object.defineProperty(win.history, key, { writable: false });
@@ -283,7 +311,94 @@ it.each(['pushState', 'replaceState'])(
       await client.close();
     }
     expect(win.history).toEqual(original);
+    for (let i = 0; i < changes; i++) {
+      win.location.pathname = '/route' + i;
+      win.history.pushState();
+      win.history.replaceState();
+      win.dispatchEvent(new Event('popstate'));
+      win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    }
     win.dispatchEvent(new Event('pagehide'));
     expect(events).toHaveLength(3);
+  },
+);
+
+it('a stale private title cannot return after restoring a public page from BFCache', async () => {
+  await forAllAsync(
+    arb.record({
+      area: arb.constantFrom('orders', 'users', 'accounts', 'private'),
+      suffix: arb.string('abcdefghijklmnopqrstuvwxyz', 2, 14),
+      restores: arb.int(1, 4),
+      replace: arb.boolean(),
+    }),
+    async ({ area, suffix, restores, replace }) => {
+      const { win, doc, events, options } = browser();
+      const privateTitle = 'Invoice for ' + suffix;
+      Object.assign(win.location, {
+        origin: 'https://example.org',
+        pathname: '/' + area + '/' + suffix,
+      });
+      Object.assign(doc, { title: privateTitle });
+      const client = createBrowserTelemetry(options);
+      try {
+        win.location.pathname = '/home';
+        if (replace) win.history.replaceState();
+        else win.history.pushState();
+        for (let n = 0; n < restores; n++) {
+          win.dispatchEvent(new Event('pagehide'));
+          win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+          client.track('business');
+        }
+        expect(events.filter((e) => e.name === 'business').map((e) => e.context?.page_url)).toEqual(
+          Array(restores).fill('https://example.org/home'),
+        );
+        expect(JSON.stringify(events)).not.toContain(privateTitle);
+        Object.assign(doc, { title: 'Public home' });
+        win.dispatchEvent(new Event('pagehide'));
+        win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+        expect(events.at(-1)?.context?.page_title).toBe('Public home');
+      } finally {
+        await client.close();
+        vi.restoreAllMocks();
+        vi.unstubAllGlobals();
+      }
+    },
+    { runs: 16 },
+  );
+});
+it.each(['pushState', 'replaceState'] as const)(
+  'locking history.%s after installation must not strand a subscriber on disable',
+  async (locked) => {
+    await forAllAsync(
+      arb.record({ n: arb.int(1, 5), paths: arb.array(arb.string('abcdef', 1, 8), 1, 5) }),
+      async ({ n, paths }, rng) => {
+        const { win, events, options } = browser();
+        const clients = Array.from({ length: n }, () => createBrowserTelemetry(options));
+        try {
+          Object.defineProperty(win.history, locked, { writable: false });
+          for (const c of rng.shuffle(clients)) c.setEnabled(false);
+          events.length = 0;
+          win.dispatchEvent(new Event('popstate'));
+          expect(events).toHaveLength(0);
+          Object.defineProperty(win.history, locked, { writable: true });
+          const fresh = createBrowserTelemetry(options);
+          try {
+            for (const [i, path] of paths.entries()) {
+              win.location.pathname = '/' + path + i;
+              win.history[locked]();
+            }
+            expect(events.filter((e) => e.name === 'page_view')).toHaveLength(paths.length + 1);
+          } finally {
+            await fresh.close();
+          }
+        } finally {
+          Object.defineProperty(win.history, locked, { writable: true });
+          for (const c of clients) await c.close();
+          vi.restoreAllMocks();
+          vi.unstubAllGlobals();
+        }
+      },
+      { runs: 6 },
+    );
   },
 );

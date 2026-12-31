@@ -1104,6 +1104,71 @@ it('property: every path depth preserves the ordered edges without JIT timeouts 
       }
     }
 
+    await forAllAsync(
+      arb.record({
+        width: arb.int(3, 10),
+        depth: arb.int(2, 8),
+        reverse: arb.boolean(),
+        gap: arb.int(1, 60),
+      }),
+      async ({ width, depth, reverse, gap }) => {
+        const tag = 'path_' + randomUUID().replaceAll('-', '');
+        const names = Array.from({ length: width }, (_, i) => tag + '_' + i);
+        await writer.writer.appendBatch(
+          {
+            scope: {
+              projectId,
+              environment: 'production',
+              service: 'web',
+              source: 'browser',
+              release: '1.0.0',
+              buildId: 'b1',
+              policyVersion: '1',
+              retentionDays: 30,
+              receiptDays: 7,
+            },
+            events: names.map((name, i) => ({
+              digest: 'a'.repeat(64),
+              payload: {
+                id: randomUUID(),
+                occurred_at: new Date(nowMs - (width - i) * gap * 1000).toISOString(),
+                kind: 'event' as const,
+                name,
+                properties: {},
+                context: { user_id: tag, session_id: tag, route: '/r' + i },
+              },
+            })),
+          },
+          operation(),
+        );
+        for (const mode of ['event', 'route'] as const) {
+          const result = await reader.analytics!.path(
+            {
+              from,
+              to,
+              direction: reverse ? 'backward' : 'forward',
+              mode,
+              anchor_event: reverse ? names.at(-1)! : names[0]!,
+              max_steps: depth,
+              session_gap_seconds: 1800,
+              limit: 20,
+            },
+            pathAccess,
+            operation(),
+          );
+          const labels = mode === 'event' ? names : names.map((_, i) => '/r' + i);
+          const path = reverse ? labels.slice(-depth) : labels.slice(0, depth);
+          expect(result.top_paths).toEqual([{ path, count: 1, unique_users: 1 }]);
+          expect(result.edges).toEqual(
+            path
+              .slice(1)
+              .map((to, i) => ({ step: i + 1, from: path[i], to, count: 1, unique_users: 1 })),
+          );
+        }
+      },
+      { seed: 42682, runs: 7 },
+    );
+
     await admin.query('BEGIN');
     await admin.query('SET LOCAL ROLE telemetry_query');
     await admin.query(

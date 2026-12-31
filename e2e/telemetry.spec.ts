@@ -1,3 +1,4 @@
+import { arb, samples } from '../tests/support/property.js';
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -18,7 +19,22 @@ async function queryEvents(request: APIRequestContext, mode: string, source?: So
 }
 
 test('Smoke does not expose a telemetry query endpoint', async ({ request }) => {
-  expect((await request.get('/api/query')).status()).toBe(404);
+  for (const path of [
+    '/api/query',
+    ...samples(
+      4615,
+      5,
+      (rng) =>
+        '/api/query?' +
+        new URLSearchParams({
+          environment: 'test',
+          name: arb.utf8String(1, 30)(rng),
+          limit: String(rng.int(1, 500)),
+        }),
+    ),
+  ]) {
+    expect((await request.get(path)).status(), path).toBe(404);
+  }
 });
 
 test('browser SDK persists errors and immutable identities, then closes all collection', async ({
@@ -58,15 +74,27 @@ test('browser SDK persists errors and immutable identities, then closes all coll
   await expect(page.getByTestId('result')).toContainText('"after":null');
 });
 test('Next request error hook persists a sanitized server error', async ({ request }, info) => {
-  const failure = await request.get('/api/failure');
-  expect(failure.status()).toBe(500);
+  const suffixes = ['', ...samples(7074, 3, (rng) => '?private=' + arb.hex(15)(rng))];
+  const previous = new Set(
+    (await queryEvents(request, info.project.name, 'server')).items.map((item) => item.id),
+  );
+  for (const suffix of suffixes) {
+    const failure = await request.get('/api/failure' + suffix);
+    expect(failure.status()).toBe(500);
+  }
   await expect
     .poll(async () => {
       const result = await queryEvents(request, info.project.name, 'server');
-      return result.items.some(
+      const fresh = result.items.filter(
         (item) =>
-          item.error?.mechanism === 'next_request' && item.context?.route === '/api/failure',
+          !previous.has(item.id) &&
+          item.error?.mechanism === 'next_request' &&
+          item.context?.route === '/api/failure',
       );
+      for (const suffix of suffixes.slice(1))
+        expect(JSON.stringify(fresh)).not.toContain(suffix.slice(9));
+      expect(JSON.stringify(fresh)).not.toContain('Private test failure text');
+      return new Set(fresh.map((item) => item.id)).size;
     })
-    .toBe(true);
+    .toBeGreaterThanOrEqual(suffixes.length);
 });

@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { sampleCases, arb, samples } from '../../../../tests/support/property.js';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Socket } from 'node:net';
@@ -121,8 +122,10 @@ beforeAll(async () => {
   await admin.connect();
   await migrate(connectionString!);
 });
+afterEach(async () => {
+  await Promise.all(stores.splice(0).map((value) => value.close(operation())));
+});
 afterAll(async () => {
-  await Promise.all(stores.map((value) => value.close(operation())));
   await admin.end();
 });
 
@@ -687,7 +690,7 @@ describe('PostgreSQL storage public contract', () => {
     }
     expect(sockets.size).toBe(0);
   });
-  it.each([175, 250, 325])(
+  it.each([175, 250, 325, ...samples(823, 2, arb.int(180, 320))])(
     'property: a %i ms connection budget cannot shorten the admitted SQL deadline',
     async (poolWaitMs) => {
       const writer = store('collector', {
@@ -880,7 +883,7 @@ describe('PostgreSQL storage public contract', () => {
     }
   });
 
-  it.each([2, 3, 5])(
+  it.each(sampleCases(824, 4, arb.int(4, 10), 2, 3, 5))(
     'property: startup reports all %i excess prior-generation backends before clearing the backlog',
     async (count) => {
       const instanceId = `reduced${++instance}`;
@@ -995,76 +998,79 @@ describe('PostgreSQL storage public contract', () => {
     },
   );
 
-  it('maintenance returns unknown within its deadline while the audit deletion waits in synchronous COMMIT', async () => {
-    const database = await startPostgres();
-    const observer = new Client({ connectionString: database.url });
-    const auditId = randomUUID();
-    let pending: Promise<unknown> | undefined;
-    let emergency: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await migrate(database.url);
-      await observer.connect();
-      await observer.query(
-        `INSERT INTO telemetry.query_audit
+  it.each(sampleCases(7079, 2, arb.int(160, 218), 150))(
+    'maintenance returns unknown within its deadline while the audit deletion waits in synchronous COMMIT (%i)',
+    async (deadline) => {
+      const database = await startPostgres();
+      const observer = new Client({ connectionString: database.url });
+      const auditId = randomUUID();
+      let pending: Promise<unknown> | undefined;
+      let emergency: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await migrate(database.url);
+        await observer.connect();
+        await observer.query(
+          `INSERT INTO telemetry.query_audit
  (audit_id,project_id,environment,actor_key_id,request_id,query_kind,query_digest,services_digest,allowed_kinds,as_of,row_count,created_at,retain_until)
  VALUES ($1,$2,'production','reader',$3,'events','commit-budget','services',ARRAY['event','error'],clock_timestamp(),0,clock_timestamp()-interval '2 seconds',clock_timestamp()-interval '1 second')`,
-        [auditId, project, randomUUID()],
-      );
-      await observer.query('SET synchronous_commit=off');
-      await synchronousStandbys('telemetry_missing_replica', observer);
-      const started = Date.now();
-      pending = maintain(database.url, { deadlineAtMs: started + 150 }).catch(
-        (error: unknown) => error,
-      );
-      emergency = setTimeout(() => {
-        void observer
-          .query(
-            "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
-          )
-          .catch(() => undefined);
-      }, 450);
-      let waitingForReplication = false;
-      while (Date.now() < started + 150) {
-        const activity = await observer.query(
-          `SELECT 1 FROM pg_stat_activity a
+          [auditId, project, randomUUID()],
+        );
+        await observer.query('SET synchronous_commit=off');
+        await synchronousStandbys('telemetry_missing_replica', observer);
+        const started = Date.now();
+        pending = maintain(database.url, { deadlineAtMs: started + deadline }).catch(
+          (error: unknown) => error,
+        );
+        emergency = setTimeout(() => {
+          void observer
+            .query(
+              "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
+            )
+            .catch(() => undefined);
+        }, 450);
+        let waitingForReplication = false;
+        while (Date.now() < started + deadline) {
+          const activity = await observer.query(
+            `SELECT 1 FROM pg_stat_activity a
            WHERE starts_with(a.application_name,'telemetry:maintenance-admin:')
              AND a.datname=current_database() AND a.query='COMMIT' AND a.wait_event='SyncRep'
              AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid=a.pid AND l.granted
                AND l.relation='telemetry.query_audit'::regclass AND l.mode='RowExclusiveLock')`,
-        );
-        if (activity.rowCount) {
-          waitingForReplication = true;
-          break;
+          );
+          if (activity.rowCount) {
+            waitingForReplication = true;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 5));
         }
-        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(await pending).toMatchObject({ code: 'confirmation_unknown', outcome: 'unknown' });
+        expect(waitingForReplication).toBe(true);
+        expect(Date.now() - started).toBeLessThan(350);
+        clearTimeout(emergency);
+        emergency = undefined;
+        const until = Date.now() + 1500;
+        let sessions = 1;
+        while (sessions && Date.now() < until) {
+          sessions = (
+            await observer.query(
+              "SELECT count(*)::integer AS count FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
+            )
+          ).rows[0].count;
+          if (sessions) await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        expect(sessions).toBe(0);
+        expect(
+          (await observer.query('SELECT 1 FROM telemetry.query_audit WHERE audit_id=$1', [auditId]))
+            .rowCount,
+        ).toBe(0);
+      } finally {
+        if (emergency) clearTimeout(emergency);
+        await observer.end().catch(() => undefined);
+        await database.stop();
+        await pending;
       }
-      expect(await pending).toMatchObject({ code: 'confirmation_unknown', outcome: 'unknown' });
-      expect(waitingForReplication).toBe(true);
-      expect(Date.now() - started).toBeLessThan(350);
-      clearTimeout(emergency);
-      emergency = undefined;
-      const until = Date.now() + 1500;
-      let sessions = 1;
-      while (sessions && Date.now() < until) {
-        sessions = (
-          await observer.query(
-            "SELECT count(*)::integer AS count FROM pg_stat_activity WHERE starts_with(application_name,'telemetry:maintenance-admin:')",
-          )
-        ).rows[0].count;
-        if (sessions) await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      expect(sessions).toBe(0);
-      expect(
-        (await observer.query('SELECT 1 FROM telemetry.query_audit WHERE audit_id=$1', [auditId]))
-          .rowCount,
-      ).toBe(0);
-    } finally {
-      if (emergency) clearTimeout(emergency);
-      await observer.end().catch(() => undefined);
-      await database.stop();
-      await pending;
-    }
-  });
+    },
+  );
 
   it.each(['40001', '40P01'])(
     'a rolled-back %s failure can retry once within the shared data-stage budget',
@@ -1366,6 +1372,7 @@ describe('PostgreSQL storage public contract', () => {
     [2, 5],
     [4, 8],
     [7, 6],
+    ...samples(825, 3, (rng) => [rng.int(1, 9), rng.int(1, 20)] as const),
   ] as const)(
     'property: maintenance with batch size %i deletes all %i expired audits despite a blocked partition drop',
     async (batchSize, auditCount) => {
@@ -1414,7 +1421,8 @@ describe('PostgreSQL storage public contract', () => {
     const names = new Set<string>();
     try {
       const pid = (await blocker.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
-      for (const budget of [3000, 5000, 10000]) {
+      const budgets = [3000, 5000, 10000, ...samples(7059, 3, arb.int(3100, 9900))];
+      for (const budget of budgets) {
         await blocker.query('BEGIN');
         await blocker.query('LOCK TABLE telemetry.query_audit IN ACCESS EXCLUSIVE MODE');
         const deadlineAtMs = Date.now() + budget;
@@ -1436,7 +1444,7 @@ describe('PostgreSQL storage public contract', () => {
           await expect(pending).resolves.toMatchObject({ acquired: true });
         }
       }
-      expect(names.size).toBe(3);
+      expect(names.size).toBe(budgets.length);
       await vi.waitFor(async () => {
         const active = await admin.query(
           'SELECT 1 FROM pg_stat_activity WHERE application_name=ANY($1::text[])',
@@ -1449,36 +1457,39 @@ describe('PostgreSQL storage public contract', () => {
     }
   });
 
-  it('regression: query timeout discards stalled connection instead of returning an open transaction to the pool', async () => {
-    const writer = createPostgresStore({
-      connectionString: connectionString!,
-      profile: 'development',
-      role: 'collector',
-      instanceId: 'qtimeout-pool',
-      nodeId: 'local',
-      maxConnections: 1,
-      statementTimeoutMs: 1000,
-      lockTimeoutMs: 1000,
-      poolWaitMs: 500,
-    });
-    stores.push(writer);
-    expect((await writer.readiness(operation())).ready).toBe(true);
-    const blocker = new Client({ connectionString });
-    await blocker.connect();
-    await blocker.query('BEGIN');
-    await blocker.query('LOCK TABLE telemetry.ingest_receipts IN ACCESS EXCLUSIVE MODE');
-    try {
-      await expect(
-        writer.writer.appendBatch(batch(), {
-          signal: new AbortController().signal,
-          deadlineAtMs: Date.now() + 80,
-        }),
-      ).rejects.toMatchObject({ code: 'storage_unavailable' });
-    } finally {
-      await blocker.query('ROLLBACK').catch(() => undefined);
-      await blocker.end();
-    }
-    const recovered = await writer.writer.appendBatch(batch(), operation());
-    expect(recovered.acknowledged[0].status).toBe('stored');
-  });
+  it.each(sampleCases(7102, 2, arb.int(90, 165), 80))(
+    'regression: query timeout discards stalled connection instead of returning an open transaction to the pool (%i)',
+    async (timeout) => {
+      const writer = createPostgresStore({
+        connectionString: connectionString!,
+        profile: 'development',
+        role: 'collector',
+        instanceId: 'qtimeout-pool',
+        nodeId: 'local',
+        maxConnections: 1,
+        statementTimeoutMs: 1000,
+        lockTimeoutMs: 1000,
+        poolWaitMs: 500,
+      });
+      stores.push(writer);
+      expect((await writer.readiness(operation())).ready).toBe(true);
+      const blocker = new Client({ connectionString });
+      await blocker.connect();
+      await blocker.query('BEGIN');
+      await blocker.query('LOCK TABLE telemetry.ingest_receipts IN ACCESS EXCLUSIVE MODE');
+      try {
+        await expect(
+          writer.writer.appendBatch(batch(), {
+            signal: new AbortController().signal,
+            deadlineAtMs: Date.now() + timeout,
+          }),
+        ).rejects.toMatchObject({ code: 'storage_unavailable' });
+      } finally {
+        await blocker.query('ROLLBACK').catch(() => undefined);
+        await blocker.end();
+      }
+      const recovered = await writer.writer.appendBatch(batch(), operation());
+      expect(recovered.acknowledged[0].status).toBe('stored');
+    },
+  );
 });

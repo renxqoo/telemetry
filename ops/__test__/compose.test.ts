@@ -52,11 +52,44 @@ test('regression: Compose persists PostgreSQL data in a named volume', () => {
 test.each(['docker-compose.yml', 'ops/production/compose.yml'])(
   'property: %s does not apply the image HTTP check to the maintenance loop',
   async (file) => {
-    const { services } = bun.YAML.parse(await readFile(file, 'utf8')) as {
-      services: { maintainer: { command: string[]; healthcheck?: { disable: boolean } } };
-    };
-    expect(services.maintainer.command.join(' ')).toContain('maintain');
-    expect(services.maintainer.healthcheck?.disable).toBe(true);
+    const source = await readFile(file, 'utf8');
+    const label = arb.string('abcdefghijklmnopqrstuvwxyz', 4, 16);
+    forAll(
+      arb.record({ user: label, password: label, db: label, tag: label, dir: label }),
+      ({ user, password, db, tag, dir }) => {
+        const env: Record<string, string> = {
+          POSTGRES_USER: user,
+          POSTGRES_PASSWORD: password,
+          POSTGRES_DB: db,
+          TELEMETRY_IMAGE: 'telemetry:' + tag,
+          TELEMETRY_CONFIG_DIR: '/etc/' + dir,
+        };
+        const rendered = source.replace(
+          /\$\{(\w+)(?::[?-][^}]*)?\}/g,
+          (token, name: string) => env[name] ?? token,
+        );
+        const {
+          services: { maintainer },
+        } = bun.YAML.parse(rendered) as {
+          services: {
+            maintainer: {
+              command: string[];
+              healthcheck?: { disable: boolean };
+              environment: Record<string, string>;
+              env_file: string[];
+            };
+          };
+        };
+        expect(maintainer.command.join(' ')).toContain('maintain');
+        expect(maintainer.healthcheck?.disable).toBe(true);
+        if (file === 'docker-compose.yml')
+          expect(maintainer.environment.TELEMETRY_MAINTENANCE_DATABASE_URL).toBe(
+            'postgres://' + user + ':' + password + '@postgres:5432/' + db,
+          );
+        else expect(maintainer.env_file).toContain('/etc/' + dir + '/maintainer.env');
+      },
+      { seed: 8123, runs: 14 },
+    );
   },
 );
 

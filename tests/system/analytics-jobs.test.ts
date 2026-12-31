@@ -1,3 +1,4 @@
+import { arb, samples } from '../support/property.js';
 import { randomUUID } from 'node:crypto';
 import { runCli } from '../../packages/cli/src/index.js';
 import { it, expect } from 'vitest';
@@ -42,7 +43,14 @@ it('never publishes an audience version for a time zone rejected by the synchron
       authorization: 'Bearer ' + fixture.readToken,
       'content-type': 'application/json',
     };
-    for (const time_zone of ['PST', '+08:00', 'Mars/Olympus', 'UTC', 'Asia/Singapore']) {
+    for (const time_zone of [
+      'PST',
+      '+08:00',
+      'Mars/Olympus',
+      'UTC',
+      'Asia/Singapore',
+      ...samples(927, 6, (rng) => 'Mars/' + arb.string('abcXYZ', 1, 20)(rng)),
+    ]) {
       const valid = time_zone === 'UTC' || time_zone === 'Asia/Singapore';
       const body = JSON.stringify({ environment: 'test', time_zone, tag: 'listed' });
       const send = (suffix: string) =>

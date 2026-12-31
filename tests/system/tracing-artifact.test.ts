@@ -1,3 +1,4 @@
+import { arb, samples } from '../support/property.js';
 import { it, expect } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -20,6 +21,7 @@ it('the published tracing entry closes all tasks and lets a real Bun process exi
 });
 it('property: closed tracers release AsyncLocalStorage after overlapping callbacks settle', async () => {
   const module = pathToFileURL(resolve('dist/telemetry-sdk/tracing/server.js')).href;
+  const overlaps = [0, 1, 2, 5, 13, ...samples(101, 7, arb.int(3, 30))];
   const source = `
 import { createTracer } from ${JSON.stringify(module)};
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -66,7 +68,7 @@ async function cycle(overlap) {
     await entry.result;
   }
 }
-for (const overlap of [0, 1, 2, 5, 13]) {
+for (const overlap of ${JSON.stringify(overlaps)}) {
   for (let index = 0; index < 20; index++) await cycle(overlap);
 }
 AsyncLocalStorage.prototype.run = originalRun;
@@ -77,5 +79,5 @@ Bun.gc(true);
 console.log(JSON.stringify({ created: refs.length, retained: refs.filter((ref) => ref.deref() !== undefined).length }));
 `;
   const result = await promisify(execFile)(process.execPath, ['-e', source], { timeout: 3000 });
-  expect(JSON.parse(result.stdout)).toEqual({ created: 100, retained: 0 });
+  expect(JSON.parse(result.stdout)).toEqual({ created: overlaps.length * 20, retained: 0 });
 });

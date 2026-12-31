@@ -1,3 +1,4 @@
+import { arb, samples } from '../support/property.js';
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -196,7 +197,12 @@ it('separate simultaneous sign-ins each get a binding even when submitted in the
 it.each(['direct', 'alias', 'root'] as const)(
   'does not mix a same-named device into the %s timeline without a profile',
   async (kind) => {
-    for (const shared of ['shared', '账户-1', randomUUID()]) {
+    for (const shared of [
+      'shared',
+      '账户-1',
+      ...samples(901, 3, arb.uuidV4()),
+      ...samples(902, 4, arb.string('abc019用户-', 1, 14)),
+    ]) {
       const a = account();
       const local = kind === 'direct' ? shared : 'local';
       const lookup = kind === 'alias' ? local : shared;
@@ -224,57 +230,64 @@ it.each(['direct', 'alias', 'root'] as const)(
 it.each(['root', 'member'] as const)(
   'a later %s profile must not drop an inactive historical member or hide its current tags',
   async (owner) => {
-    const a = { ...account(), allowWildcardService: true };
-    const root = 'account';
-    const mobile = 'mobile';
-    const recent = owner === 'root' ? root : 'desktop';
-    const mutate = (userId: string, plan: string) =>
-      writer.profiles!.mutate(
-        { projectId: a.projectId, environment: a.environment, userId, set: { plan } },
-        operation(),
+    for (const [root, mobile] of [
+      ['account', 'mobile'],
+      ...samples(
+        908,
+        4,
+        (rng) => ['r' + arb.utf8String(2, 9)(rng), 'm' + arb.utf8String(2, 9)(rng)] as const,
+      ),
+    ] as const) {
+      const a = { ...account(), allowWildcardService: true };
+      const recent = owner === 'root' ? root : 'desktop';
+      const mutate = (userId: string, plan: string) =>
+        writer.profiles!.mutate(
+          { projectId: a.projectId, environment: a.environment, userId, set: { plan } },
+          operation(),
+        );
+      await mutate(mobile, 'trial');
+      const window = range();
+      window.to = new Date(Date.now() - 1000).toISOString();
+      await admin.query(
+        "UPDATE telemetry.profile_records SET first_seen_at=$2::timestamptz-interval '1 millisecond' WHERE project_id=$1 AND user_id=$3",
+        [a.projectId, window.to, mobile],
       );
-    await mutate(mobile, 'trial');
-    const window = range();
-    window.to = new Date(Date.now() - 1000).toISOString();
-    await admin.query(
-      "UPDATE telemetry.profile_records SET first_seen_at=$2::timestamptz-interval '1 millisecond' WHERE project_id=$1 AND user_id=$3",
-      [a.projectId, window.to, mobile],
-    );
-    await reader.accounts!.manage(
-      [a],
-      'operator',
-      {
-        action: 'bind',
-        links: (owner === 'root' ? [mobile] : [mobile, recent]).map((external_id) => ({
-          namespace: 'user',
-          external_id,
-          expected_account_id: null,
-          account_id: root,
-        })),
-      },
-      operation(),
-    );
-    const members = (user_id?: string) =>
-      reader.analytics!.audience(
+      await reader.accounts!.manage(
+        [a],
+        'operator',
         {
-          ...window,
-          user_id,
-          definition: {
-            tags: [{ name: 'paid', kind: 'profile', property: 'plan', value: 'paid' }],
-            segments: [],
-          },
+          action: 'bind',
+          links: (owner === 'root' ? [mobile] : [mobile, recent]).map((external_id) => ({
+            namespace: 'user',
+            external_id,
+            expected_account_id: null,
+            account_id: root,
+          })),
         },
-        a,
         operation(),
       );
-    expect(await members()).toMatchObject({ total: 1, items: [{ user_id: root, tags: [] }] });
-    await mutate(recent, 'paid');
-    await mutate('late', 'paid');
-    for (const key of [undefined, root, mobile])
-      expect.soft(await members(key)).toMatchObject({
-        total: 1,
-        items: [{ user_id: root, tags: ['paid'], event_count: 0 }],
-      });
+      const members = (user_id?: string) =>
+        reader.analytics!.audience(
+          {
+            ...window,
+            user_id,
+            definition: {
+              tags: [{ name: 'paid', kind: 'profile', property: 'plan', value: 'paid' }],
+              segments: [],
+            },
+          },
+          a,
+          operation(),
+        );
+      expect(await members()).toMatchObject({ total: 1, items: [{ user_id: root, tags: [] }] });
+      await mutate(recent, 'paid');
+      await mutate('late', 'paid');
+      for (const key of [undefined, root, mobile])
+        expect.soft(await members(key)).toMatchObject({
+          total: 1,
+          items: [{ user_id: root, tags: ['paid'], event_count: 0 }],
+        });
+    }
   },
 );
 
@@ -569,10 +582,18 @@ it.each(['browser', 'server'] as const)(
       );
       return items.map((item) => item.name!).sort();
     }
+    const users = [
+      'bob',
+      'carol',
+      ...samples(source === 'browser' ? 901 : 902, 5, arb.string('abcdef', 4, 9)).map(
+        (id, i) => 'u' + i + id,
+      ),
+      'dave',
+    ];
     const first = log('before_login');
     await send(access, source, first);
     await bind(access, 'alice');
-    for (const user of ['bob', 'carol', 'dave']) {
+    for (const user of users) {
       await bind(access, user);
       await send(access, source, log(user + '.fresh'), log(user + '.explicit', 'other'));
       await send(access, source, first, log(user + '.partial'));
@@ -600,11 +621,11 @@ it.each(['browser', 'server'] as const)(
     await bind(access, 'erin');
     await send(access, source, log('after_login'));
     await maintain(db.url, { batchSize: 10 });
-    for (const user of ['bob', 'carol', 'dave'])
+    for (const user of users)
       expect.soft(await logs(user)).toEqual([user + '.fresh', user + '.partial']);
     expect.soft(await logs('alice')).toEqual(['before_login']);
     expect.soft(await logs('erin')).toEqual(['after_login']);
-    expect(await logs('other')).toEqual(['bob.explicit', 'carol.explicit', 'dave.explicit']);
+    expect(await logs('other')).toEqual(users.map((u) => u + '.explicit').sort());
     await reader.accounts!.manage(
       [access],
       'operator',
@@ -627,7 +648,8 @@ it.each(['before_login', 'alice', 'bob'] as const)(
     const item = event('legacy');
     item.payload.kind = 'log';
     item.payload.level = 'WARN';
-    for (const step of ['before_login', 'alice', 'bob']) {
+    const owners = ['alice', ...samples(990, 3, arb.string('abcdefgh', 4, 12)), 'bob'];
+    for (const step of ['before_login', ...owners]) {
       if (step !== 'before_login') await bind(access, step);
       if (step === stage) {
         await send(access, 'browser', item);
@@ -638,7 +660,7 @@ it.each(['before_login', 'alice', 'bob'] as const)(
       }
     }
     await migrate(db.url);
-    for (const actorId of ['alice', 'bob']) {
+    for (const actorId of owners) {
       const { items } = await reader.profiles!.activity!(
         { ...range(), actorId, order: 'asc', signals: ['log'] },
         access,
@@ -646,7 +668,7 @@ it.each(['before_login', 'alice', 'bob'] as const)(
       );
       expect(items).toEqual([]);
     }
-    for (const account_id of ['alice', 'bob']) {
+    for (const account_id of owners) {
       await reader.accounts!.manage(
         [access],
         'operator',

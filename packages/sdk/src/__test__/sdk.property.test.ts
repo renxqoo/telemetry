@@ -7,7 +7,13 @@ import { installExposurePlugin } from '../browser/plugins.js';
 import { maximumTimerDelayMs } from '../config.js';
 import { createServerClient, createTelemetry } from '../server.js';
 import { parseRetryAfterMs, sendAttempt } from '../transport.js';
-import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
+import {
+  sampleCases,
+  samples,
+  arb,
+  forAll,
+  forAllAsync,
+} from '../../../../tests/support/property.js';
 import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 function ackResponse(body: string) {
@@ -42,113 +48,129 @@ afterEach(() => {
 });
 
 describe('event SDK property invariants and bug regressions', () => {
-  it('property: unified strict clients never read unregistered error text or frames by default', async () => {
-    for (const source of ['browser', 'server'] as const) {
-      let reads = 0;
-      const submitted: string[] = [];
-      const error = new Error();
-      Object.defineProperties(error, {
-        message: {
-          get() {
-            reads += 1;
-            return 'private_message';
+  it.each(sampleCases(7064, 3, arb.int(2, 20), 1))(
+    'property: unified strict clients never read unregistered error text or frames by default (%i)',
+    async (frames) => {
+      for (const source of ['browser', 'server'] as const) {
+        let reads = 0;
+        const submitted: string[] = [];
+        const error = new Error();
+        Object.defineProperties(error, {
+          message: {
+            get() {
+              reads += 1;
+              return 'private_message';
+            },
           },
-        },
-        stack: {
-          get() {
-            reads += 1;
-            return 'Error: private_message\n    at f (/private_frame.js:1:1)';
+          stack: {
+            get() {
+              reads += 1;
+              return 'Error: private_message' + '\n    at f (/private_frame.js:1:1)'.repeat(frames);
+            },
           },
-        },
-      });
-      reads = 0;
-      const options = {
-        mode: 'strict' as const,
-        endpoint: 'https://collector.example',
-        environment: 'production',
-        service: 'web',
-        release: '1',
-        buildId: 'b1',
-        transport: (async (_url, init) => {
-          const raw = decodeWireBody(init);
-          submitted.push(raw);
-          return ackResponse(raw);
-        }) as typeof fetch,
-      };
-      const client =
-        source === 'browser'
-          ? createBrowserTelemetry({ ...options, projectKey: 'pub_strict' })
-          : createTelemetry({
-              ...options,
-              writeToken: `writer.${'s'.repeat(32)}`,
-              enableTracing: false,
-            });
-      try {
-        expect(client.captureError(error)).toBeTruthy();
-        await client.flush();
-        expect(submitted).toHaveLength(1);
-        expect(reads).toBe(0);
-        expect(submitted[0]).not.toMatch(/private_message|private_frame/);
-      } finally {
-        await client.close();
+        });
+        reads = 0;
+        const options = {
+          mode: 'strict' as const,
+          endpoint: 'https://collector.example',
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          transport: (async (_url, init) => {
+            const raw = decodeWireBody(init);
+            submitted.push(raw);
+            return ackResponse(raw);
+          }) as typeof fetch,
+        };
+        const client =
+          source === 'browser'
+            ? createBrowserTelemetry({ ...options, projectKey: 'pub_strict' })
+            : createTelemetry({
+                ...options,
+                writeToken: `writer.${'s'.repeat(32)}`,
+                enableTracing: false,
+              });
+        try {
+          expect(client.captureError(error)).toBeTruthy();
+          await client.flush();
+          expect(submitted).toHaveLength(1);
+          expect(reads).toBe(0);
+          expect(submitted[0]).not.toMatch(/private_message|private_frame/);
+        } finally {
+          await client.close();
+        }
       }
-    }
-  });
+    },
+  );
 
-  it('property: dry-run and consent withdrawal cannot send queued or still-recording spans', async () => {
-    for (const debug of [undefined, 'dry_run'] as const) {
-      const sent: string[] = [];
-      const client = createTelemetry({
-        endpoint: 'https://collector.example',
-        writeToken: `writer.${'s'.repeat(32)}`,
-        environment: 'production',
-        service: 'api',
-        release: '1',
-        buildId: 'b1',
-        traceSampleRate: 1,
-        ...(debug ? { debug } : {}),
-        transport: async (url, init) => {
-          expect(new URL(requestUrl(url)).pathname).toBe('/v1/traces');
-          sent.push(decodeWireBody(init));
-          return Response.json({});
-        },
-      });
-      try {
-        client.startSpan({ name: 'queued-before' }).end();
-        const active = client.startSpan({ name: 'active-before' });
-        client.client.setEnabled(false);
-        client.tracer?.setEnabled(true);
-        client.tracer?.startSpan({ name: 'direct-disabled' }).end();
-        await client.flush();
-        expect(sent).toEqual([]);
-        client.setEnabled(true);
-        active.end();
-        client.startSpan({ name: 'new-after' }).end();
-        await client.flush();
-        expect(sent.join('')).not.toMatch(/queued-before|active-before|direct-disabled/);
-        expect(sent.join('').includes('new-after')).toBe(debug === undefined);
-        const beforeClose = client.startSpan({ name: 'active-at-close' });
-        await client.client.close();
-        beforeClose.end();
-        client.tracer?.startSpan({ name: 'direct-after-close' }).end();
-        await client.flush();
-        expect(sent.join('')).not.toMatch(/active-at-close|direct-after-close/);
-      } finally {
-        await client.close();
+  it.each(sampleCases(7065, 3, arb.int(2, 10), 1))(
+    'property: dry-run and consent withdrawal cannot send queued or still-recording spans (%i)',
+    async (queued) => {
+      for (const debug of [undefined, 'dry_run'] as const) {
+        const sent: string[] = [];
+        const client = createTelemetry({
+          endpoint: 'https://collector.example',
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'api',
+          release: '1',
+          buildId: 'b1',
+          traceSampleRate: 1,
+          ...(debug ? { debug } : {}),
+          transport: async (url, init) => {
+            expect(new URL(requestUrl(url)).pathname).toBe('/v1/traces');
+            sent.push(decodeWireBody(init));
+            return Response.json({});
+          },
+        });
+        try {
+          for (let i = 0; i < queued; i++) client.startSpan({ name: 'queued-before' }).end();
+          const active = client.startSpan({ name: 'active-before' });
+          client.client.setEnabled(false);
+          client.tracer?.setEnabled(true);
+          client.tracer?.startSpan({ name: 'direct-disabled' }).end();
+          await client.flush();
+          expect(sent).toEqual([]);
+          client.setEnabled(true);
+          active.end();
+          client.startSpan({ name: 'new-after' }).end();
+          await client.flush();
+          expect(sent.join('')).not.toMatch(/queued-before|active-before|direct-disabled/);
+          expect(sent.join('').includes('new-after')).toBe(debug === undefined);
+          const beforeClose = client.startSpan({ name: 'active-at-close' });
+          await client.client.close();
+          beforeClose.end();
+          client.tracer?.startSpan({ name: 'direct-after-close' }).end();
+          await client.flush();
+          expect(sent.join('')).not.toMatch(/active-at-close|direct-after-close/);
+        } finally {
+          await client.close();
+        }
       }
-    }
-  });
+    },
+  );
 
-  it.each(['disable', 'cycle', 'close'])(
-    'property: %s during capture cannot enqueue or send the interrupted event',
-    async (action) => {
+  it.each(
+    (['disable', 'cycle', 'close'] as const).flatMap((action) =>
+      sampleCases(7047, 2, arb.int(2, 7), 1).map((cycles) => [action, cycles] as const),
+    ),
+  )(
+    'property: %s during capture cannot enqueue or send the interrupted event (%s)',
+    async (action, cycles) => {
       for (const trigger of ['property', 'context', 'filter']) {
         const submitted: string[] = [];
         function interrupt() {
           if (action === 'close') void client.close();
           else {
             client.setEnabled(false);
-            if (action === 'cycle') client.setEnabled(true);
+            if (action === 'cycle') {
+              client.setEnabled(true);
+              for (let i = 1; i < cycles; i++) {
+                client.setEnabled(false);
+                client.setEnabled(true);
+              }
+            }
           }
           return 'pro';
         }
@@ -185,9 +207,13 @@ describe('event SDK property invariants and bug regressions', () => {
     },
   );
 
-  it.each(['running', 'paused'])(
-    'property: a %s timer cannot include time while collection was disabled',
-    async (mode) => {
+  it.each(
+    (['running', 'paused'] as const).flatMap((mode) =>
+      sampleCases(7048, 2, arb.int(2, 15), 1).map((cycles) => [mode, cycles] as const),
+    ),
+  )(
+    'property: a %s timer cannot include time while collection was disabled (%s)',
+    async (mode, cycles) => {
       const client = createBrowserTelemetry({
         endpoint: 'https://collector.example',
         projectKey: 'pub_test',
@@ -199,8 +225,10 @@ describe('event SDK property invariants and bug regressions', () => {
       try {
         client.trackTimerStart('visit');
         if (mode === 'paused') client.trackTimerPause('visit');
-        client.setEnabled(false);
-        client.setEnabled(true);
+        for (let i = 0; i < cycles; i++) {
+          client.setEnabled(false);
+          client.setEnabled(true);
+        }
         client.trackTimerResume('visit');
         expect(client.trackTimerEnd('visit')).toBeNull();
         client.trackTimerStart('visit');
@@ -213,36 +241,43 @@ describe('event SDK property invariants and bug regressions', () => {
     },
   );
 
-  it('property: re-enabling cannot return a stale error ID for a discarded capture', async () => {
-    const client = createServerClient({
-      mode: 'standard',
-      endpoint: 'https://collector.example',
-      writeToken: `writer.${'s'.repeat(32)}`,
-      service: 'api',
-      environment: 'production',
-      transport: async (_url, init) => ackResponse(decodeWireBody(init)),
-    });
-    try {
-      const error = new Error('reused');
-      const ids = new Set<string>();
-      for (let i = 0; i < 4; i++) {
-        const id = client.captureError(error);
-        expect(id).toBeTruthy();
-        expect(client.captureError(error)).toBe(id);
-        expect(ids.has(id!)).toBe(false);
-        ids.add(id!);
-        if (i === 3) expect((await client.flush()).acknowledgedIds).toEqual([id]);
-        client.setEnabled(false);
-        client.setEnabled(true);
+  it.each(sampleCases(7049, 3, arb.int(2, 17), 4))(
+    'property: re-enabling cannot return a stale error ID for a discarded capture (%i)',
+    async (cycles) => {
+      const client = createServerClient({
+        mode: 'standard',
+        endpoint: 'https://collector.example',
+        writeToken: `writer.${'s'.repeat(32)}`,
+        service: 'api',
+        environment: 'production',
+        transport: async (_url, init) => ackResponse(decodeWireBody(init)),
+      });
+      try {
+        const error = new Error('reused');
+        const ids = new Set<string>();
+        for (let i = 0; i < cycles; i++) {
+          const id = client.captureError(error);
+          expect(id).toBeTruthy();
+          expect(client.captureError(error)).toBe(id);
+          expect(ids.has(id!)).toBe(false);
+          ids.add(id!);
+          if (i === cycles - 1) expect((await client.flush()).acknowledgedIds).toEqual([id]);
+          client.setEnabled(false);
+          client.setEnabled(true);
+        }
+      } finally {
+        await client.close();
       }
-    } finally {
-      await client.close();
-    }
-  });
+    },
+  );
 
-  it.each([1, 2, 3, 4, 5])(
-    'property: repeated pagehide during retries cannot exceed %i HTTP attempts per event',
-    async (maxAttempts) => {
+  it.each(
+    ([1, 2, 3, 4, 5] as const).flatMap((maxAttempts) =>
+      sampleCases(7050, 2, arb.int(4, 14), 3).map((hides) => [maxAttempts, hides] as const),
+    ),
+  )(
+    'property: repeated pagehide during retries cannot exceed %i HTTP attempts per event (%s)',
+    async (maxAttempts, hides) => {
       const target = new EventTarget();
       vi.stubGlobal('window', target);
       const sent: boolean[] = [];
@@ -256,7 +291,7 @@ describe('event SDK property invariants and bug regressions', () => {
         transport: async (_url, init) => {
           sent.push(Boolean(init?.keepalive));
           if (init?.keepalive) return ackResponse(decodeWireBody(init));
-          for (let i = 0; i < 3; i++) target.dispatchEvent(new Event('pagehide'));
+          for (let i = 0; i < hides; i++) target.dispatchEvent(new Event('pagehide'));
           return new Response(null, { status: 503 });
         },
       });
@@ -341,7 +376,12 @@ describe('event SDK property invariants and bug regressions', () => {
     },
   );
 
-  it.each([0, 1.5, 30001])(
+  it.each([
+    0,
+    1.5,
+    30001,
+    ...samples(7051, 6, (rng) => (rng.bool() ? rng.int(1, 29999) + 0.5 : rng.int(30002, 90000))),
+  ])(
     'property: rejecting a unified close timeout of %s cannot close only the events client',
     async (timeoutMs) => {
       const client = createTelemetry({
@@ -385,10 +425,17 @@ describe('event SDK property invariants and bug regressions', () => {
       },
     });
     try {
-      for (const duration of [10, 20, 40]) {
+      for (const { duration, disabled } of [
+        ...[10, 20, 40].map((duration) => ({ duration, disabled: 500 })),
+        ...samples(
+          7052,
+          10,
+          arb.record({ duration: arb.int(1, 20000), disabled: arb.int(10, 100000) }),
+        ),
+      ]) {
         time += 50;
         client.setEnabled(false);
-        time += 500;
+        time += disabled;
         client.setEnabled(true);
         time += duration;
         target.dispatchEvent(new Event('pagehide'));
@@ -399,9 +446,15 @@ describe('event SDK property invariants and bug regressions', () => {
     }
   });
 
-  it.each(['throw', 'cycle'])(
-    'property: timer property getter failure (%s) cannot escape or send a discarded capture',
-    async (action) => {
+  it.each(
+    (['throw', 'cycle'] as const).flatMap((action) =>
+      [...new Set(['visit', ...samples(7053, 2, (rng) => 'timer_' + arb.hex(8)(rng))])].map(
+        (name) => [action, name] as const,
+      ),
+    ),
+  )(
+    'property: timer property getter failure (%s) cannot escape or send a discarded capture (%s)',
+    async (action, name) => {
       let sent = 0;
       const client = createBrowserTelemetry({
         endpoint: 'https://collector.example',
@@ -415,8 +468,8 @@ describe('event SDK property invariants and bug regressions', () => {
         },
       });
       try {
-        client.trackTimerStart('visit');
-        const id = client.trackTimerEnd('visit', {
+        client.trackTimerStart(name);
+        const id = client.trackTimerEnd(name, {
           get plan() {
             if (action === 'throw') throw new Error('unavailable');
             client.setEnabled(false);
@@ -432,9 +485,13 @@ describe('event SDK property invariants and bug regressions', () => {
     },
   );
 
-  it.each(['browser', 'server'] as const)(
-    'property: a %s attempt cancelled while preparing the body cannot reach transport',
-    async (source) => {
+  it.each(
+    (['browser', 'server'] as const).flatMap((source) =>
+      sampleCases(7054, 2, arb.int(10, 1000), 0).map((size) => [source, size] as const),
+    ),
+  )(
+    'property: a %s attempt cancelled while preparing the body cannot reach transport (%s)',
+    async (source, size) => {
       const controller = new AbortController();
       const calls: string[] = [];
       const pending = sendAttempt(
@@ -456,7 +513,7 @@ describe('event SDK property invariants and bug regressions', () => {
               occurred_at: new Date().toISOString(),
               kind: 'event',
               name: 'visit',
-              properties: {},
+              properties: size ? { text: 'x'.repeat(size) } : {},
             },
           ],
         },
@@ -1107,55 +1164,58 @@ describe('event SDK property invariants and bug regressions', () => {
     );
   });
 
-  it('property: offline queues never replay across dry-run and sending clients', async () => {
-    for (const dryRunFirst of [true, false]) {
-      const data = new Map<string, string>();
-      vi.stubGlobal('window', {
-        localStorage: {
-          getItem: (key: string) => data.get(key) ?? null,
-          setItem: (key: string, value: string) => data.set(key, value),
-          removeItem: (key: string) => data.delete(key),
-        },
-        addEventListener() {},
-        removeEventListener() {},
-      });
-      const options = {
-        endpoints: ['https://collector.example/v1/ingest/browser'],
-        projectKey: 'pub_same',
-        environment: 'production',
-        service: 'web',
-        release: '1',
-        buildId: 'b1',
-        offlineQueue: true,
-        persistence: 'localStorage' as const,
-        limits: { flushIntervalMs: 60000, maxAttempts: 1 },
-        events: { e: {} },
-      };
-      const offline = createBrowserClient({
-        ...options,
-        ...(dryRunFirst ? { debug: 'dry_run' as const } : {}),
-        transport: async () => new Response(null, { status: 503 }),
-      });
-      const calls: string[] = [];
-      expect(offline.track('e')).toBeTruthy();
-      const online = createBrowserClient({
-        ...options,
-        ...(dryRunFirst ? {} : { debug: 'dry_run' as const }),
-        transport: async (url, init) => {
-          calls.push(requestUrl(url));
-          return ackResponse(decodeWireBody(init));
-        },
-      });
-      try {
-        await online.flush();
-        expect(calls).toEqual([]);
-      } finally {
-        await online.close();
-        await offline.close();
-        vi.unstubAllGlobals();
+  it.each(sampleCases(7066, 3, arb.int(2, 9), 1))(
+    'property: offline queues never replay across dry-run and sending clients (%i)',
+    async (count) => {
+      for (const dryRunFirst of [true, false]) {
+        const data = new Map<string, string>();
+        vi.stubGlobal('window', {
+          localStorage: {
+            getItem: (key: string) => data.get(key) ?? null,
+            setItem: (key: string, value: string) => data.set(key, value),
+            removeItem: (key: string) => data.delete(key),
+          },
+          addEventListener() {},
+          removeEventListener() {},
+        });
+        const options = {
+          endpoints: ['https://collector.example/v1/ingest/browser'],
+          projectKey: 'pub_same',
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          offlineQueue: true,
+          persistence: 'localStorage' as const,
+          limits: { flushIntervalMs: 60000, maxAttempts: 1 },
+          events: { e: {} },
+        };
+        const offline = createBrowserClient({
+          ...options,
+          ...(dryRunFirst ? { debug: 'dry_run' as const } : {}),
+          transport: async () => new Response(null, { status: 503 }),
+        });
+        const calls: string[] = [];
+        for (let i = 0; i < count; i++) expect(offline.track('e')).toBeTruthy();
+        const online = createBrowserClient({
+          ...options,
+          ...(dryRunFirst ? {} : { debug: 'dry_run' as const }),
+          transport: async (url, init) => {
+            calls.push(requestUrl(url));
+            return ackResponse(decodeWireBody(init));
+          },
+        });
+        try {
+          await online.flush();
+          expect(calls).toEqual([]);
+        } finally {
+          await online.close();
+          await offline.close();
+          vi.unstubAllGlobals();
+        }
       }
-    }
-  });
+    },
+  );
 
   it.each(['increment', 'unset'] as const)(
     'property: a malformed profile %s never sends a partial mutation or reports success',
@@ -1215,9 +1275,15 @@ describe('event SDK property invariants and bug regressions', () => {
     },
   );
 
-  it.each(['set', 'setOnce', 'increment', 'unset'] as const)(
-    'property: profile %s cannot outlive consent or propagate an input exception during validation',
-    async (action) => {
+  it.each(
+    (['set', 'setOnce', 'increment', 'unset'] as const).flatMap((action) =>
+      [...new Set(['person', ...samples(7055, 2, (rng) => 'person_' + arb.hex(8)(rng))])].map(
+        (user) => [action, user] as const,
+      ),
+    ),
+  )(
+    'property: profile %s cannot outlive consent or propagate an input exception during validation (%s)',
+    async (action, user) => {
       let sent = 0;
       const client = createServerClient({
         endpoints: ['https://one.example/v1/ingest/server'],
@@ -1234,7 +1300,7 @@ describe('event SDK property invariants and bug regressions', () => {
       function submit(read: () => void) {
         if (action === 'unset') {
           return client.profileUnset(
-            'person',
+            user,
             new Proxy(['visits'], {
               get(target, property) {
                 if (property === '0') read();
@@ -1256,9 +1322,9 @@ describe('event SDK property invariants and bug regressions', () => {
             },
           },
         );
-        if (action === 'set') return client.profileSet('person', data);
-        if (action === 'setOnce') return client.profileSetOnce('person', data);
-        return client.profileIncrement('person', data);
+        if (action === 'set') return client.profileSet(user, data);
+        if (action === 'setOnce') return client.profileSetOnce(user, data);
+        return client.profileIncrement(user, data);
       }
       try {
         await expect
@@ -1285,80 +1351,89 @@ describe('event SDK property invariants and bug regressions', () => {
     },
   );
 
-  it('property: profile mutations never replay an ambiguous result at another endpoint', async () => {
-    for (const outcome of ['disconnect', 'proxy', 'unknown', 'not_committed'] as const) {
-      const calls: string[] = [];
-      const client = createServerClient({
-        endpoints: ['https://one.example/v1/ingest/server', 'https://two.example/v1/ingest/server'],
-        writeToken: `writer.${'s'.repeat(32)}`,
-        environment: 'production',
-        service: 'web',
-        release: '1',
-        buildId: 'b1',
-        transport: async (url) => {
-          calls.push(new URL(requestUrl(url)).hostname);
-          if (calls.length > 1) return new Response(null, { status: 200 });
-          if (outcome === 'disconnect') throw new TypeError('connection lost');
-          if (outcome === 'proxy') return new Response(null, { status: 502 });
-          return Response.json(
-            {
-              request_id: '00000000-0000-4000-8000-000000000001',
-              error: {
-                code: 'storage_unavailable',
-                message: 'Unavailable',
-                retryable: true,
-                outcome,
+  it.each(sampleCases(7067, 3, arb.int(2, 700), 1))(
+    'property: profile mutations never replay an ambiguous result at another endpoint (%i)',
+    async (visits) => {
+      for (const outcome of ['disconnect', 'proxy', 'unknown', 'not_committed'] as const) {
+        const calls: string[] = [];
+        const client = createServerClient({
+          endpoints: [
+            'https://one.example/v1/ingest/server',
+            'https://two.example/v1/ingest/server',
+          ],
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          transport: async (url) => {
+            calls.push(new URL(requestUrl(url)).hostname);
+            if (calls.length > 1) return new Response(null, { status: 200 });
+            if (outcome === 'disconnect') throw new TypeError('connection lost');
+            if (outcome === 'proxy') return new Response(null, { status: 502 });
+            return Response.json(
+              {
+                request_id: '00000000-0000-4000-8000-000000000001',
+                error: {
+                  code: 'storage_unavailable',
+                  message: 'Unavailable',
+                  retryable: true,
+                  outcome,
+                },
               },
-            },
-            { status: 503 },
-          );
-        },
-      });
-      try {
-        const retry = outcome === 'not_committed';
-        expect(await client.profileIncrement('person', { visits: 1 })).toBe(retry);
-        expect(calls).toEqual(retry ? ['one.example', 'two.example'] : ['one.example']);
-      } finally {
-        await client.close();
+              { status: 503 },
+            );
+          },
+        });
+        try {
+          const retry = outcome === 'not_committed';
+          expect(await client.profileIncrement('person', { visits })).toBe(retry);
+          expect(calls).toEqual(retry ? ['one.example', 'two.example'] : ['one.example']);
+        } finally {
+          await client.close();
+        }
       }
-    }
-  });
+    },
+  );
 
-  it('property: closing or disabling the SDK cancels an outstanding profile write', async () => {
-    for (const action of ['disable', 'close'] as const) {
-      let finish!: (value: Response) => void;
-      let start!: (signal: AbortSignal | null | undefined) => void;
-      const started = new Promise<AbortSignal | null | undefined>((resolve) => {
-        start = resolve;
-      });
-      const client = createServerClient({
-        endpoint: 'https://collector.example',
-        writeToken: `writer.${'s'.repeat(32)}`,
-        environment: 'production',
-        service: 'web',
-        release: '1',
-        buildId: 'b1',
-        transport: (_url, init) => {
-          start(init?.signal);
-          return new Promise<Response>((resolve) => {
-            finish = resolve;
-          });
-        },
-      });
-      const profile = client.profileSet('person', { plan: 'pro' });
-      try {
-        const signal = await started;
-        if (action === 'disable') client.setEnabled(false);
-        else await client.close();
-        expect(signal?.aborted).toBe(true);
-        expect(await profile).toBe(false);
-      } finally {
-        finish(new Response(null, { status: 200 }));
-        await profile;
-        await client.close();
+  it.each(sampleCases(7068, 3, arb.int(4, 40), 3))(
+    'property: closing or disabling the SDK cancels an outstanding profile write (%i)',
+    async (width) => {
+      for (const action of ['disable', 'close'] as const) {
+        let finish!: (value: Response) => void;
+        let start!: (signal: AbortSignal | null | undefined) => void;
+        const started = new Promise<AbortSignal | null | undefined>((resolve) => {
+          start = resolve;
+        });
+        const client = createServerClient({
+          endpoint: 'https://collector.example',
+          writeToken: `writer.${'s'.repeat(32)}`,
+          environment: 'production',
+          service: 'web',
+          release: '1',
+          buildId: 'b1',
+          transport: (_url, init) => {
+            start(init?.signal);
+            return new Promise<Response>((resolve) => {
+              finish = resolve;
+            });
+          },
+        });
+        const profile = client.profileSet('person', { plan: 'pro'.padEnd(width, 'a') });
+        try {
+          const signal = await started;
+          if (action === 'disable') client.setEnabled(false);
+          else await client.close();
+          expect(signal?.aborted).toBe(true);
+          expect(await profile).toBe(false);
+        } finally {
+          finish(new Response(null, { status: 200 }));
+          await profile;
+          await client.close();
+        }
       }
-    }
-  });
+    },
+  );
 
   it('property: occurredAt rejects non-existent calendar dates that Date.parse rolls over and accepts valid leap days', async () => {
     await forAllAsync(

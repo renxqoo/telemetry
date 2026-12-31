@@ -1,3 +1,4 @@
+import { arb, samples } from '../../../../tests/support/property.js';
 import { expect, it } from 'vitest';
 import { Client } from 'pg';
 import { randomUUID } from 'node:crypto';
@@ -7,7 +8,7 @@ import { budget, createConnections, RequestDeadlineExceeded } from '../connectio
 import { startPostgres } from '../../../../tests/support/postgres.js';
 import type { CanonicalBatch } from '../../../storage-contract/src/index.js';
 
-it.each([500, 620, 740])(
+it.each([500, 620, 740, ...samples(819, 2, arb.int(530, 770))])(
   'property: a transaction retry retains its original %i ms data budget without cancelling the peer',
   async (dataBudgetMs) => {
     const database = await startPostgres();
@@ -114,7 +115,7 @@ it.each([500, 620, 740])(
   },
 );
 
-it.each([80, 120, 180])(
+it.each([80, 120, 180, ...samples(820, 2, arb.int(81, 200))])(
   'property: an expired %i ms pool waiter cannot borrow a released connection after the event loop stalls',
   async (poolWaitMs) => {
     const database = await startPostgres();
@@ -157,7 +158,7 @@ it.each([80, 120, 180])(
   },
 );
 
-it.each([20, 40, 80])(
+it.each([20, 40, 80, ...samples(821, 3, arb.int(15, 120))])(
   'property: exhausting the %i ms caller budget preserves deadline provenance before checkout and COMMIT',
   async (deadlineMs) => {
     const connectionString = process.env.TELEMETRY_TEST_DATABASE_URL;

@@ -36,6 +36,20 @@ export function createRng(seed: number): Rng {
   return { next, int, pick, bool, shuffle };
 }
 
+export function samples<T>(seed: number, runs: number, arbitrary: Arbitrary<T>): T[] {
+  const rng = createRng(seed);
+  return Array.from({ length: runs }, () => arbitrary(rng));
+}
+
+export function sampleCases<T extends string | number>(
+  seed: number,
+  runs: number,
+  arbitrary: Arbitrary<T>,
+  ...boundaries: T[]
+): T[] {
+  return [...new Set([...boundaries, ...samples(seed, runs, arbitrary)])];
+}
+
 function formatCounterexample(value: unknown): string {
   try {
     return JSON.stringify(value, (_key, item: unknown) =>

@@ -17,6 +17,7 @@ import { boundedWindow, byteLimit, operationWindow } from './inventory.js';
 import {
   group,
   reconstruct,
+  durationEvidence,
   subject,
   session,
   isAction,
@@ -486,12 +487,7 @@ export async function operations(
       last_activity: s?.last_activity,
       logout_at: s?.logout_at,
       actions: v.related
-        .filter(
-          (f) =>
-            model.inWindow(f) &&
-            (f.kind !== 'event' ||
-              (f.name !== 'page_checkpoint' && !input.rules.leave.includes(f.name))),
-        )
+        .filter((f) => model.inWindow(f) && !durationEvidence(f, input.rules))
         .map(action),
       outcomes: outcomes(v),
     };

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { samples, arb, forAllAsync } from '../../../../tests/support/property.js';
 import { createBrowserTelemetry, telemetry, type CaptureEvent } from '../browser.js';
 import { captureHandledResult, initNextTelemetry } from '../next/client.js';
 
@@ -13,26 +13,31 @@ afterEach(() => {
 it('property: the first automatic page view respects the last identity decision before initialization', async () => {
   vi.stubGlobal('window', Object.assign(new EventTarget(), { location: { pathname: '/start' } }));
   for (const last of ['identify', 'reset', 'clear'] as const) {
-    const captured: CaptureEvent[] = [];
-    telemetry.identify('previous');
-    if (last === 'reset') telemetry.reset();
-    else telemetry.identify(last === 'clear' ? null : 'current');
-    const client = initNextTelemetry({
-      dsn,
-      persistence: 'memory',
-      eventFilter(event) {
-        captured.push(event);
-        return false;
-      },
-    });
-    try {
-      expect(initNextTelemetry({ dsn })).toBe(client);
-      client.track('next');
-      expect(captured.map((e) => e.name)).toEqual(['page_view', 'next']);
-      const id = last === 'identify' ? 'current' : undefined;
-      expect(captured.map((e) => e.context?.user_id)).toEqual([id, id]);
-    } finally {
-      await telemetry.close();
+    for (const previous of [
+      ['previous'],
+      ...samples(7032, 4, arb.array(arb.string('abcdef0123', 1, 10), 1, 7)),
+    ]) {
+      const captured: CaptureEvent[] = [];
+      for (const user of previous) telemetry.identify(user);
+      if (last === 'reset') telemetry.reset();
+      else telemetry.identify(last === 'clear' ? null : 'current');
+      const client = initNextTelemetry({
+        dsn,
+        persistence: 'memory',
+        eventFilter(event) {
+          captured.push(event);
+          return false;
+        },
+      });
+      try {
+        expect(initNextTelemetry({ dsn })).toBe(client);
+        client.track('next');
+        expect(captured.map((e) => e.name)).toEqual(['page_view', 'next']);
+        const id = last === 'identify' ? 'current' : undefined;
+        expect(captured.map((e) => e.context?.user_id)).toEqual([id, id]);
+      } finally {
+        await telemetry.close();
+      }
     }
   }
 });

@@ -1,3 +1,4 @@
+import { arb, forAll, forAllAsync } from '../../../../tests/support/property.js';
 import { expect, it, vi } from 'vitest';
 import {
   sharedView,
@@ -48,36 +49,59 @@ it('does not substitute zero for missing telemetry or a missing comparison basel
 it.each(['W/"7"', undefined, '"6"'])(
   'keeps configuration editable when a proxy changes the ETag to %s',
   async (etag) => {
-    const transport = vi
-      .fn()
-      .mockResolvedValueOnce(
-        Response.json({ name: 'current', revision: 7 }, { headers: etag ? { etag } : {} }),
-      )
-      .mockResolvedValueOnce(Response.json({}));
-    vi.stubGlobal('fetch', transport);
-    try {
-      const issue = requester();
-      const project = await issue('admin/projects/id');
-      await issue('admin/projects/id', {}, 'PATCH', { name: 'next' }, project.revision);
-      expect(transport.mock.calls[1]![1].headers['if-match']).toBe('"7"');
-    } finally {
-      vi.unstubAllGlobals();
+    async function verify(revision: number) {
+      const transport = vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({ name: 'current', revision }, { headers: etag ? { etag } : {} }),
+        )
+        .mockResolvedValueOnce(Response.json({}));
+      vi.stubGlobal('fetch', transport);
+      try {
+        const issue = requester();
+        const project = await issue('admin/projects/id');
+        await issue('admin/projects/id', {}, 'PATCH', { name: 'next' }, project.revision);
+        expect(transport.mock.calls[1]![1].headers['if-match']).toBe('"' + revision + '"');
+      } finally {
+        vi.unstubAllGlobals();
+      }
     }
+    await verify(7);
+    await forAllAsync(arb.int(1, Number.MAX_SAFE_INTEGER - 1), verify, { runs: 16 });
   },
 );
 it.each([undefined, null, 0, -1, 1.5, '7', Number.MAX_SAFE_INTEGER + 1])(
   'refuses edits when the JSON configuration revision is %s even with a valid ETag',
-  async (revision) => {
-    const transport = vi
-      .fn()
-      .mockResolvedValueOnce(Response.json({ revision }, { headers: { etag: '"7"' } }));
-    vi.stubGlobal('fetch', transport);
-    try {
-      const issue = requester();
-      await expect(issue('admin/projects/id')).rejects.toThrow('配置版本');
-    } finally {
-      vi.unstubAllGlobals();
+  async (example) => {
+    async function verify(revision: unknown) {
+      const transport = vi
+        .fn()
+        .mockResolvedValueOnce(Response.json({ revision }, { headers: { etag: '"7"' } }));
+      vi.stubGlobal('fetch', transport);
+      try {
+        const issue = requester();
+        await expect(issue('admin/projects/id')).rejects.toThrow('配置版本');
+      } finally {
+        vi.unstubAllGlobals();
+      }
     }
+    await verify(example);
+    await forAllAsync(
+      (rng) => {
+        const n = rng.int(1, 2 ** 30);
+        return rng.pick<unknown>([
+          -n,
+          String(n),
+          n + 0.5,
+          n + 2 ** 53,
+          [n],
+          { revision: n },
+          false,
+        ]);
+      },
+      verify,
+      { runs: 5 },
+    );
   },
 );
 it('refuses to expand a shared link when the recipient lacks its service', () => {
@@ -116,6 +140,60 @@ it('reopens a permitted report by board ID and rejects an invalid link before re
 });
 
 it('微秒级延迟不能舍入为零毫秒', () => {
+  forAll(arb.int(1, 999), (micros) => {
+    expect(display(micros / 1000, 'p95_ms', 'en-US')).toBe(
+      '0.' + String(micros).padStart(3, '0').replace(/0+$/, ''),
+    );
+  });
   expect(display(0.001, 'p95_ms')).toBe('0.001');
   expect(display(0, 'p95_ms')).toBe('0');
+});
+
+it('integer micro-dollar totals cannot gain or lose a unit when displayed as USD', () => {
+  forAll(
+    arb.bigInt(0n, BigInt(Number.MAX_SAFE_INTEGER)),
+    (amount) => {
+      const micro = Number(amount);
+      const dollars = display(micro, 'cost_micro_usd');
+      expect(dollars).toMatch(/^\$\d+\.\d{6}$/);
+      expect(BigInt(dollars.slice(1).replace('.', ''))).toBe(amount);
+      expect(display(micro + 2 ** 53, 'cost_micro_usd')).toBe('—');
+    },
+    { runs: 500 },
+  );
+});
+
+it('sub-millisecond samples preserve every whole nanosecond', () => {
+  forAll(arb.int(0, 999999), (ns) => {
+    expect(Math.round(1e6 * Number(display(ns / 1e6, 'p95_ms')))).toBe(ns);
+  });
+});
+
+it('report links preserve the board only for authorized services and positive windows up to thirty days', () => {
+  const session = { projects: [{ id: 'p', environments: ['test'], services: ['web'] }] } as Session;
+  forAll(
+    arb.record({
+      id: arb.uuidV4(),
+      duration: arb.int(-1, 32 * 86400000),
+      from: arb.instant(),
+      denied: arb.boolean(),
+      broken: arb.boolean(),
+    }),
+    ({ id, duration, from, denied, broken }) => {
+      const to = new Date(Date.parse(from) + duration).toISOString();
+      const params = new URLSearchParams({
+        project: 'p',
+        environment: 'test',
+        service: denied ? 'other' : 'web',
+        from,
+        to,
+        id: broken ? id + 'z' : id,
+      });
+      const valid = !denied && !broken && duration > 0 && duration <= 2592000000;
+      expect(sharedView(session, '#boards?' + params)).toMatchObject({
+        valid,
+        filters: valid ? { id } : {},
+      });
+    },
+  );
 });

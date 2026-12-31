@@ -1,3 +1,4 @@
+import { samples, arb, forAllAsync } from '../../../../tests/support/property.js';
 import { createAdmission } from '../admission.js';
 import { expect, it, vi } from 'vitest';
 import { type ApplicationMetricsSink, createCollector, createConfigManager } from '../index.js';
@@ -86,11 +87,19 @@ it('exhausts four arrivals under every small HTTP, ingest and trace budget witho
       for (let traces = 1; traces <= http; traces++) {
         limits.max_concurrent = http;
         limits.traces.max_concurrent = traces;
-        for (let path = 0; path < kinds.length ** 4; path++) {
+        const sequences = Array.from({ length: kinds.length ** 4 }, (_, path) =>
+          Array.from(
+            { length: 4 },
+            (_, i) => kinds[Math.floor(path / kinds.length ** i) % kinds.length]!,
+          ),
+        );
+        for (const sequence of [
+          ...sequences,
+          ...samples(7037, 6, arb.array(arb.constantFrom(...kinds), 5, 25)),
+        ]) {
           const admission = createAdmission(writes);
           const live: string[] = [];
-          for (let i = 0; i < 4; i++) {
-            const kind = kinds[Math.floor(path / kinds.length ** i) % kinds.length]!;
+          for (const kind of sequence) {
             const candidate = [...live, kind];
             const fits =
               candidate.length <= http &&
@@ -268,4 +277,74 @@ it('queue timeout and forced shutdown settle waiting requests and never start th
     service.release();
     await service.app.close();
   }
+});
+
+it('mixed admissions, revocations and arbitrary releases conserve all three budgets', async () => {
+  const { limits } = createTestConfiguration().configuration;
+  limits.ingest_queue = { capacity: 1, wait_ms: 1000 };
+  const step = arb.record({
+    kind: arb.constantFrom('read', 'event', 'trace', 'release'),
+    position: arb.int(0, 18),
+    revoked: arb.boolean(0.25),
+  });
+  await forAllAsync(
+    arb.record({
+      http: arb.int(1, 12),
+      writes: arb.int(1, 10),
+      traces: arb.int(1, 8),
+      steps: arb.array(step, 20, 60),
+    }),
+    async ({ http, writes, traces, steps }) => {
+      limits.max_concurrent = http;
+      limits.traces.max_concurrent = traces;
+      const admission = createAdmission(writes);
+      const live: string[] = [];
+      function release(i: number) {
+        const [kind] = live.splice(i, 1);
+        admission.release(kind === 'trace', kind !== 'read');
+      }
+      try {
+        for (const { kind, position, revoked } of steps) {
+          if (kind === 'release') {
+            if (live.length) release(position % live.length);
+            continue;
+          }
+          const trace = kind === 'trace',
+            write = kind !== 'read';
+          const fits =
+            live.length < http &&
+            (!write || live.filter((k) => k !== 'read').length < writes) &&
+            (!trace || live.filter((k) => k === 'trace').length < traces);
+          const abort = new AbortController();
+          const ticket = admission.enter(limits, trace, abort.signal, write);
+          if (!fits) {
+            if (write) expect(admission.metrics()).toContain('telemetry_ingest_waiting 1');
+            abort.abort();
+            expect(await ticket).toBe(false);
+          } else {
+            expect(ticket).toBe(true);
+            if (write)
+              expect(admission.confirm(trace, () => (revoked ? 'stale' : 'admitted'))).toBe(
+                !revoked,
+              );
+            if (!write || !revoked) live.push(kind);
+          }
+          expect(admission.metrics()).toContain(
+            'telemetry_active_trace_requests ' + live.filter((k) => k === 'trace').length,
+          );
+          expect(admission.metrics()).toContain('telemetry_ingest_waiting 0');
+        }
+        while (live.length) release(0);
+        for (let i = 0; i < http; i++) {
+          expect(admission.enter(limits, false, new AbortController().signal, false)).toBe(true);
+          live.push('read');
+        }
+        expect(admission.enter(limits, false, new AbortController().signal, false)).toBe(false);
+      } finally {
+        while (live.length) release(0);
+        admission.close();
+      }
+    },
+    { seed: 9273, runs: 40 },
+  );
 });

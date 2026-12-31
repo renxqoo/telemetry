@@ -1,3 +1,4 @@
+import { arb, samples } from '../tests/support/property.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile, mkdtemp } from 'node:fs/promises';
@@ -398,11 +399,15 @@ test('builds a private event board, exports full-window counts and enters presen
 test('keeps onboarding editable when a proxy weakens project ETags, separates read access, and inspects the live event feed', async ({
   adminPage: page,
 }) => {
+  const opaque = samples(7029, 8, arb.hex(16));
+  let revision = 0;
   await page.route('**/v1/admin/projects/*', async (route) => {
     if (route.request().method() !== 'GET') return route.continue();
     const response = await route.fetch();
     const headers = response.headers();
-    if (headers.etag) headers.etag = 'W/' + headers.etag;
+    if (headers.etag)
+      headers.etag =
+        revision++ === 0 ? 'W/' + headers.etag : 'W/"' + opaque[revision % opaque.length] + '"';
     await route.fulfill({ response, headers });
   });
   const click = (name: string) => page.getByRole('button', { name, exact: true }).click();
@@ -573,13 +578,13 @@ test('BI saves a scoped funnel, drills saved steps, builds a cohort and reuses a
 });
 
 test('快速定位事件名称不应误查请求 ID', async ({ adminPage: page }) => {
-  await page.getByRole('button', { name: '快速定位' }).click();
-  await page.getByRole('dialog').getByRole('combobox').fill('smoke_event');
-  await page
-    .getByRole('option', { name: '按事件名称查明细 · smoke_event' })
-    .click({ timeout: 2500 });
-  await expect(page.getByRole('heading', { name: '事件明细' })).toBeVisible();
-  await expect(page.getByPlaceholder('名称', { exact: true })).toHaveValue('smoke_event');
+  for (const name of [...samples(7017, 2, (rng) => 'smoke_' + arb.hex(7)(rng)), 'smoke_event']) {
+    await page.getByRole('button', { name: '快速定位' }).click();
+    await page.getByRole('dialog').getByRole('combobox').fill(name);
+    await page.getByRole('option', { name: '按事件名称查明细 · ' + name }).click({ timeout: 2500 });
+    await expect(page.getByRole('heading', { name: '事件明细' })).toBeVisible();
+    await expect(page.getByPlaceholder('名称', { exact: true })).toHaveValue(name);
+  }
   await expect(
     page.getByRole('table').getByText('smoke_event', { exact: true }).first(),
   ).toBeVisible();
@@ -590,9 +595,14 @@ test('漏斗离开后返回不丢步骤、结果和草稿，改变范围不展�
   const first = page.getByLabel('步骤 1 事件', { exact: true });
   await navigate(page, '漏斗分析');
   await first.selectOption('smoke_event');
-  await navigate(page, '路径分析');
-  await navigate(page, '漏斗分析');
-  await expect(first).toHaveValue('smoke_event', { timeout: 2000 });
+  for (const view of [
+    '路径分析',
+    ...samples(9964, 3, arb.constantFrom('路径分析', '事件分析', '留存分析')),
+  ]) {
+    await navigate(page, view);
+    await navigate(page, '漏斗分析');
+    await expect(first).toHaveValue('smoke_event', { timeout: 2000 });
+  }
   await page.getByLabel('步骤 2 事件', { exact: true }).selectOption('smoke_event');
   await button('执行查询').click();
   await expect(page.getByText(/整体转化率/)).toBeVisible();
@@ -613,9 +623,15 @@ test('新项目业务概览可配置，留存默认看完整七天，报告中�
   await expect(button('选择业务看板')).toBeVisible();
   await button('采集概览').click();
   await expect(page.locator('.bi-kpi').first()).toContainText('480');
-  await navigate(page, '留存分析');
-  await expect(page.getByLabel('时间范围', { exact: true })).toHaveValue('最近 7 个完整日');
-  await expect(page.getByText(/建组日期 /)).toBeVisible();
+  for (const via of [
+    '采集概览',
+    ...samples(7018, 2, arb.constantFrom('路径分析', '事件分析', '漏斗分析')),
+  ]) {
+    if (via !== '采集概览') await navigate(page, via);
+    await navigate(page, '留存分析');
+    await expect(page.getByLabel('时间范围', { exact: true })).toHaveValue('最近 7 个完整日');
+    await expect(page.getByText(/建组日期 /)).toBeVisible();
+  }
   await navigate(page, '报告中心');
   const jobs = page.waitForRequest(
     (r) =>
@@ -629,15 +645,17 @@ test('新项目业务概览可配置，留存默认看完整七天，报告中�
 });
 
 test('窄屏事件排行无需横滑就能看变化率，并能展开其他指标', async ({ adminPage: page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
   const ranking = page.locator('.bi-ranking');
   const first = ranking.getByRole('row').nth(1);
-  await expect(first.getByRole('cell')).toHaveCount(3, { timeout: 3000 });
-  await expect(ranking.getByRole('button', { name: '按变化率排序' })).toBeVisible();
-  await expect(ranking.locator('.gridscroll')).toBeVisible();
-  expect(
-    await ranking.locator('.gridscroll').evaluate((e) => e.scrollWidth - e.clientWidth),
-  ).toBeLessThanOrEqual(1);
+  for (const width of [...samples(7019, 4, arb.int(370, 430)), 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(first.getByRole('cell')).toHaveCount(3, { timeout: 3000 });
+    await expect(ranking.getByRole('button', { name: '按变化率排序' })).toBeVisible();
+    await expect(ranking.locator('.gridscroll')).toBeVisible();
+    expect(
+      await ranking.locator('.gridscroll').evaluate((e) => e.scrollWidth - e.clientWidth),
+    ).toBeLessThanOrEqual(1);
+  }
   await ranking.getByRole('button', { name: '显示全部列' }).click();
   await expect(ranking.getByRole('button', { name: '按触发人数排序' })).toBeVisible();
   await ranking.getByRole('button', { name: '收起次要列' }).click();
@@ -670,7 +688,9 @@ test('窄屏事件排行无需横滑就能看变化率，并能展开其他指�
 test('路径的重复折叠和事件排除同时生效', async ({ adminPage: page }) => {
   await navigate(page, '路径分析');
   await page.getByLabel('锚点事件', { exact: true }).selectOption('smoke_event');
-  await page.getByRole('checkbox', { name: '合并相邻重复节点' }).check();
+  const collapse = page.getByRole('checkbox', { name: '合并相邻重复节点' });
+  for (const checked of samples(7020, 4, arb.boolean())) await collapse.setChecked(checked);
+  await collapse.check();
   await page.getByRole('button', { name: '查找排除技术事件' }).click();
   await page.getByPlaceholder('输入名称或标识').fill('technical_ping');
   await page.getByRole('button', { name: '使用标识「technical_ping」' }).click();
@@ -765,10 +785,15 @@ test.describe('产品运营', () => {
 
 test('服务监控窄屏能对比延迟，查看失败操作后仍只展示失败记录', async ({ adminPage: page }) => {
   await navigate(page, '服务监控');
-  await page.setViewportSize({ width: 390, height: 844 });
+
   const comparison = page.getByLabel('服务对比', { exact: true });
-  await expect(comparison.getByRole('button').first()).toContainText('web');
-  expect(await comparison.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  for (const width of [...samples(7002, 4, arb.int(370, 430)), 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await expect(comparison.getByRole('button').first()).toContainText('web');
+    expect(await comparison.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(
+      1,
+    );
+  }
   await comparison.getByRole('button').first().click();
   await expect(page.getByLabel('服务', { exact: true })).toHaveValue('web');
   await page.getByRole('button', { name: '只看失败', exact: true }).click();
@@ -860,7 +885,7 @@ test('账号关系查询不再整行拉伸，空别名就地提示并避免发�
     if (request.url().endsWith('/v1/accounts/query')) queries.push(request.postDataJSON().query);
   });
   await submit.waitFor();
-  for (const width of [1440, 1200, 1024, 920]) {
+  for (const width of [1440, 1200, 1024, 920, ...samples(4201, 6, arb.int(921, 1630))]) {
     await page.setViewportSize({ width, height: 844 });
     const positions = await Promise.all(
       [type, namespace, external, submit].map((field) =>
@@ -877,6 +902,14 @@ test('账号关系查询不再整行拉伸，空别名就地提示并避免发�
     ['CRM', '中'.repeat(43)],
     ['1crm', 'a'.repeat(129)],
     ['crm!', '😀'.repeat(33)],
+    ...samples(4202, 8, (rng) => {
+      const text = arb.string(['a', 'é', '中', '😀'], 6, 28)(rng);
+      const pad = 128 - new TextEncoder().encode(text).length;
+      return [
+        'X' + arb.hex(9)(rng),
+        text + 'a'.repeat(pad) + rng.pick(['x', 'é', '中', '😀']),
+      ] as const;
+    }),
   ] as const) {
     await namespace.fill(invalid);
     await external.fill(tooLong);

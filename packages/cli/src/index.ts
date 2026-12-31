@@ -845,7 +845,7 @@ async function traceCommand(
   let complete = false,
     count = 0,
     lastKey: string | undefined;
-  const seenCursors = new Set<string>();
+  const seenCursors = new Set(params.getAll('cursor'));
   try {
     for (;;) {
       const page = tracePage(await request(`${route}?${params}`, auth, io), options, inScope);

@@ -9,7 +9,7 @@ import type {
   QueryAccess,
   TelemetryStore,
 } from '../../../storage-contract/src/index.js';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { samples, arb, forAllAsync } from '../../../../tests/support/property.js';
 
 const connectionString = process.env.TELEMETRY_TEST_DATABASE_URL;
 if (!connectionString)
@@ -52,18 +52,25 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
   it('property: collector readiness requires both write and read access on every ingestion table', async () => {
     const writer = makeStore('collector', 'privileges');
     expect(await writer.readiness(operation())).toEqual({ ready: true });
-    for (const table of ['telemetry_events', 'ingest_receipts', 'trace_spans', 'span_receipts'])
-      for (const privilege of ['SELECT', 'INSERT']) {
-        await admin.query(`REVOKE ${privilege} ON telemetry.${table} FROM telemetry_collector`);
-        try {
-          expect(await writer.readiness(operation()), `${privilege} on ${table}`).toEqual({
-            ready: false,
-            reason: 'storage_unavailable',
-          });
-        } finally {
-          await admin.query(`GRANT ${privilege} ON telemetry.${table} TO telemetry_collector`);
-        }
+    const grants = ['telemetry_events', 'ingest_receipts', 'trace_spans', 'span_receipts'].flatMap(
+      (table) => ['SELECT', 'INSERT'].map((privilege) => privilege + ' ON telemetry.' + table),
+    );
+    for (const missing of [
+      ...grants.map((grant) => [grant]),
+      ...samples(7104, 5, (rng) => rng.shuffle(grants).slice(0, rng.int(2, grants.length))),
+    ]) {
+      try {
+        for (const grant of missing)
+          await admin.query('REVOKE ' + grant + ' FROM telemetry_collector');
+        expect(await writer.readiness(operation()), missing.join(', ')).toEqual({
+          ready: false,
+          reason: 'storage_unavailable',
+        });
+      } finally {
+        for (const grant of missing)
+          await admin.query('GRANT ' + grant + ' TO telemetry_collector');
       }
+    }
     expect(await writer.readiness(operation())).toEqual({ ready: true });
   });
 
@@ -92,15 +99,21 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
         );
       }
     }
-    for (const drop of [
+    const dependencies = [
       'DROP POLICY span_query ON telemetry.trace_spans',
       'DROP POLICY span_query ON telemetry.span_receipts',
       'DROP INDEX telemetry.span_trace_idx',
       'DROP INDEX telemetry.span_service_idx',
+    ];
+    for (const missing of [
+      ...dependencies.map((drop) => [drop]),
+      ...samples(7105, 3, (rng) =>
+        rng.shuffle(dependencies).slice(0, rng.int(2, dependencies.length)),
+      ),
     ]) {
-      await admin.query(drop);
       try {
-        expect(await reader.readiness(operation()), drop).toEqual({
+        for (const drop of missing) await admin.query(drop);
+        expect(await reader.readiness(operation()), missing.join(', ')).toEqual({
           ready: false,
           reason: 'storage_unavailable',
         });
@@ -112,7 +125,21 @@ describe('PostgreSQL storage property invariants and bug regressions', () => {
   });
 
   it('property: persisted event and audit lifetimes are 24-hour UTC days across clock changes', async () => {
-    for (const [index, zone] of ['America/New_York', 'Australia/Sydney'].entries()) {
+    for (const [index, zone] of [
+      'America/New_York',
+      'Australia/Sydney',
+      ...samples(7106, 1, (rng) =>
+        rng
+          .shuffle([
+            'Europe/London',
+            'Pacific/Auckland',
+            'Europe/Berlin',
+            'America/Chicago',
+            'Australia/Adelaide',
+          ])
+          .slice(0, 3),
+      )[0]!,
+    ].entries()) {
       const url = new URL(connectionString!);
       url.searchParams.set('options', `-c timezone=${zone}`);
       const writer = makeStore('collector', `zonew${index}`, { connectionString: url.href });

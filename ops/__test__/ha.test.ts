@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
-import { arb, forAllAsync } from '../../tests/support/property.js';
+import { samples, arb, forAllAsync } from '../../tests/support/property.js';
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -322,42 +322,44 @@ test('property: cleanup stops every process in a group that inherited the observ
 test('regression: HA script rejects non-root endpoints, preserves original fault failure message, and verifies traces when configured', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'oneaster-ha-reg-'));
   directories.push(dir);
-  const badConfig = {
-    collector_endpoints: ['https://collector-a.example/prefix', 'https://collector-b.example'],
-    query_endpoints: ['https://query-a.example', 'https://query-b.example'],
-    project_id: '873f33a6-02cf-4110-96bd-fde46f4a63a3',
-    environment: 'test',
-    service: 'api',
-    release: 'v1',
-    build_id: 'ha-test',
-    event_name: 'availability_probe',
-    event_properties: {},
-    fault_domains: ['zone-a', 'zone-b', 'zone-c'],
-    fault: { binary: process.execPath, args: ['-e', ''] },
-    recover: { binary: process.execPath, args: ['-e', ''] },
-    observe: { binary: process.execPath, args: ['-e', ''] },
-    fault_target_domain: 'zone-a',
-    recovery_budget_ms: 400,
-    command_timeout_ms: 1000,
-    confirmed_events: 20,
-  };
-  const badPath = join(dir, 'bad.json');
-  await writeFile(badPath, JSON.stringify(badConfig));
-  const badRes = spawnSync(
-    process.execPath,
-    [resolve('scripts/ha.ts'), badPath, '--execute-faults', join(dir, 'bad-report.json')],
-    {
-      env: {
-        ...process.env,
-        TELEMETRY_HA_WRITE_TOKEN: `writer.${'w'.repeat(32)}`,
-        TELEMETRY_HA_READ_TOKEN: `reader.${'r'.repeat(32)}`,
+  for (const path of ['prefix', ...samples(7083, 3, arb.string('abc123/', 2, 10))]) {
+    const badConfig = {
+      collector_endpoints: ['https://collector-a.example/' + path, 'https://collector-b.example'],
+      query_endpoints: ['https://query-a.example', 'https://query-b.example'],
+      project_id: '873f33a6-02cf-4110-96bd-fde46f4a63a3',
+      environment: 'test',
+      service: 'api',
+      release: 'v1',
+      build_id: 'ha-test',
+      event_name: 'availability_probe',
+      event_properties: {},
+      fault_domains: ['zone-a', 'zone-b', 'zone-c'],
+      fault: { binary: process.execPath, args: ['-e', ''] },
+      recover: { binary: process.execPath, args: ['-e', ''] },
+      observe: { binary: process.execPath, args: ['-e', ''] },
+      fault_target_domain: 'zone-a',
+      recovery_budget_ms: 400,
+      command_timeout_ms: 1000,
+      confirmed_events: 20,
+    };
+    const badPath = join(dir, 'bad.json');
+    await writeFile(badPath, JSON.stringify(badConfig));
+    const badRes = spawnSync(
+      process.execPath,
+      [resolve('scripts/ha.ts'), badPath, '--execute-faults', join(dir, 'bad-report.json')],
+      {
+        env: {
+          ...process.env,
+          TELEMETRY_HA_WRITE_TOKEN: `writer.${'w'.repeat(32)}`,
+          TELEMETRY_HA_READ_TOKEN: `reader.${'r'.repeat(32)}`,
+        },
+        timeout: 5000,
+        encoding: 'utf8',
       },
-      timeout: 5000,
-      encoding: 'utf8',
-    },
-  );
-  expect(badRes.status).not.toBe(0);
-  expect(badRes.stderr).toContain('HTTPS');
+    );
+    expect(badRes.status).not.toBe(0);
+    expect(badRes.stderr).toContain('HTTPS');
+  }
 
   const bothFail = await scenario({
     observe: true,

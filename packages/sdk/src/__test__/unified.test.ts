@@ -10,7 +10,7 @@ import {
   TelemetryProvider,
   useTelemetry,
 } from '../next/client.js';
-import { forAllAsync } from '../../../../tests/support/property.js';
+import { sampleCases, arb, forAllAsync } from '../../../../tests/support/property.js';
 import { decodeWireBody } from '../../../../tests/support/wire.js';
 
 function ackTransport() {
@@ -714,7 +714,7 @@ describe('structured logs across adapters', () => {
     },
   );
 
-  it.each([1, 5, 20])(
+  it.each(sampleCases(7033, 7, arb.int(2, 19), 1, 5, 20))(
     'property: %i logs temporarily displaced from the snapshot return when event confirmations free space',
     async (count) => {
       installOfflineStorage();

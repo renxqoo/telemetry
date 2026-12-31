@@ -457,11 +457,13 @@ export function watchBrowserNavigation(listener: () => void): () => void {
     registry = {
       watchers,
       restore() {
-        if (window.history.pushState === wrappedPushState) {
-          window.history.pushState = originalPushState;
-        }
-        if (window.history.replaceState === wrappedReplaceState) {
-          window.history.replaceState = originalReplaceState;
+        for (const [key, wrapped, original] of [
+          ['pushState', wrappedPushState, originalPushState],
+          ['replaceState', wrappedReplaceState, originalReplaceState],
+        ] as const) {
+          try {
+            if (window.history[key] === wrapped) Reflect.set(window.history, key, original);
+          } catch {}
         }
         window.removeEventListener('popstate', notify);
         delete target[historyRegistryKey];

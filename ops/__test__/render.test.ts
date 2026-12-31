@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
-import { arb, forAllAsync } from '../../tests/support/property.js';
+import { samples, arb, forAllAsync } from '../../tests/support/property.js';
 const directories: string[] = [];
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true })));
@@ -74,15 +74,20 @@ async function render(input: ReturnType<typeof inventory>, target?: 'k8s' | 'sys
 test.each(['k8s', 'systemd'] as const)(
   'regression: %s Patroni configuration provides TLS etcd addresses accepted by etcd3.hosts',
   async (target) => {
-    const input = inventory();
-    await render(input, target);
-    const directory = directories.at(-1)!;
-    for (const node of input.nodes) {
-      const { etcd3 } = JSON.parse(
-        await readFile(join(directory, `${node.name}.patroni.json`), 'utf8'),
-      );
-      expect(etcd3.protocol).toBe('https');
-      expect(etcd3.hosts).toEqual(input.nodes.map((member) => `${member.etcd_host}:2379`));
+    for (const suffix of ['', ...samples(7078, 2, (rng) => '-' + arb.hex(6)(rng))]) {
+      const input = inventory();
+      input.nodes.forEach((node) => {
+        node.etcd_host = 'etcd-' + node.name + suffix + '.example';
+      });
+      await render(input, target);
+      const directory = directories.at(-1)!;
+      for (const node of input.nodes) {
+        const { etcd3 } = JSON.parse(
+          await readFile(join(directory, `${node.name}.patroni.json`), 'utf8'),
+        );
+        expect(etcd3.protocol).toBe('https');
+        expect(etcd3.hosts).toEqual(input.nodes.map((member) => `${member.etcd_host}:2379`));
+      }
     }
   },
 );
@@ -171,134 +176,142 @@ test.each([
     await expect(render(input)).rejects.toThrow('Six distinct ingress hostnames required');
   },
 );
-test('regression: rendered production manifests include pgBackRest config, local peer pg_hba, preStop drain, maintenance TLS/zones/tmp, monitoring NetworkPolicy, and full alerts/probe binary resolution', async () => {
-  const input = { ...inventory(), monitoring_namespaces: ['monitoring'] };
-  const { items } = await render(input);
-  const patroni = JSON.parse(
-    await readFile(join(directories.at(-1)!, 'a.patroni.json'), 'utf8'),
-  ) as {
-    bootstrap: { dcs: { postgresql: { parameters: { archive_command: string } } } };
-    postgresql: { pg_hba: string[] };
-  };
-  expect(patroni.bootstrap.dcs.postgresql.parameters.archive_command).toContain(
-    '--config=/etc/oneaster/pgbackrest.conf',
-  );
-  expect(patroni.postgresql.pg_hba[0]).toBe('local all postgres peer');
+test.each(['monitoring', ...samples(7085, 2, (rng) => 'metrics-' + arb.hex(5)(rng))])(
+  'regression: rendered production manifests include pgBackRest config, local peer pg_hba, preStop drain, maintenance TLS/zones/tmp, monitoring NetworkPolicy, and full alerts/probe binary resolution (%s)',
+  async (namespace) => {
+    const input = { ...inventory(), monitoring_namespaces: [namespace] };
+    const { items } = await render(input);
+    const patroni = JSON.parse(
+      await readFile(join(directories.at(-1)!, 'a.patroni.json'), 'utf8'),
+    ) as {
+      bootstrap: { dcs: { postgresql: { parameters: { archive_command: string } } } };
+      postgresql: { pg_hba: string[] };
+    };
+    expect(patroni.bootstrap.dcs.postgresql.parameters.archive_command).toContain(
+      '--config=/etc/oneaster/pgbackrest.conf',
+    );
+    expect(patroni.postgresql.pg_hba[0]).toBe('local all postgres peer');
 
-  const workloads = items.filter((item) => item.kind === 'StatefulSet') as unknown as {
-    metadata: { name: string };
-    spec: {
-      template: {
-        spec: {
-          terminationGracePeriodSeconds: number;
-          containers: { lifecycle?: { preStop?: { exec?: { command?: string[] } } } }[];
+    const workloads = items.filter((item) => item.kind === 'StatefulSet') as unknown as {
+      metadata: { name: string };
+      spec: {
+        template: {
+          spec: {
+            terminationGracePeriodSeconds: number;
+            containers: { lifecycle?: { preStop?: { exec?: { command?: string[] } } } }[];
+          };
         };
       };
-    };
-  }[];
-  for (const workload of workloads) {
-    expect(workload.spec.template.spec.terminationGracePeriodSeconds).toBeGreaterThanOrEqual(25);
-    expect(
-      workload.spec.template.spec.containers[0]?.lifecycle?.preStop?.exec?.command?.length,
-    ).toBeGreaterThan(0);
-  }
+    }[];
+    for (const workload of workloads) {
+      expect(workload.spec.template.spec.terminationGracePeriodSeconds).toBeGreaterThanOrEqual(25);
+      expect(
+        workload.spec.template.spec.containers[0]?.lifecycle?.preStop?.exec?.command?.length,
+      ).toBeGreaterThan(0);
+    }
 
-  const jobs = items.filter((item) => item.kind === 'CronJob') as unknown as {
-    metadata: { name: string };
-    spec: {
-      jobTemplate: {
-        spec: {
-          template: {
-            spec: {
-              affinity?: {
-                nodeAffinity?: {
-                  requiredDuringSchedulingIgnoredDuringExecution?: {
-                    nodeSelectorTerms: { matchExpressions: { key: string; values: string[] }[] }[];
+    const jobs = items.filter((item) => item.kind === 'CronJob') as unknown as {
+      metadata: { name: string };
+      spec: {
+        jobTemplate: {
+          spec: {
+            template: {
+              spec: {
+                affinity?: {
+                  nodeAffinity?: {
+                    requiredDuringSchedulingIgnoredDuringExecution?: {
+                      nodeSelectorTerms: {
+                        matchExpressions: { key: string; values: string[] }[];
+                      }[];
+                    };
                   };
                 };
+                containers: {
+                  env?: { name: string; value: string }[];
+                  volumeMounts?: { name: string; mountPath: string }[];
+                }[];
+                volumes?: { name: string; emptyDir?: unknown }[];
               };
-              containers: {
-                env?: { name: string; value: string }[];
-                volumeMounts?: { name: string; mountPath: string }[];
-              }[];
-              volumes?: { name: string; emptyDir?: unknown }[];
             };
           };
         };
       };
-    };
-  }[];
-  expect(jobs).toHaveLength(2);
-  for (const [index, job] of jobs.entries()) {
-    const podSpec = job.spec.jobTemplate.spec.template.spec;
-    expect(podSpec.containers[0]?.env).toContainEqual({
-      name: 'TELEMETRY_REQUIRE_TLS',
-      value: 'true',
-    });
-    expect(podSpec.containers[0]?.volumeMounts).toContainEqual({ name: 'tmp', mountPath: '/tmp' });
-    expect(podSpec.volumes?.some((v) => v.name === 'tmp' && v.emptyDir)).toBe(true);
-    const zones =
-      podSpec.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms.flatMap(
-        (term) => term.matchExpressions.flatMap((expr) => expr.values),
-      ) ?? [];
-    expect(zones).toEqual([input.nodes[index]!.zone]);
-  }
-
-  const netpol = items.find((item) => item.kind === 'NetworkPolicy') as unknown as {
-    spec: {
-      ingress: {
-        from: { namespaceSelector: { matchLabels: Record<string, string> } }[];
-        ports: { port: number }[];
-      }[];
-    };
-  };
-  const allowedNamespaces = netpol.spec.ingress.flatMap((rule) =>
-    rule.from.map((src) => src.namespaceSelector.matchLabels['kubernetes.io/metadata.name']),
-  );
-  expect(allowedNamespaces).toContain('monitoring');
-  const monitoringPorts = netpol.spec.ingress
-    .filter((rule) =>
-      rule.from.some(
-        (src) => src.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] === 'monitoring',
-      ),
-    )
-    .flatMap((rule) => rule.ports.map((p) => p.port));
-  expect(monitoringPorts).toEqual(expect.arrayContaining([4320, 4321, 4322]));
-  expect(workloads.filter((w) => w.metadata.name.startsWith('worker-'))).toHaveLength(3);
-
-  const probeSh = await readFile(resolve('ops/production/probe.sh'), 'utf8');
-  expect(probeSh).toContain('TELEMETRY_BUN_BIN');
-  expect(probeSh).toContain('/usr/local/bin/bun');
-
-  const alerts = await readFile(resolve('ops/production/alerts.yml'), 'utf8');
-  const ingest = ['/v1/ingest/browser', '/v1/ingest/server', '/v1/ingest/replay'];
-  const queries = ['/v1/replays', '/v1/replays/:id'];
-  for (const [rule, routes] of Object.entries({
-    TelemetryIngestLatency: ingest,
-    TelemetryQueryLatency: queries,
-    TelemetryErrorBudgetBurn: [...ingest, ...queries],
-    TelemetryLongErrorBudgetBurn: [...ingest, ...queries],
-  })) {
-    const block = alerts.split('- alert: ').find((section) => section.startsWith(rule + '\n'));
-    const filters = Array.from((block ?? '').matchAll(/route=~"([^"]+)"/g));
-    expect(filters.length, rule).toBe(rule.endsWith('BudgetBurn') ? 2 : 1);
-    for (const [, pattern] of filters) {
-      const routePattern = new RegExp('^(?:' + pattern + ')$');
-      for (const route of routes) expect(route, rule).toMatch(routePattern);
-      expect('/v1/ingest/unknown', rule).not.toMatch(routePattern);
+    }[];
+    expect(jobs).toHaveLength(2);
+    for (const [index, job] of jobs.entries()) {
+      const podSpec = job.spec.jobTemplate.spec.template.spec;
+      expect(podSpec.containers[0]?.env).toContainEqual({
+        name: 'TELEMETRY_REQUIRE_TLS',
+        value: 'true',
+      });
+      expect(podSpec.containers[0]?.volumeMounts).toContainEqual({
+        name: 'tmp',
+        mountPath: '/tmp',
+      });
+      expect(podSpec.volumes?.some((v) => v.name === 'tmp' && v.emptyDir)).toBe(true);
+      const zones =
+        podSpec.affinity?.nodeAffinity?.requiredDuringSchedulingIgnoredDuringExecution?.nodeSelectorTerms.flatMap(
+          (term) => term.matchExpressions.flatMap((expr) => expr.values),
+        ) ?? [];
+      expect(zones).toEqual([input.nodes[index]!.zone]);
     }
-  }
-  expect(alerts).toContain('TelemetryQueryLatency');
-  expect(alerts).toContain('TelemetryStorageIntegrityError');
-  expect(alerts).toContain('TelemetryConfirmationUnknown');
-  expect(alerts).toContain('telemetry_storage_incidents_total');
-  expect(alerts).toContain('telemetry_config_reload_failures_total');
-  expect(alerts).toContain(
-    '(count(pg_stat_replication_pg_wal_lsn_diff{sync_state=~"sync|quorum"} >= 0) or vector(0)) < 1',
-  );
-  expect(alerts).not.toContain('time() - pgbackrest_backup_since_last_completion_seconds');
-  expect(alerts).toContain('pgbackrest_backup_since_last_completion_seconds > 93600');
-});
+
+    const netpol = items.find((item) => item.kind === 'NetworkPolicy') as unknown as {
+      spec: {
+        ingress: {
+          from: { namespaceSelector: { matchLabels: Record<string, string> } }[];
+          ports: { port: number }[];
+        }[];
+      };
+    };
+    const allowedNamespaces = netpol.spec.ingress.flatMap((rule) =>
+      rule.from.map((src) => src.namespaceSelector.matchLabels['kubernetes.io/metadata.name']),
+    );
+    expect(allowedNamespaces).toContain(namespace);
+    const monitoringPorts = netpol.spec.ingress
+      .filter((rule) =>
+        rule.from.some(
+          (src) => src.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] === namespace,
+        ),
+      )
+      .flatMap((rule) => rule.ports.map((p) => p.port));
+    expect(monitoringPorts).toEqual(expect.arrayContaining([4320, 4321, 4322]));
+    expect(workloads.filter((w) => w.metadata.name.startsWith('worker-'))).toHaveLength(3);
+
+    const probeSh = await readFile(resolve('ops/production/probe.sh'), 'utf8');
+    expect(probeSh).toContain('TELEMETRY_BUN_BIN');
+    expect(probeSh).toContain('/usr/local/bin/bun');
+
+    const alerts = await readFile(resolve('ops/production/alerts.yml'), 'utf8');
+    const ingest = ['/v1/ingest/browser', '/v1/ingest/server', '/v1/ingest/replay'];
+    const queries = ['/v1/replays', '/v1/replays/:id'];
+    for (const [rule, routes] of Object.entries({
+      TelemetryIngestLatency: ingest,
+      TelemetryQueryLatency: queries,
+      TelemetryErrorBudgetBurn: [...ingest, ...queries],
+      TelemetryLongErrorBudgetBurn: [...ingest, ...queries],
+    })) {
+      const block = alerts.split('- alert: ').find((section) => section.startsWith(rule + '\n'));
+      const filters = Array.from((block ?? '').matchAll(/route=~"([^"]+)"/g));
+      expect(filters.length, rule).toBe(rule.endsWith('BudgetBurn') ? 2 : 1);
+      for (const [, pattern] of filters) {
+        const routePattern = new RegExp('^(?:' + pattern + ')$');
+        for (const route of routes) expect(route, rule).toMatch(routePattern);
+        expect('/v1/ingest/unknown', rule).not.toMatch(routePattern);
+      }
+    }
+    expect(alerts).toContain('TelemetryQueryLatency');
+    expect(alerts).toContain('TelemetryStorageIntegrityError');
+    expect(alerts).toContain('TelemetryConfirmationUnknown');
+    expect(alerts).toContain('telemetry_storage_incidents_total');
+    expect(alerts).toContain('telemetry_config_reload_failures_total');
+    expect(alerts).toContain(
+      '(count(pg_stat_replication_pg_wal_lsn_diff{sync_state=~"sync|quorum"} >= 0) or vector(0)) < 1',
+    );
+    expect(alerts).not.toContain('time() - pgbackrest_backup_since_last_completion_seconds');
+    expect(alerts).toContain('pgbackrest_backup_since_last_completion_seconds > 93600');
+  },
+);
 
 test('render supports native Linux systemd target with collector, query, worker, and maintain units', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'telemetry-render-systemd-'));

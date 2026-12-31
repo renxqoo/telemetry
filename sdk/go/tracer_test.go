@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"math/big"
@@ -95,6 +96,9 @@ func TestPropertySampledExactIEEE754Threshold(t *testing.T) {
 		var buf [8]byte
 		binary.BigEndian.PutUint64(buf[:], low)
 		return prefix + hex.EncodeToString(buf[:])
+	}
+	for _, n := range propertyInts(139, 150, 1, 999999) {
+		rates = append(rates, float64(n)/1e6)
 	}
 	for _, rate := range rates {
 		if rate == 0 {
@@ -503,101 +507,105 @@ func TestTracerBudgetsRateLimitNonRetryableAndWithSpanPanic(t *testing.T) {
 }
 
 func TestRegressionTracerAuthLatch401AndRetry500AndResourceBudget(t *testing.T) {
-	var authCalls atomic.Int32
-	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		authCalls.Add(1)
-		w.WriteHeader(http.StatusUnauthorized)
-	}))
-	defer authSrv.Close()
-	authTracer, err := NewTracer(TracerOptions{
-		Endpoints:   []string{authSrv.URL},
-		Environment: "production",
-		Service:     "go-api",
-		WriteToken:  "writer." + strings.Repeat("e", 32),
-		SampleRate:  1,
-		Limits:      TracerLimits{FlushInterval: time.Hour, RetryBase: time.Millisecond},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer authTracer.Close(context.Background())
-	_, s1 := authTracer.StartSpan(context.Background(), StartSpanOptions{Name: "first"})
-	s1.End()
-	r1 := authTracer.Flush(context.Background())
-	if r1.RejectedSpans != 1 {
-		t.Fatalf("expected 1 rejected span on 401, got %+v", r1)
-	}
-	_, s2 := authTracer.StartSpan(context.Background(), StartSpanOptions{Name: "second"})
-	s2.End()
-	authTracer.Flush(context.Background())
-	if authCalls.Load() != 1 || authTracer.Diagnostics().Counts["authorization"] != 1 {
-		t.Fatalf("expected 401 auth latch after 1 call, got calls=%d counts=%+v", authCalls.Load(), authTracer.Diagnostics().Counts)
-	}
+	for _, resourceBytes := range propertyInts(140, 4, 301, 420, 300) {
+		t.Run(fmt.Sprint(resourceBytes), func(t *testing.T) {
+			var authCalls atomic.Int32
+			authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				authCalls.Add(1)
+				w.WriteHeader(http.StatusUnauthorized)
+			}))
+			defer authSrv.Close()
+			authTracer, err := NewTracer(TracerOptions{
+				Endpoints:   []string{authSrv.URL},
+				Environment: "production",
+				Service:     "go-api",
+				WriteToken:  "writer." + strings.Repeat("e", 32),
+				SampleRate:  1,
+				Limits:      TracerLimits{FlushInterval: time.Hour, RetryBase: time.Millisecond},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer authTracer.Close(context.Background())
+			_, s1 := authTracer.StartSpan(context.Background(), StartSpanOptions{Name: "first"})
+			s1.End()
+			r1 := authTracer.Flush(context.Background())
+			if r1.RejectedSpans != 1 {
+				t.Fatalf("expected 1 rejected span on 401, got %+v", r1)
+			}
+			_, s2 := authTracer.StartSpan(context.Background(), StartSpanOptions{Name: "second"})
+			s2.End()
+			authTracer.Flush(context.Background())
+			if authCalls.Load() != 1 || authTracer.Diagnostics().Counts["authorization"] != 1 {
+				t.Fatalf("expected 401 auth latch after 1 call, got calls=%d counts=%+v", authCalls.Load(), authTracer.Diagnostics().Counts)
+			}
 
-	var retryCalls atomic.Int32
-	s500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		retryCalls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer s500.Close()
-	s200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		retryCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer s200.Close()
-	retryTracer, err := NewTracer(TracerOptions{
-		Endpoints:   []string{s500.URL, s200.URL},
-		Environment: "production",
-		Service:     "go-api",
-		WriteToken:  "writer." + strings.Repeat("f", 32),
-		SampleRate:  1,
-		Limits:      TracerLimits{FlushInterval: time.Hour, RetryBase: time.Millisecond, MaxAttempts: 3},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer retryTracer.Close(context.Background())
-	_, sr := retryTracer.StartSpan(context.Background(), StartSpanOptions{Name: "retry500"})
-	sr.End()
-	rr := retryTracer.Flush(context.Background())
-	if rr.ConfirmedSpans != 1 || retryCalls.Load() != 2 {
-		t.Fatalf("expected 500 failover to second endpoint, got res=%+v calls=%d", rr, retryCalls.Load())
-	}
+			var retryCalls atomic.Int32
+			s500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				retryCalls.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer s500.Close()
+			s200 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				retryCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			defer s200.Close()
+			retryTracer, err := NewTracer(TracerOptions{
+				Endpoints:   []string{s500.URL, s200.URL},
+				Environment: "production",
+				Service:     "go-api",
+				WriteToken:  "writer." + strings.Repeat("f", 32),
+				SampleRate:  1,
+				Limits:      TracerLimits{FlushInterval: time.Hour, RetryBase: time.Millisecond, MaxAttempts: 3},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer retryTracer.Close(context.Background())
+			_, sr := retryTracer.StartSpan(context.Background(), StartSpanOptions{Name: "retry500"})
+			sr.End()
+			rr := retryTracer.Flush(context.Background())
+			if rr.ConfirmedSpans != 1 || retryCalls.Load() != 2 {
+				t.Fatalf("expected 500 failover to second endpoint, got res=%+v calls=%d", rr, retryCalls.Load())
+			}
 
-	budgetTracer, err := NewTracer(TracerOptions{
-		Endpoints:   []string{s200.URL},
-		Environment: "production",
-		Service:     "go-api",
-		WriteToken:  "writer." + strings.Repeat("g", 32),
-		SampleRate:  1,
-		ResourceAttributes: []Attribute{
-			StringAttr("host.label", strings.Repeat("r", 300)),
-		},
-		Limits: TracerLimits{
-			FlushInterval:  time.Hour,
-			MaxSpanBytes:   450,
-			RecordingBytes: 2048,
-			ResourceBytes:  2048,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer budgetTracer.Close(context.Background())
-	_, sb := budgetTracer.StartSpan(context.Background(), StartSpanOptions{
-		Name:       "near-limit",
-		Attributes: []Attribute{StringAttr("payload", strings.Repeat("x", 150))},
-	})
-	sb.End()
-	if budgetTracer.Diagnostics().Counts["recording_bytes"] == 0 {
-		t.Fatalf("expected MaxSpanBytes to account for resource and scope overhead, got %+v", budgetTracer.Diagnostics())
-	}
-	budgetTracer.Close(context.Background())
-	budgetTracer.mu.Lock()
-	tokenAfterClose := budgetTracer.writeToken
-	budgetTracer.mu.Unlock()
-	if tokenAfterClose != "" {
-		t.Fatalf("expected Tracer.Close to scrub writeToken on normal close, got %q", tokenAfterClose)
+			budgetTracer, err := NewTracer(TracerOptions{
+				Endpoints:   []string{s200.URL},
+				Environment: "production",
+				Service:     "go-api",
+				WriteToken:  "writer." + strings.Repeat("g", 32),
+				SampleRate:  1,
+				ResourceAttributes: []Attribute{
+					StringAttr("host.label", strings.Repeat("r", resourceBytes)),
+				},
+				Limits: TracerLimits{
+					FlushInterval:  time.Hour,
+					MaxSpanBytes:   450,
+					RecordingBytes: 2048,
+					ResourceBytes:  2048,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer budgetTracer.Close(context.Background())
+			_, sb := budgetTracer.StartSpan(context.Background(), StartSpanOptions{
+				Name:       "near-limit",
+				Attributes: []Attribute{StringAttr("payload", strings.Repeat("x", 150))},
+			})
+			sb.End()
+			if budgetTracer.Diagnostics().Counts["recording_bytes"] == 0 {
+				t.Fatalf("expected MaxSpanBytes to account for resource and scope overhead, got %+v", budgetTracer.Diagnostics())
+			}
+			budgetTracer.Close(context.Background())
+			budgetTracer.mu.Lock()
+			tokenAfterClose := budgetTracer.writeToken
+			budgetTracer.mu.Unlock()
+			if tokenAfterClose != "" {
+				t.Fatalf("expected Tracer.Close to scrub writeToken on normal close, got %q", tokenAfterClose)
+			}
+		})
 	}
 }

@@ -1,4 +1,4 @@
-import { arb, forAll } from '../../../../tests/support/property.js';
+import { samples, arb, forAll } from '../../../../tests/support/property.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   installAutoClickPlugin,
@@ -253,7 +253,8 @@ describe('browser optional plugins', () => {
           'observer unavailable',
         );
         page.dispatchEvent(new Event('visibilitychange'));
-        visible();
+        for (const attempts of [1, ...samples(7038, 3, arb.int(2, 12))])
+          for (let i = 0; i < attempts; i++) visible();
         expect(track).not.toHaveBeenCalled();
       } finally {
         vi.unstubAllGlobals();

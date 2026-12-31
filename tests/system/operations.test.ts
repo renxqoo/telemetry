@@ -1,4 +1,4 @@
-import { forAllAsync } from '../support/property.js';
+import { sampleCases, arb, forAllAsync, samples } from '../support/property.js';
 import { Client } from 'pg';
 import { startPostgres } from '../support/postgres.js';
 import { runAnalysisJob } from '../../packages/application/src/analytics-jobs.js';
@@ -17,6 +17,7 @@ import { createTestConfiguration } from '../support/config.js';
 const fixture = createTestConfiguration();
 const project = fixture.configuration.projects[0]!;
 project.policy_mode = 'standard';
+project.query_quota = { requests_per_second: 500, burst: 1000 };
 const account = project.service_accounts[1]!;
 account.permissions.push('admin:control', 'read:journeys', 'read:logs', 'manage:alerts');
 const limited = createTestConfiguration();
@@ -347,6 +348,19 @@ it.each([
   ['string', { model_slug: '42' }, {}, 'https://example.org/models/42', 5000020],
   ['explicit', { model_slug: false }, { content_id: 'b' }, 'https://example.org/models/b', 5000030],
   ['conflict', {}, { page_key: 'home', page_url: 'https://example.org/news' }, null, 5000040],
+  ...samples(501, 10, (rng) => {
+    const content_id = rng.pick(['a', 'b', '42', 'true']);
+    const override = rng.bool();
+    const slug = rng.pick([true, 42, content_id, 'other_' + arb.hex(8)(rng)]);
+    const id = override ? content_id : slug === content_id ? content_id : null;
+    return {
+      props: { model_slug: slug },
+      extra: override ? { content_id } : {},
+      url: id ? 'https://example.org/models/' + id : null,
+    };
+  }).map(
+    ({ props, extra, url }, i) => ['generated-' + i, props, extra, url, 5000050 + 10 * i] as const,
+  ),
 ] as const)(
   'URL grouping, filtering and visit evidence disagree for %s input',
   async (_key, props, extra, url, seconds) => {
@@ -380,19 +394,23 @@ it.each([
   },
 );
 
-it.each([true, false])(
-  'same-millisecond actions before a selected page cannot convert it, reversed delivery %s',
-  async (reverse) => {
-    const start = 5100000 + Number(reverse) * 1000;
+it('same-millisecond actions before a selected page cannot convert it in any delivery order', async () => {
+  const cases = [
+    { seq: 1, order: [0, 1, 2] },
+    { seq: 1, order: [2, 1, 0] },
+    ...samples(510, 10, (rng) => ({ seq: rng.int(1, 10000), order: rng.shuffle([0, 1, 2]) })),
+  ];
+  for (const [index, { seq, order }] of cases.entries()) {
+    const start = 5100000 + index * 1000;
     const user_id = 'ordered-' + start;
     const home = page({ user_id }, 'home');
     const model = page(home);
     const events = [
-      event('page_view', start, { ...home, tab_seq: 1 }),
-      event('submit', start, { ...home, tab_seq: 2 }, { order_id: user_id }),
-      event('page_view', start, { ...model, tab_seq: 3 }),
+      event('page_view', start, { ...home, tab_seq: seq }),
+      event('submit', start, { ...home, tab_seq: seq + 1 }, { order_id: user_id }),
+      event('page_view', start, { ...model, tab_seq: seq + 2 }),
     ];
-    await send(reverse ? events.reverse() : events);
+    await send(order.map((i) => events[i]!));
     await send(
       [event('paid', start + 1, { user_id }, { order_id: user_id, currency: 'USD', minor: 10 })],
       'api',
@@ -402,10 +420,10 @@ it.each([true, false])(
     expect(
       (await request('analytics/indicators', { ...input, page_key: 'model' })).rows[0],
     ).toMatchObject({ attempts: 0, succeeded: 0 });
-  },
-);
+  }
+});
 
-it.each([5, 10, 11, 115])(
+it.each(sampleCases(520, 10, arb.int(1, 115), 5, 10, 11, 115))(
   'a page change at +%is cannot hide an in-window conversion after the report cutoff',
   async (delay) => {
     const start = 5200000 + delay * 1000;
@@ -431,21 +449,22 @@ it.each([5, 10, 11, 115])(
   },
 );
 
-it.each([0, 1, 3])(
+it.each(sampleCases(540, 8, arb.int(2, 24), 0, 1, 3))(
   'a later retry on another tab cannot erase an earlier success or move its drilldown (%i retries)',
   async (retries) => {
     const start = 5400000 + retries * 1000;
     const user_id = 'retry-' + retries;
     const home = page({ user_id }, 'home');
     const model = page({ ...home, tab_id: randomUUID() });
-    await send([
+    const attempts = [
       event('page_view', start, home),
       event('page_view', start + 1, model),
       event('submit', start + 2, model, { order_id: user_id }),
       ...Array.from({ length: retries }, (_, i) =>
         event('submit', start + 4 + i, home, { order_id: user_id }),
       ),
-    ]);
+    ];
+    for (let i = 0; i < attempts.length; i += 20) await send(attempts.slice(i, i + 20));
     await send(
       [event('paid', start + 3, { user_id }, { order_id: user_id, currency: 'USD', minor: 10 })],
       'api',
@@ -463,14 +482,16 @@ it.each([0, 1, 3])(
   },
 );
 
-it('an action ordered before its claimed page view cannot create a conversion at the same millisecond', async () => {
-  for (const seq of [1, 3]) {
-    const start = 5800000 + seq * 1000;
+it('a tab sequence at or before the claimed page cannot convert even when the wall clock advances', async () => {
+  let start = 5800000;
+  async function check({ first, seq, delay }: { first: number; seq: number; delay: number }) {
+    start += 100;
+    const valid = seq > first;
     const actor = { user_id: 'seq-' + seq };
     const v = page(actor);
     await send([
-      event('submit', start, { ...v, tab_seq: seq }, { order_id: actor.user_id }),
-      event('page_view', start, { ...v, tab_seq: 2 }),
+      event('submit', start + delay / 1000, { ...v, tab_seq: seq }, { order_id: actor.user_id }),
+      event('page_view', start, { ...v, tab_seq: first }),
     ]);
     await send(
       [event('paid', start + 1, actor, { order_id: actor.user_id, minor: 100, currency: 'USD' })],
@@ -478,15 +499,26 @@ it('an action ordered before its claimed page view cannot create a conversion at
     );
     const input = { ...range, from: at(start), to: at(start + 2) };
     const journey = await request('analytics/journey', { ...input, ...actor });
-    expect(journey.rows[0].actions).toHaveLength(seq === 1 ? 0 : 1);
-    expect(journey.unassigned_total).toBe(seq === 1 ? 2 : 1);
+    expect(journey.rows[0].actions).toHaveLength(!valid ? 0 : 1);
+    expect(journey.unassigned_total).toBe(!valid ? 2 : 1);
     expect(journey.unassigned.map((f: { name: string }) => f.name)).toEqual(
-      seq === 1 ? ['submit', 'paid'] : ['paid'],
+      !valid ? ['submit', 'paid'] : ['paid'],
     );
-    expect((await request('analytics/indicators', input)).rows[0].succeeded).toBe(
-      seq === 1 ? 0 : 1,
-    );
+    expect((await request('analytics/indicators', input)).rows[0].succeeded).toBe(!valid ? 0 : 1);
   }
+  for (const seq of [1, 3]) await check({ seq, first: 2, delay: 0 });
+  await forAllAsync(
+    (rng) => {
+      const first = rng.int(2, 100000);
+      return {
+        first,
+        seq: rng.pick([first, first - rng.int(1, first - 1), first + rng.int(1, 500)]),
+        delay: rng.int(1, 999),
+      };
+    },
+    check,
+    { runs: 16 },
+  );
 });
 
 it('duration evidence partitions real views and exact URL drilldowns preserve the complete sample', async () => {
@@ -1710,23 +1742,84 @@ it('selecting a goal cannot shrink the active population or inflate revenue per 
     201,
   );
   await request(catalog + '/' + saved.version + '/publish', { expected_revision: saved.revision });
-  await send(
-    [
-      event('submit', 5700000, { user_id: 'one' }),
-      event('another_submit', 5700001, { user_id: 'two' }),
-      event('paid', 5700002, { user_id: 'one' }, { minor: 110, currency: 'CNY', order_id: 'one' }),
-    ],
-    'api',
-    project.id,
-    scope.environment,
-  );
-  for (const goal of [undefined, 'paid', 'second']) {
-    const { growth } = await request('analytics/indicators', { ...scope, goal });
-    expect(growth.active_accounts).toBe(2);
-    expect(growth.revenue).toHaveLength(goal ? 1 : 2);
-    if (goal !== 'second')
-      expect(growth.revenue[0].by_currency).toMatchObject([
-        { active_accounts: 2, arpu_minor: '55.00' },
-      ]);
+  let start = 5700000;
+  async function check({ accounts, perUser }: { accounts: number; perUser: number }) {
+    const payer = 'one-' + start;
+    await send(
+      [
+        event('submit', start, { user_id: payer }),
+        ...Array.from({ length: accounts - 1 }, (_, i) =>
+          event('another_submit', start + 1, { user_id: 'other-' + start + '-' + i }),
+        ),
+        event(
+          'paid',
+          start + 2,
+          { user_id: payer },
+          { minor: perUser * accounts, currency: 'CNY', order_id: payer },
+        ),
+      ],
+      'api',
+      project.id,
+      scope.environment,
+    );
+    for (const goal of [undefined, 'paid', 'second']) {
+      const { growth } = await request('analytics/indicators', {
+        ...scope,
+        from: at(start),
+        to: at(start + 100),
+        goal,
+      });
+      expect(growth.active_accounts).toBe(accounts);
+      expect(growth.revenue).toHaveLength(goal ? 1 : 2);
+      if (goal !== 'second')
+        expect(growth.revenue[0].by_currency).toMatchObject([
+          { active_accounts: accounts, arpu_minor: perUser + '.00' },
+        ]);
+    }
+    start += 200;
   }
+  await check({ accounts: 2, perUser: 55 });
+  await forAllAsync(arb.record({ accounts: arb.int(2, 12), perUser: arb.int(1, 10000) }), check, {
+    runs: 6,
+  });
+});
+
+it('server events named like checkpoints or leaves cannot corrupt a browser duration or disappear from a journey', async () => {
+  let start = 7900000;
+  await forAllAsync(
+    arb.record({ visible: arb.int(1, 1999), lag: arb.int(1, 999) }),
+    async ({ visible, lag }) => {
+      start += 100;
+      const user_id = 'mixed-' + start;
+      const v = page({ user_id }, 'home');
+      await send([
+        event('page_view', start, v),
+        event('page_leave', start + 2, v, { duration_ms: visible }),
+      ]);
+      const ctx = { user_id, page_view_id: v.page_view_id };
+      await send(
+        [
+          event('page_checkpoint', start + lag / 1000, { ...ctx, page_key: 'studio' }),
+          event('page_checkpoint', start + 1, ctx),
+          event('page_leave', start + 1.5, ctx),
+          event('page_checkpoint', start + 3, { user_id }),
+        ],
+        'api',
+      );
+      const scope = { ...range, from: at(start), to: at(start + 5), user_id };
+      const journey = await request('analytics/journey', scope);
+      expect(journey.rows).toMatchObject([
+        {
+          status: 'complete',
+          duration_ms: visible,
+          actions: [{ name: 'page_checkpoint' }, { name: 'page_leave' }],
+        },
+      ]);
+      expect(journey.unassigned.map((f: { name: string }) => f.name)).toEqual([
+        'page_checkpoint',
+        'page_checkpoint',
+      ]);
+    },
+    { runs: 6 },
+  );
 });

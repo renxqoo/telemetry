@@ -125,17 +125,18 @@ function compareTab(a: Fact, b: Fact) {
     (a.context?.tab_seq ?? 0) - (b.context?.tab_seq ?? 0)
   );
 }
+export function durationEvidence(f: Fact, rules: VisitRules) {
+  if (f.kind !== 'event' || f.source !== 'browser') return;
+  if (f.name === 'page_checkpoint') return 'checkpoint';
+  if (rules.leave.includes(f.name)) return 'leave';
+}
 function reconcile(v: Visit, rules: VisitRules) {
   let floor: number | null = null;
   v.related.sort(compareTab);
   let seq = v.start.context?.tab_seq;
   for (const f of v.related) {
-    if (
-      f.kind !== 'event' ||
-      f.source !== 'browser' ||
-      (f.name !== 'page_checkpoint' && !rules.leave.includes(f.name))
-    )
-      continue;
+    const evidence = durationEvidence(f, rules);
+    if (!evidence) continue;
     const current = f.context?.tab_seq;
     if (current !== undefined && seq !== undefined && current <= seq) v.status = 'conflict';
     if (current !== undefined) seq = current;
@@ -145,7 +146,7 @@ function reconcile(v: Visit, rules: VisitRules) {
       v.status = 'conflict';
       continue;
     }
-    if (f.name === 'page_checkpoint') floor = n;
+    if (evidence === 'checkpoint') floor = n;
     else v.terminal = f;
   }
   if (v.status === 'conflict') {
@@ -236,7 +237,7 @@ export function reconstruct(
         : undefined;
     const serverView = candidates?.length === 1 ? candidates[0] : undefined;
     const v = f.source === 'server' ? serverView : id ? index.get(id) : undefined;
-    const end = f.source === 'browser' && f.kind === 'event' && rules.leave.includes(f.name);
+    const evidence = durationEvidence(f, rules);
     if (
       !v ||
       v.subject !== subject(f) ||
@@ -248,10 +249,10 @@ export function reconstruct(
             defs.timeout_seconds * 1000))
     ) {
       if (inWindow(f)) {
-        if (end) {
+        if (evidence === 'leave') {
           const n = duration(f);
           if (n !== null) orphan.push({ start: f, page: identify(f), duration: n });
-        } else if (f.name !== 'page_checkpoint') unassigned.push(f);
+        } else if (!evidence) unassigned.push(f);
       }
       continue;
     }
@@ -264,12 +265,11 @@ export function reconstruct(
       (!serverView && ctx?.page_url && ctx.page_url !== a?.page_url) ||
       f.occurred_at < v.start.occurred_at ||
       (!serverView &&
-        f.occurred_at === v.start.occurred_at &&
         ctx?.tab_seq !== undefined &&
         a?.tab_seq !== undefined &&
         ctx.tab_seq <= a.tab_seq)
     ) {
-      if (end || f.name === 'page_checkpoint') v.status = 'conflict';
+      if (evidence) v.status = 'conflict';
       if (inWindow(f)) unassigned.push(f);
       continue;
     }

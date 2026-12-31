@@ -19,7 +19,7 @@ import type {
 } from '../../../storage-contract/src/index.js';
 import { StoreError } from '../../../storage-contract/src/index.js';
 import { createServerClient } from '../../../sdk/src/server.js';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { sampleCases, arb, forAllAsync, samples } from '../../../../tests/support/property.js';
 import type { AlertChannelType, AlertRule } from '../../../protocol/src/types.js';
 import type { AlertDeliveryRecordInput } from '../../../storage-contract/src/index.js';
 type CallableProperties<T> = {
@@ -1072,7 +1072,14 @@ it('exports bounded route/status counters, latency buckets, expiry and digest wi
   expect(metrics).not.toContain('private-database-failure');
 });
 it('property: older in-flight requests cannot reset current latency histograms', async () => {
-  for (const buckets of [[30], [50, 100], [300, 750, 2500]]) {
+  for (const buckets of [
+    [30],
+    [50, 100],
+    [300, 750, 2500],
+    ...samples(7103, 5, (rng) =>
+      [...new Set(arb.array(arb.int(1, 5000), 2, 8)(rng))].sort((a, b) => a - b),
+    ),
+  ]) {
     const { app, store, config } = setup(true);
     let started!: () => void;
     let release!: () => void;
@@ -1306,14 +1313,20 @@ describe('production hardening regressions', () => {
       return { ready: true };
     });
     const endpoint = await app.listen({ port: 0 });
+    const methods = ['GET', 'HEAD', ...samples(7080, 4, arb.constantFrom('GET', 'HEAD'))];
     const responses = await Promise.all(
-      ['GET', 'HEAD'].map((method) =>
+      methods.map((method) =>
         fetch(`${endpoint}/ready`, { method, signal: AbortSignal.timeout(9000) }),
       ),
     );
-    expect(responses.map(({ status }) => status)).toEqual([200, 200]);
+    expect(responses.map(({ status }) => status)).toEqual(methods.map(() => 200));
     expect(await responses[0]!.json()).toMatchObject({ ready: true });
     expect(responses[1]!.body).toBeNull();
+    for (const [index, response] of responses.entries()) {
+      if (index < 2) continue;
+      if (methods[index] === 'HEAD') expect(response.body).toBeNull();
+      else expect(await response.json()).toMatchObject({ ready: true });
+    }
   });
 
   it('property: early HTTP rejection closes connections with an unread request body', async () => {
@@ -1369,17 +1382,24 @@ describe('production hardening regressions', () => {
     ).Bun;
     const serve = vi.spyOn(bun, 'serve');
     try {
-      for (const role of ['collector', 'query', 'worker']) {
+      for (const role of [
+        'collector',
+        'query',
+        'worker',
+        ...samples(7081, 4, arb.constantFrom('collector', 'worker', 'query')),
+      ]) {
         const { app: service, config, store } = setup(role === 'query');
         const app =
           role === 'worker' ? createAlertWorker({ store, config }).createHealthApp() : service;
         try {
           const first = await app.listen({ port: 0 });
-          await expect(app.listen({ port: 0 })).rejects.toThrow('already listening');
+          for (let attempt = 0; attempt < 3; attempt++)
+            await expect(app.listen({ port: 0 })).rejects.toThrow('already listening');
           expect((await fetch(`${first}/live`)).status).toBe(200);
           await app.close();
           await expect(fetch(`${first}/live`)).rejects.toThrow();
-          await expect(app.listen({ port: 0 })).rejects.toThrow('closed');
+          for (let attempt = 0; attempt < 3; attempt++)
+            await expect(app.listen({ port: 0 })).rejects.toThrow('closed');
         } finally {
           await app.close();
         }
@@ -1528,7 +1548,7 @@ describe('production hardening regressions', () => {
     );
   });
 
-  function thresholdAlert(types: AlertChannelType[]) {
+  function thresholdAlert(types: AlertChannelType[], observed = 2) {
     const config = createConfigManager(configuration(), { now: () => now });
     const store = storeFixture();
     const rule: AlertRule = {
@@ -1554,40 +1574,43 @@ describe('production hardening regressions', () => {
         result: await work(() => Promise.resolve(true)),
       }),
       listEnabledThresholdRules: async () => [rule],
-      evaluateThresholdRule: async () => ({ rule, breached: true, observed_value: 2 }),
+      evaluateThresholdRule: async () => ({ rule, breached: true, observed_value: observed }),
       recordDelivery,
     };
     store.alerts = alerts as NonNullable<TelemetryStore['alerts']>;
     return { config, store, recordDelivery };
   }
 
-  it('regression: DingTalk receives the Markdown message type and content in the robot request', async () => {
-    const { config, store } = thresholdAlert(['dingtalk']);
-    const requests: unknown[] = [];
-    const worker = createAlertWorker({
-      config,
-      store,
-      resolveHost: async () => ['93.184.216.34'],
-      fetch: async (_, options) => {
-        requests.push(typeof options?.body === 'string' ? JSON.parse(options.body) : null);
-        return Response.json({ errcode: 0 });
-      },
-    });
-    try {
-      await worker.runOnce();
-      expect(requests).toMatchObject([
-        {
-          msgtype: 'markdown',
-          markdown: {
-            title: expect.stringContaining('Threshold test'),
-            text: expect.stringContaining('2 events'),
-          },
+  it.each(sampleCases(7036, 3, arb.int(3, 800), 2))(
+    'regression: DingTalk receives the Markdown message type and content in the robot request (%i)',
+    async (observed) => {
+      const { config, store } = thresholdAlert(['dingtalk'], observed);
+      const requests: unknown[] = [];
+      const worker = createAlertWorker({
+        config,
+        store,
+        resolveHost: async () => ['93.184.216.34'],
+        fetch: async (_, options) => {
+          requests.push(typeof options?.body === 'string' ? JSON.parse(options.body) : null);
+          return Response.json({ errcode: 0 });
         },
-      ]);
-    } finally {
-      await worker.stop();
-    }
-  });
+      });
+      try {
+        await worker.runOnce();
+        expect(requests).toMatchObject([
+          {
+            msgtype: 'markdown',
+            markdown: {
+              title: expect.stringContaining('Threshold test'),
+              text: expect.stringContaining(observed + ' events'),
+            },
+          },
+        ]);
+      } finally {
+        await worker.stop();
+      }
+    },
+  );
 
   it('property: HTTP 200 cannot mark rejected or malformed robot responses as sent across alert channels', async () => {
     const { config, store, recordDelivery } = thresholdAlert([
@@ -1664,110 +1687,117 @@ describe('production hardening regressions', () => {
   ] as const)(
     'regression: a cancelled webhook does not keep the worker alive during %s',
     async (stage) => {
-      const { config, store, recordDelivery } = thresholdAlert([
-        stage.endsWith('acknowledgement') ? 'feishu' : 'webhook',
-      ]);
-      const entered = deferred<void>();
-      const resolution = deferred<string[]>();
-      const fetchAlert: typeof fetch = async (_input, options) => {
-        if (stage === 'oversized acknowledgement') {
-          return new Response(
-            new ReadableStream({
-              start(controller) {
-                controller.enqueue(new Uint8Array(65537));
-              },
-              async cancel() {
-                entered.resolve();
-                await resolution.promise;
-              },
-            }),
-          );
-        }
-        if (stage === 'robot acknowledgement') {
-          return new Response(
-            new ReadableStream(
-              {
-                pull() {
-                  entered.resolve();
-                },
-              },
-              { highWaterMark: 0 },
-            ),
-          );
-        }
-        return new Promise<Response>((_resolve, reject) => {
-          options!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), {
-            once: true,
-          });
-          entered.resolve();
-        });
-      };
-      const worker = createAlertWorker({
-        config,
-        store,
-        fetch: fetchAlert,
-        now: () => now,
-        resolveHost: async () => {
-          if (stage !== 'DNS resolution') return ['93.184.216.34'];
-          entered.resolve();
-          return resolution.promise;
-        },
-      });
-      const run = worker.runOnce().then(
-        () => 'completed',
-        () => 'aborted',
-      );
-      await Promise.race([entered.promise, run]);
-      const stopped = worker.stop(AbortSignal.abort());
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const result = await Promise.race([
-          run,
-          new Promise<string>((resolve) => {
-            timer = setTimeout(() => resolve('retry still pending'), 100);
-          }),
+      for (const extra of stage === 'oversized acknowledgement'
+        ? [0, ...samples(7075, 3, arb.int(1, 16000))]
+        : [0]) {
+        const { config, store, recordDelivery } = thresholdAlert([
+          stage.endsWith('acknowledgement') ? 'feishu' : 'webhook',
         ]);
-        expect(result).toBe('aborted');
-        expect(recordDelivery).not.toHaveBeenCalled();
-      } finally {
-        clearTimeout(timer);
-        resolution.resolve(['93.184.216.34']);
-        await stopped;
+        const entered = deferred<void>();
+        const resolution = deferred<string[]>();
+        const fetchAlert: typeof fetch = async (_input, options) => {
+          if (stage === 'oversized acknowledgement') {
+            return new Response(
+              new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new Uint8Array(65537 + extra));
+                },
+                async cancel() {
+                  entered.resolve();
+                  await resolution.promise;
+                },
+              }),
+            );
+          }
+          if (stage === 'robot acknowledgement') {
+            return new Response(
+              new ReadableStream(
+                {
+                  pull() {
+                    entered.resolve();
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+            );
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            options!.signal!.addEventListener('abort', () => reject(new Error('cancelled')), {
+              once: true,
+            });
+            entered.resolve();
+          });
+        };
+        const worker = createAlertWorker({
+          config,
+          store,
+          fetch: fetchAlert,
+          now: () => now,
+          resolveHost: async () => {
+            if (stage !== 'DNS resolution') return ['93.184.216.34'];
+            entered.resolve();
+            return resolution.promise;
+          },
+        });
+        const run = worker.runOnce().then(
+          () => 'completed',
+          () => 'aborted',
+        );
+        await Promise.race([entered.promise, run]);
+        const stopped = worker.stop(AbortSignal.abort());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const result = await Promise.race([
+            run,
+            new Promise<string>((resolve) => {
+              timer = setTimeout(() => resolve('retry still pending'), 100);
+            }),
+          ]);
+          expect(result).toBe('aborted');
+          expect(recordDelivery).not.toHaveBeenCalled();
+        } finally {
+          clearTimeout(timer);
+          resolution.resolve(['93.184.216.34']);
+          await stopped;
+        }
       }
     },
   );
 
-  it('regression: idle keep-alive socket closes instead of leaking after response', async () => {
-    const store = storeFixture();
-    const config = createConfigManager(configuration(), { now: () => now });
-    const app = createCollector({
-      store,
-      config,
-      now: () => now,
-      keepAliveTimeoutMs: 120,
-    } as Parameters<typeof createCollector>[0]);
-    apps.push(app);
-    const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
-    const socket = createConnection({ host: '127.0.0.1', port: Number(new URL(endpoint).port) });
-    socket.resume();
-    try {
-      await new Promise<void>((resolve, reject) => {
-        socket.once('connect', resolve);
-        socket.once('error', reject);
-      });
-      const closed = new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), 700);
-        socket.once('close', () => {
-          clearTimeout(timer);
-          resolve(true);
+  it.each(sampleCases(7086, 2, arb.int(75, 180), 120))(
+    'regression: idle keep-alive socket closes instead of leaking after response (%i)',
+    async (idle) => {
+      const store = storeFixture();
+      const config = createConfigManager(configuration(), { now: () => now });
+      const app = createCollector({
+        store,
+        config,
+        now: () => now,
+        keepAliveTimeoutMs: idle,
+      } as Parameters<typeof createCollector>[0]);
+      apps.push(app);
+      const endpoint = await app.listen({ host: '127.0.0.1', port: 0 });
+      const socket = createConnection({ host: '127.0.0.1', port: Number(new URL(endpoint).port) });
+      socket.resume();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          socket.once('connect', resolve);
+          socket.once('error', reject);
         });
-      });
-      socket.write('GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n');
-      expect(await closed).toBe(true);
-    } finally {
-      socket.destroy();
-    }
-  });
+        const closed = new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), 700);
+          socket.once('close', () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+        });
+        socket.write('GET /live HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n');
+        expect(await closed).toBe(true);
+      } finally {
+        socket.destroy();
+      }
+    },
+  );
 
   it('regression: slow-drip request body closes within body_timeout_ms', async () => {
     const value = configuration();
@@ -1805,28 +1835,32 @@ describe('production hardening regressions', () => {
     }
   });
 
-  it('regression: NUL byte in event and trace query filters returns 400 instead of 503', async () => {
-    const value = configuration();
-    value.projects[0]!.service_accounts[1]!.permissions.push('read:traces');
-    const { app, store } = setup(true, value);
-    const eventResponse = await inject(app, {
-      url: '/v1/events?environment=production&request_id=abc%00def',
-      headers,
-    });
-    expect(eventResponse.statusCode).toBe(400);
-    expect(eventResponse.json().error.code).toBe('invalid_request');
-    expect(store.reader.findEvents).not.toHaveBeenCalled();
+  it.each(sampleCases(7087, 3, arb.int(0, 6), 3))(
+    'regression: NUL byte in event and trace query filters returns 400 instead of 503 (%i)',
+    async (position) => {
+      const value = configuration();
+      const nul = (word: string, index: number) => word.slice(0, index) + '%00' + word.slice(index);
+      value.projects[0]!.service_accounts[1]!.permissions.push('read:traces');
+      const { app, store } = setup(true, value);
+      const eventResponse = await inject(app, {
+        url: '/v1/events?environment=production&request_id=' + nul('abcdef', position),
+        headers,
+      });
+      expect(eventResponse.statusCode).toBe(400);
+      expect(eventResponse.json().error.code).toBe('invalid_request');
+      expect(store.reader.findEvents).not.toHaveBeenCalled();
 
-    const spanResponse = await inject(app, {
-      url: '/v1/spans?environment=production&name=op%00bad',
-      headers,
-    });
-    expect(spanResponse.statusCode).toBe(400);
-    expect(spanResponse.json().error.code).toBe('invalid_request');
-    expect(store.traces.findSpans).not.toHaveBeenCalled();
-  });
+      const spanResponse = await inject(app, {
+        url: '/v1/spans?environment=production&name=' + nul('opbad', Math.max(0, position - 1)),
+        headers,
+      });
+      expect(spanResponse.statusCode).toBe(400);
+      expect(spanResponse.json().error.code).toBe('invalid_request');
+      expect(store.traces.findSpans).not.toHaveBeenCalled();
+    },
+  );
 
-  it.each([1, 2, 7])(
+  it.each(sampleCases(1801, 6, arb.int(3, 23), 1, 2, 7))(
     'property: %i storage integrity failures are non-retryable and each increments the metric once',
     async (count) => {
       const { app, store } = setup(true);
@@ -1852,7 +1886,7 @@ describe('production hardening regressions', () => {
   it.each(['browser', 'server'] as const)(
     'property: rejected %s events and dry runs spend their full quota independently of the other source',
     async (source) => {
-      for (const invalidCount of [1, 2, 10, 19, 20]) {
+      for (const invalidCount of new Set([1, 2, 10, 19, 20, ...samples(1802, 6, arb.int(3, 18))])) {
         for (const dryRun of [true, false]) {
           const config = configuration();
           config.projects[0]!.quota = { events_per_second: 0.001, burst: 20 };
@@ -1886,85 +1920,94 @@ describe('production hardening regressions', () => {
     },
   );
 
-  it('regression: public browser quota exhaustion does not block authenticated server ingest', async () => {
-    const { app } = setup();
-    for (let index = 0; index < 20; index += 1) {
-      const ok = await inject(app, {
+  it.each(sampleCases(7088, 3, arb.int(21, 46), 20))(
+    'regression: public browser quota exhaustion does not block authenticated server ingest (%i)',
+    async (burst) => {
+      const value = configuration();
+      value.projects[0]!.quota.burst = burst;
+      const { app } = setup(false, value);
+      for (let index = 0; index < burst; index += 1) {
+        const ok = await inject(app, {
+          method: 'POST',
+          url: '/v1/ingest/browser',
+          headers: { origin: 'https://example.com' },
+          payload: envelope(true),
+        });
+        expect(ok.statusCode).toBe(200);
+      }
+      const browserLimited = await inject(app, {
         method: 'POST',
         url: '/v1/ingest/browser',
         headers: { origin: 'https://example.com' },
         payload: envelope(true),
       });
-      expect(ok.statusCode).toBe(200);
-    }
-    const browserLimited = await inject(app, {
-      method: 'POST',
-      url: '/v1/ingest/browser',
-      headers: { origin: 'https://example.com' },
-      payload: envelope(true),
-    });
-    expect(browserLimited.statusCode).toBe(429);
-    expect(browserLimited.headers['access-control-allow-origin']).toBe('https://example.com');
-    expect(browserLimited.headers['access-control-expose-headers']).toContain('Retry-After');
+      expect(browserLimited.statusCode).toBe(429);
+      expect(browserLimited.headers['access-control-allow-origin']).toBe('https://example.com');
+      expect(browserLimited.headers['access-control-expose-headers']).toContain('Retry-After');
 
-    const serverOk = await inject(app, {
-      method: 'POST',
-      url: '/v1/ingest/server',
-      headers: writeHeaders,
-      payload: envelope(false),
-    });
-    expect(serverOk.statusCode).toBe(200);
-  });
+      const serverOk = await inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/server',
+        headers: writeHeaders,
+        payload: envelope(false),
+      });
+      expect(serverOk.statusCode).toBe(200);
+    },
+  );
 
-  it('regression: cross-origin browser early errors include CORS headers and pre-parse rejects unregistered origins', async () => {
-    const { app } = setup();
-    const oversized = await inject(app, {
-      method: 'POST',
-      url: '/v1/ingest/browser',
-      headers: { origin: 'https://example.com', 'content-type': 'application/json' },
-      payload: JSON.stringify({ ...envelope(true), pad: 'x'.repeat(40000) }),
-    });
-    expect(oversized.statusCode).toBe(413);
-    expect(oversized.headers['access-control-allow-origin']).toBe('https://example.com');
-    expect(oversized.headers['access-control-expose-headers']).toContain('Retry-After');
+  it.each(sampleCases(7089, 3, arb.int(40001, 100000), 40000))(
+    'regression: cross-origin browser early errors include CORS headers and pre-parse rejects unregistered origins (%i)',
+    async (bytes) => {
+      const { app } = setup();
+      const oversized = await inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/browser',
+        headers: { origin: 'https://example.com', 'content-type': 'application/json' },
+        payload: JSON.stringify({ ...envelope(true), pad: 'x'.repeat(bytes) }),
+      });
+      expect(oversized.statusCode).toBe(413);
+      expect(oversized.headers['access-control-allow-origin']).toBe('https://example.com');
+      expect(oversized.headers['access-control-expose-headers']).toContain('Retry-After');
 
-    const badJson = await inject(app, {
-      method: 'POST',
-      url: '/v1/ingest/browser',
-      headers: { origin: 'https://example.com', 'content-type': 'application/json' },
-      payload: '{bad',
-    });
-    expect(badJson.statusCode).toBe(400);
-    expect(badJson.headers['access-control-allow-origin']).toBe('https://example.com');
+      const badJson = await inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/browser',
+        headers: { origin: 'https://example.com', 'content-type': 'application/json' },
+        payload: '{bad',
+      });
+      expect(badJson.statusCode).toBe(400);
+      expect(badJson.headers['access-control-allow-origin']).toBe('https://example.com');
 
-    const evilMalformed = await inject(app, {
-      method: 'POST',
-      url: '/v1/ingest/browser',
-      headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
-      payload: '{bad',
-    });
-    expect(evilMalformed.statusCode).toBe(403);
-    expect(evilMalformed.headers['access-control-allow-origin']).toBeUndefined();
-  });
+      const evilMalformed = await inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/browser',
+        headers: { origin: 'https://evil.example', 'content-type': 'application/json' },
+        payload: '{bad',
+      });
+      expect(evilMalformed.statusCode).toBe(403);
+      expect(evilMalformed.headers['access-control-allow-origin']).toBeUndefined();
+    },
+  );
 
-  it('regression: query API enforces authentication before validation and applies per-project query_quota', async () => {
-    const value = configuration();
-    Object.assign(value.projects[0]!, { query_quota: { requests_per_second: 1, burst: 2 } });
-    const { app } = setup(true, value);
-    const unauthBad = await inject(app, { url: '/v1/events?sql=1' });
-    expect(unauthBad.statusCode).toBe(401);
-    expect(
-      (await inject(app, { url: '/v1/events?environment=production', headers })).statusCode,
-    ).toBe(200);
-    expect(
-      (await inject(app, { url: '/v1/events?environment=production', headers })).statusCode,
-    ).toBe(200);
-    const limited = await inject(app, { url: '/v1/events?environment=production', headers });
-    expect(limited.statusCode).toBe(429);
-    expect(limited.json().error.code).toBe('quota_exceeded');
-  });
+  it.each(sampleCases(7090, 3, arb.int(1, 17), 2))(
+    'regression: query API enforces authentication before validation and applies per-project query_quota (%i)',
+    async (burst) => {
+      const value = configuration();
+      Object.assign(value.projects[0]!, { query_quota: { requests_per_second: 1, burst } });
+      const { app } = setup(true, value);
+      const unauthBad = await inject(app, { url: '/v1/events?sql=1' });
+      expect(unauthBad.statusCode).toBe(401);
+      for (let n = 0; n < burst; n++)
+        expect(
+          (await inject(app, { url: '/v1/events?environment=production', headers })).statusCode,
+        ).toBe(200);
+      const limited = await inject(app, { url: '/v1/events?environment=production', headers });
+      expect(limited.statusCode).toBe(429);
+      expect(limited.json().error.code).toBe('quota_exceeded');
+    },
+  );
 
-  it.each([1, 2, 5, 17])(
+  it.each(sampleCases(1803, 7, arb.int(3, 37), 1, 2, 5, 17))(
     'property: empty trace requests consume exactly one unit of a %i-unit burst and return gRPC code 8 on exhaustion',
     async (burst) => {
       const value = configuration();
@@ -1991,77 +2034,91 @@ describe('production hardening regressions', () => {
     },
   );
 
-  it('regression: configuration rejects invalid trusted_proxies, credentialed endpoints, and overflowing timeouts', () => {
-    const badProxy = configuration();
-    badProxy.trusted_proxies = ['not-an-ip'];
-    expect(() => createConfigManager(badProxy, { now: () => now })).toThrow();
+  it.each([0, ...samples(7091, 5, arb.int(1, 99999999))])(
+    'regression: configuration rejects invalid trusted_proxies, credentialed endpoints, and overflowing timeouts (%i)',
+    (delta) => {
+      const badProxy = configuration();
+      badProxy.trusted_proxies = ['not-an-ip'];
+      expect(() => createConfigManager(badProxy, { now: () => now })).toThrow();
 
-    const badEndpoint = configuration();
-    badEndpoint.endpoints = ['https://user:pass@collector.example'];
-    expect(() => createConfigManager(badEndpoint, { now: () => now })).toThrow();
+      const badEndpoint = configuration();
+      badEndpoint.endpoints = ['https://user:pass@collector.example'];
+      expect(() => createConfigManager(badEndpoint, { now: () => now })).toThrow();
 
-    const badTimeout = configuration();
-    badTimeout.limits.request_timeout_ms = 2147483648;
-    expect(() => createConfigManager(badTimeout, { now: () => now })).toThrow();
-  });
+      const badTimeout = configuration();
+      badTimeout.limits.request_timeout_ms = 2147483648 + delta;
+      expect(() => createConfigManager(badTimeout, { now: () => now })).toThrow();
+    },
+  );
 
-  it('regression: valid requests taking longer than body_timeout_ms but within request_timeout_ms succeed over TCP', async () => {
-    const value = configuration();
-    value.limits.body_timeout_ms = 80;
-    value.limits.request_timeout_ms = 1500;
-    const { app, store } = setup(false, value);
-    store.readiness = vi.fn(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 220));
-      return { ready: true, details: {} };
-    });
-    const base = await app.listen({ host: '127.0.0.1', port: 0 });
-    try {
-      const response = await fetch(`${base}/ready`);
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ ready: true });
-    } finally {
-      await app.close();
-    }
-  });
+  it.each(sampleCases(7092, 2, arb.int(135, 340), 220))(
+    'regression: valid requests taking longer than body_timeout_ms but within request_timeout_ms succeed over TCP (%i)',
+    async (delay) => {
+      const value = configuration();
+      value.limits.body_timeout_ms = 80;
+      value.limits.request_timeout_ms = 1500;
+      const { app, store } = setup(false, value);
+      store.readiness = vi.fn(async () => {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        return { ready: true, details: {} };
+      });
+      const base = await app.listen({ host: '127.0.0.1', port: 0 });
+      try {
+        const response = await fetch(`${base}/ready`);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ ready: true });
+      } finally {
+        await app.close();
+      }
+    },
+  );
 
   it('regression: the Collector does not expose browser profile mutations', async () => {
     const value = configuration();
     Object.assign(value.projects[0]!, { allow_browser_profiles: true });
     const { app, config } = setup(false, value);
     expect(config.current().value.projects[0]).not.toHaveProperty('allow_browser_profiles');
-    for (const method of ['OPTIONS', 'POST'] as const) {
-      const response = await inject(app, {
-        method,
-        url: '/v1/profiles/browser',
-        headers: { origin: 'https://example.com', 'content-type': 'application/json' },
-      });
-      expect(response.statusCode).toBe(404);
-    }
+    for (const origin of [
+      'https://example.com',
+      ...samples(7076, 4, (rng) => 'https://host-' + arb.hex(10)(rng) + '.example'),
+    ])
+      for (const method of ['OPTIONS', 'POST'] as const) {
+        const response = await inject(app, {
+          method,
+          url: '/v1/profiles/browser',
+          headers: { origin, 'content-type': 'application/json' },
+        });
+        expect(response.statusCode).toBe(404);
+      }
   });
 
-  it('regression: malformed browser requests consume the request budget before body decoding', async () => {
-    const value = configuration();
-    value.trusted_proxies = ['loopback'];
-    value.projects[0]!.browser_ip_quota = { events_per_second: 0.001, burst: 1 };
-    const { app, store } = setup(false, value);
-    const send = (ip: string, payload: string | ReturnType<typeof envelope>) =>
-      inject(app, {
-        method: 'POST',
-        url: '/v1/ingest/browser',
-        headers: {
-          origin: 'https://example.com',
-          'content-type': 'application/json',
-          'x-forwarded-for': ip,
-        },
-        payload,
-      });
-    expect((await send('203.0.113.10', '{')).statusCode).toBe(400);
-    const limited = await send('203.0.113.10', envelope(true));
-    expect(limited.statusCode).toBe(429);
-    expect(limited.headers['access-control-allow-origin']).toBe('https://example.com');
-    expect((await send('203.0.113.20', envelope(true))).statusCode).toBe(200);
-    expect(store.writer.appendBatch).toHaveBeenCalledOnce();
-  });
+  it.each(sampleCases(7077, 3, arb.int(2, 9), 1))(
+    'regression: malformed browser requests consume the request budget before body decoding (%i)',
+    async (burst) => {
+      const value = configuration();
+      value.trusted_proxies = ['loopback'];
+      value.projects[0]!.browser_ip_quota = { events_per_second: 0.001, burst };
+      const { app, store } = setup(false, value);
+      const send = (ip: string, payload: string | ReturnType<typeof envelope>) =>
+        inject(app, {
+          method: 'POST',
+          url: '/v1/ingest/browser',
+          headers: {
+            origin: 'https://example.com',
+            'content-type': 'application/json',
+            'x-forwarded-for': ip,
+          },
+          payload,
+        });
+      for (let i = 0; i < burst; i++)
+        expect((await send('203.0.113.10', '{')).statusCode).toBe(400);
+      const limited = await send('203.0.113.10', envelope(true));
+      expect(limited.statusCode).toBe(429);
+      expect(limited.headers['access-control-allow-origin']).toBe('https://example.com');
+      expect((await send('203.0.113.20', envelope(true))).statusCode).toBe(200);
+      expect(store.writer.appendBatch).toHaveBeenCalledOnce();
+    },
+  );
 
   it('regression: invalid events consume quota before validation and browser_ip_quota isolates abusive IPs with bounded LRU', async () => {
     let fakeNs = 1_000_000_000n;
@@ -2155,6 +2212,10 @@ describe('production hardening regressions', () => {
     [79, 4],
     [80, 5],
     [128, 8],
+    ...samples(7046, 5, (rng) => {
+      const slots = rng.int(5, 10);
+      return [slots * 16 + rng.int(0, 15), slots] as const;
+    }),
   ] as const)(
     'property: with %i concurrent requests, %i heavy queries fill only the analytics budget and release it on completion',
     async (limit, capacity) => {
@@ -2526,9 +2587,13 @@ describe('production hardening regressions', () => {
   });
 });
 
-it.each(['collector', 'query'] as const)(
-  'property: %s cannot report ready after expiry or draining during a storage check',
-  async (role) => {
+it.each(
+  (['collector', 'query'] as const).flatMap((role) =>
+    sampleCases(7030, 2, arb.int(1, 86400000), 0).map((lag) => [role, lag] as const),
+  ),
+)(
+  'property: %s cannot report ready after expiry or draining during a storage check (%s)',
+  async (role, lag) => {
     for (const change of ['unchanged', 'expired', 'draining'] as const) {
       const value = configuration();
       let clock = now;
@@ -2554,7 +2619,7 @@ it.each(['collector', 'query'] as const)(
       };
       const response = app.request('/ready');
       await entered.promise;
-      if (change === 'expired') clock = Date.parse(value.expires_at!);
+      if (change === 'expired') clock = Date.parse(value.expires_at!) + lag;
       if (change === 'draining') drain();
       done.resolve({ ready: true });
       const result = await response;

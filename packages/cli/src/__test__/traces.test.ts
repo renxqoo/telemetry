@@ -1,6 +1,6 @@
 import { it, expect, vi } from 'vitest';
 import { runCli } from '../index.js';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { arb, forAllAsync, samples } from '../../../../tests/support/property.js';
 const trace = '1'.repeat(32);
 const env = {
   TELEMETRY_TOKEN: `reader.${'s'.repeat(32)}`,
@@ -204,10 +204,10 @@ it('streams across short trace pages and sends the supplied exact filters withou
   expect((transport.mock.calls[0][0] as URL).href).not.toContain(env.TELEMETRY_TOKEN);
   expect(errors).toContain('"complete":true');
 });
-it.each(['', ' ', '\t'])(
+it.each(['', ' ', '\t', ...samples(610, 4, arb.string(' \t\n\r', 2, 12))])(
   'property: a blank cursor %j cannot certify a complete trace export',
   async (cursor) => {
-    for (const pages of [0, 1, 3]) {
+    for (const pages of new Set([0, 1, 3, ...samples(609, 5, arb.int(2, 8))])) {
       let calls = 0;
       let errors = '';
       const code = await runCli(['traces', 'list', '--environment', 'test', '--format', 'ndjson'], {
@@ -385,77 +385,143 @@ it.each([
 ] as const)(
   'property: trace export preserves the requested bounds and the first project across pages (%s)',
   async (fault) => {
-    for (const fixed of [true, false]) {
-      const first = page('3', '2026-11-01T23:59:59.999Z', 'next');
-      const final = page('2', '2026-11-01T00:00:00.001Z', null);
-      const bad = { ...final.items[0]!, span_id: '1'.repeat(16), received_at: final.range.from };
-      final.items.push(bad);
-      for (const entry of [...first.items, ...final.items])
-        Object.assign(entry, {
-          name: 'checkout',
-          status: { code: 1 },
-          duration_ns: '9007199254740993',
-        });
-      switch (fault) {
-        case 'order':
-          Object.assign(bad, final.items[0]);
-          break;
-        case 'range':
-          final.range.to = '2026-11-01T12:00:00.000Z';
-          break;
-        case 'project':
-          bad.project_id = 'a0000000-0000-4000-8000-000000000002';
-          break;
-        case 'before':
-          bad.received_at = '2026-10-31T23:59:59.999Z';
-          break;
-        case 'end':
-          bad.received_at = final.range.to;
-          break;
-        case 'name':
-          Object.assign(bad, { name: 'other' });
-          break;
-        case 'status':
-          Object.assign(bad, { status: { code: 2 } });
-          break;
-        case 'min':
-          bad.duration_ns = '9007199254740992';
-          break;
-        case 'max':
-          bad.duration_ns = '9007199254740994';
-          break;
+    for (const ns of [
+      9007199254740993n,
+      ...samples(611, 6, arb.bigInt(1n, 18446744073709551614n)),
+    ]) {
+      for (const fixed of [true, false]) {
+        const first = page('3', '2026-11-01T23:59:59.999Z', 'next');
+        const final = page('2', '2026-11-01T00:00:00.001Z', null);
+        const bad = { ...final.items[0]!, span_id: '1'.repeat(16), received_at: final.range.from };
+        final.items.push(bad);
+        for (const entry of [...first.items, ...final.items])
+          Object.assign(entry, {
+            name: 'checkout',
+            status: { code: 1 },
+            duration_ns: String(ns),
+          });
+        switch (fault) {
+          case 'order':
+            Object.assign(bad, final.items[0]);
+            break;
+          case 'range':
+            final.range.to = '2026-11-01T12:00:00.000Z';
+            break;
+          case 'project':
+            bad.project_id = 'a0000000-0000-4000-8000-000000000002';
+            break;
+          case 'before':
+            bad.received_at = '2026-10-31T23:59:59.999Z';
+            break;
+          case 'end':
+            bad.received_at = final.range.to;
+            break;
+          case 'name':
+            Object.assign(bad, { name: 'other' });
+            break;
+          case 'status':
+            Object.assign(bad, { status: { code: 2 } });
+            break;
+          case 'min':
+            bad.duration_ns = String(ns - 1n);
+            break;
+          case 'max':
+            bad.duration_ns = String(ns + 1n);
+            break;
+        }
+        const output: string[] = [];
+        const result = await runCli(
+          [
+            'traces',
+            'list',
+            '--environment',
+            'test',
+            '--format',
+            'ndjson',
+            '--name',
+            'checkout',
+            '--status_code',
+            '1',
+            '--min_duration_ns',
+            String(ns),
+            '--max_duration_ns',
+            String(ns),
+            ...(fixed ? ['--from', first.range.from, '--to', first.range.to] : []),
+          ],
+          {
+            env,
+            fetch: vi
+              .fn<typeof fetch>()
+              .mockResolvedValueOnce(Response.json(first))
+              .mockResolvedValueOnce(Response.json(final)),
+            stdout: (line) => output.push(line),
+            stderr: () => undefined,
+          },
+        );
+        expect(result).toBe(fault === 'valid' ? 0 : 3);
+        expect(output).toHaveLength(fault === 'valid' ? 3 : 1);
       }
-      const output: string[] = [];
-      const result = await runCli(
-        [
-          'traces',
-          'list',
-          '--environment',
-          'test',
-          '--format',
-          'ndjson',
-          '--name',
-          'checkout',
-          '--status_code',
-          '1',
-          '--min_duration_ns',
-          '9007199254740993',
-          '--max_duration_ns',
-          '9007199254740993',
-          ...(fixed ? ['--from', first.range.from, '--to', first.range.to] : []),
-        ],
-        {
-          env,
-          fetch: vi
-            .fn<typeof fetch>()
-            .mockResolvedValueOnce(Response.json(first))
-            .mockResolvedValueOnce(Response.json(final)),
-          stdout: (line) => output.push(line),
-          stderr: () => undefined,
-        },
-      );
-      expect(result).toBe(fault === 'valid' ? 0 : 3);
-      expect(output).toHaveLength(fault === 'valid' ? 3 : 1);
     }
+  },
+);
+
+it.each(['list', 'get'])(
+  'traces %s cannot follow a cycle back to the supplied cursor or certify the result',
+  async (command) => {
+    await forAllAsync(
+      arb.record({ length: arb.int(1, 8), prefix: arb.string('ab+/=%xyz', 1, 15) }),
+      async ({ length, prefix }) => {
+        const cursors = Array.from({ length }, (_, i) => prefix + i);
+        for (const next of [null, cursors[0]!, cursors.at(-1)!]) {
+          const requested: (string | null)[] = [];
+          const output: string[] = [];
+          let report = '';
+          const code = await runCli(
+            [
+              'traces',
+              command,
+              ...(command === 'get' ? ['--id', trace] : []),
+              '--environment',
+              'test',
+              '--format',
+              'ndjson',
+              '--cursor',
+              cursors[0]!,
+            ],
+            {
+              env,
+              fetch: async (input) => {
+                const i = requested.length;
+                requested.push(
+                  new URL(input instanceof Request ? input.url : input).searchParams.get('cursor'),
+                );
+                const make = command === 'get' ? detailPage : page;
+                return Response.json(
+                  make(
+                    (15 - i).toString(16),
+                    '2026-11-01T00:00:00.000Z',
+                    i >= length ? null : (cursors[i + 1] ?? next),
+                  ),
+                );
+              },
+              stdout: (line) => {
+                output.push(JSON.parse(line).span_id);
+              },
+              stderr: (text) => {
+                report += text;
+              },
+            },
+          );
+          expect(requested).toEqual(cursors);
+          expect(code).toBe(next === null ? 0 : 3);
+          expect(output).toEqual(cursors.map((_, i) => (15 - i).toString(16).repeat(16)));
+          expect(JSON.parse(report.trim().split('\n').at(-1)!)).toMatchObject({
+            count: length,
+            complete: next === null,
+          });
+        }
+      },
+      { runs: 12 },
+    );
   },
 );

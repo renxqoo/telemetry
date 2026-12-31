@@ -1,9 +1,9 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { Client } from 'pg';
 import { createPostgresStore, maintain, migrate } from '../index.js';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { arb, forAllAsync, samples } from '../../../../tests/support/property.js';
 import type {
   CanonicalBatch,
   CanonicalSpans,
@@ -133,8 +133,8 @@ beforeAll(async () => {
   await migrate(connectionString!);
 });
 
-afterAll(async () => {
-  for (const s of stores) await s.close(operation());
+afterEach(async () => {
+  await Promise.all(stores.splice(0).map((s) => s.close(operation())));
 });
 
 describe('PostgreSQL product storage capabilities', () => {
@@ -213,6 +213,11 @@ describe('PostgreSQL product storage capabilities', () => {
         [received - 1, received, 0],
         [received + 1, received + hour, 0],
         [otherHour, otherHour + hour, 0],
+        ...samples(253, 8, (rng) => {
+          const lo = received + rng.int(-hour, hour);
+          const hi = lo + rng.int(1, hour * 2);
+          return [lo, hi, Number(lo <= received && received < hi)] as const;
+        }),
       ] as const) {
         const range = { from: new Date(lo).toISOString(), to: new Date(hi).toISOString() };
         const top = await analytics.top(
@@ -332,7 +337,7 @@ describe('PostgreSQL product storage capabilities', () => {
     const collector = makeStore('collector');
     const query = makeStore('query');
     const worker = makeStore('worker');
-    for (const duration of [0, 1, 101, 150, 250, 10001]) {
+    for (const duration of [0, 1, 101, 150, 250, 10001, ...samples(7060, 6, arb.int(2, 60000))]) {
       const projectId = randomUUID();
       const account = access(projectId);
       const trace = sampleTrace(projectId);
@@ -523,35 +528,44 @@ describe('PostgreSQL product storage capabilities', () => {
         to: new Date(Date.now() + 60000).toISOString(),
       };
       const account = access(projectId);
-      await expect(
-        query.analytics!.funnel(
-          { ...range, window_seconds: 300, steps: [{ name: 'start' }, { name: 'finish' }] },
-          account,
-          operation(),
-        ),
-      ).rejects.toMatchObject({ code: 'invalid_request' });
-      await expect(
-        query.analytics!.path(
-          {
-            ...range,
-            mode: 'event',
-            direction: 'forward',
-            anchor_event: 'start',
-            max_steps: 3,
-            session_gap_seconds: 1800,
-            limit: 10,
-          },
-          account,
-          operation(),
-        ),
-      ).rejects.toMatchObject({ code: 'invalid_request' });
-      await expect(
-        query.analytics!.interval(
-          { ...range, start_event: 'start', end_event: 'finish', window_seconds: 300 },
-          account,
-          operation(),
-        ),
-      ).rejects.toMatchObject({ code: 'invalid_request' });
+      for (const { depth, limit, window } of [
+        { depth: 3, limit: 10, window: 300 },
+        ...samples(7069, 2, (rng) => ({
+          depth: rng.int(2, 4),
+          limit: rng.int(2, 10),
+          window: rng.int(300, 800),
+        })),
+      ]) {
+        await expect(
+          query.analytics!.funnel(
+            { ...range, window_seconds: window, steps: [{ name: 'start' }, { name: 'finish' }] },
+            account,
+            operation(),
+          ),
+        ).rejects.toMatchObject({ code: 'invalid_request' });
+        await expect(
+          query.analytics!.path(
+            {
+              ...range,
+              mode: 'event',
+              direction: 'forward',
+              anchor_event: 'start',
+              max_steps: depth,
+              session_gap_seconds: 1800,
+              limit,
+            },
+            account,
+            operation(),
+          ),
+        ).rejects.toMatchObject({ code: 'invalid_request' });
+        await expect(
+          query.analytics!.interval(
+            { ...range, start_event: 'start', end_event: 'finish', window_seconds: window },
+            account,
+            operation(),
+          ),
+        ).rejects.toMatchObject({ code: 'invalid_request' });
+      }
     } finally {
       await admin.end();
     }
@@ -564,96 +578,102 @@ describe('PostgreSQL product storage capabilities', () => {
     const admin = new Client({ connectionString });
     await admin.connect();
     try {
-      for (const kind of ['event', 'error'] as const) {
-        const projectId = randomUUID();
-        const older = randomUUID();
-        const future = randomUUID();
-        await collector.writer.appendBatch(
-          {
-            scope: {
-              projectId,
-              environment: 'production',
-              service: 'web',
-              source: 'server',
-              release: '1',
-              buildId: 'b1',
-              policyVersion: '1',
-              retentionDays: 30,
-              receiptDays: 7,
-            },
-            events: [older, randomUUID(), future].map((id) => ({
-              payload: {
-                id,
-                occurred_at: new Date().toISOString(),
-                kind,
-                name: 'measurement',
-                properties: {},
-                ...(kind === 'error'
-                  ? {
-                      error: {
-                        type: 'Error',
-                        handled: true,
-                        mechanism: 'manual' as const,
-                        frames: [],
-                      },
-                    }
-                  : {}),
+      for (const kind of ['event', 'error'] as const)
+        for (const offset of [30, ...samples(7070, 2, arb.int(8, 90))]) {
+          const projectId = randomUUID();
+          const older = randomUUID();
+          const future = randomUUID();
+          await collector.writer.appendBatch(
+            {
+              scope: {
+                projectId,
+                environment: 'production',
+                service: 'web',
+                source: 'server',
+                release: '1',
+                buildId: 'b1',
+                policyVersion: '1',
+                retentionDays: 30,
+                receiptDays: 7,
               },
-              digest: 'a'.repeat(64),
-            })),
-          },
-          operation(),
-        );
-        const rule = await query.alerts!.createRule(
-          {
-            name: 'Window threshold',
-            enabled: true,
-            kind: kind === 'error' ? 'error_threshold' : 'event_threshold',
-            service: 'web',
-            threshold_value: 2,
-            window_seconds: 60,
-            cooldown_seconds: 300,
-            channels: [{ type: 'webhook', url: 'https://hooks.example.com/window' }],
-          },
-          access(projectId),
-          operation(),
-        );
-        await admin.query(
-          `UPDATE telemetry.telemetry_events
+              events: [older, randomUUID(), future].map((id) => ({
+                payload: {
+                  id,
+                  occurred_at: new Date().toISOString(),
+                  kind,
+                  name: 'measurement',
+                  properties: {},
+                  ...(kind === 'error'
+                    ? {
+                        error: {
+                          type: 'Error',
+                          handled: true,
+                          mechanism: 'manual' as const,
+                          frames: [],
+                        },
+                      }
+                    : {}),
+                },
+                digest: 'a'.repeat(64),
+              })),
+            },
+            operation(),
+          );
+          const rule = await query.alerts!.createRule(
+            {
+              name: 'Window threshold',
+              enabled: true,
+              kind: kind === 'error' ? 'error_threshold' : 'event_threshold',
+              service: 'web',
+              threshold_value: 2,
+              window_seconds: 60,
+              cooldown_seconds: 300,
+              channels: [{ type: 'webhook', url: 'https://hooks.example.com/window' }],
+            },
+            access(projectId),
+            operation(),
+          );
+          await admin.query(
+            `UPDATE telemetry.telemetry_events
           SET received_at=GREATEST(date_trunc('day', statement_timestamp(), 'UTC') + interval '1 second', statement_timestamp() - interval '2 minutes')
           WHERE project_id=$1 AND event_id=$2`,
-          [projectId, older],
-        );
-        await admin.query(
-          `UPDATE telemetry.telemetry_events SET received_at=statement_timestamp() + interval '30 seconds'
+            [projectId, older],
+          );
+          await admin.query(
+            `UPDATE telemetry.telemetry_events SET received_at=statement_timestamp() + make_interval(secs=>$3)
           WHERE project_id=$1 AND event_id=$2`,
-          [projectId, future],
-        );
-        const past = await admin.query(
-          "SELECT received_at < statement_timestamp() - interval '1 minute' AS outside FROM telemetry.telemetry_events WHERE project_id=$1 AND event_id=$2",
-          [projectId, older],
-        );
-        const result = await worker.alerts!.evaluateThresholdRule(rule, operation());
-        const expected = past.rows[0].outside ? 1 : 2;
-        expect(result).toMatchObject({ observed_value: expected, breached: expected === 2 });
-        const changed = await query.alerts!.updateRule(
-          rule.id,
-          { threshold_value: 1, name: 'Updated window' },
-          access(projectId),
-          operation(),
-        );
-        expect(changed).not.toBeNull();
-        expect(await worker.alerts!.evaluateThresholdRule(rule, operation())).toMatchObject({
-          rule: { threshold_value: 1, name: 'Updated window' },
-          observed_value: expected,
-          breached: true,
-        });
-        await query.alerts!.updateRule(rule.id, { enabled: false }, access(projectId), operation());
-        expect(await worker.alerts!.evaluateThresholdRule(rule, operation())).toMatchObject({
-          observed_value: 0,
-          breached: false,
-        });
-      }
+            [projectId, future, offset],
+          );
+          const past = await admin.query(
+            "SELECT received_at < statement_timestamp() - interval '1 minute' AS outside FROM telemetry.telemetry_events WHERE project_id=$1 AND event_id=$2",
+            [projectId, older],
+          );
+          const result = await worker.alerts!.evaluateThresholdRule(rule, operation());
+          const expected = past.rows[0].outside ? 1 : 2;
+          expect(result).toMatchObject({ observed_value: expected, breached: expected === 2 });
+          const changed = await query.alerts!.updateRule(
+            rule.id,
+            { threshold_value: 1, name: 'Updated window' },
+            access(projectId),
+            operation(),
+          );
+          expect(changed).not.toBeNull();
+          expect(await worker.alerts!.evaluateThresholdRule(rule, operation())).toMatchObject({
+            rule: { threshold_value: 1, name: 'Updated window' },
+            observed_value: expected,
+            breached: true,
+          });
+          await query.alerts!.updateRule(
+            rule.id,
+            { enabled: false },
+            access(projectId),
+            operation(),
+          );
+          expect(await worker.alerts!.evaluateThresholdRule(rule, operation())).toMatchObject({
+            observed_value: 0,
+            breached: false,
+          });
+        }
     } finally {
       await admin.end();
     }
@@ -681,6 +701,11 @@ describe('PostgreSQL product storage capabilities', () => {
           events: [
             { kind: 'event' as const, name: 'cohort', user_id: 'counted' },
             { kind: 'error' as const, name: 'cohort', user_id: 'error-only' },
+            ...samples(7071, 7, (rng) => ({
+              kind: 'error' as const,
+              name: rng.pick(['cohort', 'returned']),
+              user_id: 'err_' + arb.hex(10)(rng),
+            })),
             { kind: 'error' as const, name: 'returned', user_id: 'counted' },
           ].map(({ kind, name, user_id }) => ({
             payload: {
@@ -767,6 +792,11 @@ describe('PostgreSQL product storage capabilities', () => {
       [1e-7, Number.MAX_SAFE_INTEGER],
       [1e-100, Number.MAX_SAFE_INTEGER - 2],
       [Number.MIN_VALUE, Number.MAX_SAFE_INTEGER - 7],
+      ...samples(
+        7072,
+        5,
+        (rng) => [10 ** -rng.int(9, 300), Number.MAX_SAFE_INTEGER - rng.int(8, 100000)] as const,
+      ),
     ] as const) {
       const projectId = randomUUID();
       const start = Date.now() - 60000;
@@ -859,7 +889,13 @@ describe('PostgreSQL product storage capabilities', () => {
         operation(),
       );
       let linked = false;
-      for (const source of [first, second, first, second]) {
+      for (const source of [
+        first,
+        second,
+        first,
+        second,
+        ...samples(7061, 8, (rng) => rng.pick([first, second])),
+      ]) {
         await collector.writer.appendBatch(
           {
             scope: {
@@ -915,13 +951,14 @@ describe('PostgreSQL product storage capabilities', () => {
       });
       try {
         expect(await reader.readiness(operation())).toEqual({ ready: true });
-        for (const table of [
+        const relations = [
           'telemetry_events',
           'event_rollups_hourly',
           'hourly_active_users',
           'daily_active_users',
           'telemetry_events',
-        ]) {
+        ];
+        for (const table of [...relations, ...samples(7062, 9, (rng) => rng.pick(relations))]) {
           const scope = access(randomUUID());
           const result = await reader.analytics!.sql(
             {
@@ -986,7 +1023,10 @@ describe('PostgreSQL product storage capabilities', () => {
       },
     ] as const;
     try {
-      for (const { role, remove, restore } of cases) {
+      for (const { role, remove, restore } of [
+        ...cases,
+        ...samples(7082, 4, (rng) => rng.pick(cases)),
+      ]) {
         const store = makeStore(role);
         expect(await store.readiness(operation())).toMatchObject({ ready: true });
         await admin.query(remove);
@@ -1174,7 +1214,8 @@ describe('PostgreSQL product storage capabilities', () => {
     const issues = async (id: string) =>
       (await reader.issues!.findIssues({ sort: 'count', limit: 10 }, access(id), operation()))
         .items;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const rounds = 2 + samples(7040, 1, arb.int(1, 3))[0]!;
+    for (let attempt = 0; attempt < rounds; attempt++) {
       await migrate(connectionString!);
       expect((await writer.readiness(operation())).ready).toBe(true);
       expect(await issues(projectId)).toMatchObject([{ event_count: 3, affected_users: 4 }]);
@@ -2587,6 +2628,13 @@ describe('PostgreSQL product storage capabilities', () => {
     [30000, 15001, 50, false],
     [3, 2, 33.331, true],
     [100, 71, 29, true],
+    ...samples(909, 8, (rng) => {
+      const previous = rng.int(100, 20000),
+        current = rng.int(1, previous - 1);
+      const numerator = (previous - current) * 100000;
+      const threshold = Math.floor(numerator / previous) + rng.int(0, 1);
+      return [previous, current, threshold / 1000, numerator >= previous * threshold] as const;
+    }),
   ] as const)(
     'property: drop from %i to %i must compare with %f percent before rounding',
     async (previous, current, threshold, expected) => {
@@ -2628,9 +2676,13 @@ describe('PostgreSQL product storage capabilities', () => {
     },
   );
 
-  it.each([false, true])(
-    'property: expired deliveries disappear before maintenance even when filtering by rule (%s)',
-    async (filter) => {
+  it.each(
+    [false, true].flatMap((filter) =>
+      [1, ...samples(905, 3, arb.int(2, 17))].map((expired) => ({ filter, expired })),
+    ),
+  )(
+    'property: $expired expired deliveries disappear before maintenance even when filtering by rule ($filter)',
+    async ({ filter, expired }) => {
       const account = access(randomUUID());
       const query = makeStore('query');
       const worker = makeStore('worker');
@@ -2655,11 +2707,13 @@ describe('PostgreSQL product storage capabilities', () => {
         const { rows } = await admin.query(
           `INSERT INTO telemetry.alert_deliveries
          (id,project_id,environment,rule_id,dedupe_key,channel_type,status,attempts,payload,created_at,cooldown_until,retain_until)
-         VALUES (gen_random_uuid(),$1,'production',$2,'expired','webhook','sent',1,'{}',
-         statement_timestamp()-interval '1 day',statement_timestamp()-interval '23 hours',statement_timestamp())
+         SELECT gen_random_uuid(),$1,'production',$2,'expired'||n,'webhook','sent',1,'{}',
+         statement_timestamp()-interval '1 day',statement_timestamp()-interval '23 hours',statement_timestamp()-(n-1)*interval '1 second'
+         FROM generate_series(1,$3::int) AS n
          RETURNING id`,
-          [account.projectId, rule.id],
+          [account.projectId, rule.id, expired],
         );
+        expect(rows).toHaveLength(expired);
         const options = { limit: 10, ...(filter ? { rule_id: rule.id } : {}) };
         const list = () => query.alerts!.listDeliveries(account, options, operation());
         expect.soft(await list()).toEqual([]);
@@ -2690,7 +2744,7 @@ describe('PostgreSQL product storage capabilities', () => {
     },
   );
 
-  it.each(['1.0', '1.1', '1.2'])(
+  it.each(['1.0', '1.1', '1.2', ...samples(912, 3, (rng) => '1.' + rng.int(3, 99))])(
     'property: a burst of releases keeps the latest Issue event and a late %s cannot reopen it',
     async (lagging) => {
       const account = access(randomUUID());
@@ -2735,10 +2789,14 @@ describe('PostgreSQL product storage capabilities', () => {
         (await query.issues!.getIssue(fingerprint, account, operation()))!.issue;
       await submit('1.0');
       await submit('1.1');
-      const latest = await submit('1.2');
-      expect
-        .soft(await read())
-        .toMatchObject({ last_release: '1.2', last_event_id: latest, event_count: 3 });
+      const releases = ['1.0', '1.1', '1.2'].includes(lagging) ? ['1.2'] : ['1.2', lagging];
+      let newest = '';
+      for (const release of releases) newest = await submit(release);
+      expect.soft(await read()).toMatchObject({
+        last_release: releases.at(-1),
+        last_event_id: newest,
+        event_count: 2 + releases.length,
+      });
       await query.issues!.updateIssue(
         fingerprint,
         { status: 'resolved', resolved_in_release: '2.0' },
@@ -2746,9 +2804,11 @@ describe('PostgreSQL product storage capabilities', () => {
         operation(),
       );
       await submit(lagging);
-      expect
-        .soft(await read())
-        .toMatchObject({ status: 'resolved', regression_count: 0, event_count: 4 });
+      expect.soft(await read()).toMatchObject({
+        status: 'resolved',
+        regression_count: 0,
+        event_count: 3 + releases.length,
+      });
       const again = await submit('2.0');
       expect(await read()).toMatchObject({
         status: 'open',
@@ -2821,6 +2881,7 @@ describe('PostgreSQL product storage capabilities', () => {
         [at, at + 1],
         [hour, hour + 3600000],
         [hour - 1, hour + 3600001],
+        ...samples(910, 6, (rng) => [at - rng.int(0, 7200000), at + rng.int(1, 7200000)] as const),
       ] as const) {
         const range = { from: new Date(a).toISOString(), to: new Date(b).toISOString() };
         for (const granularity of ['hour', 'day'] as const) {
@@ -2920,6 +2981,7 @@ describe('PostgreSQL product storage capabilities', () => {
             [0, 2],
             [0, 3600000],
             [-1, 3600001],
+            ...samples(911, 5, (rng) => [-rng.int(0, 3599999), rng.int(2, 7199999)] as const),
           ] as const) {
             const range = { from: time(lo), to: time(hi) };
             const { points } = await query.analytics!.timeseries(
@@ -3432,100 +3494,102 @@ describe('PostgreSQL product storage capabilities', () => {
   });
 });
 
-it('漏斗能区分原始事件、可关联用户和按顺序到达用户，路径折叠不消耗步数', async () => {
-  const projectId = randomUUID();
-  const analytics = makeStore('query').analytics!;
-  const now = Date.now();
-  const range = {
-    from: new Date(now - 60000).toISOString(),
-    to: new Date(now + 60000).toISOString(),
-  };
-  await makeStore('collector').writer.appendBatch(
-    {
-      scope: {
-        projectId,
-        environment: 'production',
-        service: 'web',
-        source: 'browser',
-        release: '1',
-        buildId: 'b',
-        policyVersion: '1',
-        retentionDays: 30,
-        receiptDays: 7,
-      },
-      events: [
-        ['start', 'a'],
-        ['start', 'a'],
-        ['pulse', 'a'],
-        ['done', 'a'],
-        ['done', 'b'],
-        ['done', ''],
-      ].map(([name, id], i) => ({
-        payload: {
-          id: randomUUID(),
-          occurred_at: new Date(now - 6000 + i * 500).toISOString(),
-          kind: 'event' as const,
-          name: name!,
-          properties: {},
-          context: id ? { user_id: id, route: i === 0 ? '/first' : '/other' } : {},
+it.each([2, ...samples(644, 4, arb.int(3, 11))])(
+  '漏斗能区分原始事件、可关联用户和按顺序到达用户，路径折叠不消耗步数 (%s)',
+  async (repeats) => {
+    const projectId = randomUUID();
+    const analytics = makeStore('query').analytics!;
+    const now = Date.now();
+    const range = {
+      from: new Date(now - 60000).toISOString(),
+      to: new Date(now + 60000).toISOString(),
+    };
+    await makeStore('collector').writer.appendBatch(
+      {
+        scope: {
+          projectId,
+          environment: 'production',
+          service: 'web',
+          source: 'browser',
+          release: '1',
+          buildId: 'b',
+          policyVersion: '1',
+          retentionDays: 30,
+          receiptDays: 7,
         },
-        digest: String(i).repeat(64),
-      })),
-    },
-    operation(),
-  );
-  const funnel = await analytics.funnel(
-    {
-      ...range,
-      steps: [{ name: 'start' }, { name: 'done' }],
-      window_seconds: 3600,
-      group_by: 'service',
-    },
-    access(projectId),
-    operation(),
-  );
-  expect.soft(funnel.steps).toMatchObject([
-    { event_count: 2, identifiable_users: 1, users: 1 },
-    { event_count: 3, identifiable_users: 2, users: 1 },
-  ]);
-  expect(funnel.groups?.[0].steps[1]).not.toHaveProperty('event_count');
-  const path = await analytics.path(
-    {
-      ...range,
-      direction: 'forward',
-      mode: 'event',
-      anchor_event: 'start',
-      max_steps: 2,
-      session_gap_seconds: 1800,
-      limit: 10,
-      collapse_repeats: true,
-      filters: [{ field: 'name', op: 'neq', value: 'pulse' }],
-    },
-    access(projectId),
-    operation(),
-  );
-  expect(path.top_paths[0]?.path).toEqual(['start', 'done']);
-  for (const collapsed of [true, false]) {
-    const scoped = await analytics.path(
+        events: [
+          ...Array.from({ length: repeats }, () => ['start', 'a']),
+          ['pulse', 'a'],
+          ['done', 'a'],
+          ['done', 'b'],
+          ['done', ''],
+        ].map(([name, id], i) => ({
+          payload: {
+            id: randomUUID(),
+            occurred_at: new Date(now - 6000 + i * 500).toISOString(),
+            kind: 'event' as const,
+            name: name!,
+            properties: {},
+            context: id ? { user_id: id, route: i === 0 ? '/first' : '/other' } : {},
+          },
+          digest: i.toString(16).repeat(64),
+        })),
+      },
+      operation(),
+    );
+    const funnel = await analytics.funnel(
+      {
+        ...range,
+        steps: [{ name: 'start' }, { name: 'done' }],
+        window_seconds: 3600,
+        group_by: 'service',
+      },
+      access(projectId),
+      operation(),
+    );
+    expect.soft(funnel.steps).toMatchObject([
+      { event_count: repeats, identifiable_users: 1, users: 1 },
+      { event_count: 3, identifiable_users: 2, users: 1 },
+    ]);
+    expect(funnel.groups?.[0].steps[1]).not.toHaveProperty('event_count');
+    const path = await analytics.path(
       {
         ...range,
         direction: 'forward',
         mode: 'event',
         anchor_event: 'start',
-        anchor_route: '/first',
         max_steps: 2,
         session_gap_seconds: 1800,
         limit: 10,
-        collapse_repeats: collapsed,
+        collapse_repeats: true,
+        filters: [{ field: 'name', op: 'neq', value: 'pulse' }],
       },
       access(projectId),
       operation(),
     );
-    expect
-      .soft(scoped.top_paths)
-      .toMatchObject([{ path: collapsed ? ['start', 'pulse'] : ['start', 'start'], count: 1 }]);
-  }
-});
+    expect(path.top_paths[0]?.path).toEqual(['start', 'done']);
+    for (const collapsed of [true, false]) {
+      const scoped = await analytics.path(
+        {
+          ...range,
+          direction: 'forward',
+          mode: 'event',
+          anchor_event: 'start',
+          anchor_route: '/first',
+          max_steps: 2,
+          session_gap_seconds: 1800,
+          limit: 10,
+          collapse_repeats: collapsed,
+        },
+        access(projectId),
+        operation(),
+      );
+      expect
+        .soft(scoped.top_paths)
+        .toMatchObject([{ path: collapsed ? ['start', 'pulse'] : ['start', 'start'], count: 1 }]);
+    }
+  },
+);
 
 it('漏斗诊断区分身份缺失、关联值缺失、身份不重合和顺序不符', async () => {
   const projectId = randomUUID();

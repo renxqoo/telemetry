@@ -1,12 +1,14 @@
 import { expect, it } from 'vitest';
-import { forAll } from '../../../../tests/support/property.js';
+import { arb, forAll } from '../../../../tests/support/property.js';
 import { definitionDraft, definitionHistory } from '../definitions.js';
 import { operationsQuery } from '../operations.js';
 
 it('a draft cannot publish a URL that cannot be used for a visit lookup', () => {
   forAll(
     (rng) => ({
-      id: rng.pick(['alpha', '猫', '123456789', 'abc-45']),
+      id: rng.bool()
+        ? rng.pick(['alpha', '猫', '123456789', 'abc-45'])
+        : arb.string('学习猫甲乙abcdef', 1, 22)(rng),
       path: rng.pick(['blogs', 'orders', 'a//b', 'courses', 'users']),
       dynamic: rng.bool(),
     }),
@@ -51,14 +53,21 @@ it('saved page roles cannot turn checkpoints into views or pair leave events wit
     (rng) => ({
       view: rng.pick(['page_view', 'page_segment', 'page_checkpoint', 'open']),
       leave: rng.pick(['page_leave', 'page_view', 'open', 'page_checkpoint', 'page_segment']),
+      more: arb.array(arb.string('abc', 1, 6), 0, 9)(rng),
+      split: rng.int(0, 9),
     }),
-    ({ view, leave }) => {
+    ({ view, leave, more, split }) => {
       const allowed =
+        more.every((name, i) => !more.slice(0, i).includes(name)) &&
         view !== leave &&
         ![view, leave].some((name) => ['page_segment', 'page_checkpoint'].includes(name));
       expect(
-        definitionHistory.safeParse([{ ...entry, rules: { view: [view], leave: [leave] } }])
-          .success,
+        definitionHistory.safeParse([
+          {
+            ...entry,
+            rules: { view: [view, ...more.slice(0, split)], leave: [leave, ...more.slice(split)] },
+          },
+        ]).success,
       ).toBe(allowed);
     },
   );

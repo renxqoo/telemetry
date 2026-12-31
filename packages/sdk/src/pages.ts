@@ -157,11 +157,12 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
                   ? '/[redacted]'
                   : path,
             };
-      if (page?.pageUrl && active && active.page.pageUrl !== page.pageUrl) {
+      const previous = active?.page ?? suspended;
+      if (page?.pageUrl && previous) {
         if (
-          !active.page.pageUrl ||
-          active.page.pageTitle === page.pageTitle ||
-          page.pageTitle === staleTitle
+          page.pageTitle === staleTitle ||
+          !previous.pageUrl ||
+          (previous.pageUrl !== page.pageUrl && previous.pageTitle === page.pageTitle)
         ) {
           staleTitle = page.pageTitle;
           page.pageTitle = undefined;

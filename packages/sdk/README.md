@@ -129,7 +129,7 @@ import { createBrowserTelemetry } from '@oneaster/telemetry/browser';
 const client = createBrowserTelemetry({ dsn: 'https://pub_example@collector.example.com/production/web' });
 ```
 
-例如 `/courses/light?source=email#intro` 在页面分析中显示域名和 `/courses/light`，标题取自 `document.title`。SDK 丢弃查询串和锚点，多级路径默认取末段作为内容标识。自动过滤只能识别常见敏感路径和信息，不读取页面正文。含私人标题或私人地址的站点请使用 `resolvePage` 或 `manualPages` 限定公开描述。`autoPageView: false` 关闭自动浏览和身份续段，配置 `resolvePage` 时也生效。`autoContext: false` 禁用自动环境与默认页面发现。
+例如 `/courses/light?source=email#intro` 在页面分析中显示域名和 `/courses/light`，标题取自 `document.title`。从私有路径进入公开路径时，尚未更新的标题保持隐藏，从浏览器往返缓存恢复后也遵守该规则。SDK 丢弃查询串和锚点，多级路径默认取末段作为内容标识。自动过滤只能识别常见敏感路径和信息，不读取页面正文。含私人标题或私人地址的站点请使用 `resolvePage` 或 `manualPages` 限定公开描述。`autoPageView: false` 关闭自动浏览和身份续段，配置 `resolvePage` 时也生效。`autoContext: false` 禁用自动环境与默认页面发现。
 
 多个项目请分别调用 `createBrowserTelemetry`。默认实例仅允许在同一采集端、公钥、环境和服务下重复初始化。不同接收端的离页发送和错误订阅相互独立。本地设备、会话、推广来源和离线队列按接收端、公钥和环境隔离。更换该范围会生成新匿名身份。
 

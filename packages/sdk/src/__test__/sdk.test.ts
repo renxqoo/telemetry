@@ -1,3 +1,4 @@
+import { sampleCases, arb, samples } from '../../../../tests/support/property.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -857,6 +858,7 @@ describe('SDK bounded scheduling and delivery', () => {
     { seconds: 1, requestTimeoutMs: 10 },
     { seconds: 2, requestTimeoutMs: 25 },
     { seconds: 3, requestTimeoutMs: 50 },
+    ...samples(913, 8, arb.record({ seconds: arb.int(1, 3), requestTimeoutMs: arb.int(5, 180) })),
   ])(
     'property: stalled 429 bodies preserve same-endpoint retry after $seconds seconds',
     async ({ seconds, requestTimeoutMs }) => {
@@ -884,7 +886,7 @@ describe('SDK bounded scheduling and delivery', () => {
       expect(transport.mock.calls[1][1]?.body).toBe(transport.mock.calls[0][1]?.body);
     },
   );
-  it.each([2147484, 5000000, 9999999999])(
+  it.each([2147484, 5000000, 9999999999, ...samples(914, 5, arb.int(2147485, 9999999998))])(
     'property: Retry-After %i seconds cannot overflow timers into a busy loop',
     async (seconds) => {
       const module = new URL('../browser.ts', import.meta.url).href;
@@ -908,9 +910,13 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
       expect(JSON.parse(result.stdout)).toEqual({ requests: 1, overflowWarnings: 0 });
     },
   );
-  it.each([400, 401, 403, 404, 413, 415])(
-    'property: a stalled HTTP %i body cannot cause blind replay or endpoint rotation',
-    async (status) => {
+  it.each(
+    ([400, 401, 403, 404, 413, 415] as const).flatMap((status) =>
+      sampleCases(7042, 2, arb.int(5, 70), 25).map((timeout) => [status, timeout] as const),
+    ),
+  )(
+    'property: a stalled HTTP %i body cannot cause blind replay or endpoint rotation (%s)',
+    async (status, timeout) => {
       const cancel = vi.fn();
       const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
         transport.mock.calls.length === 1
@@ -919,7 +925,7 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
       );
       const client = browser({
         transport,
-        limits: { requestTimeoutMs: 25, retryBaseMs: 1, retryMaxMs: 1 },
+        limits: { requestTimeoutMs: timeout, retryBaseMs: 1, retryMaxMs: 1 },
       });
       const ids = [client.track('model_viewed'), client.track('model_viewed')];
       const pending = client.flush();
@@ -935,9 +941,13 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
     },
   );
 
-  it.each(['pagehide', 'visibilitychange'])(
-    'property: %s cannot bypass a 429 while the ordinary response body is stalled',
-    async (event) => {
+  it.each(
+    (['pagehide', 'visibilitychange'] as const).flatMap((event) =>
+      sampleCases(7043, 2, arb.int(20, 1600), 10).map((elapsed) => [event, elapsed] as const),
+    ),
+  )(
+    'property: %s cannot bypass a 429 while the ordinary response body is stalled (%s)',
+    async (event, elapsed) => {
       const target = new EventTarget();
       vi.stubGlobal('window', target);
       vi.stubGlobal('document', Object.assign(target, { visibilityState: 'hidden' }));
@@ -952,18 +962,22 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
       });
       const id = client.track('model_viewed');
       const pending = client.flush();
-      await settle(10);
+      await settle(elapsed);
       target.dispatchEvent(new Event(event));
-      await settle(1980);
+      await settle(1990 - elapsed);
       expect(transport).toHaveBeenCalledTimes(1);
       await settle(100);
       expect((await pending).acknowledgedIds).toEqual([id]);
     },
   );
 
-  it.each([1, 2, 3])(
-    'property: a keepalive Retry-After of %i seconds delays ordinary retries and later supplements',
-    async (seconds) => {
+  it.each(
+    ([1, 2, 3] as const).flatMap((seconds) =>
+      sampleCases(7044, 2, arb.int(30, 920), 20).map((elapsed) => [seconds, elapsed] as const),
+    ),
+  )(
+    'property: a keepalive Retry-After of %i seconds delays ordinary retries and later supplements (%s)',
+    async (seconds, elapsed) => {
       const target = new EventTarget();
       vi.stubGlobal('window', target);
       const transport = vi.fn<typeof fetch>(async (_url, init): Promise<Response> =>
@@ -975,19 +989,23 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
       const id = client.track('model_viewed');
       target.dispatchEvent(new Event('pagehide'));
       expect(transport.mock.calls[0]?.[1]?.keepalive).toBe(true);
-      await settle(20);
+      await settle(elapsed);
       const pending = client.flush();
       target.dispatchEvent(new Event('pagehide'));
-      await settle(seconds * 1000 - 21);
+      await settle(seconds * 1000 - elapsed - 1);
       expect(transport).toHaveBeenCalledTimes(1);
       await settle(10);
       expect((await pending).acknowledgedIds).toEqual([id]);
     },
   );
 
-  it.each(['disable', 'close'])(
-    'property: %s cancels a pending keepalive and its late quota response cannot delay a fresh capture',
-    async (action) => {
+  it.each(
+    (['disable', 'close'] as const).flatMap((action) =>
+      sampleCases(7045, 2, arb.int(1, 30000), 60).map((delay) => [action, delay] as const),
+    ),
+  )(
+    'property: %s cancels a pending keepalive and its late quota response cannot delay a fresh capture (%s)',
+    async (action, delay) => {
       const target = new EventTarget();
       vi.stubGlobal('window', target);
       let release!: (response: Response) => void;
@@ -1008,7 +1026,7 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
       } else {
         await client.close({ timeoutMs: 0 });
       }
-      release(new Response(null, { status: 429, headers: { 'retry-after': '60' } }));
+      release(new Response(null, { status: 429, headers: { 'retry-after': String(delay) } }));
       await settle(1);
       expect(signal?.aborted).toBe(true);
       if (action === 'disable') {
@@ -1188,15 +1206,21 @@ console.log(JSON.stringify({ requests, overflowWarnings }));
 });
 
 describe('additional delivery boundaries', () => {
-  it('flushes full batches immediately while deferring partial batches to the configured interval', async () => {
-    const transport = accept();
-    const client = browser({ transport });
-    for (let index = 0; index < 25; index += 1) client.track('model_viewed');
-    await settle(999);
-    expect(transport.mock.calls.map((call) => payload(call[1]).events.length)).toEqual([20]);
-    await settle(1);
-    expect(transport.mock.calls.map((call) => payload(call[1]).events.length)).toEqual([20, 5]);
-  });
+  it.each(sampleCases(7096, 6, arb.int(1, 19), 5))(
+    'flushes full batches immediately while deferring partial batches to the configured interval (%i)',
+    async (partial) => {
+      const transport = accept();
+      const client = browser({ transport });
+      for (let index = 0; index < 20 + partial; index += 1) client.track('model_viewed');
+      await settle(999);
+      expect(transport.mock.calls.map((call) => payload(call[1]).events.length)).toEqual([20]);
+      await settle(1);
+      expect(transport.mock.calls.map((call) => payload(call[1]).events.length)).toEqual([
+        20,
+        partial,
+      ]);
+    },
+  );
   it('caps final JSON batch bytes even when all individual events are legal', async () => {
     const transport = accept();
     const client = browser({ transport, limits: { batchBytes: 900 } });
@@ -1449,7 +1473,7 @@ describe('framework and browser lifecycle', () => {
 });
 
 describe('sdk production regressions', () => {
-  it.each([3, 4, 8, 16])(
+  it.each(sampleCases(915, 9, arb.int(3, 20), 3, 4, 8, 16))(
     'property: steady events fill batches of %i immediately and coalesce the remainder by its oldest deadline',
     async (batchSize) => {
       const transport = accept();
@@ -1477,94 +1501,117 @@ describe('sdk production regressions', () => {
     },
   );
 
-  it('regression: cross-origin pagehide uses keepalive fetch with credentials omit and supplements in-flight requests', async () => {
-    const target = new EventTarget();
-    vi.stubGlobal('window', target);
-    vi.stubGlobal('location', { origin: 'https://app.example' });
-    const beacon = vi.fn(() => true);
-    vi.stubGlobal('navigator', { sendBeacon: beacon });
-    let resolveInFlight!: (response: Response) => void;
-    const transport = vi.fn<typeof fetch>((_url, init) => {
-      if (init?.keepalive) return Promise.resolve(new Response(null, { status: 200 }));
-      return new Promise((resolve) => {
-        resolveInFlight = resolve;
+  it.each(sampleCases(7097, 3, arb.int(2, 15), 1))(
+    'regression: cross-origin pagehide uses keepalive fetch with credentials omit and supplements in-flight requests (%i)',
+    async (total) => {
+      const target = new EventTarget();
+      vi.stubGlobal('window', target);
+      vi.stubGlobal('location', { origin: 'https://app.example' });
+      const beacon = vi.fn(() => true);
+      vi.stubGlobal('navigator', { sendBeacon: beacon });
+      let resolveInFlight!: (response: Response) => void;
+      const transport = vi.fn<typeof fetch>((_url, init) => {
+        if (init?.keepalive) return Promise.resolve(new Response(null, { status: 200 }));
+        return new Promise((resolve) => {
+          resolveInFlight = resolve;
+        });
       });
-    });
-    const client = browser({
-      endpoints: ['https://collector.example/v1/ingest/browser'],
-      captureGlobalErrors: false,
-      transport,
-    });
-    const errorId = client.captureError(new Error('unload_error'));
-    await settle(1);
-    expect(transport).toHaveBeenCalledTimes(1);
-    target.dispatchEvent(new Event('pagehide'));
-    expect(beacon).not.toHaveBeenCalled();
-    expect(transport).toHaveBeenCalledTimes(2);
-    const keepaliveCall = transport.mock.calls[1]![1]!;
-    expect(keepaliveCall.keepalive).toBe(true);
-    expect(keepaliveCall.credentials).toBe('omit');
-    expect(payload(keepaliveCall).events.map((event) => event.id)).toEqual([errorId]);
-    resolveInFlight(new Response('bad', { status: 503 }));
-    await client.close({ timeoutMs: 0 });
-  });
+      const client = browser({
+        endpoints: ['https://collector.example/v1/ingest/browser'],
+        captureGlobalErrors: false,
+        transport,
+      });
+      const ids = Array.from({ length: total }, () =>
+        client.captureError(new Error('unload_error')),
+      );
+      await settle(1);
+      expect(transport).toHaveBeenCalledTimes(1);
+      target.dispatchEvent(new Event('pagehide'));
+      expect(beacon).not.toHaveBeenCalled();
+      expect(transport).toHaveBeenCalledTimes(2);
+      const keepaliveCall = transport.mock.calls[1]![1]!;
+      expect(keepaliveCall.keepalive).toBe(true);
+      expect(keepaliveCall.credentials).toBe('omit');
+      expect(payload(keepaliveCall).events.map((event) => event.id)).toEqual(ids);
+      resolveInFlight(new Response('bad', { status: 503 }));
+      await client.close({ timeoutMs: 0 });
+    },
+  );
 
-  it('regression: non-collector proxy 401/413/404 responses latch auth, split batch, or drop without blind retries', async () => {
-    const authTransport = vi.fn<typeof fetch>(
-      async () => new Response('<html>401 Unauthorized</html>', { status: 401 }),
-    );
-    const { projectKey: _k, captureGlobalErrors: _c, ...base } = options();
-    const authClient = createServerClient({
-      ...base,
-      writeToken: 'token-1234',
-      transport: authTransport,
-      limits: { retryBaseMs: 1, maxAttempts: 5 },
-    });
-    clients.push(authClient);
-    authClient.captureError(new Error('auth'));
-    await settle(50);
-    expect(authTransport).toHaveBeenCalledTimes(1);
-    expect(authClient.getDiagnostics().dropped.authorization).toBe(1);
-    expect(authClient.captureError(new Error('after'))).toBeNull();
+  it.each(sampleCases(7098, 3, arb.int(3, 10), 2))(
+    'regression: non-collector proxy 401/413/404 responses latch auth, split batch, or drop without blind retries (%i)',
+    async (count) => {
+      const authTransport = vi.fn<typeof fetch>(
+        async () => new Response('<html>401 Unauthorized</html>', { status: 401 }),
+      );
+      const { projectKey: _k, captureGlobalErrors: _c, ...base } = options();
+      const authClient = createServerClient({
+        ...base,
+        writeToken: 'token-1234',
+        transport: authTransport,
+        limits: { retryBaseMs: 1, maxAttempts: 5 },
+      });
+      clients.push(authClient);
+      authClient.captureError(new Error('auth'));
+      await settle(50);
+      expect(authTransport).toHaveBeenCalledTimes(1);
+      expect(authClient.getDiagnostics().dropped.authorization).toBe(1);
+      expect(authClient.captureError(new Error('after'))).toBeNull();
 
-    const splitTransport = vi.fn<typeof fetch>(async (_url, init) => {
-      const body = payload(init);
-      if (body.events.length > 1)
-        return new Response('<html>413 Request Entity Too Large</html>', { status: 413 });
-      return accept()(_url, init);
-    });
-    const splitClient = createServerClient({
-      ...base,
-      writeToken: 'token-1234',
-      transport: splitTransport,
-      limits: { retryBaseMs: 1, batchSize: 4 },
-    });
-    clients.push(splitClient);
-    splitClient.track('model_viewed', { model_id: 'a' });
-    splitClient.track('model_viewed', { model_id: 'b' });
-    const flushed = splitClient.flush({ timeoutMs: 500 });
-    await settle(100);
-    expect((await flushed).acknowledgedIds).toHaveLength(2);
-    expect(splitTransport).toHaveBeenCalledTimes(3);
+      for (const threshold of new Set([1, Math.ceil(count / 2)])) {
+        const splitTransport = vi.fn<typeof fetch>(async (_url, init) => {
+          const body = payload(init);
+          if (body.events.length > threshold)
+            return new Response('<html>413 Request Entity Too Large</html>', { status: 413 });
+          return accept()(_url, init);
+        });
+        const splitClient = createServerClient({
+          ...base,
+          writeToken: 'token-1234',
+          transport: splitTransport,
+          limits: { retryBaseMs: 1, batchSize: Math.max(count, 4) },
+        });
+        clients.push(splitClient);
+        for (let i = 0; i < count; i++)
+          splitClient.track('model_viewed', { model_id: String.fromCharCode(97 + i) });
+        const flushed = splitClient.flush({ timeoutMs: 500 });
+        await settle(100);
+        const result = await flushed;
+        const delivered = threshold === 1 && count > 2 ? Number(count === 3) : count;
+        expect(result.acknowledgedIds).toHaveLength(delivered);
+        expect(result.droppedCount).toBe(count - delivered);
+        expect(splitTransport).toHaveBeenCalledTimes(3);
+      }
 
-    const notFoundTransport = vi.fn<typeof fetch>(
-      async () => new Response('<html>404 Not Found</html>', { status: 404 }),
-    );
-    const notFoundClient = createServerClient({
-      ...base,
-      writeToken: 'token-1234',
-      transport: notFoundTransport,
-      limits: { retryBaseMs: 1, maxAttempts: 5 },
-    });
-    clients.push(notFoundClient);
-    notFoundClient.captureError(new Error('nf'));
-    await settle(50);
-    expect(notFoundTransport).toHaveBeenCalledTimes(1);
-  });
+      const notFoundTransport = vi.fn<typeof fetch>(
+        async () => new Response('<html>404 Not Found</html>', { status: 404 }),
+      );
+      const notFoundClient = createServerClient({
+        ...base,
+        writeToken: 'token-1234',
+        transport: notFoundTransport,
+        limits: { retryBaseMs: 1, maxAttempts: 5 },
+      });
+      clients.push(notFoundClient);
+      notFoundClient.captureError(new Error('nf'));
+      await settle(50);
+      expect(notFoundTransport).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('regression: server writeToken rejects whitespace and control characters', () => {
     const { projectKey: _k, captureGlobalErrors: _c, ...base } = options();
-    for (const badToken of ['tok en', 'tok\x00en', 'tok\ten', 'tok\x7fen']) {
+    for (const badToken of [
+      'tok en',
+      'tok\x00en',
+      'tok\ten',
+      'tok\x7fen',
+      ...samples(
+        916,
+        30,
+        (rng) => arb.hex(9)(rng) + String.fromCharCode(rng.int(0, 32)) + arb.hex(12)(rng),
+      ),
+    ]) {
       expect(() =>
         createServerClient({ ...base, writeToken: badToken, transport: accept() }),
       ).toThrow();

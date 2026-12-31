@@ -1,3 +1,4 @@
+import { samples } from '../../../../tests/support/property.js';
 import { describe, expect, it } from 'vitest';
 import { createPostgresStore, maintain, migrate } from '../index.js';
 import type { PostgresStoreOptions } from '../options.js';
@@ -112,6 +113,19 @@ describe('storage admission contracts', () => {
     ).toThrow('Verified TLS');
     for (const param of [
       'application_name=spoofed',
+      ...samples(
+        7101,
+        12,
+        (rng) =>
+          rng.pick([
+            'application_name',
+            'query_timeout',
+            'statement_timeout',
+            'idle_in_transaction_session_timeout',
+          ]) +
+          '=' +
+          rng.int(1, 36000),
+      ),
       'options=-c%20statement_timeout=0',
       'statement_timeout=0',
       'query_timeout=0',

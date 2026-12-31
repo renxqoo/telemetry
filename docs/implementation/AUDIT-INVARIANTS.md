@@ -260,15 +260,55 @@ HTTP 503 可能发生在提交前，也可能发生在提交之后。混合负�
 
 上述反例和随机重排见[经营分析集成用例](../../tests/system/operations.test.ts)。用 `bun run test:integration tests/system/operations.test.ts --no-coverage` 重放。定向命令不核算覆盖率，门禁由完整的 `bun run test` 执行。
 
-### 历史修复核查补充
+### 历史修复的生成验证
 
-在 `d879926` 的 86 个可达提交中，19 个非合并提交的标题以 `fix:` 或 `fix(范围):` 开头。前文已索引其中 13 个。下表补齐其余 6 个的验证入口。一个提交可修复多个症状，表中区分生成、有限枚举与固定回归。没有历史记录的故障无法从提交标题还原。
+以 `ad70704` 为界，87 个可达提交中有 20 个非合并提交的标题以 `fix:` 或 `fix(范围):` 开头。可用 `git log ad70704 --no-merges --format='%h %s' --grep='^fix'` 复核。下表按提交列出可重放的行为及主要入口。多个提交涉及同一约束时，共用对应的测试。未记录的事故、其他标题下没有明确症状的改动无法仅凭这个索引枚举。
 
-| 提交      | 可执行性质与边界                                                                                                                                                                                                                                                 |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `9b86745` | [首个浏览身份](../../packages/sdk/src/__test__/browser-identity.property.test.ts)按初始化前的身份决定生成输入。[行为模型](../../tests/system/behavior-models.test.ts)对照穷举子序列。[导出](../../packages/cli/src/__test__/cli.test.ts)保留部分输出和确认边界。 |
-| `49746aa` | [配置请求](../../apps/admin/src/__test__/model.test.ts)枚举弱、缺失、过时的 ETag 和非法 JSON 修订号，合法请求依据 JSON 修订号写入。                                                                                                                              |
-| `17599de` | [趋势](../../apps/admin/src/__test__/bi-data.test.ts)生成时间边界、输入排列和缺样，检查相邻区间无缝、零与未知区分、部分结果不补零。                                                                                                                              |
-| `99d62cb` | [交易看板](../../apps/admin/src/__test__/bi-interaction.test.tsx)枚举两种币种，切换后须重新确认，每个面板的币种、金额条件一致。漏斗草稿和过期结果保留浏览器操作回归。                                                                                            |
-| `623c177` | [链路筛选](../../apps/admin/src/__test__/monitoring.test.tsx)覆盖三种状态、排序和纳秒边界。服务权限和 [AI 费用](../../apps/admin/src/__test__/llm.test.tsx)另有固定场景。                                                                                        |
-| `42bb2ba` | [管理端浏览器测试](../../e2e/admin.spec.ts)在开发和生产模式枚举宽度、命名空间以及单字节、三字节、四字节字符的越界输入，检查无效提交不会发送请求。                                                                                                                |
+| 提交      | 生成输入与可观察结论                                                                                                                                                                                                                                                                                                                     |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `e1bb8a3` | [存储](../../packages/storage-postgres/src/__test__/storage.property.integration.test.ts)组合撤销读写权限、移除依赖、选择跨夏令时的时区。缺少任一必要条件时不能就绪，保留天数按 86400 秒换算。[HTTP](../../packages/application/src/__test__/http.test.ts)在旧请求结束前切换桶边界，累计总数不能丢失。                                   |
+| `c99e31a` | [运行时](../../packages/application/src/__test__/runtime.test.ts)改变就绪返回时机与清理数量，[SDK](../../packages/sdk/src/__test__/sdk.test.ts)改变批量、余数、代理上限，[部署](../../ops/__test__/render.test.ts)改变监控命名空间，[CLI](../../packages/cli/src/__test__/cli.test.ts)改变游标周期。验证关停、计量、单次拆批和循环检测。 |
+| `1b9a7ce` | [HTTP](../../packages/application/src/__test__/http.test.ts)生成 GET、HEAD 并发组合及角色序列，已接纳请求能返回且关闭后不能再次监听。[产品库](../../packages/storage-postgres/src/__test__/product.integration.test.ts)重复移除和恢复迁移依赖，验证就绪状态可恢复。                                                                      |
+| `4b2b682` | [查询与写入](../../packages/storage-postgres/src/__test__/performance.integration.test.ts)生成冷统计下的新旧批次比例和路径深度，核对写入确认、路径边及计划成本。实际计划依赖 PostgreSQL 版本与统计数据。                                                                                                                                 |
+| `254d31a` | [清单](../../ops/__test__/render.test.ts)改变每个节点的 etcd 域名，检查两种目标的 TLS 地址。[维护](../../packages/storage-postgres/src/__test__/postgres.integration.test.ts)改变截止时间，已进入同步提交且超时的结果必须为未知。                                                                                                        |
+| `8dc2eac` | [Compose](../../ops/__test__/compose.test.ts)改变数据库名、账号、镜像及配置目录，维护任务不得继承采集端 HTTP 健康检查。                                                                                                                                                                                                                  |
+| `61138e8` | [入口和通知](../../packages/application/src/__test__/http.test.ts)改变来源、畸形请求数和超大回执长度，浏览器画像写入路由不可用，解析前扣费，取消操作不等待卡住的回执。                                                                                                                                                                   |
+| `4de15cc` | [冒烟](../../e2e/telemetry.spec.ts)生成查询路径及私有查询串，按发送前后的事件 ID 差集检查错误机制、公开路由、敏感内容消除。[告警](../../packages/application/src/__test__/http.test.ts)覆盖渠道响应与取消。                                                                                                                              |
+| `ba0f3aa` | [产品库](../../packages/storage-postgres/src/__test__/product.integration.test.ts)生成指数、极小值、错误主体、未来事件偏移及分析窗口，核对桶总数、用户去重、阈值和超限拒绝。[导入](../../packages/cli/src/__test__/cli.property.test.ts)核对回执与提交集合。                                                                             |
+| `8196479` | [连接与重试](../../packages/storage-postgres/src/__test__/retry-admission.integration.test.ts)改变池等待、事务及调用者预算，检查超时来源、同伴隔离与迟到连接释放。[合并写入](../../packages/storage-postgres/src/__test__/coalescer.test.ts)检查队列顺序及共享容量。                                                                     |
+| `0ceb56f` | [采集生命周期](../../packages/sdk/src/__test__/sdk.property.test.ts)生成中断、重新启用和离页重试。[产品库](../../packages/storage-postgres/src/__test__/product.integration.test.ts)生成单样本时长、重复查询表及告警时间边界，检查分位数、审计角色与窗口。                                                                               |
+| `d09e30e` | [产品库](../../packages/storage-postgres/src/__test__/product.integration.test.ts)改变过期行数量和版本，过期事实不能留在分析中，迟到旧版不能伪造回归。[发送](../../packages/sdk/src/__test__/sdk.property.test.ts)改变退避与补发时刻。                                                                                                   |
+| `92a9733` | [队列](../../packages/application/src/__test__/ingest-queue.test.ts)生成操作序列验证预算，[合并写入](../../packages/storage-postgres/src/__test__/coalescer.test.ts)改变墙钟回拨量，[身份](../../tests/system/identity.test.ts)切换同一设备的账号，[曝光](../../tests/reporting/visual.spec.ts)在同一 DOM 节点上依次更换标识。           |
+| `9b86745` | [首屏](../../packages/sdk/src/__test__/browser-identity.property.test.ts)生成初始化前的身份前缀，[序列](../../tests/system/behavior-models.test.ts)用子集枚举判定成员，[链路](../../packages/cli/src/__test__/traces.test.ts)改变失败位置和游标，检查输出前缀及完成标记。                                                                |
+| `49746aa` | [请求](../../apps/admin/src/__test__/model.test.ts)生成合法及非法 JSON 修订号，[接入](../../e2e/admin.spec.ts)在弱 ETag 上改变不透明标识，写入依据仍为 JSON 修订号。                                                                                                                                                                     |
+| `17599de` | [趋势数据](../../apps/admin/src/__test__/bi-data.test.ts)改变事件量、正负样本和时间分桶，[图表](../../apps/admin/src/__test__/bi-interaction.test.tsx)改变峰值与对比长度，区分完整空桶、缺样、匿名人均和部分结果。                                                                                                                       |
+| `99d62cb` | [交易看板与漏斗](../../apps/admin/src/__test__/bi-interaction.test.tsx)改变币种、草稿和样本数，[浏览器](../../e2e/admin.spec.ts)改变离开与返回路径，检查切换后重新确认以及草稿、结果的有效期。                                                                                                                                           |
+| `623c177` | [服务监控](../../apps/admin/src/__test__/monitoring.test.tsx)改变服务、时延和样本分布，核对失败下钻与筛选。[AI 费用](../../apps/admin/src/__test__/llm.test.tsx)核对金额和缺样。                                                                                                                                                         |
+| `42bb2ba` | [账号与布局](../../e2e/admin.spec.ts)改变视口宽度和不同 UTF-8 字节长度的输入，无效条件不能发送查询。                                                                                                                                                                                                                                     |
+| `ad70704` | [页面生命周期](../../packages/sdk/src/__test__/page-tracking.test.ts)改变导航、冻结时点和恢复次数。[经营分析](../../tests/system/operations.test.ts)改变同标签序号、时间偏移、交付顺序和账号数，核对时长证据、转化归属、观察窗与人均金额。                                                                                               |
+
+涉及 Go SDK 的三个提交还使用原生测试入口。运行 `bun run test:go` 开启竞态检测。[Go 生成器与回归](../../sdk/go/regression_property_test.go)使用带种子的 PCG，参数子测试标明输入值。以下结论依赖测试服务返回约定的回执，竞态检测仅覆盖实际执行的调度。
+
+- `e1bb8a3` 的同一错误并发采集在过滤器处同步，所有返回 ID 应一致且线上只有一个事件。延迟写入的 HTTP 状态码不能改变已经刷新到连接上的 200。对非有限浮点值，同时检查 OTLP 值、错误状态和回调错误文本隔离。
+- `c99e31a` 的[事件队列](../../sdk/go/events_test.go)改变批次大小、重入次数和重试上限，JSON 与 HTML 的 413 都须触发拆批。关闭成功和强制超时各自验证独立快照。对包含 n 条待确认记录的关闭结果，修改一个调用方收到的切片不得改变其他调用方看到的 n 个 ID。[中间件](../../sdk/go/middleware_test.go)生成无效状态码，[链路](../../sdk/go/tracer_test.go)改变资源字节数和采样率，后者用精确有理数计算阈值两侧的期望。
+- `ba0f3aa` 的重复 ID 在同一批内至多出现一次，同 ID 的各次排队仍需逐次处理。改变计数增量后，只有明确未提交的画像请求可以切换端点重试。断开连接、代理错误和结果未知均不提供可安全重放的证据。[真实采集闭环](../../tests/system/go-sdk.test.ts)由集成套件配置本地 Collector 并单独运行。
+
+### 本轮反例与推导
+
+以下七项在修复前均由回归测试触发。证明仅涉及写明的输入域和状态转移。测试中的默认随机种子为 `1369961417`，序号从 0 开始。浏览器接口或数据库的外部行为作为前提。
+
+1. **缓存恢复时的标题隔离。** 第 0 轮从 `/accounts/uo` 带着标题 `Invoice for uo` 进入 `/home`，经过隐藏和缓存恢复后，旧标题重新出现在公开事件中。令 T 是切换时仍在文档上的旧标题。在标题未变化、同一跟踪实例且有活动页或挂起页的前提下，首次切换隐藏 T 并记住它。观察器读到 T 时不更新，恢复和重复导航读到 T 时仍隐藏。按上述转移次数归纳，任意次恢复都不重新发出 T。标题真正改变时解除限制。这个推导无法判断任意新标题是否含有私有信息。[页面测试](../../packages/sdk/src/__test__/page-tracking.test.ts)
+2. **最后一个 History 订阅者退出。** 安装后把任一方法设为只读，一个订阅者即可触发退出异常。订阅集合每次删除一个已登记回调，最后一次删除后集合为空。两个方法独立检查当前引用并尝试恢复。即使写入被拒绝，仍移除监听和登记，残留包装访问的集合为空。前提是原生事件移除能完成，平台允许删除 SDK 自己的登记。不可写属性上的包装可能仍在，不保证方法引用恢复。[导航实现](../../packages/sdk/src/browser-env.ts)
+3. **链路导出的游标唯一性。** 单页返回输入游标 `%=+zb//x=y//0`，下一页返回更早的 span 和空游标，旧实现会请求同一游标两次并报告成功。设 S 为已安排请求的显式游标集合。开始时 S 包含用户提供的游标。每次仅在下一游标不属于 S 时加入并继续，故显式游标无重复。已校验的当前页计入前缀，发现循环则退出码为 3 且清单不完整。无穷多个互异游标是“必然结束”的反例，该性质只保证检测重复。[链路测试](../../packages/cli/src/__test__/traces.test.ts)
+4. **美元金额精度。** 第 22 轮输入 9007199254740991 微美元，浮点除法再格式化多出 1 微美元。对非负安全整数 n，带前导零的十进制串至少七位。末六位表示余数 r，其余表示商 q，满足 n = 1000000q + r 且 0 ≤ r < 1000000。按整数读回美元和小数部分就能还原 n。测试用 BigInt 独立读回。超出安全范围的数值无法从 JavaScript number 恢复原始精度，界面显示缺失标记。[金额与时延](../../apps/admin/src/__test__/model.test.ts)
+5. **访客筛选的三态往返。** 移除其他筛选时，真值曾变成假值，假值曾变成缺失。表单入口把真、假、缺失分别编码为 `'true'`、`'false'`、未定义。前两个字符串都非空，依次解码为真、假，第三项解码为未定义。三项穷尽输入域，由此可知任意次移除无关字段均保持原值。[浏览器操作](../../apps/admin/src/__test__/bi-interaction.test.tsx)
+6. **引用页面的动作不能早于进入。** 第 0 轮进入序号 63580，动作序号 60644，动作时间晚 536 毫秒，原先仍能转化。对于同一标签且双方序号已知的浏览器事实，进入关联集合的必要条件为动作时间不早于进入且序号严格更大。任一不满足，控制流在加入集合前结束。缺少序号、跨标签和服务端事实不由这个条件推断因果。[旅程与转化](../../tests/system/operations.test.ts)
+7. **时长证据与业务动作互斥。** 第 0 轮可见时长 93 毫秒、服务端事件延迟 565 毫秒。与检查点或离页重名的服务端事件曾导致时长冲突或从旅程消失。把证据定义为来源为浏览器、类型为普通事件、名称为检查点或登记离页的事实。服务端事实与该集合的交集为空。关联失败、时长核对和动作列表使用[同一个判断](../../packages/application/src/visits.ts)，已关联且在查询窗内的服务端同名记录保留为动作。其余身份、会话及页面约束仍须满足。[集成测试](../../tests/system/operations.test.ts)
+
+### 组合性质与验证边界
+
+- **并发预算。** 在固定配置下，读、事件、链路对 HTTP、写入、链路三个计数的增量分别为 (1,0,0)、(1,1,0)、(1,1,1)。初值全零。只在逐项加法不越上界时接纳，释放或撤销只减去已占用的一份，等待后取消的净变化为零。因此各计数始终非负且不超过相应上限。这一模型要求每份占用恰好释放一次。[队列测试](../../packages/application/src/__test__/ingest-queue.test.ts)保留小预算下四次到达的穷举，再生成较长序列、撤销和任意位置的释放。未对任意调度下的公平性作出结论。
+- **一次拆批的上限。** 代理仅接收单条，六条请求收到 413 后分成两个三条请求，二者仍会被拒绝。由此可否定“每个单条可接收就一定全部成功”。在无逐项错误且无其他故障的场景，父批被拒后每个非空子批只再判定一次，子批互斥且覆盖父批，确认数加丢弃数等于提交数。[传输测试](../../packages/sdk/src/__test__/sdk.test.ts)覆盖两种代理容量，[接口约束](../SDK-AND-API.md)规定拆批次数。
+- **序列判定。** 长度 n 的流的非空位置子集与 1 至 2ⁿ−1 的位掩码一一对应。按升序读出选择位置即可枚举所有子序列。索引首尾差加一等于选中数量当且仅当没有跳步。按秒等距的输入再以首尾差检查时间窗。[参照模型](../../tests/system/behavior-models.test.ts)对每个生成流穷举所有选择，比较实际用户集合。完整性结论限于每个输入的判定器，未穷举全部可能的输入流。
+- **失效测试的反例。** 缺少项目 ID 的第一页会在分页前触发退出码 3。仅断言失败且请求不超过四次，不能证明检测到循环。[周期用例](../../packages/cli/src/__test__/cli.test.ts)使用有效项目及严格递减的记录，要求周期 k 的循环恰好请求 k + 1 次。数据库集成测试在每例结束后关闭各自创建的连接池，避免生成更多场景时跨用例累积连接。
+- **重放。** [生成工具](../../tests/support/property.ts)以种子和轮数生成输入。`forAll` 和 `forAllAsync` 失败时输出种子、轮次和样本，`samples` 为参数化测试生成数据，`sampleCases` 合并并去重边界值。保留原始失败样例、协议黄金值与完整的小域穷举。随机数据用于扩充输入空间，固定协议值和外部服务可用性仍需要各自的契约或环境验证。用 `bun run test` 重放默认检查，构建产物的曝光用例另用 `bun run test:e2e --config tests/reporting/playwright.config.ts tests/reporting/visual.spec.ts -g 'built exposure'` 在构建后重放。

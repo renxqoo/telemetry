@@ -1,3 +1,4 @@
+import { arb, samples } from '../support/property.js';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -38,12 +39,13 @@ test('the built exposure plugin recognizes successive identities on one recycled
     }),
   );
   await page.goto('http://telemetry.test/');
-  await page.evaluate(async () => {
+  const names = ['second', 'third', ...samples(7041, 5, arb.hex(12))];
+  await page.evaluate(async (ids) => {
     const url = '/plugins.js';
     const plugins: typeof import('../../packages/sdk/src/browser/plugins.js') = await import(url);
     const output = document.querySelector('output')!;
     const button = document.querySelector('button')!;
-    const ids = ['second', 'third'];
+
     button.onclick = () => {
       button.dataset.telemetryExpose = ids.shift();
     };
@@ -57,16 +59,16 @@ test('the built exposure plugin recognizes successive identities on one recycled
       { minDurationMs: 20 },
     );
     window.addEventListener('pagehide', stop, { once: true });
-  });
+  }, names);
   const next = page.getByRole('button', { name: 'Next' });
   const output = page.locator('output');
   await expect(output).toHaveText('element_expose=first');
-  await next.click();
-  await expect(output).toHaveText('element_expose=first element_expose=second');
-  await next.click();
-  await expect(output).toHaveText(
-    'element_expose=first element_expose=second element_expose=third',
-  );
+  let expected = 'element_expose=first';
+  for (const name of names) {
+    await next.click();
+    expected += ' element_expose=' + name;
+    await expect(output).toHaveText(expected);
+  }
 });
 
 test('Chromium executes bucketed releases, excludes sensitive clicks, acknowledges ordinary interactions and stops after rollback', async ({

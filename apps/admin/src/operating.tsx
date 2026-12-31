@@ -750,7 +750,7 @@ export default function Operating() {
             can('read:errors') ? 'user_id action release has_error' : 'user_id action release'
           }
           choices={{ has_error: ['true', 'false'] }}
-          value={filters}
+          value={{ ...filters, has_error: filters.has_error?.toString() }}
           apply={(f) => {
             const {
               user_id: _id,

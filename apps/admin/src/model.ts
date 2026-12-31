@@ -51,14 +51,17 @@ export function display(value: unknown, key = '', locale = getLocale()) {
   if (value === null || value === undefined || value === '') return '—';
   if (typeof value === 'boolean')
     return locale === 'en-US' ? (value ? 'Yes' : 'No') : value ? '是' : '否';
+  if (typeof value === 'number' && key === 'cost_micro_usd') {
+    if (!Number.isSafeInteger(value) || value < 0) return '—';
+    const digits = String(value).padStart(7, '0');
+    return '$' + digits.slice(0, -6) + '.' + digits.slice(-6);
+  }
   if (typeof value === 'number')
-    return key === 'cost_micro_usd'
-      ? '$' + (value / 1_000_000).toFixed(6)
-      : key.endsWith('_rate')
-        ? (value * 100).toFixed(2) + '%'
-        : value.toLocaleString(locale, {
-            maximumFractionDigits: key.endsWith('_ms') && Math.abs(value) < 1 ? 6 : 2,
-          });
+    return key.endsWith('_rate')
+      ? (value * 100).toFixed(2) + '%'
+      : value.toLocaleString(locale, {
+          maximumFractionDigits: key.endsWith('_ms') && Math.abs(value) < 1 ? 6 : 2,
+        });
   if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:/.test(value))
     return new Date(value).toLocaleString(locale, { hour12: false });
   return typeof value === 'string' ? value : (JSON.stringify(value) ?? '—');

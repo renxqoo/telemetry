@@ -1,3 +1,4 @@
+import { arb, samples } from '../support/property.js';
 import { randomUUID } from 'node:crypto';
 import { beforeAll, afterAll, it, expect } from 'vitest';
 import { createConfigManager, createQueryApi } from '../../packages/application/src/index.js';
@@ -391,7 +392,12 @@ it('property: ordered and strict sequences and funnel membership agree with exha
   const binaryWords = (size: number) =>
     Array.from({ length: 2 ** size }, (_, n) => n.toString(2).padStart(size, '0'));
   const name = (digit: string) => 'step_' + digit;
-  const streams = [1, 2, 3, 4, 5].flatMap(binaryWords);
+  const streams = [
+    ...new Set([
+      ...[1, 2, 3, 4, 5].flatMap(binaryWords),
+      ...samples(9867, 26, arb.string('012', 6, 10)),
+    ]),
+  ];
   for (const word of streams) {
     await append(
       'actor_' + word,
@@ -409,7 +415,10 @@ it('property: ordered and strict sequences and funnel membership agree with exha
     }
     return false;
   }
-  for (const pattern of [2, 3].flatMap(binaryWords)) {
+  for (const pattern of new Set([
+    ...[2, 3].flatMap(binaryWords),
+    ...samples(9868, 6, arb.string('012', 2, 4)),
+  ])) {
     const steps = Array.from(pattern).map(name);
     for (const window_seconds of [1, 2, 4]) {
       for (const mode of ['ordered', 'strict']) {

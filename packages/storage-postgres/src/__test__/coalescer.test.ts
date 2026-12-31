@@ -7,7 +7,7 @@ import {
   createCoalescingDispatcher,
   createGlobalFlusherBudget,
 } from '../coalescer.js';
-import { arb, forAllAsync } from '../../../../tests/support/property.js';
+import { sampleCases, samples, arb, forAllAsync } from '../../../../tests/support/property.js';
 
 function gate() {
   let resolve!: () => void;
@@ -379,7 +379,13 @@ describe('coalescer property invariants', () => {
   });
 
   it('property: cancelling or closing queued lanes preserves FIFO admission among all surviving lanes', async () => {
-    for (let mask = 0; mask < 8; mask++) {
+    for (const { mask, width } of [
+      ...Array.from({ length: 8 }, (_, mask) => ({ mask, width: 3 })),
+      ...samples(7058, 20, (rng) => {
+        const width = rng.int(4, 12);
+        return { width, mask: rng.int(0, 2 ** width - 1) };
+      }),
+    ]) {
       for (const closeEvents of [false, true]) {
         const budget = createGlobalFlusherBudget(1);
         const blocker = gate();
@@ -411,7 +417,7 @@ describe('coalescer property invariants', () => {
           deadlineAtMs: Date.now() + 5000,
         });
         const active = events.enqueue('active', 'active', operation());
-        const lanes = [events, spans, events];
+        const lanes = Array.from({ length: width }, (_, i) => (i % 2 === 0 ? events : spans));
         const controllers = lanes.map(() => new AbortController());
         const queued = Promise.allSettled(
           lanes.map((lane, i) => lane.enqueue(String(i), String(i), operation(controllers[i]))),
@@ -569,9 +575,13 @@ describe('coalescer property invariants', () => {
     },
   );
 
-  it.each(['assembly', 'transaction'] as const)(
-    'property: wall clock rollback during %s cannot extend a grouped write past its original budget',
-    async (stage) => {
+  it.each(
+    (['assembly', 'transaction'] as const).flatMap((stage) =>
+      sampleCases(7039, 5, arb.int(1, 500000), 30000).map((rollback) => [stage, rollback] as const),
+    ),
+  )(
+    'property: wall clock rollback during %s cannot extend a grouped write past its original budget (%s)',
+    async (stage, rollback) => {
       const offset = Date.now();
       const wall = vi.spyOn(Date, 'now').mockReturnValue(offset);
       const mono = vi.spyOn(performance, 'now').mockReturnValue(0);
@@ -579,7 +589,7 @@ describe('coalescer property invariants', () => {
       const entered: string[] = [];
       function jump() {
         mono.mockReturnValue(1000);
-        wall.mockReturnValue(offset - 30000);
+        wall.mockReturnValue(offset - rollback);
       }
       const dispatcher = createCoalescingDispatcher<string, string>({
         budget: createGlobalFlusherBudget(1),
