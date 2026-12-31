@@ -9,6 +9,7 @@ const destinations: Record<string, string[]> = {
   数据分析: [
     '数据概览',
     '经营目标',
+    '项目报表',
     '自定义看板',
     '报告中心',
     '页面分析',
@@ -298,6 +299,8 @@ test('operators can inspect populated dashboards, open project policy settings a
   await nav('日志检索');
   await page.getByRole('button', { name: '下页' }).click();
   await expect(page.locator('.pager')).toContainText('第 2 页');
+  await nav('项目报表');
+  await expect(page.getByText('当前项目和环境未配置报表')).toBeVisible();
   await nav('监控总览');
   for (const [space, names] of Object.entries(destinations)) {
     await action(space).click();

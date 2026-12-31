@@ -248,6 +248,14 @@ v1 分页与导出始终采用 live-pagination，不提供跨页严格快照。�
 
 查询结果返回 items、next_cursor、query_id、consistency 和 range；不默认做昂贵 total count。首期走主库，已确认事件通过按 ID 读取可见；查询失败不伪装为成功空列表。查询数据与审计屏障在同一数据库连接事务完成后才返回结果，见服务端设计。
 
+### 项目报表
+
+工作台的项目报表使用 `GET /v1/analytics/project-report`，参数为 `environment`、带时区的 `from`、`to` 和可选 `as_of`。调用账号须有 `read:events` 和模块声明的全部服务权限。统计区间左闭右开，最长 31 天。按入库时间读取从起点到截止时刻之前的 event，截止在统计终点至其后七天之间，默认取当前时间与终点后七天的较早值。模块负责按发生时间筛选和聚合。扫描上限 64 MiB，结果上限 4 MiB，超限须缩短时段。响应含 `report`、`as_of`、`outside_retention`，未配置时只返回 `{"report":null}`。
+
+在查询服务配置 `TELEMETRY_PROJECT_REPORTS`，值为 JSON 数组，每项指定 `project_id`（UUID）、`environment` 与 `module`（本机 ESM 文件绝对路径）。每个项目和环境最多绑定一个模块。部署人员只应安装受审查的只读文件。模块拥有查询进程的执行权限，无沙箱隔离。配置变更后须重启查询进程，删除绑定并重启可停用。请求不能提供代码或文件路径。
+
+模块导出 `sources` 数组，每项为 `{service, source}`，来源为 browser 或 server。同步纯函数 `generate(events, {from, to, asOf})` 接收事件信封数组与毫秒时间戳。返回 `{title, summary, notices, sections}`。summary 为标题和值的二元组数组，notices 为字符串数组，sections 为含标题 title、可选说明 note、列名数组 columns 与等宽行数组 rows 的表格数组。单元格只接受文本、数字或 null。模块仅输出聚合信息，不输出原始标识、私人属性或可执行内容。
+
 ## 6. CLI 与版本演进
 
 CLI 提供 events list、errors list、logs list、events get、errors get、logs get、export、symbolicate 和 doctor；源码入口为 `bun packages/cli/src/main.ts`，构建入口为 `bun dist/packages/cli/src/main.js`。list/get 调用 HTTP API，详情必须携带环境、服务、来源和 ID。export 逐页写 NDJSON 和附属清单，记录时间范围、筛选摘要、条数、是否完成及 live-pagination 语义。退出状态为 0 完成、1 运行失败、2 参数错误、3 部分导出；半份文件不得标为完整导出。

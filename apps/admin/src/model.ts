@@ -403,6 +403,7 @@ export function homePreference(member: string, project: string, environment: str
   return JSON.stringify(['business-home', member, project, environment]);
 }
 export function maxWindowDays(page: string, tab?: string) {
+  if (page === 'project-report') return 31;
   return [
     'insights',
     'boards',

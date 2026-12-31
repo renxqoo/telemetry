@@ -109,6 +109,7 @@ type Page = [string, string, LucideIcon, ComponentType<{ accept: () => void }>, 
 const monitored = 'read:events read:errors read:traces';
 const rules = 'read:errors manage:alerts admin:control';
 const admin = 'admin:control platform';
+const ProjectReport = lazy(() => import('./project-report'));
 const Operating = lazy(() => import('./operating'));
 const Segments = lazy(() => import('./segments').then((m) => ({ default: m.Segments })));
 const Pivot = lazy(() => import('./pivot').then((m) => ({ default: m.Pivot })));
@@ -132,6 +133,7 @@ const groups: [string, string, Page[]][] = [
     [
       ['insights', '数据概览', ChartPie, BusinessOverview, read],
       ['indicators', '经营目标', ChartColumn, Operating, read],
+      ['project-report', '项目报表', FileChartColumn, ProjectReport, read],
       ['boards', '自定义看板', LayoutGrid, Boards, monitored],
       ['jobs', '报告中心', FileChartColumn, Jobs, read],
     ],
@@ -781,6 +783,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                     'library',
                     'segments',
                     'accounts',
+                    'project-report',
                     'sql',
                   ].includes(page) && (
                     <Choice

@@ -864,6 +864,83 @@ describe('collector authentication and ingestion', () => {
     expect((await inject(app, { url: '/ready' })).statusCode).toBe(200);
   });
 });
+describe('scoped project reports', () => {
+  const url =
+    '/v1/analytics/project-report?environment=production&from=2026-10-31T00:00:00.000Z&to=2026-11-01T00:00:00.000Z';
+  function reportApp(service = 'web') {
+    const store = storeFixture();
+    const generate = vi.fn((rows: unknown[], range: { asOf: number }) => ({
+      title: 'Totals',
+      summary: [['Count', rows.length]],
+      notices: [],
+      sections: [{ title: 'Time', columns: ['Cutoff'], rows: [[range.asOf]] }],
+    }));
+    const config = createConfigManager(configuration(), { now: () => now });
+    const app = createQueryApi({
+      store,
+      config,
+      now: () => now,
+      cursorKeys: [{ id: 'current', secret: 's'.repeat(32) }],
+      projectReports: [
+        {
+          project_id: configuration().projects[0]!.id,
+          environment: 'production',
+          sources: [{ service, source: 'browser' }],
+          generate,
+        },
+      ],
+    });
+    apps.push(app);
+    return { app, generate, store };
+  }
+  it('binds to the authenticated project, pages only authorized events and returns aggregates', async () => {
+    const { app, store } = reportApp();
+    const read = vi.mocked(store.reader.findEvents);
+    const nextCursor = {
+      received_at: '2026-10-31T12:30:00.000Z',
+      service: 'web',
+      source: 'browser' as const,
+      id,
+    };
+    read.mockImplementation(async (query) => ({
+      itemsJson: JSON.stringify([{ name: 'private' }]),
+      queryId: 'q',
+      consistency: 'primary_committed',
+      range: { from: query.from, to: query.to },
+      nextCursor: query.after ? null : nextCursor,
+    }));
+    const response = await inject(app, { url, headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      report: { summary: [['Count', 2]], sections: [{ rows: [[now]] }] },
+    });
+    expect(JSON.stringify(response.json())).not.toContain('private');
+    expect(read.mock.calls[1]?.[0]).toMatchObject({
+      service: 'web',
+      source: 'browser',
+      after: nextCursor,
+    });
+    expect(read.mock.calls[0]?.[1].allowedKinds).toEqual(['event']);
+  });
+  it('does not load events if service, permission or time boundaries fail', async () => {
+    const { app, store } = reportApp('worker');
+    expect((await inject(app, { url, headers })).statusCode).toBe(403);
+    expect((await inject(app, { url, headers: writeHeaders })).statusCode).toBe(403);
+    expect(store.reader.findEvents).not.toHaveBeenCalled();
+    const allowed = reportApp();
+    expect(
+      (await inject(allowed.app, { url: url + '&as_of=2026-10-30T12:00:00.000Z', headers }))
+        .statusCode,
+    ).toBe(400);
+    expect(allowed.store.reader.findEvents).not.toHaveBeenCalled();
+  });
+  it('returns a distinct unconfigured state', async () => {
+    const { app, store } = setup(true);
+    expect((await inject(app, { url, headers })).json()).toEqual({ report: null });
+    expect(store.reader.findEvents).not.toHaveBeenCalled();
+  });
+});
+
 describe('audited queries and signed cursors', () => {
   it('passes every fixed event filter and the current service/category scope', async () => {
     const { app, store } = setup(true);

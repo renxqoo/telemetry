@@ -1,3 +1,4 @@
+import { loadProjectReports } from './project-report.js';
 import { constants } from 'node:fs';
 import { open, readFile } from 'node:fs/promises';
 import { z } from 'zod';
@@ -321,6 +322,7 @@ export async function startService(
       app = createCollector({ store, config, onMetricsSink, geoResolver });
     } else if (role === 'query') {
       app = createQueryApi({
+        projectReports: await loadProjectReports(env.TELEMETRY_PROJECT_REPORTS),
         console: consoleOptions(env, configSource),
         store,
         config,

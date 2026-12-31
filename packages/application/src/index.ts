@@ -1,4 +1,5 @@
 import { replayEnvelopeSchema, replayLimits } from '../../protocol/src/replay.js';
+import { runProjectReport, type ProjectReport } from './project-report.js';
 import { typeMap } from './event-quality.js';
 import { visualRequest, visualRelease } from './visual-rules.js';
 import { Hono } from 'hono';
@@ -127,6 +128,7 @@ export interface ApplicationOptions {
   geoResolver?: GeoResolver;
 }
 export interface QueryApiOptions extends ApplicationOptions {
+  projectReports?: ProjectReport[];
   console?: ConsoleOptions;
   cursorKeys: CursorKey[];
   adminTokenSha256?: string;
@@ -1405,6 +1407,26 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
       auditRetentionDays: configuration.retention.audit_days,
     };
   }
+
+  app.get('/v1/analytics/project-report', async (c) => {
+    const request = c.req.raw;
+    const { configuration, identity } = authorizeQueryIdentity(request, 'events');
+    const input = parseQueryStrings(request.url, new Set(['environment', 'from', 'to', 'as_of']));
+    const access = buildAccess(request, configuration, identity, input, 'events');
+    return jsonResponse(
+      await instance.operation(request, (op) =>
+        runProjectReport(
+          options.projectReports ?? [],
+          options.store.reader,
+          access,
+          input,
+          op,
+          instance.now(),
+          configuration.retention.event_days,
+        ),
+      ),
+    );
+  });
 
   for (const [kind, detailKind, allowedSet] of [
     ['events', 'event', eventsFilterSet],
