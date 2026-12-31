@@ -1,3 +1,4 @@
+import { pageRules } from '../../protocol/src/page.js';
 import { isSensitiveKey, redactText } from '../../protocol/src/index.js';
 import type { StoredEvent, IngestRejection, Properties } from '../../protocol/src/types.js';
 import { HttpError } from './errors.js';
@@ -105,7 +106,16 @@ function visualHealth(project: ProjectConfiguration, rows: StoredEvent[]) {
   }));
 }
 
-function geography(rows: StoredEvent[]) {
+function collection(rows: StoredEvent[], project: ProjectConfiguration) {
+  const views = new Set(pageRules(project.page_events).view);
+  const pages = {
+    views: 0,
+    reported: 0,
+    backfilled: 0,
+    insufficient_evidence: 0,
+    restricted: 0,
+    missing: 0,
+  };
   const sources = {
     proxy: 0,
     mmdb: 0,
@@ -124,6 +134,15 @@ function geography(rows: StoredEvent[]) {
   for (const row of rows) {
     if (row.source !== 'browser' || row.kind !== 'event') continue;
     browser_events++;
+    if (views.has(row.name)) {
+      pages.views++;
+      const status = row.context?.page_url_resolution;
+      if (row.context?.page_url) {
+        if (status === 'backfilled') pages.backfilled++;
+        else pages.reported++;
+      } else if (status === 'insufficient_evidence' || status === 'restricted') pages[status]++;
+      else pages.missing++;
+    }
     if (row.context?.country) country++;
     if (row.context?.region) region++;
     if (row.context?.city) city++;
@@ -134,14 +153,17 @@ function geography(rows: StoredEvent[]) {
   const attempted = browser_events - sources.reported - sources.unmarked;
   const resolved = sources.proxy + sources.mmdb;
   return {
-    browser_events,
-    country,
-    region,
-    city,
-    attempted,
-    resolved,
-    success_rate: attempted ? resolved / attempted : null,
-    sources,
+    pages,
+    geography: {
+      browser_events,
+      country,
+      region,
+      city,
+      attempted,
+      resolved,
+      success_rate: attempted ? resolved / attempted : null,
+      sources,
+    },
   };
 }
 
@@ -161,7 +183,9 @@ export function qualityReport(
     property?: string;
   }[] = [];
   function check(metric: Metrics, value: number, event?: string, property?: string) {
-    const threshold = thresholds?.[metric];
+    const threshold =
+      thresholds?.[metric] ??
+      (metric === 'country_missing_rate' || metric === 'page_url_missing_rate' ? 0.05 : undefined);
     if (threshold !== undefined && value >= threshold)
       alerts.push({ metric, value, threshold, event, property });
   }
@@ -266,8 +290,17 @@ export function qualityReport(
   for (const [name, value] of Object.entries(metrics)) check(name as Metrics, value);
   const inspected = details.reduce((n, row) => n + row.count, 0);
   const conforming = details.reduce((n, row) => n + row.conforming, 0);
+  const { pages, geography } = collection(rows, project);
+  if (geography.browser_events)
+    check(
+      'country_missing_rate',
+      (geography.browser_events - geography.country) / geography.browser_events,
+    );
+  if (pages.views)
+    check('page_url_missing_rate', (pages.views - pages.reported - pages.backfilled) / pages.views);
   return {
-    geography: geography(rows),
+    pages,
+    geography,
     compliance: {
       inspected,
       conforming,

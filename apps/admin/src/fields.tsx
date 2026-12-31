@@ -23,6 +23,8 @@ const optional: Record<string, Row> = {
   event_governance: { virtual_events: [], deduplicate: [], common_properties: {}, quality: {} },
   quality: {
     missing_rate: 0.05,
+    country_missing_rate: 0.05,
+    page_url_missing_rate: 0.05,
     type_errors: 1,
     unknown_events: 1,
     unknown_properties: 1,

@@ -147,8 +147,12 @@ export const geoResolutions = [
   'resolver_error',
 ] as const;
 export type GeoResolution = (typeof geoResolutions)[number];
+export const pageUrlResolutions = ['backfilled', 'insufficient_evidence', 'restricted'] as const;
 export interface StoredEvent extends TelemetryEvent {
-  context?: EventContext & { geo_resolution?: GeoResolution };
+  context?: EventContext & {
+    geo_resolution?: GeoResolution;
+    page_url_resolution?: (typeof pageUrlResolutions)[number];
+  };
   clock_skew_ms: number;
   project_id: string;
   environment: string;
@@ -356,6 +360,7 @@ export type AnalyticsMetricOp =
   | 'p99';
 
 export interface AnalyticsQueryRow {
+  page_url_gaps?: { insufficient_evidence: number; restricted: number; missing: number };
   page_title?: string;
   bucket?: string;
   group: Record<string, string>;

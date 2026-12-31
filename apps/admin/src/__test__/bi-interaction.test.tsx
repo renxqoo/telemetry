@@ -1,3 +1,4 @@
+import { CollectionAlert, UrlGaps } from '../collection-quality';
 import { arb, samples } from '../../../../tests/support/property.js';
 import Operating from '../operating';
 import { Replays } from '../replay';
@@ -2479,6 +2480,52 @@ it('renders a recorded interface behind the click and explains older outline-onl
       service: 'web',
       filters: { id: 'example', offset: 520 },
       request: async () => ({ chunks: [{ seq: 0, frames }] }),
+    },
+  );
+});
+
+it('shows current coverage incidents with the exact inspection window and separates historical gaps', async () => {
+  const focus = vi.fn(),
+    go = vi.fn();
+  await withScreen(
+    <>
+      <CollectionAlert />
+      <UrlGaps
+        data={{
+          rows: [{ page_url_gaps: { insufficient_evidence: 3, restricted: 2, missing: 1 } }],
+        }}
+      />
+      <QualityReport
+        data={{
+          ...archived,
+          pages: {
+            views: 10,
+            reported: 6,
+            backfilled: 3,
+            restricted: 1,
+            insufficient_evidence: 0,
+            missing: 0,
+          },
+        }}
+      />
+    </>,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('近 15 分钟采集告警');
+      expect(root.textContent).toContain('历史证据不足 3 条');
+      expect(root.textContent).toContain('页面 URL 覆盖率　90.00%');
+      expect(root.textContent).toContain('历史还原 3 条');
+      expect(root.textContent).toContain('国家或地区缺失率 25.00%');
+      await page.getByRole('button', { name: '查看质量巡检' }).click();
+      expect(go).toHaveBeenCalledWith('inspection');
+      expect(focus).toHaveBeenCalledWith({ from: range.from, to: range.to });
+    },
+    {
+      focus,
+      go,
+      request: async () => ({
+        range,
+        alerts: [{ metric: 'country_missing_rate', value: 0.25, threshold: 0.05 }],
+      }),
     },
   );
 });

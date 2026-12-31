@@ -1,3 +1,4 @@
+import { CollectionAlert } from './collection-quality';
 import { createRoot } from 'react-dom/client';
 import {
   lazy,
@@ -913,6 +914,7 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 </Button>
               </div>
             </div>
+            {!blocked && environment && can('read:events') && <CollectionAlert />}
             <Failure error={error} />
             {blocked ? (
               <p className="warn">链接的服务、权限或时间范围无效，请从侧栏选择可访问页面。</p>

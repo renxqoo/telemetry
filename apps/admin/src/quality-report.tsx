@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { AlertTriangle, ShieldCheck, ArrowUpRight } from 'lucide-react';
 import { DataTable, Button, Panel, useApp, Empty } from './common';
 import { display, type Row } from './model';
+import { PageCoverage } from './collection-quality';
 import { GeographyQuality } from './geography';
 import { eventLabel } from './bi-data';
 
@@ -13,6 +14,8 @@ const issues: Record<string, string> = {
   silent_rules: '无触发规则',
   invalid_rules: '异常规则',
   rejected_events: '拒收事件',
+  country_missing_rate: '国家或地区缺失率',
+  page_url_missing_rate: '页面 URL 缺失率',
   missing_rate: '字段缺失率',
   drift_rate: '变化幅度',
 };
@@ -82,6 +85,7 @@ export function QualityReport({
       <small>
         质量分按已采集业务事件的合规占比计算。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本和地域覆盖率单独统计。
       </small>
+      {data.pages && <PageCoverage data={data.pages} />}
       {data.geography && <GeographyQuality data={data.geography} />}
       {detailed && (
         <div className="row">

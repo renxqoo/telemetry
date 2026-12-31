@@ -2250,3 +2250,32 @@ it('does not lose control exposure or errors on the login portion of a page or c
     (await request('analytics/journey', { ...input, user_id: signed.user_id })).overview,
   ).toMatchObject({ session_count: 1, returning_sessions: 0 });
 });
+
+it('unresolved URL causes conserve event counts across actor and percentile aggregation', async () => {
+  const context = { device_id: 'one' };
+  const history = { ...context, page_url_resolution: 'insufficient_evidence' };
+  const restricted = { ...context, page_url_resolution: 'restricted' };
+  await send([
+    event('gap_check', 21, context, { cost: 1 }),
+    event('gap_check', 22, history, { cost: 2 }),
+    event('gap_check', 23, restricted, { cost: 3 }),
+  ]);
+  for (const metric of ['count', 'p95']) {
+    const result = await request('analytics/query', {
+      ...range,
+      event_name: 'gap_check',
+      time_field: 'occurred_at',
+      metric,
+      ...(metric === 'p95' && { metric_property: 'cost' }),
+      group_by: ['page_url'],
+    });
+    expect(result.rows).toMatchObject([
+      {
+        group: { page_url: 'unknown' },
+        event_count: 3,
+        unique_users: 1,
+        page_url_gaps: { insufficient_evidence: 1, restricted: 1, missing: 1 },
+      },
+    ]);
+  }
+});

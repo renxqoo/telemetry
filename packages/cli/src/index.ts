@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
 import {
   geoResolutions,
+  pageUrlResolutions,
   formatCsvCell,
   isValidInstant,
   projectIdSchema,
@@ -337,9 +338,19 @@ function isStoredEvent(value: unknown): value is StoredEvent {
     'error',
   ] as const)
     if (event[key] !== undefined) fields[key] = event[key];
-  if (event.context && Object.hasOwn(event.context, 'geo_resolution')) {
-    const { geo_resolution, ...clientContext } = event.context;
-    if (!geo_resolution || !geoResolutions.includes(geo_resolution)) return false;
+  if (
+    event.context &&
+    (Object.hasOwn(event.context, 'geo_resolution') ||
+      Object.hasOwn(event.context, 'page_url_resolution'))
+  ) {
+    const { geo_resolution, page_url_resolution, ...clientContext } = event.context;
+    if (geo_resolution !== undefined && !geoResolutions.includes(geo_resolution)) return false;
+    if (
+      page_url_resolution !== undefined &&
+      (!pageUrlResolutions.includes(page_url_resolution) ||
+        (page_url_resolution === 'backfilled') !== !!clientContext.page_url)
+    )
+      return false;
     fields.context = clientContext;
   }
   try {
@@ -472,6 +483,8 @@ const exportCsvColumns = [
   'tab_id',
   'tab_seq',
   'geo_resolution',
+  'page_url',
+  'page_url_resolution',
 ] as const;
 function storedEventToCsvLine(event: StoredEvent): string {
   const ctx = event.context;
@@ -508,6 +521,8 @@ function storedEventToCsvLine(event: StoredEvent): string {
     ctx?.tab_id ?? '',
     ctx?.tab_seq ?? '',
     ctx?.geo_resolution ?? '',
+    ctx?.page_url ?? '',
+    ctx?.page_url_resolution ?? '',
   ];
   if (event.kind === 'log')
     values.push(event.level, ctx?.request_id ?? '', ctx?.trace_id ?? '', ctx?.span_id ?? '');

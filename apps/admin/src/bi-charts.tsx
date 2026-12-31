@@ -1,3 +1,4 @@
+import { UrlGaps } from './collection-quality';
 import { Geography } from './geography';
 import { ChangeReview } from './change-review';
 import { useState } from 'react';
@@ -696,6 +697,7 @@ export function BiReport({
                 </button>
               )}
             </div>
+            {dims.includes('page_url') && <UrlGaps data={groups} />}
             <ChangeReview
               data={groups}
               dims={dims}

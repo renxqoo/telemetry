@@ -918,6 +918,11 @@ it('browser export preserves server-enriched location evidence and page keys wit
   expect(await readFile(join(dir, 'rows'), 'utf8')).toContain(
     '00112233-4455-4677-8899-aabbccddeeff',
   );
+  Object.assign(record.context, { page_url_resolution: 'backfilled' });
+  expect(await save('no-link')).toBe(3);
+  Object.assign(record.context, { page_url: 'https://example.org/demo' });
+  expect(await save('restored', 'csv')).toBe(0);
+  expect(await readFile(join(dir, 'restored'), 'utf8')).toContain('https://example.org/demo');
   Object.assign(record.context, { geo_resolution: 'fake' });
   expect(await save('invalid')).toBe(3);
   Object.assign(record.context, { geo_resolution: 'proxy', untrusted: true });

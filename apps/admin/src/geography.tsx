@@ -151,7 +151,9 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
                   {showSources ? '收起解析来源' : '查看解析来源'}
                 </Button>
               </div>
-              {showSources && <GeographySources refreshKey={refreshKey} />}
+              {(showSources || missing > 0) && (
+                <GeographySources expanded={showSources} refreshKey={refreshKey} />
+              )}
               {missing > 0 && (
                 <Button size="sm" variant="ghost" onClick={() => go('inspection')}>
                   排查地域缺失 <ArrowUpRight />
@@ -172,7 +174,7 @@ const reasons: Record<string, string> = {
   no_match: '地址未命中',
   resolver_error: '解析异常',
 };
-function GeographySources({ refreshKey }: { refreshKey: number }) {
+function GeographySources({ refreshKey, expanded }: { refreshKey: number; expanded: boolean }) {
   const { session, project, scope, range, request } = useApp();
   const field = 'ctx.geo_resolution';
   const body = {
@@ -205,6 +207,19 @@ function GeographySources({ refreshKey }: { refreshKey: number }) {
           sources[code] = (sources[code] ?? 0) + row.event_count;
           if (code !== 'reported' && code !== 'unmarked') attempted += row.event_count;
         }
+        if (!expanded)
+          return (
+            <small>
+              {[
+                ...Object.entries(reasons).map(([key, label]) =>
+                  sources[key] ? label + ' ' + display(sources[key]) + ' 条' : null,
+                ),
+                sources.unmarked ? '历史或未标记 ' + display(sources.unmarked) + ' 条' : null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || '部分记录仅有上级地域信息'}
+            </small>
+          );
         const resolved = (sources.proxy ?? 0) + (sources.mmdb ?? 0);
         return (
           <section className="geo-quality" aria-label="地域解析来源">

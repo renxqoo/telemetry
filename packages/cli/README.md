@@ -83,7 +83,7 @@ See [activity](../../docs/ACTIVITY.md) for permission requirements, time anchors
 
 ## Operating analytics
 
-CSV event exports include `page_key`, `content_id`, `page_view_id`, `tab_id`, `tab_seq` and `geo_resolution`. Empty values indicate missing context.
+CSV event exports include `page_key`, `content_id`, `page_view_id`, `tab_id`, `tab_seq` `geo_resolution`, `page_url` and `page_url_resolution`. Empty values indicate missing context.
 
 Use `analytics preview` for a draft definition and `analytics migration` for an owned saved report. Supply the current revision for the draft and the current result version for the report. Follow the [migration procedure](../../docs/ANALYTICS-JOBS.md#历史报告和看板切换) before applying or sealing a change. The `growth` object in an unfiltered indicators report separates period revenue and registration cohort LTV by currency.
 

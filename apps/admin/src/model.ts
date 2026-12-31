@@ -136,6 +136,8 @@ export const labels: Record<string, string> = {
   threshold: '阈值',
   min_duration_ms: '最短停留毫秒',
   quality: '质量阈值',
+  country_missing_rate: '国家或地区缺失率',
+  page_url_missing_rate: '页面 URL 缺失率',
   missing_rate: '缺失率',
   type_errors: '类型错误数',
   unknown_events: '未知事件数',

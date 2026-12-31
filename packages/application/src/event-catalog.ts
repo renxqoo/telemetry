@@ -79,6 +79,8 @@ const governance = z.strictObject({
   quality: z
     .strictObject({
       missing_rate: rate,
+      country_missing_rate: rate,
+      page_url_missing_rate: rate,
       type_errors: metricCount,
       unknown_events: metricCount,
       unknown_properties: metricCount,

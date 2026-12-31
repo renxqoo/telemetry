@@ -2203,6 +2203,12 @@ LIMIT $10`,
           groupAliases.push({ alias, field });
         }
 
+        const gapCounts = groupBy.includes('page_url')
+          ? ['insufficient_evidence', 'restricted'].map((reason) => ({
+              reason,
+              sql: `count(*) FILTER (WHERE e.context->>'page_url_resolution'='${reason}') AS ${reason}`,
+            }))
+          : [];
         const actorExpr = actorExprSql;
         const canTwoStage =
           input.metric === 'count' ||
@@ -2263,7 +2269,7 @@ LIMIT $10`,
             ? `${outerGroupSelects.join(', ')}, `
             : '';
           sqlText = `WITH per_actor AS (
- SELECT ${innerSelectPrefix}${actorExpr} AS actor, count(*)::bigint AS event_count${innerExtra}
+ SELECT ${innerSelectPrefix}${actorExpr} AS actor, count(*)::bigint AS event_count${innerExtra}${gapCounts.map((g) => ', ' + g.sql).join('')}
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
  ${needsProfile ? profileJoinSql : ''}
@@ -2272,7 +2278,7 @@ LIMIT $10`,
 )
 SELECT ${outerSelectPrefix}${outerMetricSql} AS metric_value,
  COALESCE(sum(event_count), 0)::bigint AS event_count,
- count(actor)::bigint AS unique_users
+ count(actor)::bigint AS unique_users${gapCounts.map(({ reason }) => `, sum(${reason}) AS ${reason}`).join('')}
 FROM per_actor
 ${outerGroupClause}
 ORDER BY ${rowOrder}
@@ -2294,6 +2300,7 @@ LIMIT $${params.length}`;
           }
           const selectCols = [
             ...innerGroupSelects,
+            ...gapCounts.map((g) => g.sql),
             `${metricSql} AS metric_value`,
             'count(*)::bigint AS event_count',
             `count(DISTINCT ${actorExpr})::bigint AS unique_users`,
@@ -2375,6 +2382,16 @@ ORDER BY period.is_previous, ${rowOrder}`;
               : {}),
             group,
             ...(page_title && { page_title: String(page_title) }),
+            ...(group.page_url === 'unknown' && {
+              page_url_gaps: {
+                insufficient_evidence: Number(row.insufficient_evidence),
+                restricted: Number(row.restricted),
+                missing:
+                  Number(row.event_count) -
+                  Number(row.insufficient_evidence) -
+                  Number(row.restricted),
+              },
+            }),
             value: numericVal,
             event_count: Number(row.event_count ?? 0),
             unique_users: Number(row.unique_users ?? 0),
