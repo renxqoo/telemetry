@@ -13,6 +13,7 @@ function labFixture(origin: string) {
   project.name = 'Ego Lab';
   project.policy_mode = 'standard';
   project.browser_keys[0].allow_replay = true;
+  project.browser_keys[0].allow_visual_replay = true;
   project.browser_keys[0].key = 'pub_ego_lab';
   project.service_accounts[1].permissions.push('read:replays');
   const text = { type: 'string', nullable: false } as const,

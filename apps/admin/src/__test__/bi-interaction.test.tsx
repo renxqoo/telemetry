@@ -1,5 +1,6 @@
 import { arb, samples } from '../../../../tests/support/property.js';
 import Operating from '../operating';
+import { Replays } from '../replay';
 import { JourneyRows, GoalRows } from '../operating-report';
 import { Geography } from '../geography';
 import { People } from '../operations';
@@ -2442,6 +2443,42 @@ it('isolates tab details, explains linked origins and jumps to the matched opera
         path === 'replays/locate' && q.event_id === 'action' && q.service === 'web'
           ? { status: 'matched', replay_id: 'clip', offset_ms: 320 }
           : {},
+    },
+  );
+});
+
+it('renders a recorded interface behind the click and explains older outline-only frames without blanking on a page switch', async () => {
+  const layout = { type: 'layout', width: 240, height: 160, scroll_x: 0, scroll_y: 0, boxes: [] };
+  const webp = 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA';
+  const frames = [
+    { ...layout, t: 0 },
+    { ...layout, webp, t: 500 },
+    { type: 'click', t: 520, x: 23, y: 70 },
+    { type: 'navigate', t: 550 },
+    { ...layout, width: 320, webp, t: 660 },
+    { type: 'end', t: 680 },
+  ];
+  await withScreen(
+    <Replays />,
+    async (host) => {
+      await expect.poll(() => host.textContent).toContain('脱敏界面回放');
+      expect(host.querySelector('image')?.getAttribute('href')).toBe(
+        'data:image/webp;base64,' + webp,
+      );
+      expect(host.querySelector('circle')?.getAttribute('cx')).toBe('23');
+      await page.getByRole('button', { name: '后退 5 秒' }).click();
+      await expect.poll(() => host.textContent).toContain('仅保存了布局轮廓');
+      expect(host.querySelector('image')).toBeNull();
+      await page.getByText('点击与切页', { exact: true }).click();
+      await page.getByRole('button', { name: /· 切页/ }).click();
+      await expect
+        .poll(() => host.querySelector('.replay')?.getAttribute('viewBox'))
+        .toBe('0 0 320 160');
+    },
+    {
+      service: 'web',
+      filters: { id: 'example', offset: 520 },
+      request: async () => ({ chunks: [{ seq: 0, frames }] }),
     },
   );
 });

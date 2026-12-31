@@ -19,6 +19,8 @@ let playing = false;
 let active = -1;
 let lastTick = 0;
 let animation;
+let image;
+let imageLayout;
 
 function format(ms) {
   const whole = Math.floor(ms / 1000);
@@ -155,6 +157,16 @@ function draw() {
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0,0,layout.width,layout.height);
   if (state.navigating || state.hidden) return;
+  if(layout.webp) {
+    if(imageLayout !== layout) {
+      if(image) image.onload = null;
+      imageLayout = layout;
+      image = new Image();
+      image.onload = () => { if(states[active].layout===layout) draw() };
+      image.src = 'data:image/webp;base64,' + layout.webp;
+    }
+    if(image.complete && image.naturalWidth) ctx.drawImage(image,0,0,layout.width,layout.height);
+  }
   for (const box of layout.boxes) drawBox(box, layout.scroll_x - state.x, layout.scroll_y - state.y);
   drawPointer(state, scale);
 }
@@ -177,6 +189,11 @@ function makeRow(index) {
   button.append(at, dot, labels[frame.type], details);
   button.onclick = () => {
     setPlaying(false);
+    if (frame.type === 'navigate') {
+      const next = frames.findIndex((item, i) =>
+        i > index && ['layout', 'navigate', 'hidden'].includes(item.type));
+      if (frames[next]?.type === 'layout') return update(frames[next].t, next);
+    }
     update(frame.t, index);
   };
   return button;

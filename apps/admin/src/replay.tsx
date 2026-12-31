@@ -146,7 +146,7 @@ function Player({ id, offset }: { id: string; offset: number }) {
   const scroll = frames.findLast((f) => f.type === 'scroll' && f.t <= position && f.t >= frame?.t);
   return (
     <Panel
-      name="脱敏布局回放"
+      name={frame?.webp ? '脱敏界面回放' : '布局轮廓回放'}
       tools={
         <Button variant="outline" onClick={() => go('replays')}>
           返回
@@ -161,6 +161,14 @@ function Player({ id, offset }: { id: string; offset: number }) {
               <Empty text="页面在后台" />
             ) : frame ? (
               <svg viewBox={'0 0 ' + frame.width + ' ' + frame.height} className="replay">
+                {frame.webp && (
+                  <image
+                    href={'data:image/webp;base64,' + frame.webp}
+                    width={frame.width}
+                    height={frame.height}
+                    preserveAspectRatio="none"
+                  />
+                )}
                 {frame.boxes.map((b: Row, i: number) => (
                   <rect
                     key={i}
@@ -198,6 +206,13 @@ function Player({ id, offset }: { id: string; offset: number }) {
               </svg>
             ) : (
               <Empty text="当前位置没有可用布局" />
+            )}
+            {frame && (
+              <small>
+                {frame.webp
+                  ? '录制时的公开界面 · 未公开的文字与敏感区域已遮挡'
+                  : '此帧仅保存了布局轮廓，无法恢复原始界面'}
+              </small>
             )}
             <input
               aria-label="时间轴"
@@ -250,6 +265,18 @@ function Player({ id, offset }: { id: string; offset: number }) {
                         size="sm"
                         onClick={() => {
                           play(false);
+                          if (f.type === 'navigate') {
+                            const start = frames.indexOf(f);
+                            const next = frames.find(
+                              (item, index) =>
+                                index > start &&
+                                ['layout', 'navigate', 'hidden'].includes(item.type),
+                            );
+                            if (next?.type === 'layout') {
+                              seek(next.t);
+                              return;
+                            }
+                          }
                           seek(f.t);
                         }}
                       >

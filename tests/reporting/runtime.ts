@@ -70,6 +70,7 @@ async function launch(
   project.service_accounts[1]!.permissions.push('manage:issues', 'manage:alerts');
   if (replayEnabled) {
     project.browser_keys[0]!.allow_replay = true;
+    project.browser_keys[0]!.allow_visual_replay = true;
     project.service_accounts[1]!.permissions.push('read:replays', 'delete:replays');
   }
   if (limitedBrowser) project.browser_ip_quota = { events_per_second: 1, burst: 1 };

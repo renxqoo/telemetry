@@ -201,6 +201,7 @@ const project = z.strictObject({
       origins: z.array(origin).min(1),
       allow_logs: z.boolean().optional(),
       allow_replay: z.boolean().optional(),
+      allow_visual_replay: z.boolean().optional(),
     }),
   ),
   service_accounts: z.array(account),

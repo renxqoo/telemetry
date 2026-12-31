@@ -350,6 +350,7 @@ export const productCommandOptions: Record<string, string[]> = {
     'origins',
     'key',
     'allow_replay',
+    'allow_visual_replay',
     'credentials',
   ],
   'keys revoke-browser': ['project', 'key', 'credentials'],
@@ -1317,10 +1318,19 @@ export async function runProductCommand(
     if (!projectIdSchema.safeParse(options.project).success) helpers.fail('Invalid project ID.', 2);
     if (options.allow_replay !== undefined && !['true', 'false'].includes(options.allow_replay))
       helpers.fail('Invalid --allow_replay (true or false).', 2);
+    if (
+      options.allow_visual_replay !== undefined &&
+      (!['true', 'false'].includes(options.allow_visual_replay) ||
+        (options.allow_visual_replay === 'true' && options.allow_replay !== 'true'))
+    )
+      helpers.fail('Visual replay requires --allow_replay true and a boolean value.', 2);
     const body: Record<string, unknown> = {
       environment: options.environment,
       service: options.service,
       origins: splitCsv(options.origins!),
+      ...(options.allow_visual_replay !== undefined
+        ? { allow_visual_replay: options.allow_visual_replay === 'true' }
+        : {}),
       ...(options.allow_replay !== undefined
         ? { allow_replay: options.allow_replay === 'true' }
         : {}),

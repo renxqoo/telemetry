@@ -15,8 +15,11 @@ test('lab keeps browser sessions separate and links exposures, generated artwork
   const read = async (name: string) =>
     JSON.parse((await row(name).locator('pre').textContent()) ?? 'null');
   await page.goto(origin + '/studio?window=A');
-  await expect(row('element_expose')).toHaveCount(1);
-  const exposure = await read('element_expose');
+  const artwork = /"rule_id"\s*:\s*"artwork"/;
+  await expect(row('element_expose')).toHaveCount(9);
+  const rule = row('element_expose').filter({ hasText: artwork });
+  await expect(rule).toHaveCount(1);
+  const exposure = JSON.parse((await rule.locator('pre').textContent())!);
   expect(exposure.properties).toMatchObject({ rule_id: 'artwork', rule_version: 1 });
   expect(exposure.properties.duration_ms).toBeGreaterThanOrEqual(300);
   expect(exposure.properties.visible_ratio).toBeGreaterThanOrEqual(0.5);
@@ -69,6 +72,7 @@ test('lab keeps browser sessions separate and links exposures, generated artwork
   await page.getByText('定位到错误发生时刻', { exact: false }).click();
   const player = await popup;
   await expect(player.getByRole('button', { name: /跳至错误发生位置/ })).toBeVisible();
+  await expect(player.getByText('离线查看 · 脱敏界面与操作')).toBeVisible();
   await player.close();
   const other = await context.newPage();
   await other.goto(origin + '/studio?window=B');
@@ -78,6 +82,7 @@ test('lab keeps browser sessions separate and links exposures, generated artwork
     (await other
       .locator('#feed details')
       .filter({ hasText: 'element_expose' })
+      .filter({ hasText: artwork })
       .locator('pre')
       .textContent()) ?? 'null',
   );

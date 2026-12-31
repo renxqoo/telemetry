@@ -83,6 +83,18 @@ it('keeps replay opt-in at key creation and separates consented browser writes, 
     expect(created.statusCode, created.body).toBe(201);
     expect(created.json()).toMatchObject({ allow_replay: true });
     const body = { ...base, project_key: created.json().key, chunk };
+    const webp = 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA';
+    const visual = { ...body, chunk: { ...chunk, frames: [{ ...first, boxes: [], webp }] } };
+    expect((await upload(visual)).statusCode).toBe(403);
+    const tooLarge = Buffer.from(webp, 'base64');
+    tooLarge.writeUInt16LE(4000, 26);
+    for (const invalid of ['data:text/html,hello', tooLarge.toString('base64'), webp + 'AAAA']) {
+      const bad = await upload({
+        ...body,
+        chunk: { ...chunk, frames: [{ ...first, webp: invalid }] },
+      });
+      expect(bad.statusCode).toBe(400);
+    }
     expect(
       (await inject(collector, { method: 'OPTIONS', url: endpoint, headers: { origin } })).headers[
         'access-control-allow-origin'

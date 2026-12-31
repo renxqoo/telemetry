@@ -12,6 +12,7 @@ import { replayUploader, type ReplayPart } from './replay-upload.js';
 
 export interface SessionReplayOptions {
   consent: true;
+  visual?: boolean;
   flushIntervalMs?: number;
   layoutIntervalMs?: number;
   moveIntervalMs?: number;
@@ -93,7 +94,8 @@ export function startSessionReplay(
   const started = performance.now();
   const now = () =>
     Math.min(replayLimits.durationMs, Math.max(0, Math.floor(performance.now() - started)));
-  const initial = captureLayout(0);
+  const visual = options.visual === true;
+  const initial = captureLayout(0, visual);
   if (!replayEnvelopeSchema.safeParse(envelope(0, [initial])).success)
     throw new Error('Invalid replay identity or configuration');
   const reserved = utf8Bytes(
@@ -221,6 +223,7 @@ export function startSessionReplay(
     duration = setTimeout(() => finish('duration_limit'), replayLimits.durationMs);
     flushLayout = observeReplay({
       initial,
+      visual,
       signal: capture.signal,
       layoutIntervalMs,
       moveIntervalMs,

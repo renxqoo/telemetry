@@ -40,7 +40,7 @@
         </div>
       </section>
       <div class="grid">
-        <div class="left">
+        <div class="left" data-telemetry-replay="public">
           <article>
             <div class="paneltop">
               <h2>图形工坊</h2>
@@ -84,7 +84,9 @@
               <h2><span id="recorddot"></span>行为回放</h2>
               <button id="record">同意并开始录制</button>
             </div>
-            <p class="muted">只录制本页的布局轮廓和交互轨迹，不录入文字或输入值。</p>
+            <p class="muted">
+              录制工坊的公开文字、图片与操作轨迹。账号、输入区和入库记录将被遮挡。
+            </p>
             <div data-telemetry-ignore class="rowtop">
               <span id="recordstate">未录制</span
               ><a id="play" target="_blank" rel="noopener" hidden>播放本次录制 ↗</a>

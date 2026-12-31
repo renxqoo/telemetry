@@ -159,6 +159,15 @@ it('keeps browser replay permission opt-in and sends explicit false as a boolean
       ...(value ? { allow_replay: value === 'true' } : {}),
     });
   }
+  const visual = await command([
+    ...args,
+    '--allow_replay',
+    'true',
+    '--allow_visual_replay',
+    'true',
+  ]);
+  expect(visual.calls[0].body).toMatchObject({ allow_replay: true, allow_visual_replay: true });
+  expect((await command([...args, '--allow_visual_replay', 'true'])).code).toBe(2);
   const invalid = await command([...args, '--allow_replay', 'yes']);
   expect(invalid.code).toBe(2);
   expect(invalid.calls).toHaveLength(0);

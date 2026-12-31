@@ -856,6 +856,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
     }
     if (
       !entry.key.allow_replay ||
+      (!entry.key.allow_visual_replay && chunk.frames.some((f) => f.type === 'layout' && f.webp)) ||
       entry.key.environment !== environment ||
       entry.key.service !== service
     )

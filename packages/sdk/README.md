@@ -96,7 +96,8 @@ const result = await recording.stop();
 ```
 
 - 撤回授权时立即调用 `recording.revoke()`，中止在途请求、丢弃待发数据并解除监听。已送达的数据不会被撤回。`reset()`、身份或会话改变、停用或关闭客户端也会撤销录制。正常结束请先等待 `recording.stop()` 再关闭客户端。再次开始会生成新的回放 ID。
-- 仅记录可见区域内的元素类别与几何框、指针移动和点击坐标、滚动位置、页面显隐、导航和结束标记。不会采集文字、输入值、键盘、链接、DOM 标识、图片内容或业务请求。表单、可编辑区域、内嵌文档和含 `data-telemetry-ignore`、`data-telemetry-mask` 或 `data-telemetry-sensitive` 的子树会被跳过。请用这些标记排除其他敏感区域。会话和可选设备 ID 沿用客户端，已登录时需使用不透明用户 ID（如 `user_123`），邮箱、疑似电话或敏感凭据等不安全的 ID 会导致启动失败。
+- 默认仅记录可见区域内的元素类别与几何框、指针移动和点击坐标、滚动位置、页面显隐、导航和结束标记。不会采集文字、输入值、键盘、链接、DOM 标识、图片内容或业务请求。表单、可编辑区域、内嵌文档和含 `data-telemetry-ignore`、`data-telemetry-mask` 或 `data-telemetry-sensitive` 的子树会被跳过。请用这些标记排除其他敏感区域。会话和可选设备 ID 沿用客户端，已登录时需使用不透明用户 ID（如 `user_123`），邮箱、疑似电话或敏感凭据等不安全的 ID 会导致启动失败。
+- [脱敏界面回放](../../docs/REPLAY.md)需要浏览器标识同时开启 `allow_replay` 和 `allow_visual_replay`。取得相应同意后使用 `startSessionReplay(client, { consent: true, visual: true })`。SDK 自动绘制可见区域，只有标记为 `data-telemetry-replay="public"` 的子树才会显示文字与同源图片。请检查动态内容，并用 `data-telemetry-mask` 排除账号、订单等私有数据。表单等排除规则优先。
 - 使用客户端的项目、环境、服务、端点和传输选项。支持根地址或带可选路径前缀的 `/v1/ingest/browser`，向同前缀的 `/v1/ingest/replay` 发送不带凭据的 JSON。没有明确同意、客户端不可用、干跑模式或端点不兼容时启动会抛错。
 - `moveIntervalMs` 默认 50 毫秒，最小 16 毫秒。`layoutIntervalMs` 默认 250 毫秒，最小 100 毫秒。窗口大小、DOM 或滚动变化会触发合并采样。每次最多遍历 800 个元素，保留 160 个框。`flushIntervalMs` 默认 5 秒，最小 250 毫秒。三个间隔均接收不超过 60000 的整数毫秒数。页面隐藏时尽力发送，离页时尝试结束，浏览器关闭可能导致分片丢失。
 - 仅在内存中缓存，最多 8 个分片，每片不超过 32 KiB 和 64 帧。达到 30 分钟、512 片或队列上限时自动结束。按序重试同一分片，只有匹配回放 ID 和序号的 `stored` 或 `already_present` 响应才算成功。

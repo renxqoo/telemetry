@@ -34,7 +34,7 @@ Both formats check every span against the requested environment and any specifie
 
 ## Offline session replay
 
-The commands use the same protected credentials as other telemetry queries. Scope every request to one environment and service. Use `read:replays` for list, get and play. Deletion requires `delete:replays`. To allow browser recording, include `--allow_replay true` when creating the browser key. The flag also accepts `false`. Omitting the flag leaves that field out of the request.
+The commands use the same protected credentials as other telemetry queries. Scope every request to one environment and service. Use `read:replays` for list, get and play. Deletion requires `delete:replays`. To allow browser recording, include `--allow_replay true` when creating the browser key. Add `--allow_visual_replay true` alongside it for [visual recording](../../docs/REPLAY.md). Both flags accept `false`. Omitted flags leave their fields out of the request.
 
 ```sh
 bun packages/cli/src/main.ts keys create-browser --project <project-uuid> --environment production --service web --origins https://app.example.com --allow_replay true
@@ -47,7 +47,7 @@ bun packages/cli/src/main.ts replays play --environment production --service web
 
 `play` follows pages automatically. It checks the initial summary against every page, validates chunk and frame order and confirms that the final counts, duration and end state match. A changing recording or a gap stops the export before any file is created. Retry once recording is stable. A stable recording without an end marker produces a snapshot marked 未结束. A recording is limited to 512 chunks and 30 minutes.
 
-Open the new HTML file in a browser. It runs offline with Simplified Chinese controls for playback, speed, seeking and jumping to individual events. It renders geometry, pointer movement, clicks, scrolling, navigation and page visibility. It contains no page text, URLs, credentials, user, device, session or replay identifiers. Layout and timing can still be sensitive. Choose an absolute `.html` path in a private directory. The CLI creates it exclusively with mode 0600 and refuses to overwrite existing files.
+Open the new HTML file in a browser. It runs offline with Simplified Chinese controls for playback, speed, seeking and jumping to individual events. It renders layouts, pointer movement, clicks, scrolling, navigation and page visibility. Visual recordings embed WebP frames that may show public text and images. Treat the file as sensitive. The export omits user, device, session and replay metadata. Choose an absolute `.html` path in a private directory. The CLI creates it exclusively with mode 0600 and refuses to overwrite existing files.
 
 To delete a server recording, run `replays delete --environment production --service web --id <replay-uuid>`. Delete downloaded files separately.
 

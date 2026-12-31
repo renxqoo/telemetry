@@ -98,7 +98,7 @@ export function renderReplay(frames: ReplayFrame[], ended: boolean, errorOffset?
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; script-src 'sha256-${digest(playerScript)}'; style-src 'sha256-${digest(style)}'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; base-uri 'none'; form-action 'none'; script-src 'sha256-${digest(playerScript)}'; style-src 'sha256-${digest(style)}'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>行为回放 · 离线查看</title>
 <style>${style}</style>
@@ -107,7 +107,7 @@ export function renderReplay(frames: ReplayFrame[], ended: boolean, errorOffset?
 <main>
 <header>
   <div class="brand"><div class="mark" aria-hidden="true"><i class="triangle"></i></div>
-    <div><h1>行为回放</h1><p class="sub">离线查看 · 仅还原页面轮廓和操作</p></div>
+    <div><h1>行为回放</h1><p class="sub">离线查看 · ${frames.some((f) => f.type === 'layout' && f.webp) ? '脱敏界面与操作' : '布局轮廓与操作'}</p></div>
   </div>
   <div class="meta"><span><strong id="pages"></strong>个页面</span><span><strong id="clicks"></strong>次点击</span><span>时长 <strong id="length"></strong></span></div>
 </header>

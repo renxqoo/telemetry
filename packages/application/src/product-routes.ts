@@ -711,16 +711,19 @@ function registerScopes(
       throw new HttpError('invalid_request');
   }
 }
-const browserKeyCreateSchema = z.strictObject({
-  display_name: credentialName,
-  registration,
-  key: z.string().min(1).max(128).optional(),
-  environment: z.string().min(1).max(32),
-  service: z.string().min(1).max(64),
-  origins: z.array(z.string().min(1)).min(1),
-  allow_logs: z.boolean().optional(),
-  allow_replay: z.boolean().optional(),
-});
+const browserKeyCreateSchema = z
+  .strictObject({
+    display_name: credentialName,
+    registration,
+    key: z.string().min(1).max(128).optional(),
+    environment: z.string().min(1).max(32),
+    service: z.string().min(1).max(64),
+    origins: z.array(z.string().min(1)).min(1),
+    allow_logs: z.boolean().optional(),
+    allow_replay: z.boolean().optional(),
+    allow_visual_replay: z.boolean().optional(),
+  })
+  .refine((key) => !key.allow_visual_replay || key.allow_replay);
 
 const serviceAccountCreateSchema = z.strictObject({
   display_name: credentialName,
@@ -2729,6 +2732,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       origins: body.origins,
       ...(body.allow_logs !== undefined ? { allow_logs: body.allow_logs } : {}),
       ...(body.allow_replay !== undefined ? { allow_replay: body.allow_replay } : {}),
+      ...(body.allow_visual_replay !== undefined
+        ? { allow_visual_replay: body.allow_visual_replay }
+        : {}),
     });
     const updated = await commitControlChange(
       request,
@@ -2749,6 +2755,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
         origins: body.origins,
         ...(body.allow_logs !== undefined ? { allow_logs: body.allow_logs } : {}),
         ...(body.allow_replay !== undefined ? { allow_replay: body.allow_replay } : {}),
+        ...(body.allow_visual_replay !== undefined
+          ? { allow_visual_replay: body.allow_visual_replay }
+          : {}),
         dsn,
       },
       201,

@@ -269,6 +269,7 @@ el('record').onclick = async () => {
       el('play').hidden = true;
       recording = startSessionReplay(client, {
         consent: true,
+        visual: true,
         flushIntervalMs: 1300,
         layoutIntervalMs: 250,
       });

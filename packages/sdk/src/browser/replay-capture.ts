@@ -1,4 +1,5 @@
 import { replayLimits, type ReplayBox, type ReplayFrame } from '../../../protocol/src/replay.js';
+import { captureVisual } from './replay-visual.js';
 import { watchBrowserNavigation } from '../browser-env.js';
 
 const excluded = [
@@ -67,10 +68,24 @@ function geometry(node: Element) {
   const radius = pixel(parseFloat(style.borderTopLeftRadius), 64);
   return { tone, radius, fixed: style.position === 'fixed' ? (true as const) : undefined };
 }
-export function captureLayout(t: number): Layout {
+export function captureLayout(t: number, visual: boolean): Layout {
   const width = Math.max(1, pixel(window.innerWidth, replayLimits.viewport));
   const height = Math.max(1, pixel(window.innerHeight, replayLimits.viewport));
   const boxes: ReplayBox[] = [];
+  const scroll = scrollPosition();
+  const frame = {
+    type: 'layout' as const,
+    t,
+    width,
+    height,
+    scroll_x: scroll.x,
+    scroll_y: scroll.y,
+    boxes,
+  };
+  if (visual && document.visibilityState !== 'hidden') {
+    const webp = captureVisual(width, height, excluded, maxElements);
+    if (webp) return { ...frame, webp };
+  }
   const root = document.documentElement;
   let node: Element | null = document.visibilityState === 'hidden' ? null : root;
   for (let count = 0; node && count < maxElements && boxes.length < replayLimits.boxes; count++) {
@@ -99,12 +114,12 @@ export function captureLayout(t: number): Layout {
     while (node && node !== root && !node.nextElementSibling) node = node.parentElement;
     node = node === root ? null : (node?.nextElementSibling ?? null);
   }
-  const scroll = scrollPosition();
-  return { type: 'layout', t, width, height, scroll_x: scroll.x, scroll_y: scroll.y, boxes };
+  return frame;
 }
 
 interface Capture {
   initial: Layout;
+  visual: boolean;
   signal: AbortSignal;
   layoutIntervalMs: number;
   moveIntervalMs: number;
@@ -117,6 +132,7 @@ interface Capture {
 
 export function observeReplay({
   initial,
+  visual,
   signal,
   layoutIntervalMs,
   moveIntervalMs,
@@ -162,9 +178,10 @@ export function observeReplay({
     layoutTimer = undefined;
     if (!visible || signal.aborted) return;
     try {
-      const frame = captureLayout(t);
+      const frame = captureLayout(t, visual);
       if (
         !needsLayout &&
+        previous.webp === frame.webp &&
         previous.width === frame.width &&
         previous.height === frame.height &&
         previous.scroll_x === frame.scroll_x &&
@@ -210,7 +227,7 @@ export function observeReplay({
       return;
     const { clientX, clientY } = event as MouseEvent;
     if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
-    if (needsLayout) refresh(t);
+    if (needsLayout || (visual && click && layoutTimer !== undefined)) refresh(t);
     if (click) lastClick = t;
     else lastMove = t;
     emit({
@@ -247,6 +264,12 @@ export function observeReplay({
     else scrollTimer = setTimeout(scroll, delay);
   });
   listen(window, 'resize', layout);
+  if (visual) {
+    listen(document, 'load', layout);
+    listen(document, 'transitionend', layout);
+    listen(document, 'animationend', layout);
+    if (document.fonts) listen(document.fonts, 'loadingdone', layout);
+  }
   listen(window, 'pagehide', leave);
   listen(window, 'hashchange', navigate);
   listen(document, 'visibilitychange', () => {
