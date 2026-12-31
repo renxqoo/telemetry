@@ -1,5 +1,5 @@
 import { useState, useId, type ComponentProps } from 'react';
-import { Activity, ArrowRight, LogOut, Eye, EyeOff, LoaderCircle } from 'lucide-react';
+import { Activity, LogOut, Eye, EyeOff, LoaderCircle, UserRound, LockKeyhole } from 'lucide-react';
 import { Button, Panel, Input, Failure, DataTable, requester, useApp } from './common';
 import { display, type Session } from './model';
 export function Logo() {
@@ -14,12 +14,42 @@ export function Logo() {
     </div>
   );
 }
-function Password({ label, ...props }: ComponentProps<'input'> & { label: string }) {
+type SignInProps = {
+  session?: Session;
+  accept: (value?: Session) => void;
+};
+export function LoginScreen({ ready, session, accept }: SignInProps & { ready: boolean }) {
+  return (
+    <main className="signin">
+      <section className="signin-card" aria-busy={!ready} aria-labelledby="signin-title">
+        <div className="signin-panel">
+          <Logo />
+          <h1 id="signin-title">{session ? '设置新密码' : '欢迎回来'}</h1>
+          <p>{session ? '首次登录，请修改临时密码。' : '请使用管理员分配的账号登录'}</p>
+          {ready ? (
+            <SignIn session={session} accept={accept} />
+          ) : (
+            <div role="status" aria-label="正在加载">
+              <LoaderCircle className="animate-spin" />
+            </div>
+          )}
+        </div>
+        <div className="signin-art" aria-hidden="true" />
+      </section>
+    </main>
+  );
+}
+function Password({
+  label,
+  showIcon,
+  ...props
+}: ComponentProps<'input'> & { label: string; showIcon?: boolean }) {
   const [visible, toggle] = useState(false);
   const id = useId();
   return (
     <div className="password">
       <label htmlFor={id}>{label}</label>
+      {showIcon && <LockKeyhole className="signin-icon" size={17} aria-hidden="true" />}
       <Input {...props} id={id} type={visible ? 'text' : 'password'} />
       <button
         type="button"
@@ -32,13 +62,7 @@ function Password({ label, ...props }: ComponentProps<'input'> & { label: string
     </div>
   );
 }
-export function SignIn({
-  session,
-  accept,
-}: {
-  session?: Session;
-  accept: (value?: Session) => void;
-}) {
+export function SignIn({ session, accept }: SignInProps) {
   const [error, fail] = useState<unknown>(),
     [busy, wait] = useState(false);
   async function submit(form: HTMLFormElement) {
@@ -59,7 +83,11 @@ export function SignIn({
         accept();
       } else accept(await send('console/session', {}, 'POST', values));
     } catch (e) {
-      fail(e);
+      fail(
+        !session && e instanceof Error && e.cause === 'unauthenticated'
+          ? '登录失败，请检查登录信息。'
+          : e,
+      );
     } finally {
       wait(false);
     }
@@ -76,8 +104,9 @@ export function SignIn({
       {session ? (
         <Password name="current" required label="当前密码" autoComplete="current-password" />
       ) : (
-        <label>
+        <label className="signin-account">
           账号
+          <UserRound className="signin-icon" size={18} aria-hidden="true" />
           <Input
             autoFocus
             name="login"
@@ -89,6 +118,7 @@ export function SignIn({
       )}
       <Password
         label={session ? '新密码' : '密码'}
+        showIcon={!session}
         name="password"
         required
         minLength={session ? 12 : 1}
@@ -100,9 +130,9 @@ export function SignIn({
         <Password name="repeat" label="确认新密码" required autoComplete="new-password" />
       )}
       <Failure error={error} />
-      <Button disabled={busy}>
+      <Button type="submit" disabled={busy}>
         {busy ? '请稍候' : session ? '修改并重新登录' : '登录管理台'}
-        {busy ? <LoaderCircle className="animate-spin" /> : <ArrowRight />}
+        {busy && <LoaderCircle className="animate-spin" />}
       </Button>
       {session?.must_change && (
         <Button

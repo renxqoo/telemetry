@@ -316,6 +316,19 @@ test('operators can inspect populated dashboards, open project policy settings a
     .toBeLessThanOrEqual(390);
   await page.getByRole('button', { name: '退出', exact: true }).click();
   await expect(page.getByText('登录管理台')).toBeVisible();
+  await expect(page.getByRole('heading', { name: '欢迎回来' })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.setViewportSize({ width: 1366, height: 768 });
+  const illustration = page.locator('.signin-art');
+  await expect(illustration).toBeVisible();
+  const artwork = await illustration.evaluate(async (el) => {
+    const image = new Image();
+    image.src = getComputedStyle(el).backgroundImage.match(/url\("([^"]+)"\)/)?.[1] ?? '';
+    await image.decode();
+    return image.currentSrc;
+  });
+  expect(new URL(artwork).origin).toBe(new URL(page.url()).origin);
+  expect((await page.request.get(artwork)).headers()['content-type']).toMatch(/^image\//);
 });
 
 test('builds a private event board, exports full-window counts and enters presentation mode', async ({

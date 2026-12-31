@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import type { Hono } from 'hono';
+import { getMimeType } from 'hono/utils/mime';
 import { z } from 'zod';
 
 const probe = z.strictObject({
@@ -68,16 +69,9 @@ export function registerAssets(app: Hono, options: ConsoleOptions) {
     const path = c.req.path.slice(7) || 'index.html';
     const file = resources.get(path);
     if (!file) return c.notFound();
-    const type = path.endsWith('.js')
-      ? 'text/javascript'
-      : path.endsWith('.css')
-        ? 'text/css'
-        : path === 'index.html'
-          ? 'text/html'
-          : 'text/plain';
     return new Response(new Uint8Array(file), {
       headers: {
-        'content-type': type + '; charset=utf-8',
+        'content-type': getMimeType(path) ?? 'application/octet-stream',
         'content-security-policy':
           "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         'referrer-policy': 'no-referrer',

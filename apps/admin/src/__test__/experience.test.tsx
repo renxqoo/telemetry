@@ -2,7 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { it, expect, afterEach } from 'vitest';
 import { page } from 'vitest/browser';
-import { SignIn } from '../auth';
+import { LoginScreen, SignIn } from '../auth';
 import { Choice, Filters, DataTable } from '../common';
 import type { Row, Session } from '../model';
 
@@ -108,6 +108,16 @@ it('allows clearing a search that has no matches and then opening the original r
   await button('清空搜索').click();
   await button('service-10').click();
   expect(selected).toBe('service-10');
+});
+
+it('登录失败时给出简短提示，不把请求编号和状态码堆在表单中', async () => {
+  render(<LoginScreen ready accept={() => {}} />);
+  await page.getByLabelText('账号', { exact: true }).fill('unknown-member');
+  await page.getByLabelText('密码', { exact: true }).fill('not-a-valid-password');
+  await button('登录管理台').click();
+  await expect.element(page.getByRole('alert')).toBeVisible();
+  expect(page.getByRole('alert').element().textContent?.trim()).toBe('登录失败，请检查登录信息。');
+  await expect.element(button('登录管理台')).toBeEnabled();
 });
 
 it('首次改密时新密码框不会沿用登录密码或明文显示状态', async () => {

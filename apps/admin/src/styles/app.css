@@ -599,34 +599,6 @@ tr:last-child td {
   max-height: 55vh;
   background: var(--muted);
 }
-.signin {
-  min-height: 100dvh;
-  display: grid;
-  place-items: center;
-  padding: 20px;
-}
-.signin-card {
-  background: var(--card);
-  width: min(428px, 100%);
-  border: 1px solid var(--border);
-  padding: 38px;
-  border-radius: 18px;
-}
-.signin .brand {
-  padding: 0 0 24px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 24px;
-}
-.signin form {
-  margin-top: 30px;
-}
-.signin input,
-.signin form button {
-  height: 42px;
-}
-.mobileOnly {
-  display: none;
-}
 @media (min-width: 901px) {
   .compact aside :is(nav small, nav span, .brand > div + div, .profile span, .profile svg) {
     display: none;
@@ -720,9 +692,6 @@ tr:last-child td {
   }
   .drawer {
     padding: 15px;
-  }
-  .signin-card {
-    padding: 24px;
   }
 }
 

@@ -667,25 +667,6 @@ input[type='range'] {
   background-color: var(--canvas);
   opacity: 1;
 }
-.signin {
-  background:
-    radial-gradient(ellipse at 80% 90%, #1c7bce38, transparent 50%),
-    radial-gradient(ellipse at 25% 10%, #5467ee36, transparent 60%),
-    linear-gradient(#90b4ff0a 1px, transparent 1px) 0 0 / 48px 48px,
-    linear-gradient(90deg, #90b4ff0a 1px, transparent 1px) 0 0 / 48px 48px,
-    var(--sidebar);
-}
-.signin[role='status'] .brand {
-  color: white;
-  border: 0;
-  --muted-foreground: var(--sidebar-foreground);
-}
-.signin-card {
-  box-shadow: 0 24px 80px #030b2352;
-}
-.signin-card form > button {
-  margin-top: 6px;
-}
 article[data-page='me'] form {
   max-width: 460px;
 }

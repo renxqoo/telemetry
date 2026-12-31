@@ -81,7 +81,7 @@ import {
   type Session,
 } from './model';
 import { t, toggleLocale, useLocale } from './i18n';
-import { SignIn, Logo, Account } from './auth';
+import { LoginScreen, Logo, Account } from './auth';
 import { Overview, Dependencies } from './dashboard';
 import { Explore, Issues, Traces } from './explore';
 import { Members, ProjectAdmin, Diagnostics, Health } from './governance';
@@ -91,6 +91,7 @@ import { Alerts, Deliveries, Jobs, People } from './operations';
 import './styles/index.css';
 import './styles/app.css';
 import './styles/experience.css';
+import './styles/signin.css';
 import './styles/bi.css';
 import './styles/reports.css';
 import './styles/review.css';
@@ -1093,23 +1094,9 @@ function App() {
     );
     return () => clearTimeout(timer);
   }, [session]);
-  if (!ready)
-    return (
-      <div className="signin" role="status">
-        <Logo />
-      </div>
-    );
-  if (session && !session.must_change) return <Workspace session={session} accept={accept} />;
-  return (
-    <div className="signin">
-      <div className="signin-card">
-        <Logo />
-        <h1>{session ? '设置新密码' : '登录'}</h1>
-        <small>{session ? '首次登录需要修改临时密码。' : '使用管理员分配的成员账号登录。'}</small>
-        <SignIn session={session} accept={accept} />
-      </div>
-    </div>
-  );
+  if (ready && session && !session.must_change)
+    return <Workspace session={session} accept={accept} />;
+  return <LoginScreen ready={ready} session={session} accept={accept} />;
 }
 createRoot(document.getElementById('root')!).render(
   <QueryClientProvider client={client}>
