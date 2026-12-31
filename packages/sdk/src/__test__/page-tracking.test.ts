@@ -1,4 +1,5 @@
 import { it, expect, vi, afterEach } from 'vitest';
+import { initNextTelemetry } from '../next/client.js';
 import { createBrowserTelemetry, type CaptureEvent } from '../browser.js';
 afterEach(() => {
   vi.restoreAllMocks();
@@ -19,13 +20,146 @@ function browser() {
     dsn: 'https://pub_identity@collector.example/production/web',
     persistence: 'memory' as const,
     autoPageLeave: true,
-    eventFilter(e: CaptureEvent) {
+    eventFilter(this: void, e: CaptureEvent) {
       events.push(e);
       return false;
     },
   };
   return { win, doc, events, now, options };
 }
+it('standard initialization discovers distinct public content and leaves without a page registry', async () => {
+  const { win, doc, events, now, options } = browser();
+  Object.assign(win.location, {
+    origin: 'https://learn.example',
+    pathname: '/courses/algebra',
+    search: '?token=secret',
+    hash: '#hidden',
+  });
+  Object.assign(doc, { title: 'Algebra | Academy' });
+  const client = createBrowserTelemetry({
+    dsn: options.dsn,
+    persistence: 'memory',
+    eventFilter: options.eventFilter,
+  });
+  try {
+    now.mockReturnValue(12000);
+    win.history.replaceState();
+    Object.assign(win.location, { pathname: '/courses/geometry' });
+    Object.assign(doc, { title: 'Geometry | Academy' });
+    win.history.pushState();
+    client.track('enroll');
+    now.mockReturnValue(32000);
+    win.dispatchEvent(new Event('pagehide'));
+    expect(events.map((e) => e.name)).toEqual([
+      'page_view',
+      'page_leave',
+      'page_view',
+      'enroll',
+      'page_leave',
+    ]);
+    expect(events[0]?.context).toMatchObject({
+      page_url: 'https://learn.example/courses/algebra',
+      page_title: 'Algebra | Academy',
+      content_id: 'algebra',
+      route: '/courses/[content]',
+    });
+    expect(events[1]?.properties.duration_ms).toBe(12000);
+    expect(events[3]?.context).toMatchObject({
+      page_url: 'https://learn.example/courses/geometry',
+      page_title: 'Geometry | Academy',
+      content_id: 'geometry',
+    });
+    expect(events[4]?.properties.duration_ms).toBe(20000);
+    expect(JSON.stringify(events)).not.toMatch(/secret|hidden/);
+  } finally {
+    await client.close();
+  }
+});
+it('two projects on one origin must not share the device, session or acquisition source', async () => {
+  const { win, events, options } = browser();
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => data.get(k) ?? null,
+    setItem: (k: string, v: string) => data.set(k, v),
+  };
+  Object.assign(win, { localStorage: storage, sessionStorage: storage });
+  Object.assign(win.location, { origin: 'https://learn.example', search: '?utm_source=advert' });
+  async function load(dsn: string) {
+    const client = createBrowserTelemetry({ dsn, eventFilter: options.eventFilter });
+    try {
+      return client.getIdentity();
+    } finally {
+      await client.close();
+    }
+  }
+  const first = await load(options.dsn);
+  Object.assign(win.location, { search: '' });
+  const other = await load(options.dsn.replace('pub_identity', 'pub_second'));
+  expect(other.deviceId).not.toBe(first.deviceId);
+  expect(other.sessionId).not.toBe(first.sessionId);
+  expect(events.at(-1)?.context?.utm_source).toBeUndefined();
+  expect(await load(options.dsn)).toEqual(first);
+  expect(events.at(-1)?.context?.utm_source).toBe('advert');
+});
+it('a delayed public title must not carry over the previous private heading', async () => {
+  const { win, doc, events, options } = browser();
+  Object.assign(win.location, { origin: 'https://example.org', pathname: '/orders/secret' });
+  Object.assign(doc, { title: 'Private invoice for Sam' });
+  const client = createBrowserTelemetry({ ...options });
+  try {
+    win.location.pathname = '/home';
+    win.history.pushState();
+    client.track('hello');
+    expect(events.at(-1)?.context?.page_url).toBe('https://example.org/home');
+    expect(JSON.stringify(events)).not.toContain('Private invoice');
+  } finally {
+    await client.close();
+  }
+});
+it('the default client cannot silently redirect a different project into the original collector', async () => {
+  const { options } = browser();
+  const client = initNextTelemetry(options);
+  try {
+    expect(() =>
+      initNextTelemetry({ ...options, dsn: options.dsn.replace('pub_identity', 'pub_second') }),
+    ).toThrow();
+  } finally {
+    await client.close();
+  }
+});
+it('Next explicit descriptors must not lose automatic leave durations', async () => {
+  const { win, events, now, options } = browser();
+  const client = initNextTelemetry({
+    dsn: options.dsn,
+    eventFilter: options.eventFilter,
+    resolvePage: () => ({ pageKey: 'public', route: '/public' }),
+  });
+  try {
+    now.mockReturnValue(2560);
+    win.dispatchEvent(new Event('pagehide'));
+    expect(events).toMatchObject([
+      { name: 'page_view' },
+      { name: 'page_leave', properties: { duration_ms: 2560 } },
+    ]);
+  } finally {
+    await client.close();
+  }
+});
+it('private paths and personal titles never become page labels or outgoing routes', async () => {
+  const { win, doc, events, options } = browser();
+  Object.assign(win.location, { origin: 'https://example.org', pathname: '/orders/abc-7333' });
+  Object.assign(doc, { title: 'Invoice for john@example.org' });
+  const client = createBrowserTelemetry({ ...options });
+  try {
+    client.track('confirm');
+    win.location.pathname = '/users/john%40example.org';
+    win.history.pushState();
+    expect(events.length).toBeGreaterThan(0);
+    expect(JSON.stringify(events)).not.toMatch(/abc-7333|john|Invoice/);
+  } finally {
+    await client.close();
+  }
+});
 it('repeated renders and hidden time cannot inflate a single page view or leak the raw pathname', async () => {
   const { win, doc, events, now, options } = browser();
   let contentId = 'a';

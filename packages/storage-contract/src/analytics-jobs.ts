@@ -23,6 +23,7 @@ export interface OperationsReport {
   group_by: 'template' | 'content';
   page_key?: string | null;
   content_id?: string | null;
+  page_url?: string;
   mapping?: 'resolved' | 'static' | 'missing' | 'unlisted' | 'unmapped' | 'conflict';
   goal?: string;
   channel?: string;

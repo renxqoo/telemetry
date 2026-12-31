@@ -167,7 +167,7 @@ function GroupTrends({
           names[key] =
             String(index + 1) +
             ' · ' +
-            dims.map((k) => groupLabel(k, group.group[k], labels)).join(' / ');
+            dims.map((k) => groupLabel(k, group.group[k], labels, group.page_title)).join(' / ');
           const rows = d.rows.filter((r: Row) => dims.every((k) => r.group[k] === group.group[k]));
           timeline({ range: d.range, rows, partial: d.partial }, grain, query.metric).forEach(
             (r, i) => {
@@ -227,7 +227,7 @@ function Groups({
       prior = !prev && zero ? 0 : metricValue(prev, metric);
     return {
       ...r,
-      groupText: dims.map((k) => groupLabel(k, r.group[k], labels)).join(' / '),
+      groupText: dims.map((k) => groupLabel(k, r.group[k], labels, r.page_title)).join(' / '),
       measured: now,
       added: !prev && zero && now != null && now > 0,
       prior,

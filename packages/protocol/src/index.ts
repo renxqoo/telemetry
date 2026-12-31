@@ -8,7 +8,7 @@ import {
   validateEndpointUrl,
   type EndpointValidationOptions,
 } from './schema.js';
-import { validPageField } from './page.js';
+import { validPageField, publicPageUrl, validPageTitle } from './page.js';
 import { logLevels, type LogLevel, type EventKind } from './types.js';
 import type {
   Envelope,
@@ -321,6 +321,12 @@ function parseContext(raw: unknown, code: string): { context: EventContext; cano
     } else if (key === 'page_key' || key === 'content_id') {
       if (!validPageField(key, val)) throw new ProtocolError(code);
       context[key] = val;
+    } else if (key === 'page_url') {
+      if (!publicPageUrl(val)) throw new ProtocolError(code);
+      context.page_url = val;
+    } else if (key === 'page_title') {
+      if (!validPageTitle(val)) throw new ProtocolError(code);
+      context.page_title = val;
     } else if (key === 'route') {
       context.route = validateText(val, 256, 0, code);
     } else if (key === 'platform') {

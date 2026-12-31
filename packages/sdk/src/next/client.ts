@@ -34,8 +34,6 @@ export function initializeNextClient(options: BrowserOptions): BrowserClient {
 
 export function initNextTelemetry(options: BrowserOptions): BrowserClient {
   return telemetry.init({
-    autoPageView: true,
-    autoPageLeave: true,
     offlineQueue: true,
     captureGlobalErrors: true,
     ...options,

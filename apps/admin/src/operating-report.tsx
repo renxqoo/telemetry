@@ -497,6 +497,7 @@ export function JourneyRows({ data }: { data: Row }) {
                         ...version,
                         page_key: r.page_key,
                         content_id: r.content_id,
+                        page_url: r.page_url ?? undefined,
                         mapping: r.mapping,
                         group_by: 'content',
                       })

@@ -4,10 +4,12 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   Button,
+  client,
   DataTable,
   Drawer,
   Failure,
   Filters,
+  Input,
   Panel,
   Result,
   Tabs,
@@ -27,8 +29,8 @@ import {
 } from './operating-report';
 import './styles/operating.css';
 
-function Publication() {
-  const { project, environment, request, refresh, go, scope, range } = useApp();
+function Publication({ reload }: { reload: () => Promise<unknown> }) {
+  const { project, environment, request, go, scope, range } = useApp();
   const [version, inspect] = useState<number>();
   const path = 'admin/projects/' + project.id + '/definitions';
   const result = usePage(path, { limit: 50 });
@@ -67,8 +69,9 @@ function Publication() {
         revision,
       );
       edit(undefined);
+      inspect(undefined);
+      await reload();
       await result.refetch();
-      refresh();
     } catch (e) {
       fail(e);
     } finally {
@@ -308,6 +311,66 @@ function InventoryReport({ data }: { data: Row }) {
     </>
   );
 }
+function PageName({ row, revision, close }: { row: Row; revision: number; close: () => void }) {
+  const { project, environment, request, session, notify, can } = useApp();
+  const [name, change] = useState<string>(row.custom_name ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, fail] = useState<unknown>();
+  async function save(label: string | null) {
+    setBusy(true);
+    fail(undefined);
+    try {
+      await request(
+        'admin/projects/' + project.id + '/page-names',
+        {},
+        'POST',
+        { environment, page_url: row.page_url, label, expected_revision: revision },
+        revision,
+      );
+      await client.invalidateQueries({ queryKey: [session.id, project.id, 'analytics/pages'] });
+      close();
+      notify(label ? '显示名称已保存' : '已恢复自动名称');
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <p>
+        采集标题 · {row.observed_title ?? '未采集'}
+        {row.custom_name && '　运营名称 · ' + row.custom_name}
+      </p>
+      {can('admin:control') && (
+        <>
+          <div className="row">
+            <Input
+              aria-label="页面显示名称"
+              placeholder="页面显示名称"
+              maxLength={128}
+              value={name}
+              onChange={(e) => change(e.target.value)}
+            />
+            <Button
+              disabled={busy || !name.trim() || name.trim() === row.custom_name}
+              onClick={() => void save(name.trim())}
+            >
+              保存名称
+            </Button>
+            {row.custom_name && (
+              <Button variant="outline" disabled={busy} onClick={() => void save(null)}>
+                恢复自动名称
+              </Button>
+            )}
+          </div>
+          <small>名称仅用于当前项目和环境中的这个 URL，原始标题保持不变。</small>
+        </>
+      )}
+      {error != null && <Failure error={error} />}
+    </>
+  );
+}
 function Results({ data, report, body }: { data: Row; report: string; body: Row }) {
   const { can, go, request, notify } = useApp();
   const [selected, choose] = useState<Row>();
@@ -316,8 +379,14 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
   const detail = can('read:journeys');
   const aggregate = report === 'pages' || report === 'indicators';
   const version = { definition_version: data.definition_version };
-  const { page_key, content_id, mapping, channel } = body;
-  const filter = { page_key, content_id, mapping, channel, ...version };
+  const { page_key, content_id, page_url, mapping, channel } = body;
+  const filter = { page_key, content_id, page_url, mapping, channel, ...version };
+  const selection = selected && {
+    page_key: selected.page_key,
+    content_id: selected.content_id,
+    page_url: body.group_by === 'content' ? (selected.page_url ?? undefined) : undefined,
+    mapping: selected.mapping,
+  };
   async function save() {
     set(true);
     try {
@@ -343,7 +412,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
         </small>
         {aggregate && (
           <div className="row">
-            {!!data.definition_version && (
+            {(report === 'pages' || !!data.definition_version) && (
               <SavePanel
                 panel={{
                   metric: report,
@@ -395,11 +464,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
             跨窗进入会话 {data.totals.quality.carry_in} · 身份或会话切换{' '}
             {data.totals.quality.interrupted}
           </small>
-          {!data.definition_version && (
-            <p className="warn">
-              当前环境尚未发布页面目录。请在口径管理里登记页面模板与内容，并在事件治理中确认浏览事件名称。
-            </p>
-          )}
+          <p>按浏览器上报的页面地址和标题自动发现。点击具体页面可查看采集标题与停留明细。</p>
           <PageRows data={data} inspect={choose} />
           <small>
             完整样本才计入时长分布。下界 {data.totals.quality.lower_bound} · 未知{' '}
@@ -430,9 +495,17 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
           {selected && (
             <Drawer
               name={selected.label}
-              desc={selected.page_url ?? selected.route ?? '未映射到已发布的页面目录'}
+              desc={selected.page_url ?? selected.route ?? '未采集具体地址'}
               close={() => choose(undefined)}
             >
+              {body.group_by === 'content' && selected.page_url && data.revision && (
+                <PageName
+                  key={selected.page_url}
+                  row={selected}
+                  revision={data.revision}
+                  close={() => choose(undefined)}
+                />
+              )}
               <PageNumbers data={{ ...data, totals: selected }} />
               <div className="row">
                 {body.group_by !== 'content' && (
@@ -454,9 +527,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                   onClick={() =>
                     go('indicators', {
                       ...version,
-                      page_key: selected.page_key,
-                      content_id: selected.content_id,
-                      mapping: selected.mapping,
+                      ...selection,
                     })
                   }
                 >
@@ -468,9 +539,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                     onClick={() =>
                       go('visitors', {
                         ...version,
-                        page_key: selected.page_key,
-                        content_id: selected.content_id,
-                        mapping: selected.mapping,
+                        ...selection,
                       })
                     }
                   >
@@ -488,9 +557,7 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
                       go('visitors', {
                         ...version,
                         view: 'visits',
-                        page_key: selected.page_key,
-                        content_id: selected.content_id,
-                        mapping: selected.mapping,
+                        ...selection,
                         status,
                       })
                     }
@@ -649,7 +716,7 @@ export default function Operating() {
     >
       {publishing && (
         <Drawer name="页面目录与经营目标" close={() => show(false)}>
-          <Publication />
+          <Publication reload={result.refetch} />
         </Drawer>
       )}
       {page === 'pages' && (

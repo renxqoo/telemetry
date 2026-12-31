@@ -74,7 +74,7 @@ React 提供 `TelemetryProvider`、`useTelemetry` 与 `TelemetryErrorBoundary`�
 
 Next.js 推荐在 `instrumentation-client.ts` 中直接调用 `initNextTelemetry({ dsn })`（幂等全局单例，默认开启 `autoPageView` 与自动结构化环境上下文），在任意组件、API 封装或 store 中直接 `import { telemetry } from '@oneaster/telemetry/next/client'` 调用 `telemetry.track` / `telemetry.captureError` / `telemetry.identify` / `telemetry.reset`；也可在 `layout.tsx` 使用内置 `<TelemetryProvider dsn={...} fallback={...}>` 与 `useTelemetry()`。低层严格白名单入口 `initializeNextClient` 继续保留。服务端 `instrumentation.ts` 使用 `createOnRequestError(client, { timeoutMs })`；它仅采集 `routePath` 模板，不读取原始请求 URL/headers，默认最多等待 2 秒。`captureError(err, { handled: true | false })` 支持直接标记处理态；AbortError、Next redirect 与 401/403/404 控制流在 `captureHandledResult` 与 `createOnRequestError` 中被明确排除。
 
-自动全局监听在同一页面仅注册一组；同项目、环境与服务范围由最近创建、未关闭且启用自动错误捕获的实例接收异常。离页补发交给最近创建且未关闭的实例，`captureGlobalErrors:false` 保留手工事件的页面生命周期补发；关闭后恢复此前实例。React 边界和全局监听观察同一个 Error 时，在默认 1 秒窗口内复用事件 ID；独立 Error 对象不会按文案合并。调度、重试预算、去重窗口及 flush/close 截止使用单调时钟，不受墙钟调整影响。
+自动全局监听在同一页面仅注册一组；同采集端、公钥、环境与服务范围由最近创建、未关闭且启用自动错误捕获的实例接收异常。离页补发交给最近创建且未关闭的实例，`captureGlobalErrors:false` 保留手工事件的页面生命周期补发；关闭后恢复此前实例。React 边界和全局监听观察同一个 Error 时，在默认 1 秒窗口内复用事件 ID；独立 Error 对象不会按文案合并。调度、重试预算、去重窗口及 flush/close 截止使用单调时钟，不受墙钟调整影响。
 
 服务端链路追踪从独立 `@oneaster/telemetry/tracing/server` 入口导入，使用手工 span、异步上下文和显式 W3C 传播；详见 [tracing 接入](TRACING.md)。
 
@@ -120,6 +120,22 @@ const result = await recording.stop();
 - **Node/Bun 服务端一体化（事件、日志、异常与链路自动关联）**：`createTelemetry({ dsn })`（`@oneaster/telemetry/server`），在 `withSpan` 内部调用日志方法、`track` 与 `captureError` 会自动通过 `AsyncLocalStorage` 注入当前 `traceId`/`spanId`；同时导出 `deterministicEventId(businessKey)`，并在 `CaptureContext` 支持可选 `eventId`（UUID v4）与 `occurredAt`（UTC ISO-8601 或 `Date`）用于 Outbox 重试幂等与业务真实时间回填。Next.js `instrumentation.ts`（需兼容 Edge Runtime）继续使用 `@oneaster/telemetry/next/server` 的 `createServerClient` 与 `createOnRequestError`。
 
 ## 动态页面与可见时长
+
+标准模式的 `createBrowserTelemetry({ dsn })`、`telemetry.init({ dsn })` 和 `initNextTelemetry({ dsn })` 自动追踪浏览与离页。在允许采集公开路径和标题的站点，初始化即可开始发现页面。
+
+```ts
+import { createBrowserTelemetry } from '@oneaster/telemetry/browser';
+
+const client = createBrowserTelemetry({ dsn: 'https://pub_example@collector.example.com/production/web' });
+```
+
+例如 `/courses/light?source=email#intro` 在页面分析中显示域名和 `/courses/light`，标题取自 `document.title`。SDK 丢弃查询串和锚点，多级路径默认取末段作为内容标识。自动过滤只能识别常见敏感路径和信息，不读取页面正文。含私人标题或私人地址的站点请使用 `resolvePage` 或 `manualPages` 限定公开描述。`autoPageView: false` 关闭默认页事件，`autoContext: false` 禁用自动环境与默认页面发现。
+
+多个项目请分别调用 `createBrowserTelemetry`。默认实例仅允许在同一采集端、公钥、环境和服务下重复初始化。不同接收端的离页发送和错误订阅相互独立。本地设备、会话、推广来源和离线队列按接收端、公钥和环境隔离。更换该范围会生成新匿名身份。
+
+### 自行描述路由
+
+在需要限定内容标识的应用中，可显式提供解析函数。
 
 ```ts
 import { createBrowserTelemetry } from '@oneaster/telemetry/browser';

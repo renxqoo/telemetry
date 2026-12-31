@@ -1,3 +1,4 @@
+import { publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
 import { redactText, validPageField } from '../../protocol/src/index.js';
 import { currentBrowserRoute, watchBrowserNavigation } from './browser-env.js';
 import type {
@@ -9,7 +10,26 @@ import type {
   TrackProperties,
 } from './types.js';
 
-type Page = Pick<CaptureContext, 'pageKey' | 'contentId'> & { route: string };
+type Page = Pick<CaptureContext, 'pageKey' | 'contentId' | 'pageUrl' | 'pageTitle'> & {
+  route: string;
+};
+function title() {
+  if (typeof document === 'undefined' || typeof document.title !== 'string') return;
+  const value = document.title.trim().replace(/\s+/g, ' ');
+  return validPageTitle(value) ? value : undefined;
+}
+function discover(path: string): Page {
+  const origin = window.location.origin;
+  if (!origin) return { route: path };
+  const pageUrl = origin + path;
+  if (!publicPageUrl(pageUrl)) return { route: '/[redacted]' };
+  const segments = path.split('/').filter(Boolean);
+  const contentId = segments.length > 1 ? decodeURIComponent(segments.pop()!) : undefined;
+  const route = contentId
+    ? '/' + segments.join('/') + '/[content]' + (path.endsWith('/') ? '/' : '')
+    : path;
+  return { pageUrl, contentId, pageTitle: title(), route };
+}
 type Visit = {
   page: Page;
   id: string;
@@ -41,6 +61,20 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
   let active: Visit | undefined;
   let suspended: Page | undefined;
   let stopNavigation: (() => void) | undefined;
+  let staleTitle: string | undefined;
+  let observer: MutationObserver | undefined;
+  function updateTitle() {
+    if (!active?.page.pageUrl || stopped || emitting) return;
+    const next = title();
+    if (next === staleTitle) return;
+    staleTitle = undefined;
+    if (!next || active.page.pageTitle === next) return;
+    active.page.pageTitle = next;
+    const duration =
+      active.elapsed +
+      (active.visible === null ? 0 : Math.max(0, performance.now() - active.visible));
+    emit('page_checkpoint', { duration_ms: Math.round(duration) });
+  }
   let emitting = false,
     stopped = false;
   function declared(event: string, property?: string) {
@@ -99,6 +133,7 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       previous &&
       next &&
       previous.route === next.route &&
+      previous.pageUrl === next.pageUrl &&
       previous.pageKey === next.pageKey &&
       previous.contentId === next.contentId
     )
@@ -112,7 +147,26 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
     if (!path) return navigate(undefined);
     let page: Page | undefined;
     try {
-      page = options.resolvePage ? descriptor(options.resolvePage(path)) : { route: path };
+      page = options.resolvePage
+        ? descriptor(options.resolvePage(path))
+        : options.mode === 'standard' && options.autoContext !== false
+          ? discover(path)
+          : {
+              route:
+                window.location.origin && !publicPageUrl(window.location.origin + path)
+                  ? '/[redacted]'
+                  : path,
+            };
+      if (page?.pageUrl && active && active.page.pageUrl !== page.pageUrl) {
+        if (
+          !active.page.pageUrl ||
+          active.page.pageTitle === page.pageTitle ||
+          page.pageTitle === staleTitle
+        ) {
+          staleTitle = page.pageTitle;
+          page.pageTitle = undefined;
+        } else staleTitle = undefined;
+      }
     } catch {
       page = undefined;
     }
@@ -143,6 +197,17 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       if (typeof document !== 'undefined')
         document.addEventListener('visibilitychange', visibility);
       if (!options.manualPages) {
+        if (
+          !options.resolvePage &&
+          options.mode === 'standard' &&
+          options.autoContext !== false &&
+          typeof MutationObserver !== 'undefined' &&
+          typeof document !== 'undefined' &&
+          document.head
+        ) {
+          observer = new MutationObserver(updateTitle);
+          observer.observe(document.head, { childList: true, subtree: true, characterData: true });
+        }
         stopNavigation = watchBrowserNavigation(automatic);
         automatic();
       }
@@ -164,7 +229,7 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       enter(page, true);
     },
     context(): Partial<CaptureContext> {
-      if (!active) return options.resolvePage || options.manualPages ? { route: undefined } : {};
+      if (!active) return { route: undefined };
       return {
         ...active.page,
         tabId,
@@ -177,6 +242,7 @@ export function trackPages(options: BrowserOptions, client: BrowserClient, touch
       stopped = true;
       active = undefined;
       suspended = undefined;
+      observer?.disconnect();
       stopNavigation?.();
       window.removeEventListener('pageshow', restore);
       if (typeof document !== 'undefined')

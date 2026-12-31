@@ -77,6 +77,7 @@ export function registerOperatingRoutes(
         group_by: q.group_by,
         page_key: q.page_key,
         content_id: q.content_id,
+        page_url: q.page_url,
         mapping: q.mapping,
         channel: q.channel,
         goal: q.goal,
@@ -102,7 +103,11 @@ export function registerOperatingRoutes(
           aggregate ? undefined : { secret: runtime.cursorKeys[0]!.secret, query: q },
         ),
       );
-      return jsonResponse({ ...result, ...page.wrap<unknown>(result.rows) });
+      return jsonResponse({
+        ...result,
+        revision: configuration.revision,
+        ...page.wrap<unknown>(result.rows),
+      });
     });
   }
   app.post('/v1/analytics/panel-preview', async (c) => {

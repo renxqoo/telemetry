@@ -8,6 +8,7 @@ import type {
   OperationalFact as Fact,
 } from '../../storage-contract/src/index.js';
 import type { OperationsReport } from '../../storage-contract/src/analytics-jobs.js';
+import { publicPageUrl } from '../../protocol/src/page.js';
 import { redactText } from '../../protocol/src/index.js';
 import type { ProjectConfiguration } from './config.js';
 import { HttpError } from './errors.js';
@@ -28,10 +29,11 @@ import { ratio } from './revenue.js';
 const ref = z.string().regex(/^[a-f0-9]{32}$/);
 const filter = z.string().min(1).max(128);
 export const operationalFilters = z.strictObject({
-  definition_version: z.int().positive(),
+  definition_version: z.int().nonnegative(),
   group_by: z.enum(['template', 'content']).default('template'),
   page_key: filter.nullable().optional(),
   content_id: filter.nullable().optional(),
+  page_url: z.string().refine(publicPageUrl).optional(),
   mapping: z.enum(['resolved', 'static', 'missing', 'unlisted', 'unmapped', 'conflict']).optional(),
   channel: filter.optional(),
   goal: filter.optional(),
@@ -211,6 +213,7 @@ function channel(v: Pick<Visit, 'start'>) {
 function matches(v: Pick<Visit, 'start' | 'page'>, q: OperationsReport) {
   return (
     (q.page_key === undefined || v.page.page_key === q.page_key) &&
+    (q.page_url === undefined || v.page.page_url === q.page_url) &&
     (q.content_id === undefined || v.page.content_id === q.content_id) &&
     (!q.mapping || v.page.mapping === q.mapping) &&
     (!q.channel || channel(v) === q.channel)
@@ -236,6 +239,7 @@ export async function operations(
     report === 'indicators' &&
     input.page_key === undefined &&
     input.content_id === undefined &&
+    input.page_url === undefined &&
     !input.channel &&
     !input.mapping;
   const lifetimeSeconds = populationScope
@@ -287,6 +291,7 @@ export async function operations(
     function grouping(page: Visit['page']) {
       return {
         page_key: page.page_key,
+        page_url: content ? page.page_url : undefined,
         content_id: content ? page.content_id : undefined,
         mapping: content || !page.page_key ? page.mapping : undefined,
       };
@@ -307,9 +312,10 @@ export async function operations(
     const rows = Array.from(
       group(views, (v) => JSON.stringify(grouping(v.page))).values(),
       (list) => {
-        const p = list[0]!.page;
+        const p = (list.findLast((v) => v.page.observed) ?? list[0]!).page;
         return {
           ...grouping(p),
+          ...(content && { observed_title: p.observed, custom_name: p.override }),
           route: p.route,
           page_url: content || p.mapping === 'static' ? p.page_url : null,
           label: content ? p.title : p.label,

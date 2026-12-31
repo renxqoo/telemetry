@@ -1,7 +1,13 @@
 import { trackPages } from './pages.js';
 import { configuration } from './config.js';
 import { createClient } from './core.js';
-import { captureAdapted, forwardLogs, registerClient, registerClientResolver } from './adapters.js';
+import {
+  captureAdapted,
+  forwardLogs,
+  registerClient,
+  registerClientResolver,
+  resolveInternalClient,
+} from './adapters.js';
 import {
   createBrowserIdentityManager,
   createLocalQueueStorage,
@@ -134,12 +140,34 @@ function listen(
   };
 }
 
+function browserScope(config: Pick<ReturnType<typeof configuration>, 'endpoints' | 'envelope'>) {
+  return JSON.stringify([
+    config.endpoints,
+    config.envelope.project_key,
+    config.envelope.environment,
+  ]);
+}
 function startBrowserClient(options: BrowserOptions, asDefault: boolean): BrowserClient {
   if (options.manualPages && (options.autoPageView || options.resolvePage))
     throw new Error('Choose automatic or manual page tracking');
   const config = configuration(options, 'browser');
+  const automatic =
+    config.mode === 'standard' &&
+    options.autoContext !== false &&
+    !options.manualPages &&
+    !options.resolvePage;
+  const pageOptions = {
+    ...options,
+    mode: config.mode,
+    autoPageView: options.autoPageView ?? automatic,
+    autoPageLeave:
+      options.autoPageLeave ??
+      ((automatic || (config.mode === 'standard' && !!options.resolvePage)) &&
+        options.autoPageView !== false),
+  };
   const persistence: BrowserPersistence =
     options.persistence ?? (config.mode === 'standard' ? 'localStorage' : 'memory');
+  const scope = browserScope(config);
   const useOfflineQueue =
     options.offlineQueue === true &&
     config.debug !== 'dry_run' &&
@@ -148,8 +176,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
   const queuePersistence = useOfflineQueue
     ? createLocalQueueStorage(
         JSON.stringify([
-          config.envelope.project_key,
-          config.envelope.environment,
+          scope,
           config.envelope.service,
           config.envelope.release,
           config.envelope.build_id,
@@ -172,11 +199,12 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
   const enableDeviceId = config.mode === 'standard' || options.persistence !== undefined;
   const autoContext = options.autoContext ?? config.mode === 'standard';
   const identityManager = createBrowserIdentityManager({
+    scope,
     persistence,
     enableDeviceId,
     sessionTimeoutMs: options.sessionTimeoutMs,
   });
-  const utmTracker = autoContext ? createUtmTracker(persistence) : undefined;
+  const utmTracker = autoContext ? createUtmTracker(persistence, scope) : undefined;
   let userId: string | undefined;
 
   function getIdentity(): BrowserIdentity {
@@ -265,9 +293,12 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     if (
       internal.isEnabled() &&
       typeof window !== 'undefined' &&
-      (options.autoPageView || options.autoPageLeave || options.manualPages || options.resolvePage)
+      (pageOptions.autoPageView ||
+        pageOptions.autoPageLeave ||
+        options.manualPages ||
+        options.resolvePage)
     ) {
-      pages = trackPages(options, client, () => {
+      pages = trackPages(pageOptions, client, () => {
         identityManager.touchSession();
         session.notify?.();
       });
@@ -279,11 +310,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     listen(
       client,
       internal,
-      JSON.stringify([
-        config.envelope.project_key,
-        config.envelope.environment,
-        config.envelope.service,
-      ]),
+      JSON.stringify([scope, config.envelope.service]),
       options.captureGlobalErrors !== false,
       () => pages?.hide(),
     ),
@@ -330,7 +357,19 @@ export const telemetry: DefaultTelemetry = {
   },
   init(options: BrowserOptions): BrowserClient {
     const existing = getDefaultBrowserClient();
-    if (existing) return existing;
+    if (existing) {
+      const original = resolveInternalClient(existing)?.browserSession?.config;
+      const next = configuration(standardOptions(options), 'browser');
+      if (
+        !original ||
+        browserScope(original) !== browserScope(next) ||
+        original.envelope.service !== next.envelope.service
+      )
+        throw new Error(
+          'Different browser scope: use createBrowserTelemetry for an independent client',
+        );
+      return existing;
+    }
     return startBrowserClient(standardOptions(options), true);
   },
   getClient() {

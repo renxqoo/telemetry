@@ -61,13 +61,11 @@ export function availableGrains(range: Range) {
     (k) => k === 'day' || (k === 'hour' ? hours : hours * 60) <= maxRows - 1,
   );
 }
-export function hasPageUrls(catalog: Row) {
-  return Object.keys(catalog.page_labels ?? {}).some((key) => key.startsWith('page_url:'));
-}
 export function eventLabel(name: string, labels: Record<string, string>) {
   return Object.hasOwn(labels, name) ? labels[name] : name;
 }
-export function groupLabel(k: string, v: string, labels: Record<string, string>) {
+export function groupLabel(k: string, v: string, labels: Record<string, string>, title?: string) {
+  if (k === 'page_url' && title) return title + ' · ' + v;
   if (v === 'unknown') return k === 'page_url' ? '未解析具体 URL' : '未知';
   if (k === 'name') return eventLabel(v, labels);
   const path = k + ':' + v;

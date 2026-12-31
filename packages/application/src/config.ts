@@ -1,4 +1,4 @@
-import { definitionHistory } from './definitions.js';
+import { definitionHistory, pageNames } from './definitions.js';
 import { replayLimits } from '../../protocol/src/replay.js';
 import { eventCatalogFields, validCatalog, validVisualTransition } from './event-catalog.js';
 import { createHash } from 'node:crypto';
@@ -171,6 +171,7 @@ const project = z.strictObject({
   services: strings.refine((items) => items.every((item) => Buffer.byteLength(item) <= 64)),
   events: z.record(identifier, propertyMap).default({}),
   definitions: definitionHistory.optional(),
+  page_names: pageNames.optional(),
   analytics_bytes: z.int().min(1024).max(33554432).optional(),
   ...eventCatalogFields,
   logs: logRules,
@@ -351,6 +352,7 @@ const schema = z
       )
         issue();
       if (!validCatalog(item)) issue();
+      if (item.page_names?.some((n) => !item.environments.includes(n.environment))) issue();
       const reserved = new Set(['page_checkpoint', 'page_segment']);
       if (
         [...(item.page_events?.view ?? []), ...(item.page_events?.leave ?? [])].some((k) =>

@@ -6,7 +6,6 @@ import { EventChoice, FieldSelect, groupFields } from './behavior';
 import {
   metrics,
   dimensions,
-  hasPageUrls,
   metricValue,
   maxRows,
   groupLabel,
@@ -72,7 +71,7 @@ export function Pivot() {
   const [conditions, changeConditions] = useState<Row[]>(initial?.filters ?? []);
   const [a, b] = axes;
   const fields = groupFields(catalog.data ?? {}, event);
-  if (hasPageUrls(catalog.data ?? {})) fields.page_url = dimensions.page_url;
+  fields.page_url = dimensions.page_url;
   const def = compact({
     kind: 'event',
     metric,
@@ -84,6 +83,8 @@ export function Pivot() {
   useRememberAnalysis(draft, { def });
   const result = useGrouped(def);
   const labels = { ...catalog.data?.event_labels, ...catalog.data?.page_labels };
+  for (const row of result.data?.rows ?? [])
+    if (row.page_title) labels['page_url:' + row.group.page_url] = row.page_title;
   const axis = (k: string, x: string) => groupLabel(k, x, labels);
   function dimension(i: number) {
     return (

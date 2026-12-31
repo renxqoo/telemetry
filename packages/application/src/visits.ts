@@ -1,3 +1,4 @@
+import { sha256Hex } from './security.js';
 import type { OperationalFact as Fact } from '../../storage-contract/src/index.js';
 import { pageUrl, type Definitions } from './definitions.js';
 
@@ -38,6 +39,26 @@ export function pageDirectory(defs: Definitions) {
     const id =
       ctx?.content_id ?? (page?.content_property ? event.properties[page.content_property] : null);
     const conflict = !!(page && route && route !== page.route);
+    if (ctx?.page_url && !conflict) {
+      const address = new URL(ctx.page_url);
+      const template = ctx.route || address.pathname;
+      const label = page?.label ?? template;
+      const content = ctx.content_id ?? null;
+      const configured =
+        content && page && Object.hasOwn(page.contents, content) ? page.contents[content] : null;
+      const override = defs.names?.[ctx.page_url];
+      return {
+        page_key: 'auto_' + sha256Hex(JSON.stringify([address.origin, template])).slice(0, 32),
+        page_url: ctx.page_url,
+        route: template,
+        content_id: content,
+        mapping: content ? 'resolved' : 'static',
+        label,
+        title: override ?? configured ?? ctx.page_title ?? content ?? label,
+        override,
+        observed: ctx.page_title,
+      };
+    }
     const content_id =
       page?.dynamic && typeof id === 'string' && Object.hasOwn(page.contents, id) ? id : null;
     const mapping = conflict
@@ -58,14 +79,18 @@ export function pageDirectory(defs: Definitions) {
           ' · ' +
           (content_id ? page.contents[content_id] : id ? '未登记内容' : '未采集内容')
         : label;
+    const page_url = page && !conflict ? pageUrl(page, content_id) : null;
+    const override = page_url ? defs.names?.[page_url] : undefined;
     return {
       page_key: conflict ? null : (page?.key ?? null),
-      page_url: page && !conflict ? pageUrl(page, content_id) : null,
+      page_url,
       route: conflict ? null : (page?.route ?? null),
       content_id: conflict ? null : content_id,
       mapping,
       label,
-      title,
+      override,
+      observed: undefined,
+      title: override ?? title,
     };
   };
 }
@@ -236,6 +261,7 @@ export function reconstruct(
       (ctx?.content_id && ctx.content_id !== a?.content_id) ||
       (ctx?.page_key && ctx.page_key !== a?.page_key) ||
       (!serverView && ctx?.route && ctx.route !== a?.route) ||
+      (!serverView && ctx?.page_url && ctx.page_url !== a?.page_url) ||
       Date.parse(f.occurred_at) < Date.parse(v.start.occurred_at)
     ) {
       if (end || f.name === 'page_checkpoint') v.status = 'conflict';
@@ -246,6 +272,18 @@ export function reconstruct(
   }
   for (const v of visits) {
     reconcile(v, rules);
+    const latest = v.related.findLast(
+      (f) =>
+        f.source === 'browser' &&
+        f.context?.page_url === v.page.page_url &&
+        f.context?.page_title &&
+        (!v.terminal || compareTab(f, v.terminal) <= 0),
+    );
+    if (latest)
+      v.page = identify({
+        ...v.start,
+        context: { ...v.start.context, page_title: latest.context!.page_title },
+      });
     const end = v.terminal;
     if (end)
       v.related = v.related.filter((f) => {

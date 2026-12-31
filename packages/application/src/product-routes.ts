@@ -14,7 +14,12 @@ import {
 import { isAnalysisKind } from '../../protocol/src/analysis-alert.js';
 import { governanceQuery, candidateProject, governanceReport } from './event-governance.js';
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
-import { definitionDraft, publishDefinition, resolveQueryPages } from './definitions.js';
+import {
+  definitionDraft,
+  publishDefinition,
+  renamePage,
+  resolveQueryPages,
+} from './definitions.js';
 import { pageRules } from '../../protocol/src/page.js';
 import { registerOperatingRoutes } from './operating-routes.js';
 import { registerReplayRoutes } from './replay-routes.js';
@@ -2501,6 +2506,38 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     return { configuration, actorKeyId, project, entries: project.definitions ?? [] };
   }
 
+  app.post('/v1/admin/projects/:id/page-names', async (c) => {
+    const req = c.req.raw;
+    const { configuration, identity } = authorizeAny(req, ['admin:control']);
+    const { expected_revision, environment, page_url, label } = consoleParse(
+      renamePage,
+      await runtime.readJson(req),
+    );
+    const project = identity.project;
+    if (
+      project.id !== c.req.param('id') ||
+      !identity.environments.has(environment) ||
+      !identity.permissions.has('read:events') ||
+      !project.services.every((service) => identity.services.has(service))
+    )
+      throw new HttpError('forbidden');
+    if (configuration.revision !== expected_revision) throw new HttpError('config_conflict');
+    const page_names = (project.page_names ?? []).filter(
+      (n) => n.environment !== environment || n.page_url !== page_url,
+    );
+    if (label) page_names.push({ environment, page_url, label });
+    const projects = configuration.projects.map((p) =>
+      p.id === project.id ? { ...p, page_names } : p,
+    );
+    const saved = await commitControlChange(
+      req,
+      { ...configuration, projects },
+      identity.account.key_id,
+      'rename_page',
+      project.id,
+    );
+    return jsonResponse({ revision: saved.revision });
+  });
   app.get(definitionsPath, (c) => {
     const { configuration, entries } = definitionContext(c.req.raw, c.req.param('id'));
     const input = consoleParse(z.strictObject({ ...definitionListFields }), search(c.req.raw));
@@ -2591,8 +2628,9 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     assertProjectAdminScope(scopedProjectId, id);
     const found = configuration.projects.find((p) => p.id === id);
     if (!found) throw new HttpError('not_found');
+    const { page_names: _names, ...details } = found;
     return jsonResponse({
-      ...found,
+      ...details,
       revision: configuration.revision,
       ...(staffFor(c.req.raw)
         ? { collector_origin: new URL(configuration.endpoints[0]!).origin }
@@ -2614,7 +2652,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       throw new HttpError('invalid_request');
     Object.assign(target, body);
     const updated = await commitControlChange(request, mutable, actorKeyId, 'update_project', id);
-    const out = updated.projects.find((p) => p.id === id)!;
+    const { page_names: _names, ...out } = updated.projects.find((p) => p.id === id)!;
     return jsonResponse({
       ...out,
       service_accounts: out.service_accounts.map(({ secret_sha256: _hash, ...rest }) => rest),

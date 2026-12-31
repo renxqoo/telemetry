@@ -1,3 +1,4 @@
+import { publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
 import {
   clipUtf8,
   countryPattern,
@@ -109,6 +110,10 @@ export function normalizeContext(
   defaults?: Partial<CaptureContext>,
 ): { context: EventContext; truncated: boolean } {
   const result: EventContext = {};
+  const pageUrl = read(input, 'pageUrl') ?? defaults?.pageUrl;
+  const pageTitle = read(input, 'pageTitle') ?? defaults?.pageTitle;
+  if (publicPageUrl(pageUrl)) result.page_url = pageUrl;
+  if (validPageTitle(pageTitle)) result.page_title = pageTitle;
   let truncated = false;
   for (const [key, wire] of [
     ['pageKey', 'page_key'],

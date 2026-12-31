@@ -6,15 +6,7 @@ import { compact, JsonInput } from './editor';
 import { useAnalysisDraft, useRememberAnalysis } from './analysis-draft';
 import { homePreference, encode, type Row } from './model';
 import { BiReport } from './bi-charts';
-import {
-  basic,
-  dimensions,
-  hasPageUrls,
-  eventLabel,
-  metrics,
-  comparisons,
-  availableGrains,
-} from './bi-data';
+import { basic, dimensions, eventLabel, metrics, comparisons, availableGrains } from './bi-data';
 import { SavePanel, Subscription } from './report-tools';
 import { MetricShelf, Presets, dragMetric } from './analysis-presets';
 
@@ -436,13 +428,10 @@ export function BusinessOverview() {
 export function EventReport({ home = false, catalog }: { home?: boolean; catalog: Row }) {
   const { go, range, filters, can, notify } = useApp();
   const labels = { ...catalog.event_labels, ...catalog.page_labels };
-  const hasUrls = hasPageUrls(catalog);
   function eventGroup(name: string) {
     if (!name) return 'name';
     const events = catalog.page_events;
-    return hasUrls && (events?.view?.includes(name) || events?.leave?.includes(name))
-      ? 'page_url'
-      : 'service';
+    return events?.view?.includes(name) || events?.leave?.includes(name) ? 'page_url' : 'service';
   }
 
   const defaults = {
@@ -492,7 +481,7 @@ export function EventReport({ home = false, catalog }: { home?: boolean; catalog
     ...Object.fromEntries(properties.map((k) => ['prop.' + k, '属性 · ' + k])),
   };
   if (value.kind === 'event') delete fields.error_code;
-  if (!hasUrls || value.kind !== 'event') delete fields.page_url;
+  if (value.kind !== 'event') delete fields.page_url;
   const changeEvent = (v: string) => {
     update({
       event_name: v,

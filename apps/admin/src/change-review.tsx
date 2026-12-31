@@ -43,7 +43,7 @@ function changes(groups: Row, dims: string[], metric: string, labels: Record<str
       current,
       previous,
       delta: difference(current, previous),
-      name: dims.map((k) => groupLabel(k, row.group[k], labels)).join(' / '),
+      name: dims.map((k) => groupLabel(k, row.group[k], labels, row.page_title)).join(' / '),
     });
   }
   rows.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta));

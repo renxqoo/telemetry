@@ -699,7 +699,7 @@ export function BoardPlots({ board }: { board: Row }) {
                           >
                             <span>
                               {dims
-                                .map((k: string) => groupLabel(k, r.group[k], labels))
+                                .map((k: string) => groupLabel(k, r.group[k], labels, r.page_title))
                                 .join(' / ')}
                             </span>
                             <b>{display(metricValue(r, metric))}</b>

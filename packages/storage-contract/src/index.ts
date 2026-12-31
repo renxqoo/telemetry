@@ -604,6 +604,7 @@ export interface AnalyticsFunnelQuery extends AudienceSelection {
 
 export interface AnalyticsGenericQuery extends AudienceSelection {
   page_directory?: {
+    names?: Record<string, string>;
     route_property?: string;
     routes: Record<string, string>;
     pages: Record<

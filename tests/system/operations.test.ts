@@ -25,6 +25,15 @@ project.service_accounts.push({
   permissions: ['read:events'],
 });
 const basic = limited.readToken.replace('reader.', 'basic.');
+const another = createTestConfiguration();
+const otherProject = another.configuration.projects[0]!;
+otherProject.browser_keys[0]!.key = 'pub_other';
+for (const key of otherProject.service_accounts) key.key_id = 'other_' + key.key_id;
+otherProject.policy_mode = 'standard';
+const otherToken = another.readToken.replace('reader.', 'other_reader.');
+fixture.configuration.projects.push(otherProject);
+project.environments.push('preview');
+account.environments.push('preview');
 const config = createConfigManager(fixture.configuration);
 let reader: ReturnType<typeof createPostgresStore>,
   writer: ReturnType<typeof createPostgresStore>,
@@ -64,12 +73,17 @@ function event(
 ): TelemetryEvent {
   return { name, id: randomUUID(), kind: 'event', occurred_at: at(seconds), context, properties };
 }
-async function send(events: TelemetryEvent[], service = 'web') {
+async function send(
+  events: TelemetryEvent[],
+  service = 'web',
+  projectId = fixture.projectId,
+  environment = 'test',
+) {
   await writer.writer.appendBatch(
     {
       scope: {
-        projectId: fixture.projectId,
-        environment: 'test',
+        projectId,
+        environment,
         service,
         source: service === 'web' ? 'browser' : 'server',
         release: 'r',
@@ -325,6 +339,65 @@ it('event groups separate concrete URLs under one route and drill down without e
     filters: [{ field: 'page_url', op: 'eq', value: 'https://example.org/models/a' }],
   });
   expect(selected.rows).toMatchObject([{ group: { name: 'detail_open' }, event_count: 2 }]);
+});
+it('unconfigured URLs do not collapse across content, titles, domains or drilldowns', async () => {
+  const viewed = (slug: string, host = 'shop.example') => ({
+    ...page({ user_id: 'visitor' }, 'unused'),
+    page_key: undefined,
+    route: '/items/[content]',
+    content_id: slug,
+    page_url: 'https://' + host + '/items/' + slug,
+    page_title: slug === 'blue' ? 'Blue cup' : 'Red cup',
+  });
+  const blue = viewed('blue'),
+    red = viewed('red'),
+    other = viewed('blue', 'edu.example');
+  await send([
+    event('page_view', 4600, { ...blue, page_title: undefined }),
+    event('page_checkpoint', 4601, blue, { duration_ms: 1000 }),
+    event('page_leave', 4612, blue, { duration_ms: 12000 }),
+    event('page_view', 4620, red),
+    event('page_leave', 4640, red, { duration_ms: 20000 }),
+    event('page_view', 4650, other),
+  ]);
+  const q = { ...range, from: at(4599), to: at(4690), definition_version: 0 };
+  const data = await request('analytics/pages', { ...q, group_by: 'content' });
+  expect(data.rows).toHaveLength(3);
+  expect(data.totals.values).toMatchObject({
+    views: 3,
+    visitors: 1,
+    visible_sum_ms: 32000,
+    visible_p50_ms: 16000,
+  });
+  const r = data.rows.find((v: Record<string, string>) => v.page_url === blue.page_url);
+  expect(r).toMatchObject({
+    label: 'Blue cup',
+    content_id: 'blue',
+    values: { views: 1, visible_sum_ms: 12000 },
+  });
+  expect(
+    (await request('analytics/visits', { ...q, page_key: r.page_key, content_id: r.content_id }))
+      .rows,
+  ).toMatchObject([{ label: 'Blue cup', duration_ms: 12000 }]);
+  const templates = await request('analytics/pages', { ...q, group_by: 'template' });
+  expect(templates.rows).toHaveLength(2);
+  const counts = await request('analytics/query', {
+    ...range,
+    from: q.from,
+    to: q.to,
+    event_name: 'page_view',
+    time_field: 'occurred_at',
+    metric: 'count',
+    group_by: ['page_url'],
+  });
+  expect(counts.rows).toHaveLength(3);
+  expect(counts.rows).toContainEqual(
+    expect.objectContaining({
+      group: { page_url: blue.page_url },
+      page_title: 'Blue cup',
+      event_count: 1,
+    }),
+  );
 });
 it('A: late leave replaces the cumulative lower bound, missing duration is not zero', async () => {
   const a = page({ user_id: 'private-one' }),
@@ -1252,4 +1325,109 @@ it('definition migration reconciles amounts on server-only reports and blocks lo
     after: 1,
     reason: 'incomparable',
   });
+});
+
+it('distinct addresses with the same decoded slug cannot merge durations or drilldowns', async () => {
+  const base = {
+    session_id: 's',
+    user_id: 'same',
+    tab_id: randomUUID(),
+    route: '/items/[content]',
+    content_id: 'blue',
+  };
+  const a = { ...base, page_view_id: randomUUID(), page_url: 'https://shop.example/items/blue' };
+  const b = { ...base, page_view_id: randomUUID(), page_url: 'https://shop.example/items/%62lue' };
+  await send([
+    event('page_view', 49010, a),
+    event('page_leave', 49020, a, { duration_ms: 10000 }),
+    event('page_view', 49025, b),
+    event('page_leave', 49040, b, { duration_ms: 15000 }),
+  ]);
+  const q = { environment: 'test', from: at(49000), to: at(49100) };
+  const report = await request('analytics/pages', { ...q, group_by: 'content' });
+  expect(report.rows).toHaveLength(2);
+  expect((await request('analytics/visits', { ...q, page_url: b.page_url })).rows).toMatchObject([
+    { page_url: b.page_url, duration_ms: 15000 },
+  ]);
+});
+it('editing a discovered address cannot rename another project or environment or change counts', async () => {
+  const page_url = 'https://school.example/blog/birds';
+  const path = (id: string) => 'admin/projects/' + id + '/page-names';
+  const pages = (environment = 'test', token = fixture.readToken) =>
+    request(
+      'analytics/pages',
+      { environment, from: at(8010), to: at(8080), group_by: 'content' },
+      200,
+      token,
+    );
+  async function seed(id: string, environment: string, title: string, seconds: number) {
+    const ctx = {
+      session_id: 's',
+      user_id: 'same',
+      page_view_id: randomUUID(),
+      tab_id: randomUUID(),
+      page_url,
+      route: '/blog/[content]',
+      content_id: 'birds',
+      page_title: title,
+    };
+    await send(
+      [
+        event('page_view', 8020, ctx),
+        event('page_leave', 8020 + seconds, ctx, { duration_ms: seconds * 1000 }),
+      ],
+      'web',
+      id,
+      environment,
+    );
+  }
+  await seed(project.id, 'test', 'Birds', 12);
+  await seed(project.id, 'preview', 'Preview', 17);
+  await seed(otherProject.id, 'test', 'Gallery', 23);
+  const before = await pages();
+  const input = {
+    environment: 'test',
+    page_url,
+    label: '观鸟入门',
+    expected_revision: before.revision,
+  };
+  await request(path(project.id), input, 403, basic);
+  await request(path(otherProject.id), input, 403);
+  await request(path(project.id), { ...input, page_url: page_url + '?token=secret' }, 400);
+  const saved = await request(path(project.id), input);
+  await request(path(project.id), input, 409);
+  const details = await fetch(endpoint + '/v1/admin/projects/' + project.id, {
+    headers: { authorization: 'Bearer ' + fixture.readToken },
+  });
+  expect(details.status).toBe(200);
+  expect(await details.json()).not.toHaveProperty('page_names');
+  expect((await pages()).rows).toMatchObject([
+    {
+      page_url,
+      observed_title: 'Birds',
+      custom_name: '观鸟入门',
+      label: '观鸟入门',
+      values: { views: 1, visitors: 1, visible_sum_ms: 12000 },
+    },
+  ]);
+  expect((await pages('preview')).rows).toMatchObject([
+    { label: 'Preview', values: { views: 1, visible_sum_ms: 17000 } },
+  ]);
+  expect((await pages('test', otherToken)).rows).toMatchObject([
+    { label: 'Gallery', values: { views: 1, visible_sum_ms: 23000 } },
+  ]);
+  const range = { environment: 'test', from: at(8010), to: at(8080) };
+  expect((await request('analytics/visits', range)).rows).toMatchObject([
+    { label: '观鸟入门', duration_ms: 12000 },
+  ]);
+  const result = await request('analytics/query', {
+    ...range,
+    time_field: 'occurred_at',
+    event_name: 'page_view',
+    metric: 'count',
+    group_by: ['page_url'],
+  });
+  expect(result.rows).toMatchObject([{ page_title: '观鸟入门', event_count: 1, unique_users: 1 }]);
+  await request(path(project.id), { ...input, label: null, expected_revision: saved.revision });
+  expect((await pages()).rows).toEqual(before.rows);
 });

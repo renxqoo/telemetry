@@ -44,6 +44,7 @@ function targetReport(source: Snapshot, environment: string, d: ReturnType<typeo
     const page = d.pages.find((p) => p.key === input.page_key);
     if (
       input.page_key &&
+      !(input.page_url && /^auto_[a-f0-9]{32}$/.test(input.page_key)) &&
       (!page || (input.content_id && !Object.hasOwn(page.contents, input.content_id)))
     )
       return;

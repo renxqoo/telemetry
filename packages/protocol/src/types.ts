@@ -63,6 +63,8 @@ export interface EventContext {
   device_id?: string;
   page_key?: string;
   content_id?: string;
+  page_url?: string;
+  page_title?: string;
   page_view_id?: string;
   tab_id?: string;
   tab_seq?: number;
@@ -354,6 +356,7 @@ export type AnalyticsMetricOp =
   | 'p99';
 
 export interface AnalyticsQueryRow {
+  page_title?: string;
   bucket?: string;
   group: Record<string, string>;
   value: number | null;

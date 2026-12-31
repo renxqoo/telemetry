@@ -2325,9 +2325,47 @@ ORDER BY period.is_previous, ${rowOrder}`;
         if (cohort) await auditAudience(connection, value, access, res.rows.length);
         const rows: AnalyticsQueryRow[] = [];
         const previousRows: AnalyticsQueryRow[] = [];
+        const pageColumn = groupAliases.find((g) => g.field === 'page_url')?.alias;
+        const titles = new Map<string, string>();
+        if (pageColumn && allowedKinds.includes('event')) {
+          const urls = [
+            ...new Set(
+              res.rows.map((row) => String(row[pageColumn])).filter((url) => url !== 'unknown'),
+            ),
+          ];
+          if (urls.length) {
+            const samples = await query(
+              connection,
+              `SELECT DISTINCT ON (e.context->>'page_url')
+            e.context->>'page_url' AS url,e.context->>'page_title' AS title
+            FROM telemetry.telemetry_events e
+            WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
+            AND e.kind='event' AND e.source='browser' AND e.retain_until>statement_timestamp()
+            AND ((${timeColumn}>=$4 AND ${timeColumn}<$5) OR (${timeColumn}>=$6 AND ${timeColumn}<$7))
+            AND e.context->>'page_url'=ANY($8::text[]) AND e.context->>'page_title' IS NOT NULL
+            ORDER BY e.context->>'page_url',e.occurred_at DESC,(e.context->>'tab_seq')::bigint DESC NULLS LAST,e.event_id DESC`,
+              [
+                access.projectId,
+                access.environment,
+                input.service ? [input.service] : access.allowedServices,
+                input.from,
+                input.to,
+                previous?.from ?? null,
+                previous?.to ?? null,
+                urls,
+              ],
+              value,
+            );
+            for (const sample of samples.rows) titles.set(String(sample.url), String(sample.title));
+          }
+        }
         for (const row of res.rows) {
           const group: Record<string, string> = {};
           for (const g of groupAliases) group[g.field] = String(row[g.alias] ?? 'unknown');
+          const page_title =
+            group.page_url && group.page_url !== 'unknown'
+              ? (input.page_directory?.names?.[group.page_url] ?? titles.get(group.page_url))
+              : undefined;
           const rawVal = row.metric_value == null ? Number.NaN : Number(row.metric_value);
           const numericVal = Number.isFinite(rawVal) ? round4(rawVal) : null;
           const target = row.is_previous ? previousRows : rows;
@@ -2336,6 +2374,7 @@ ORDER BY period.is_previous, ${rowOrder}`;
               ? { bucket: new Date(row.bucket).toISOString() }
               : {}),
             group,
+            ...(page_title && { page_title: String(page_title) }),
             value: numericVal,
             event_count: Number(row.event_count ?? 0),
             unique_users: Number(row.unique_users ?? 0),

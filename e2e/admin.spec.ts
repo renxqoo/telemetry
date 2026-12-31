@@ -884,6 +884,16 @@ test('账号关系查询不再整行拉伸，空别名就地提示并避免发�
 test.describe('页面运营', () => {
   test.use({ operations: 'pages' });
   test('发布目录后按具体内容查看可见时长、访客和操作', async ({ adminPage: page }) => {
+    const windows = new Set<string>();
+    page.on('request', (request) => {
+      if (
+        request.method() === 'POST' &&
+        new URL(request.url()).pathname === '/v1/analytics/pages'
+      ) {
+        const { from, to } = request.postDataJSON();
+        windows.add(from + '/' + to);
+      }
+    });
     await navigate(page, '页面分析');
     await page.getByRole('button', { name: '口径管理' }).click();
     await page.getByRole('button', { name: '新建草稿' }).click();
@@ -909,6 +919,7 @@ test.describe('页面运营', () => {
     const row = page.getByRole('row').filter({ hasText: '模型详情 · 模型 A' });
     await expect(row).toContainText('20 秒');
     await expect(row).toContainText('1 / 1 · 100%');
+    expect(windows.size, '发布页面口径必须保持原查询时段').toBe(1);
     await row.locator('button').first().click();
     await page.getByRole('button', { name: '访问用户', exact: true }).click();
     await page

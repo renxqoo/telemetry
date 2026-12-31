@@ -1,4 +1,4 @@
-import { pageRules, type VisitRules } from '../../protocol/src/page.js';
+import { publicPageUrl, pageRules, type VisitRules } from '../../protocol/src/page.js';
 import { z } from 'zod';
 import { isValidInstant, redactText, validPageField } from '../../protocol/src/index.js';
 import type { AnalyticsGenericQuery } from '../../storage-contract/src/index.js';
@@ -15,16 +15,24 @@ const text = z
   .min(1)
   .max(128)
   .refine((v) => !/[\p{Cc}<>]/u.test(v) && !redactText(v).redacted);
-const content = z
-  .string()
-  .max(128)
+const pageNameFields = {
+  environment: z.string().min(1).max(32),
+  page_url: z.string().refine(publicPageUrl),
+};
+export const pageNames = z
+  .array(z.strictObject({ ...pageNameFields, label: text }))
+  .max(10000)
   .refine(
-    (v) =>
-      validPageField('content_id', v) ||
-      (/^[\p{L}\p{N}_~-][\p{L}\p{M}\p{N}_-]*$/u.test(v) &&
-        !Object.hasOwn(Object.prototype, v) &&
-        !redactText(v).redacted),
+    (items) =>
+      new Set(items.map((item) => JSON.stringify([item.environment, item.page_url]))).size ===
+      items.length,
   );
+export const renamePage = z.strictObject({
+  ...pageNameFields,
+  label: text.nullable(),
+  expected_revision: z.int().positive(),
+});
+const content = z.string().refine((v) => validPageField('content_id', v));
 const slot = '{content_id}';
 function validTemplate(template: string, dynamic: boolean) {
   const url = URL.parse(template);
@@ -132,7 +140,11 @@ export const definitionHistory = z
   .array(saved)
   .max(128)
   .refine((ds) => ds.every((d, i) => d.version > (ds[i - 1]?.version ?? 0)));
-export type Definitions = z.infer<typeof definition> & { version: number; rules: VisitRules };
+export type Definitions = z.infer<typeof definition> & {
+  version: number;
+  rules: VisitRules;
+  names?: Record<string, string>;
+};
 type Page = Definitions['pages'][number];
 export function pageUrl(page: Page, id: string | null) {
   if (!page.url_template) return null;
@@ -153,6 +165,7 @@ export function resolveQueryPages(
   return {
     ...input,
     page_directory: {
+      names: d.names,
       route_property: d.route_property,
       routes: Object.fromEntries(pages.map((p) => [p.route, p.key])),
       pages: Object.fromEntries(
@@ -180,10 +193,16 @@ export function definitions(
       d.published_at &&
       (version === undefined || version === d.version),
   );
-  if (active) return active;
+  const names = Object.fromEntries(
+    (project.page_names ?? [])
+      .filter((n) => n.environment === environment)
+      .map((n) => [n.page_url, n.label]),
+  );
+  if (active) return { ...active, names };
   if (version !== undefined && version !== 0) throw new HttpError('not_found');
   return {
     ...definition.parse({ environment }),
+    names,
     version: 0,
     rules: pageRules(project.page_events),
   };

@@ -1,10 +1,8 @@
+import { publicPageUrl } from '../../protocol/src/page.js';
 import { localePattern, platformPattern, referrerHostPattern } from '../../protocol/src/index.js';
 import type { DeviceType, TelemetryEvent } from '../../protocol/src/types.js';
 import type { BrowserPersistence, CaptureContext, QueuePersistenceAdapter } from './types.js';
 
-const deviceStorageKey = '__oa_telemetry_device_id';
-const sessionStorageKey = '__oa_telemetry_session';
-const utmStorageKey = '__oa_telemetry_utm';
 const queueStoragePrefix = '__oa_telemetry_q_';
 const queueStorageLimit = 100;
 const queueStorageCharLimit = 131072;
@@ -82,11 +80,14 @@ export interface BrowserIdentityManager {
 }
 
 export function createBrowserIdentityManager(options: {
+  scope: string;
   persistence: BrowserPersistence;
   enableDeviceId: boolean;
   sessionTimeoutMs?: number;
   now?: () => number;
 }): BrowserIdentityManager {
+  const deviceStorageKey = '__oa_telemetry_device_id' + ':' + options.scope;
+  const sessionStorageKey = '__oa_telemetry_session' + ':' + options.scope;
   const timeoutMs =
     options.sessionTimeoutMs !== undefined &&
     Number.isFinite(options.sessionTimeoutMs) &&
@@ -265,8 +266,9 @@ export interface UtmTracker {
   readCurrent(): Partial<CaptureContext>;
 }
 
-export function createUtmTracker(persistence: BrowserPersistence): UtmTracker {
+export function createUtmTracker(persistence: BrowserPersistence, scope: string): UtmTracker {
   const useStorage = persistence === 'localStorage';
+  const utmStorageKey = '__oa_telemetry_utm' + ':' + scope;
   let lastTouch: Partial<CaptureContext> = {};
 
   if (useStorage) {
@@ -384,7 +386,8 @@ export function readDynamicBrowserContext(
   if (typeof window === 'undefined') return staticContext;
   const result: Partial<CaptureContext> = { ...staticContext };
   const route = currentBrowserRoute();
-  if (route) result.route = route;
+  if (route && (!window.location.origin || publicPageUrl(window.location.origin + route)))
+    result.route = route;
   if (
     typeof document !== 'undefined' &&
     typeof document.referrer === 'string' &&

@@ -937,11 +937,12 @@ describe('event SDK property invariants and bug regressions', () => {
         try {
           for (const client of clients) client.track('e', {});
           for (const fn of listeners.get('pagehide') ?? []) fn();
-          expect(beacons).toEqual([`https://c${clients.length - 1}.example/v1/ingest/browser`]);
-          const expectedErrorIndex = flags.lastIndexOf(true);
-          if (expectedErrorIndex >= 0) {
+          expect(beacons).toEqual(clients.map((_, i) => `https://c${i}.example/v1/ingest/browser`));
+          if (flags.some(Boolean)) {
             for (const fn of listeners.get('error') ?? []) fn({ error: new Error('boom') });
-            expect(clients[expectedErrorIndex]!.getDiagnostics().queuedEvents).toBe(2);
+            expect(clients.map((client) => client.getDiagnostics().queuedEvents)).toEqual(
+              flags.map((capture) => (capture ? 2 : 1)),
+            );
           }
         } finally {
           for (const client of clients) void client.close({ timeoutMs: 1 });

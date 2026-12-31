@@ -52,6 +52,8 @@ export interface PageDescriptor {
 export interface CaptureContext {
   pageKey?: string;
   contentId?: string;
+  pageUrl?: string;
+  pageTitle?: string;
   pageViewId?: string;
   tabId?: string;
   tabSeq?: number;
