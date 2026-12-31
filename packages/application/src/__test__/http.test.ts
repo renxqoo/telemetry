@@ -867,7 +867,7 @@ describe('collector authentication and ingestion', () => {
 describe('scoped project reports', () => {
   const url =
     '/v1/analytics/project-report?environment=production&from=2026-10-31T00:00:00.000Z&to=2026-11-01T00:00:00.000Z';
-  function reportApp(service = 'web') {
+  function reportApp(service = 'web', clock = () => now) {
     const store = storeFixture();
     const generate = vi.fn((rows: unknown[], range: { asOf: number }) => ({
       title: 'Totals',
@@ -879,7 +879,7 @@ describe('scoped project reports', () => {
     const app = createQueryApi({
       store,
       config,
-      now: () => now,
+      now: clock,
       cursorKeys: [{ id: 'current', secret: 's'.repeat(32) }],
       projectReports: [
         {
@@ -933,6 +933,94 @@ describe('scoped project reports', () => {
         .statusCode,
     ).toBe(400);
     expect(allowed.store.reader.findEvents).not.toHaveBeenCalled();
+  });
+  it('property: invalid report windows are rejected even when the project has no report', async () => {
+    for (const { app, store } of [setup(true), reportApp()]) {
+      for (const interval of [
+        '',
+        '&from=invalid&to=invalid',
+        '&from=2026-10-31T00:00:00.000Z&to=2026-10-31T00:00:00.000Z',
+        '&from=2026-09-01T00:00:00.000Z&to=2026-11-01T00:00:00.000Z',
+      ]) {
+        const response = await inject(app, { url: url.split('&from=')[0] + interval, headers });
+        expect(response.statusCode).toBe(400);
+      }
+      expect(store.reader.findEvents).not.toHaveBeenCalled();
+    }
+  });
+  it('property: a fast browser clock cannot advance a live report or fabricate a future snapshot', async () => {
+    const { app, generate, store } = reportApp();
+    const unbound = setup(true).app;
+    for (const skew of [1, 16000, 60000, 3600000]) {
+      const end = new Date(now + skew).toISOString();
+      const live = url.split('&to=')[0] + '&to=' + end;
+      expect((await inject(unbound, { url: live, headers })).json()).toEqual({ report: null });
+      const response = await inject(app, { url: live, headers });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().as_of).toBe(new Date(now).toISOString());
+      expect(generate.mock.calls.at(-1)?.[1]).toMatchObject({ to: now, asOf: now });
+      expect(vi.mocked(store.reader.findEvents).mock.calls.at(-1)?.[0].to).toBe(
+        new Date(now).toISOString(),
+      );
+      for (const invalid of [
+        live + '&as_of=' + end,
+        live.replace('2026-10-31T00:00:00.000Z', new Date(now).toISOString()),
+        live.replace('2026-10-31T00:00:00.000Z', new Date(now - 31 * 86400000).toISOString()),
+      ]) {
+        expect((await inject(app, { url: invalid, headers })).statusCode).toBe(400);
+      }
+    }
+    expect(store.reader.findEvents).toHaveBeenCalledTimes(4);
+  });
+  it('does not publish a report if synchronous aggregation overruns the request deadline', async () => {
+    let time = now;
+    const { app, generate } = reportApp('web', () => time);
+    generate.mockImplementationOnce(() => {
+      time += 86400000;
+      return {
+        title: 'Expired',
+        summary: [['Count', 1]],
+        notices: [],
+        sections: [{ title: 'Time', columns: ['Cutoff'], rows: [[1]] }],
+      };
+    });
+    const response = await inject(app, { url, headers });
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).not.toHaveProperty('report');
+  });
+  it('property: every permissible receipt instant belongs to exactly one bounded slice per source', async () => {
+    const { app, store } = reportApp();
+    const read = vi.mocked(store.reader.findEvents);
+    const day = 86400000;
+    await forAllAsync(
+      (rng) => ({ duration: rng.int(1, 31 * day), delay: rng.int(0, 7 * day) }),
+      async ({ duration, delay }) => {
+        read.mockClear();
+        const end = now - delay,
+          start = end - duration;
+        const range = new URLSearchParams({
+          environment: 'production',
+          from: new Date(start).toISOString(),
+          to: new Date(end).toISOString(),
+        });
+        const result = await inject(app, {
+          url: '/v1/analytics/project-report?' + range.toString(),
+          headers,
+        });
+        expect(result.statusCode).toBe(200);
+        let boundary = start;
+        for (const [q, access] of read.mock.calls) {
+          expect(Date.parse(q.from)).toBe(boundary);
+          boundary = Date.parse(q.to);
+          expect(boundary).toBeGreaterThan(Date.parse(q.from));
+          expect(boundary - Date.parse(q.from)).toBeLessThanOrEqual(7 * day);
+          expect(q).toMatchObject({ source: 'browser', service: 'web' });
+          expect(access.allowedKinds).toEqual(['event']);
+        }
+        expect(boundary).toBe(now);
+      },
+      { runs: 36 },
+    );
   });
   it('returns a distinct unconfigured state', async () => {
     const { app, store } = setup(true);

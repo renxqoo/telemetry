@@ -73,35 +73,46 @@ export async function loadProjectReports(raw: string | undefined): Promise<Proje
 }
 
 const week = 7 * 86400000;
-export async function runProjectReport(
-  bindings: ProjectReport[],
-  reader: TelemetryStore['reader'],
-  access: QueryAccess,
-  input: Record<string, string>,
-  op: OperationOptions,
-  now: number,
-  retentionDays: number,
-) {
-  const match = bindings.find(
-    (r) => r.project_id === access.projectId && r.environment === access.environment,
-  );
-  if (!match) return { report: null };
-  if (!match.sources.every((i) => access.allowedServices.includes(i.service)))
-    throw new HttpError('forbidden');
+function reportPeriod(input: Record<string, string>, now: number) {
   const from = Date.parse(input.from ?? ''),
-    to = Date.parse(input.to ?? '');
+    requestedTo = Date.parse(input.to ?? '');
+  const to = input.as_of ? requestedTo : Math.min(now, requestedTo);
   const asOf = input.as_of ? Date.parse(input.as_of) : Math.min(now, to + week);
   if (
     !isValidInstant(input.from ?? '') ||
     !isValidInstant(input.to ?? '') ||
     (input.as_of && !isValidInstant(input.as_of)) ||
     from >= to ||
-    to - from > 31 * 86400000 ||
+    requestedTo - from > 31 * 86400000 ||
     to > asOf ||
     asOf > now ||
     asOf - to > week
   )
     throw new HttpError('invalid_request');
+  return { from, to, asOf };
+}
+
+export async function runProjectReport(
+  bindings: ProjectReport[],
+  reader: TelemetryStore['reader'],
+  access: QueryAccess,
+  input: Record<string, string>,
+  op: OperationOptions,
+  clock: () => number,
+  retentionDays: number,
+) {
+  const now = clock();
+  const period = reportPeriod(input, now);
+  const { from, asOf } = period;
+  const match = bindings.find(
+    (r) => r.project_id === access.projectId && r.environment === access.environment,
+  );
+  if (!match) return { report: null };
+  if (!match.sources.every((i) => access.allowedServices.includes(i.service)))
+    throw new HttpError('forbidden');
+  function checkDeadline() {
+    if (op.signal.aborted || clock() >= op.deadlineAtMs) throw new HttpError('storage_unavailable');
+  }
   const events: unknown[] = [];
   let bytes = 0;
   for (const stream of match.sources) {
@@ -114,7 +125,7 @@ export async function runProjectReport(
       };
       const cursors = new Set<string>();
       for (;;) {
-        op.signal.throwIfAborted();
+        checkDeadline();
         const page = await reader.findEvents(
           query,
           { ...access, allowedKinds: ['event'], queryDigest: hash({ report: input, query }) },
@@ -132,11 +143,13 @@ export async function runProjectReport(
       }
     }
   }
-  op.signal.throwIfAborted();
-  const report = output.parse(match.generate(events, { from, to, asOf }));
-  op.signal.throwIfAborted();
+  checkDeadline();
+  const aggregate = match.generate(events, period);
+  checkDeadline();
+  const report = output.parse(aggregate);
   if (Buffer.byteLength(JSON.stringify(report)) > 4 * 1024 * 1024)
     throw new HttpError('payload_too_large');
+  checkDeadline();
   return {
     report,
     as_of: new Date(asOf).toISOString(),

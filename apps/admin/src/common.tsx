@@ -279,8 +279,10 @@ export function DataTable({
   actions,
   format,
   headers = {},
+  labelCell = cellLabel,
 }: {
   rows?: Row[];
+  labelCell?: (value: unknown, key: string) => string;
   cols?: string;
   open?: (r: Row) => void;
   actions?: (r: Row) => ReactNode;
@@ -293,7 +295,7 @@ export function DataTable({
   const [search, setSearch] = useState('');
   const term = search.trim().toLowerCase();
   const data = term
-    ? rows.filter((r) => keys.some((k) => cellLabel(r[k], k).toLowerCase().includes(term)))
+    ? rows.filter((r) => keys.some((k) => labelCell(r[k], k).toLowerCase().includes(term)))
     : rows;
   const table = useReactTable<Row>({
     columns: keys.map((k) => ({ id: k, accessorFn: (r) => r[k], sortDescFirst: false })),
@@ -362,7 +364,7 @@ export function DataTable({
               <tr key={id} className={open ? 'clickable' : ''} onClick={() => open?.(r)}>
                 {keys.map((k, i) => {
                   const cell = r[k];
-                  const v = cellLabel(cell, k);
+                  const v = labelCell(cell, k);
                   const item =
                     format?.(k, r) ??
                     (['status', 'state', 'level', 'ready', 'enabled', 'live'].includes(k) ? (

@@ -1421,7 +1421,7 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
           access,
           input,
           op,
-          instance.now(),
+          () => instance.now(),
           configuration.retention.event_days,
         ),
       ),

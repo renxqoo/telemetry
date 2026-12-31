@@ -250,11 +250,11 @@ v1 分页与导出始终采用 live-pagination，不提供跨页严格快照。�
 
 ### 项目报表
 
-工作台的项目报表使用 `GET /v1/analytics/project-report`，参数为 `environment`、带时区的 `from`、`to` 和可选 `as_of`。调用账号须有 `read:events` 和模块声明的全部服务权限。统计区间左闭右开，最长 31 天。按入库时间读取从起点到截止时刻之前的 event，截止在统计终点至其后七天之间，默认取当前时间与终点后七天的较早值。模块负责按发生时间筛选和聚合。扫描上限 64 MiB，结果上限 4 MiB，超限须缩短时段。响应含 `report`、`as_of`、`outside_retention`，未配置时只返回 `{"report":null}`。
+工作台的项目报表使用 `GET /v1/analytics/project-report`，参数为 `environment`、`from`、`to` 和可选 `as_of`。时间统一传 UTC 毫秒格式（例如 `2026-01-01T00:00:00.000Z`）。即使未绑定模块也会校验时间范围。调用账号须有 `read:events` 和模块声明的全部服务权限。统计区间左闭右开，最长 31 天。未指定 `as_of` 且区间跨越服务器当前时刻时，统计终点与入库截止均取服务器当前时刻，工作台会提示截断。完全在未来的区间、原始跨度超限或显式指定未来快照均拒绝。按入库时间读取从起点到截止时刻之前的 event，截止在统计终点至其后七天之间，默认取当前时间与终点后七天的较早值。模块负责按发生时间筛选和聚合。扫描上限 64 MiB，结果上限 4 MiB，超限可缩短时段或在工作台取消勾选「包含统计期结束后补到的事件」，此时截止时间等于统计终点。表格按原始文本和数值展示、搜索。响应含 `report`、`as_of`、`outside_retention`，未配置时只返回 `{"report":null}`。
 
 在查询服务配置 `TELEMETRY_PROJECT_REPORTS`，值为 JSON 数组，每项指定 `project_id`（UUID）、`environment` 与 `module`（本机 ESM 文件绝对路径）。每个项目和环境最多绑定一个模块。部署人员只应安装受审查的只读文件。模块拥有查询进程的执行权限，无沙箱隔离。配置变更后须重启查询进程，删除绑定并重启可停用。请求不能提供代码或文件路径。
 
-模块导出 `sources` 数组，每项为 `{service, source}`，来源为 browser 或 server。同步纯函数 `generate(events, {from, to, asOf})` 接收事件信封数组与毫秒时间戳。返回 `{title, summary, notices, sections}`。summary 为标题和值的二元组数组，notices 为字符串数组，sections 为含标题 title、可选说明 note、列名数组 columns 与等宽行数组 rows 的表格数组。单元格只接受文本、数字或 null。模块仅输出聚合信息，不输出原始标识、私人属性或可执行内容。
+模块导出 `sources` 数组，每项为 `{service, source}`，来源为 browser 或 server。模块必须自行限制运算量，同步执行期间无法被计时器抢占，超过请求期限的结果会被丢弃。同步纯函数 `generate(events, {from, to, asOf})` 接收事件信封数组与毫秒时间戳。返回 `{title, summary, notices, sections}`。summary 为标题和值的二元组数组，notices 为字符串数组，sections 为含标题 title、可选说明 note、列名数组 columns 与等宽行数组 rows 的表格数组。单元格只接受文本、数字或 null。模块仅输出聚合信息，不输出原始标识、私人属性或可执行内容。
 
 ## 6. CLI 与版本演进
 

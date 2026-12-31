@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import './styles/operating.css';
 import { DataTable, Empty, Panel, Result, useApp, useData } from './common';
 
@@ -9,7 +10,7 @@ interface Report {
   sections: { title: string; note?: string; columns: string[]; rows: Cell[][] }[];
 }
 
-export function ReportContent({ report }: { report: Report }) {
+function ReportContent({ report }: { report: Report }) {
   return (
     <>
       <Panel name={report.title}>
@@ -33,10 +34,13 @@ export function ReportContent({ report }: { report: Report }) {
           <Panel key={i} name={title} note={note}>
             {rows.length ? (
               <DataTable
+                labelCell={(value) =>
+                  typeof value === 'number' || typeof value === 'string' ? String(value) : '—'
+                }
                 headers={headers}
                 cols={Object.keys(headers).join(' ')}
                 rows={rows.map((row) =>
-                  Object.fromEntries(row.map((cell, index) => ['c' + index, cell ?? '—'])),
+                  Object.fromEntries(row.map((cell, index) => ['c' + index, cell])),
                 )}
               />
             ) : (
@@ -51,22 +55,40 @@ export function ReportContent({ report }: { report: Report }) {
 
 export default function ProjectReport() {
   const { environment, range } = useApp();
-  const result = useData('analytics/project-report', { environment, ...range });
+  const [includeLate, setIncludeLate] = useState(true);
+  const result = useData('analytics/project-report', {
+    environment,
+    ...range,
+    ...(!includeLate && { as_of: range.to }),
+  });
   return (
-    <Result value={result}>
-      {(data) =>
-        data.report ? (
-          <>
-            {data.as_of && <p>入库截止 {new Date(data.as_of).toLocaleString()}</p>}
-            {data.outside_retention && (
-              <p className="warn">所选时段超出事件保留期限，部分数据可能已过期。</p>
-            )}
-            <ReportContent report={data.report} />
-          </>
-        ) : (
-          <Empty text="当前项目和环境未配置报表" />
-        )
-      }
-    </Result>
+    <>
+      <label className="row">
+        <input
+          type="checkbox"
+          checked={includeLate}
+          onChange={(e) => setIncludeLate(e.target.checked)}
+        />
+        包含统计期结束后补到的事件
+      </label>
+      <Result value={result}>
+        {(data) =>
+          data.report ? (
+            <>
+              {data.as_of && <p>入库截止 {new Date(data.as_of).toLocaleString()}</p>}
+              {Date.parse(data.as_of) < Date.parse(range.to) && (
+                <p className="warn">所选结束时间晚于服务器当前时间，统计期已截至入库截止时间。</p>
+              )}
+              {data.outside_retention && (
+                <p className="warn">所选时段超出事件保留期限，部分数据可能已过期。</p>
+              )}
+              <ReportContent report={data.report} />
+            </>
+          ) : (
+            <Empty text="当前项目和环境未配置报表" />
+          )
+        }
+      </Result>
+    </>
   );
 }
