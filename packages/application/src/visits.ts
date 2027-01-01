@@ -125,7 +125,23 @@ function compareTab(a: Fact, b: Fact) {
     (a.context?.tab_seq ?? 0) - (b.context?.tab_seq ?? 0)
   );
 }
-export function durationEvidence(f: Fact, rules: VisitRules) {
+function precedes(a: Fact, b: Fact) {
+  const first = a.context?.tab_seq;
+  const second = b.context?.tab_seq;
+  return (
+    a.occurred_at <= b.occurred_at &&
+    (first === undefined || second === undefined || first < second)
+  );
+}
+type PageEvent = Pick<Fact, 'kind' | 'source' | 'name'>;
+export function isVisitStart(f: PageEvent, rules: VisitRules) {
+  return (
+    f.kind === 'event' &&
+    f.source === 'browser' &&
+    (rules.view.includes(f.name) || f.name === 'page_segment')
+  );
+}
+export function durationEvidence(f: PageEvent, rules: VisitRules) {
   if (f.kind !== 'event' || f.source !== 'browser') return;
   if (f.name === 'page_checkpoint') return 'checkpoint';
   if (rules.leave.includes(f.name)) return 'leave';
@@ -190,35 +206,35 @@ export function reconstruct(
   const starts = new Set<Fact>();
   const inWindow = (f: Fact) => Date.parse(f.occurred_at) >= from && Date.parse(f.occurred_at) < to;
   for (const f of facts) {
-    if (
-      f.kind !== 'event' ||
-      f.source !== 'browser' ||
-      (!rules.view.includes(f.name) && f.name !== 'page_segment')
-    )
-      continue;
+    if (!isVisitStart(f, rules)) continue;
     starts.add(f);
     const id = key(f);
     const previous = id && index.get(id);
+    const continuation = f.name === 'page_segment';
     if (previous) {
       previous.status = 'conflict';
-      continue;
+      if (previous.continuation === continuation) {
+        const order = compareTab(previous.start, f) || previous.start.id.localeCompare(f.id);
+        if (order <= 0) continue;
+      } else if (continuation) continue;
     }
     const page = identify(f);
     const v: Visit = {
       start: f,
       page,
-      continuation: f.name === 'page_segment',
+      continuation,
       subject: subject(f),
       session: session(f),
       related: [],
       duration_ms: null,
-      status: page.mapping === 'conflict' ? 'conflict' : 'unknown',
+      status: previous || page.mapping === 'conflict' ? 'conflict' : 'unknown',
       entry: false,
       last: false,
     };
-    visits.push(v);
     if (id) index.set(id, v);
+    else visits.push(v);
   }
+  for (const visit of index.values()) visits.push(visit);
   const byView = group(visits, (v) => v.start.context?.page_view_id ?? null);
   visits.sort(
     (a, b) =>
@@ -263,11 +279,7 @@ export function reconstruct(
       (ctx?.page_key && ctx.page_key !== a?.page_key) ||
       (!serverView && ctx?.route && ctx.route !== a?.route) ||
       (!serverView && ctx?.page_url && ctx.page_url !== a?.page_url) ||
-      f.occurred_at < v.start.occurred_at ||
-      (!serverView &&
-        ctx?.tab_seq !== undefined &&
-        a?.tab_seq !== undefined &&
-        ctx.tab_seq <= a.tab_seq)
+      (serverView ? f.occurred_at < v.start.occurred_at : !precedes(v.start, f))
     ) {
       if (evidence) v.status = 'conflict';
       if (inWindow(f)) unassigned.push(f);
@@ -277,24 +289,21 @@ export function reconstruct(
   }
   for (const v of visits) {
     reconcile(v, rules);
+    const end = v.terminal;
+    if (end)
+      v.related = v.related.filter((f) => {
+        if (f.source !== 'browser' || f === end || precedes(f, end)) return true;
+        if (inWindow(f)) unassigned.push(f);
+        return false;
+      });
     const latest = v.related.findLast(
       (f) =>
-        f.source === 'browser' &&
-        f.context?.page_url === v.page.page_url &&
-        f.context?.page_title &&
-        (!v.terminal || compareTab(f, v.terminal) <= 0),
+        f.source === 'browser' && f.context?.page_url === v.page.page_url && f.context?.page_title,
     );
     if (latest)
       v.page = identify({
         ...v.start,
         context: { ...v.start.context, page_title: latest.context!.page_title },
-      });
-    const end = v.terminal;
-    if (end)
-      v.related = v.related.filter((f) => {
-        if (f.source !== 'browser' || compareTab(f, end) <= 0) return true;
-        if (inWindow(f)) unassigned.push(f);
-        return false;
       });
   }
   const sessions = new Map<

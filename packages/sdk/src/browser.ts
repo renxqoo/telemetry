@@ -226,14 +226,15 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
   }
 
   let pages: ReturnType<typeof trackPages> | undefined;
+  function refreshSession() {
+    const previous = identityManager.getSessionId();
+    if (identityManager.touchSession() !== previous) pages?.rotate('session_rotate');
+    session.notify?.();
+  }
   const staticContext = autoContext ? readStaticBrowserContext(options.platform) : undefined;
   internal.setContextProvider((interaction) => {
     if (!internal.isEnabled()) return {};
-    if (!pages?.emitting) {
-      const previous = identityManager.getSessionId();
-      if (identityManager.touchSession() !== previous) pages?.rotate('session_rotate');
-      session.notify?.();
-    }
+    if (!pages?.emitting) refreshSession();
     return {
       ...(!interaction && staticContext
         ? readDynamicBrowserContext(staticContext, utmTracker)
@@ -275,9 +276,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
       if (url.origin !== window.location.origin || !['http:', 'https:'].includes(url.protocol))
         throw new TypeError('Journey requests require the same origin');
       const headers = new Headers(init?.headers);
-      const previous = identityManager.getSessionId();
-      if (internal.isEnabled() && identityManager.touchSession() !== previous)
-        pages?.rotate('session_rotate');
+      if (internal.isEnabled()) refreshSession();
       const current = internal.isEnabled() ? pages?.request() : undefined;
       if (current) {
         const id = crypto.randomUUID();

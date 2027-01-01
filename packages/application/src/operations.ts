@@ -464,7 +464,7 @@ export async function operations(
   }
   const triggers = new Map<Fact, string>();
   function viewRef(v?: Visit) {
-    return reference('view', v?.start.id ?? null);
+    return v ? reference('view', JSON.stringify([v.start.service, v.start.id])) : null;
   }
   function action(f: Fact) {
     return {

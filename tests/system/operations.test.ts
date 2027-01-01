@@ -522,6 +522,41 @@ it('a tab sequence at or before the claimed page cannot convert even when the wa
   );
 });
 
+it('an action sequenced at or after its leave cannot convert even when its timestamp is earlier', async () => {
+  let t = 8760000;
+  await forAllAsync(
+    arb.int(3, 100000),
+    async (end, rng) => {
+      for (const seq of [end - 1, end, end + 1]) {
+        t += 100;
+        const user_id = 'leave-' + t;
+        const view = page({ user_id });
+        await send(
+          rng.shuffle([
+            event('page_view', t, { ...view, tab_seq: 1 }),
+            event('submit', t + 1, { ...view, tab_seq: seq }, { order_id: user_id }),
+            event('page_leave', t + 2, { ...view, tab_seq: end }, { duration_ms: 1000 }),
+          ]),
+        );
+        await send(
+          [event('paid', t + 3, { user_id }, { order_id: user_id, minor: 100, currency: 'USD' })],
+          'api',
+        );
+        const input = { ...range, from: at(t), to: at(t + 4), user_id };
+        const journey = await request('analytics/journey', input);
+        const valid = seq < end;
+        expect(journey.rows[0].status).toBe('complete');
+        expect(journey.rows[0].actions).toHaveLength(valid ? 1 : 0);
+        expect(journey.unassigned.map((f: { name: string }) => f.name).sort()).toEqual(
+          valid ? ['paid'] : ['paid', 'submit'],
+        );
+        expect(journey.overview.successes).toBe(valid ? 1 : 0);
+      }
+    },
+    { runs: 5 },
+  );
+});
+
 it('duration evidence partitions real views and exact URL drilldowns preserve the complete sample', async () => {
   let start = 6000000;
   await forAllAsync(
@@ -1973,6 +2008,98 @@ it('keeps signed-in clicks and does not lose later conversions after identity ro
   const carry = await request('analytics/pages', { ...q, from: at(80305) });
   expect(carry.totals).toMatchObject({ values: { sessions: 0 }, quality: { carry_in: 1 } });
 });
+it('only the first real entry after identity rotation anchors conversions, regardless of segment order', async () => {
+  let start = 8710000;
+  await forAllAsync(
+    (rng) => ({ prefix: rng.int(1, 6), delay: rng.int(1, 110), minor: rng.int(1, 100000) }),
+    async ({ prefix, delay, minor }, rng) => {
+      start += 1000;
+      const user_id = 'buyer-' + start;
+      const old = page({ user_id: 'previous-' + start }, 'home');
+      const target = page({ ...old, user_id });
+      const order = { order_id: user_id };
+      const events = [
+        event('page_view', start - 10, old),
+        ...Array.from({ length: prefix }, (_, i) =>
+          event('page_segment', start - prefix + i, page(target)),
+        ),
+        event('page_view', start, target),
+        event('submit', start + delay, target, order),
+        event('page_view', start + delay + 2, page(target, 'studio')),
+      ];
+      await send(rng.shuffle(events));
+      await send(
+        [event('paid', start + delay + 1, { user_id }, { ...order, minor, currency: 'USD' })],
+        'api',
+      );
+      for (const offset of [-prefix, 0, 1]) {
+        const report = await request('analytics/indicators', {
+          ...range,
+          definition_version: 1,
+          from: at(start + offset),
+          to: at(start + delay + 3),
+        });
+        const anchored = offset <= 0;
+        expect(report.totals.values).toMatchObject({
+          views: anchored ? 2 : 1,
+          sessions: anchored ? 1 : 0,
+        });
+        expect(report.totals.quality.carry_in).toBe(anchored ? 0 : 1);
+        expect(report.rows[0]).toMatchObject({
+          attempts: anchored ? 1 : 0,
+          succeeded: anchored ? 1 : 0,
+        });
+      }
+    },
+    { runs: 10 },
+  );
+});
+
+it('a button without href cannot claim a cross-origin arrival or its verified conversion', async () => {
+  const origins = [
+    'https://example.org',
+    'http://example.org',
+    'https://shop.example.org',
+    ...samples(8101, 4, (rng) => 'https://example.org:' + rng.int(1024, 65535)),
+  ];
+  for (const [index, origin] of origins.entries()) {
+    const t = 8730000 + index * 1000;
+    const user_id = 'button-' + t;
+    const h = page({ user_id, device_id: 'd', page_url: 'https://example.org/' }, 'home');
+    const m = { ...page(h), page_url: origin + '/models/a' };
+    const click = event('element_click', t + 1, h, {
+      element_id: 'go',
+      navigation_id: randomUUID(),
+    });
+    await send([
+      event('page_view', t, h),
+      click,
+      event('page_view', t + 2, m, {
+        source_page_view_id: h.page_view_id,
+        trigger_element_id: 'go',
+        navigation_id: click.properties.navigation_id,
+        trigger_event_id: click.id,
+        navigation_type: 'click',
+      }),
+      event('submit', t + 3, m, { order_id: user_id }),
+    ]);
+    await send(
+      [event('paid', t + 4, { user_id }, { order_id: user_id, currency: 'USD', minor: 10 })],
+      'api',
+    );
+    const q = { ...range, definition_version: 1, from: at(t), to: at(t + 5) };
+    const { totals } = await request('analytics/pages', q);
+    const credit = index === 0 ? 1 : 0;
+    expect(totals.flow).toMatchObject({
+      clicks: 1,
+      arrived: credit,
+      unmatched: 1 - credit,
+      exits: [{ confirmed: credit, converted: credit, assisted: credit }],
+    });
+    expect((await request('analytics/indicators', q)).rows[0].succeeded).toBe(1);
+  }
+});
+
 it.each(['subject', 'destination', 'age', 'duplicate', 'tab', 'service'])(
   'does not assign ambiguous clicks across a different %s',
   async (problem) => {
@@ -2028,40 +2155,45 @@ it.each(['subject', 'destination', 'age', 'duplicate', 'tab', 'service'])(
     expect(r.totals.flow).toMatchObject({ arrived: 0, unobserved: 1, entries: [] });
   },
 );
-it('isolates identical navigation and event IDs between authorized services', async () => {
-  const h = page({ user_id: 'service-flow' }, 'home');
-  const m = page(h);
-  const click = event('element_click', 82001, h, {
-    element_id: 'card',
-    navigation_id: randomUUID(),
-  });
-  for (const service of ['web', 'api']) {
-    await send(
-      [
-        event('page_view', 82000, h),
-        click,
-        event('page_view', 82002, m, {
-          source_page_view_id: h.page_view_id,
-          navigation_id: click.properties.navigation_id,
-          trigger_event_id: click.id,
-          trigger_element_id: 'card',
-          navigation_type: 'click',
-        }),
-      ],
-      service,
-      fixture.projectId,
-      'test',
-      'browser',
-    );
-  }
-  const report = await request('analytics/pages', {
-    ...range,
-    definition_version: 1,
-    from: at(82000),
-    to: at(82010),
-  });
-  expect(report.totals.flow).toMatchObject({ arrived: 2, unmatched: 0 });
-});
+it.each(sampleCases(820, 4, arb.int(1, 50), 0))(
+  'isolates identical navigation, event IDs and parent references between authorized services (%i)',
+  async (index) => {
+    const t = 82000 + index * 10;
+    const h = page({ user_id: 'service-flow-' + index }, 'home');
+    const m = page(h);
+    const click = event('element_click', t + 1, h, {
+      element_id: 'card',
+      navigation_id: randomUUID(),
+    });
+    const home = event('page_view', t, h);
+    const target = event('page_view', t + 2, m, {
+      source_page_view_id: h.page_view_id,
+      navigation_id: click.properties.navigation_id,
+      trigger_event_id: click.id,
+      trigger_element_id: 'card',
+      navigation_type: 'click',
+    });
+    for (const service of ['web', 'api']) {
+      await send([home, click, target], service, fixture.projectId, 'test', 'browser');
+    }
+    const q = {
+      ...range,
+      definition_version: 1,
+      from: at(t),
+      to: at(t + 10),
+    };
+    const report = await request('analytics/pages', q);
+    expect(report.totals.flow).toMatchObject({ arrived: 2, unmatched: 0 });
+    const { rows } = await request('analytics/journey', { ...q, user_id: h.user_id });
+    expect(new Set(rows.map((row: { view_ref: string }) => row.view_ref)).size).toBe(4);
+    for (const service of ['web', 'api']) {
+      const [source, destination] = rows.filter(
+        (row: { service: string }) => row.service === service,
+      );
+      expect(destination.parent_ref).toBe(source.view_ref);
+    }
+  },
+);
 it('keeps direct and later confirmed conversions distinct when the user submits on a third page', async () => {
   const home = page({ user_id: 'chain' }, 'home');
   const detail = page(home);

@@ -1,8 +1,9 @@
-import { arb, forAllAsync, samples } from '../../../../tests/support/property.js';
+import { arb, forAllAsync, sampleCases, samples } from '../../../../tests/support/property.js';
 import { it, expect, vi, afterEach } from 'vitest';
 import { initNextTelemetry } from '../next/client.js';
 import { createBrowserTelemetry, type CaptureEvent } from '../browser.js';
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -28,6 +29,113 @@ function browser() {
   };
   return { win, doc, events, now, options };
 }
+function visibleControl() {
+  vi.useFakeTimers();
+  const { win, doc, events, options } = browser();
+  Object.assign(win.location, { origin: 'https://example.org', pathname: '/home' });
+  let masked = false;
+  class Button {
+    tagName = 'BUTTON';
+    ownerDocument = doc;
+    isConnected = true;
+    marker = 'first';
+    closest(selector: string) {
+      return masked && selector.includes('[data-telemetry-mask]') ? parent : null;
+    }
+    matches() {
+      return true;
+    }
+    getAttribute(key: string) {
+      return key === 'data-telemetry-expose' ? this.marker : null;
+    }
+  }
+  const button = new Button();
+  const parent = new Button();
+  vi.stubGlobal('Element', Button);
+  Object.assign(doc, { documentElement: {}, querySelectorAll: () => [button] });
+  let notify!: (record: object) => void;
+  vi.stubGlobal(
+    'MutationObserver',
+    class {
+      constructor(change: (records: unknown[]) => void) {
+        notify = (record) => change([record]);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      constructor(private emit: (entries: unknown[]) => void) {}
+      observe(target: Element) {
+        this.emit([{ target, isIntersecting: true, intersectionRatio: 1 }]);
+      }
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  return {
+    client: createBrowserTelemetry(options),
+    exposures: () =>
+      events.filter((e) => e.name === 'element_expose').map((e) => e.properties.element_id),
+    recycle(this: void, id: string, notifyChange = true) {
+      button.marker = id;
+      if (notifyChange)
+        notify({ type: 'attributes', target: button, attributeName: 'data-telemetry-expose' });
+    },
+    interrupt(this: void, reason: string, active: boolean) {
+      if (reason === 'masked') {
+        masked = active;
+        notify({ type: 'attributes', target: parent, attributeName: 'data-telemetry-mask' });
+      } else {
+        button.isConnected = !active;
+        notify({ type: 'childList', target: parent });
+      }
+    },
+  };
+}
+it.each([
+  ...sampleCases(844, 6, arb.int(1, 299), 275, 299, 10).map((elapsed) => ({
+    elapsed,
+    change: 'replace',
+  })),
+  { elapsed: 250, change: 'restore' },
+  { elapsed: 250, change: 'unobserved' },
+  { elapsed: 250, change: 'masked' },
+  { elapsed: 250, change: 'detached' },
+])(
+  'automatic exposure cannot reuse prior dwell when a button changes at $elapsed ms ($change)',
+  async ({ elapsed, change }) => {
+    const { client, recycle, exposures, interrupt } = visibleControl();
+    const target = change === 'replace' || change === 'unobserved' ? 'second' : 'first';
+    try {
+      vi.advanceTimersByTime(elapsed);
+      if (change === 'masked' || change === 'detached') {
+        interrupt(change, true);
+        vi.advanceTimersByTime(20);
+        interrupt(change, false);
+      } else {
+        if (change === 'restore') {
+          recycle('intermediate');
+          vi.advanceTimersByTime(20);
+        }
+        recycle(target, change !== 'unobserved');
+      }
+      vi.advanceTimersByTime(299);
+      expect(exposures()).toEqual([]);
+      vi.advanceTimersByTime(500);
+      expect(exposures()).toEqual([target]);
+      recycle('third');
+      if (change === 'restore') vi.advanceTimersByTime(150);
+    } finally {
+      await client.close();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(1000);
+    expect(exposures()).toEqual([target]);
+  },
+);
 it('standard initialization discovers distinct public content and leaves without a page registry', async () => {
   const { win, doc, events, now, options } = browser();
   Object.assign(win.location, {

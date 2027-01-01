@@ -46,7 +46,7 @@ async function beginReplay(client: BrowserClient, hasConsent: () => boolean) {
 
 - 返回对象的 `replayId` 标识本次录制。`client.getIdentity().sessionId` 对应查询的 `session_id`。用户 ID 选用系统内部不透明标识，例如 `user_123`。录制只关联当时的身份，登录前后可以先结束旧录制，再按用户当前意愿开启新录制。
 - 正常结束时先 `await recording.stop()`，再切换身份或关闭客户端。`state` 为 `stopped` 表示已收到全部分片的确认，还应查看 `reason` 和 `droppedFrames` 判断是否提前结束或丢帧。`await recording.flush()` 可在录制中发送当前分片。普通事件的 `flush()` 与它独立。
-- 撤回同意时立即调用 `recording.revoke()`。它停止监听，取消发送并丢弃缓存。身份或会话变化、停用和关闭客户端也会终止录制。已送达或正在服务端提交的数据可能仍然存在，需要另行删除。
+- 撤回同意时立即调用 `recording.revoke()`。它停止监听，取消发送并丢弃缓存。身份或会话变化、停用和关闭客户端也会终止录制。即使未启用自动页面追踪，`journeyFetch` 刷新会话时也执行这项检查。已送达或正在服务端提交的数据可能仍然存在，需要另行删除。
 - 录制不上传 HTML、输入值、按键、DOM 属性或请求响应正文。界面帧可包含公开区域显示的文字与图像。表单、可编辑区域和内嵌文档会跳过。在其他敏感区域的容器加 `data-telemetry-ignore`、`data-telemetry-mask` 或 `data-telemetry-sensitive`。独立的事件和日志配置仍需单独控制。
 - 页面布局为采样的可见区域，界面模式最多检查 800 个子节点，轮廓模式最多遍历 800 个元素并记录 160 个框。默认移动间隔 50 毫秒，布局变化合并间隔 250 毫秒，发送间隔 5 秒。页面刷新或离开时尽力结束，浏览器强制退出可能丢失末尾数据。跨文档导航需在新页面重新决定是否启动。
 

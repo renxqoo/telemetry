@@ -1,9 +1,15 @@
 import type { StoredEvent } from '../../protocol/src/types.js';
+import type { VisitRules } from '../../protocol/src/page.js';
 import type { ProjectConfiguration } from './config.js';
-import { definitions } from './definitions.js';
-import { group, reconstruct } from './visits.js';
+import { definitions, type Definitions } from './definitions.js';
+import { group, reconstruct, isVisitStart, durationEvidence } from './visits.js';
 
-export function collectionIntegrity(rows: StoredEvent[], project: ProjectConfiguration) {
+export function collectionIntegrity(
+  rows: StoredEvent[],
+  project: ProjectConfiguration,
+  rules: VisitRules,
+) {
+  const directories = new Map<string, Definitions>();
   const events = rows.filter((e) => e.kind === 'event');
   const versions = group(events, (e) =>
     JSON.stringify([e.environment, e.service, e.source, e.release]),
@@ -27,21 +33,16 @@ export function collectionIntegrity(rows: StoredEvent[], project: ProjectConfigu
       conflict: 0,
     };
     if (source === 'browser') {
-      const defs = definitions(project, environment);
+      const defs = directories.get(environment) ?? definitions(project, environment);
+      directories.set(environment, defs);
       const facts = items
-        .filter(
-          (e) =>
-            defs.rules.view.includes(e.name) ||
-            defs.rules.leave.includes(e.name) ||
-            e.name === 'page_checkpoint' ||
-            e.name === 'page_segment',
-        )
+        .filter((e) => isVisitStart(e, rules) || durationEvidence(e, rules))
         .map((e) => ({
           ...e,
           actor: e.context?.user_id ? 'u:' + e.context.user_id : null,
           epoch: null,
         }));
-      const result = reconstruct(facts, defs.rules, defs, -Infinity, Infinity, Infinity);
+      const result = reconstruct(facts, rules, defs, -Infinity, Infinity, Infinity);
       for (const v of result.visits) {
         if (v.continuation) continue;
         timing.views++;

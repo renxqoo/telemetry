@@ -935,8 +935,18 @@ describe('scoped project reports', () => {
     expect(allowed.store.reader.findEvents).not.toHaveBeenCalled();
   });
   it('property: invalid report windows are rejected even when the project has no report', async () => {
+    const day = 86400000;
+    const end = now - 10 * day;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const validRange = '&from=' + iso(end - day) + '&to=' + iso(end);
+    const invalid = sampleCases(2731, 8, arb.int(1, day), 1, day).flatMap((excess) => [
+      '&from=' + iso(end - 31 * day - excess) + '&to=' + iso(end),
+      validRange + '&as_of=' + iso(end + 7 * day + excess),
+      validRange + '&as_of=' + iso(end - excess),
+    ]);
     for (const { app, store } of [setup(true), reportApp()]) {
       for (const interval of [
+        ...invalid,
         '',
         '&from=invalid&to=invalid',
         '&from=2026-10-31T00:00:00.000Z&to=2026-10-31T00:00:00.000Z',
@@ -951,7 +961,8 @@ describe('scoped project reports', () => {
   it('property: a fast browser clock cannot advance a live report or fabricate a future snapshot', async () => {
     const { app, generate, store } = reportApp();
     const unbound = setup(true).app;
-    for (const skew of [1, 16000, 60000, 3600000]) {
+    const skews = sampleCases(2732, 10, arb.int(1, 86400000), 1, 16000, 60000, 3600000);
+    for (const skew of skews) {
       const end = new Date(now + skew).toISOString();
       const live = url.split('&to=')[0] + '&to=' + end;
       expect((await inject(unbound, { url: live, headers })).json()).toEqual({ report: null });
@@ -970,23 +981,41 @@ describe('scoped project reports', () => {
         expect((await inject(app, { url: invalid, headers })).statusCode).toBe(400);
       }
     }
-    expect(store.reader.findEvents).toHaveBeenCalledTimes(4);
+    expect(store.reader.findEvents).toHaveBeenCalledTimes(skews.length);
   });
-  it('does not publish a report if synchronous aggregation overruns the request deadline', async () => {
+  it('property: synchronous aggregation may only publish before the request deadline', async () => {
     let time = now;
     const { app, generate } = reportApp('web', () => time);
-    generate.mockImplementationOnce(() => {
-      time += 86400000;
-      return {
-        title: 'Expired',
-        summary: [['Count', 1]],
-        notices: [],
-        sections: [{ title: 'Time', columns: ['Cutoff'], rows: [[1]] }],
-      };
-    });
-    const response = await inject(app, { url, headers });
-    expect(response.statusCode).toBe(503);
-    expect(response.json()).not.toHaveProperty('report');
+    const budget = configuration().limits.request_timeout_ms;
+    const durations = sampleCases(
+      2733,
+      12,
+      arb.int(0, 2 * budget),
+      budget - 1,
+      budget,
+      budget + 1,
+      86400000,
+    );
+    for (const elapsed of durations) {
+      time = now;
+      generate.mockImplementationOnce(() => {
+        time += elapsed;
+        return {
+          title: 'Measured',
+          summary: [['Count', 1]],
+          notices: [],
+          sections: [{ title: 'Time', columns: ['Cutoff'], rows: [[1]] }],
+        };
+      });
+      const response = await inject(app, { url, headers });
+      if (elapsed < budget) {
+        expect(response.statusCode).toBe(200);
+        expect(response.json().report.title).toBe('Measured');
+      } else {
+        expect(response.statusCode).toBe(503);
+        expect(response.json()).not.toHaveProperty('report');
+      }
+    }
   });
   it('property: every permissible receipt instant belongs to exactly one bounded slice per source', async () => {
     const { app, store } = reportApp();

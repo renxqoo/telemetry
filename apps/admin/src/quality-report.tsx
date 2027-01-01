@@ -71,7 +71,7 @@ export function QualityReport({
           </strong>
         </div>
         <div>
-          <small>超出阈值</small>
+          <small>达到阈值</small>
           <strong>{display(data.alerts.length)}</strong>
         </div>
         <div>
@@ -162,10 +162,14 @@ export function QualityReport({
           </Button>
         )}
       </div>
+      <small>
+        国家或地区缺失率和页面 URL 缺失率的默认阈值均为
+        5%，项目可分别设置。其他指标需配置阈值才会提醒。
+      </small>
       {alertRows.length ? (
         <>
           <p className="warn">
-            <AlertTriangle size={16} /> 以下数据已达到项目设置的阈值
+            <AlertTriangle size={16} /> 以下数据已达到告警阈值
           </p>
           <DataTable
             rows={alertRows}
@@ -180,7 +184,7 @@ export function QualityReport({
           />
         </>
       ) : (
-        <small>本次没有命中的告警阈值。未配置的阈值不触发提醒。</small>
+        <small>本次没有命中的告警阈值。</small>
       )}
       <div className="between">
         <h3>事件变化与合规率</h3>

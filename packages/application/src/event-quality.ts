@@ -108,7 +108,8 @@ function visualHealth(project: ProjectConfiguration, rows: StoredEvent[]) {
 }
 
 function collection(rows: StoredEvent[], project: ProjectConfiguration) {
-  const views = new Set(pageRules(project.page_events).view);
+  const rules = pageRules(project.page_events);
+  const views = new Set(rules.view);
   const pages = {
     views: 0,
     reported: 0,
@@ -154,6 +155,7 @@ function collection(rows: StoredEvent[], project: ProjectConfiguration) {
   const attempted = browser_events - sources.reported - sources.unmarked;
   const resolved = sources.proxy + sources.mmdb;
   return {
+    collection: collectionIntegrity(rows, project, rules),
     pages,
     geography: {
       browser_events,
@@ -291,7 +293,7 @@ export function qualityReport(
   for (const [name, value] of Object.entries(metrics)) check(name as Metrics, value);
   const inspected = details.reduce((n, row) => n + row.count, 0);
   const conforming = details.reduce((n, row) => n + row.conforming, 0);
-  const { pages, geography } = collection(rows, project);
+  const { pages, geography, collection: integrity } = collection(rows, project);
   if (geography.browser_events)
     check(
       'country_missing_rate',
@@ -300,7 +302,7 @@ export function qualityReport(
   if (pages.views)
     check('page_url_missing_rate', (pages.views - pages.reported - pages.backfilled) / pages.views);
   return {
-    collection: collectionIntegrity(rows, project),
+    collection: integrity,
     pages,
     geography,
     compliance: {

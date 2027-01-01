@@ -67,7 +67,7 @@ function dom() {
   const input = new Box('INPUT');
   form.append(input);
   body.append(button, ignored, form);
-  const location = { href: 'https://app.example.org/' };
+  const location = new URL('https://app.example.org/');
   function changeRoute(_data: unknown, _unused: string, url?: string | URL | null) {
     if (url != null) location.href = new URL(url, location.href).href;
   }
@@ -394,6 +394,43 @@ describe('optional session replay', () => {
       expect(requests).toHaveLength(1);
     },
   );
+
+  it('property: journeyFetch cannot keep recording the previous session without automatic page tracking', async () => {
+    vi.useFakeTimers();
+    await forAllAsync(
+      arb.int(2, 1000),
+      async (timeout) => {
+        const { client, requests, pointer, win } = setup(() => new Promise<Response>(() => {}), {
+          sessionTimeoutMs: timeout,
+        });
+        Object.assign(win, { fetch: async () => new Response(null, { status: 204 }) });
+        const { sessionId } = client.getIdentity();
+        const replay = startSessionReplay(client, { consent: true });
+        const sending = replay.flush();
+        pointer('click');
+        for (const elapsed of [timeout - 1, timeout]) {
+          await vi.advanceTimersByTimeAsync(elapsed);
+          expect((await client.journeyFetch('/checkout')).status).toBe(204);
+          expect(client.getIdentity().sessionId).toBe(sessionId);
+          expect(replay.getDiagnostics().state).toBe('recording');
+        }
+        await vi.advanceTimersByTimeAsync(timeout + 1);
+        expect((await client.journeyFetch('/checkout')).status).toBe(204);
+        expect(client.getIdentity().sessionId).not.toBe(sessionId);
+        expect(replay.getDiagnostics()).toMatchObject({
+          state: 'revoked',
+          reason: 'identity_changed',
+          pendingChunks: 0,
+          droppedFrames: 2,
+        });
+        expect(requests[0]!.init.signal?.aborted).toBe(true);
+        await sending;
+        expect(requests).toHaveLength(1);
+        await client.close();
+      },
+      { seed: 2371, runs: 12 },
+    );
+  });
 
   it('keeps initially hidden documents empty until the user returns', async () => {
     vi.useFakeTimers();

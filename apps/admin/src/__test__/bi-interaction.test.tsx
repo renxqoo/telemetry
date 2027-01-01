@@ -519,6 +519,19 @@ it('does not report NaN for governance results recorded without compliance field
     expect(root.querySelector('tbody')?.textContent).not.toContain('NaN');
   });
 });
+it.each([0, 1, 2])(
+  'quality reports explain the default 5% coverage thresholds with %i incidents',
+  async (count) => {
+    const alerts = ['country_missing_rate', 'page_url_missing_rate']
+      .slice(0, count)
+      .map((metric) => ({ metric, value: 0.05, threshold: 0.05 }));
+    await withScreen(<QualityReport data={{ ...archived, alerts }} />, async (root) => {
+      expect(root.textContent).toMatch(/国家或地区.*页面 URL.*默认.*5%/);
+      expect(root.textContent).not.toContain('未配置的阈值不触发提醒');
+      if (count) expect(root.querySelector('.warn')?.textContent).toContain('达到');
+    });
+  },
+);
 it('restores the quality report service and time for event drilldown', async () => {
   const state: Record<string, unknown> = {};
   await withScreen(

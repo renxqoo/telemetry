@@ -122,16 +122,14 @@ function transitions(model: JourneyModel) {
         click.context.tab_seq >= b.tab_seq)
     )
       continue;
-    if (type !== 'click' || c.href_path !== undefined) {
-      if (!target.page.page_url || !source.page.page_url) continue;
-      const url = new URL(target.page.page_url);
-      if (
-        url.origin !== new URL(source.page.page_url).origin ||
-        url.host !== c.href_host ||
-        url.pathname !== c.href_path
-      )
-        continue;
-    }
+    const from = source.page.page_url;
+    const to = target.page.page_url && new URL(target.page.page_url);
+    if (from && to && new URL(from).origin !== to.origin) continue;
+    if (
+      (type !== 'click' || c.href_path !== undefined || c.href_host !== undefined) &&
+      (!from || !to || to.host !== c.href_host || to.pathname !== c.href_path)
+    )
+      continue;
     const t: Transition = {
       source,
       click,

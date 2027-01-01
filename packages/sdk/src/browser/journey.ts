@@ -68,6 +68,17 @@ function exposures(client: BrowserClient, owner: Controls) {
     clearTimeout(timers.get(element));
     timers.delete(element);
   }
+  function revalidate(el: Element) {
+    const id = watching.get(el);
+    if (id === undefined) return;
+    if (!document.hidden && !owner.exposures && eligible(el) && el.matches(exposureSelector)) {
+      const props = description(el, true);
+      if (props.element_id === id) return props;
+    }
+    cancel(el);
+    io.unobserve(el);
+    watching.delete(el);
+  }
   const io = new IntersectionObserver(
     (entries) => {
       for (const e of entries) {
@@ -85,9 +96,9 @@ function exposures(client: BrowserClient, owner: Controls) {
           el,
           setTimeout(() => {
             timers.delete(el);
-            if (stopped || document.hidden || !eligible(el) || !watching.has(el) || owner.exposures)
-              return;
-            const props = description(el, true);
+            if (stopped) return;
+            const props = revalidate(el);
+            if (!props) return refreshSoon();
             if (seen.get(el) === props.element_id) return;
             seen.set(el, props.element_id);
             io.unobserve(el);
@@ -111,18 +122,7 @@ function exposures(client: BrowserClient, owner: Controls) {
     refresh = undefined;
     overflow = false;
     if (stopped) return;
-    for (const [el, id] of watching)
-      if (
-        document.hidden ||
-        owner.exposures > 0 ||
-        !eligible(el) ||
-        !el.matches(exposureSelector) ||
-        description(el, true).element_id !== id
-      ) {
-        cancel(el);
-        io.unobserve(el);
-        watching.delete(el);
-      }
+    for (const el of watching.keys()) revalidate(el);
     if (document.hidden || owner.exposures) return;
     for (const el of document.querySelectorAll(exposureSelector)) {
       if (watching.size >= maxControls) {
@@ -141,7 +141,12 @@ function exposures(client: BrowserClient, owner: Controls) {
     if (!stopped && refresh === undefined) refresh = setTimeout(scan, 80);
   }
   const observer =
-    typeof MutationObserver !== 'undefined' ? new MutationObserver(refreshSoon) : undefined;
+    typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+          for (const el of timers.keys()) revalidate(el);
+          refreshSoon();
+        })
+      : undefined;
   observer?.observe(document.documentElement, {
     childList: true,
     subtree: true,
@@ -152,6 +157,11 @@ function exposures(client: BrowserClient, owner: Controls) {
       'data-telemetry-ignore',
       'data-telemetry-mask',
       'data-telemetry-sensitive',
+      'hidden',
+      'inert',
+      'contenteditable',
+      'autocomplete',
+      'role',
       'href',
       'id',
     ],

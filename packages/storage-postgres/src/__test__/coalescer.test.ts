@@ -237,13 +237,15 @@ describe('coalescer property invariants', () => {
       arb.record({
         longWaiters: arb.int(1, 5),
         shortDeltaMs: arb.int(40, 90),
+        queuedMs: arb.int(0, 10),
       }),
-      async ({ longWaiters, shortDeltaMs }) => {
+      async ({ longWaiters, shortDeltaMs, queuedMs }) => {
         const budget = createGlobalFlusherBudget(2);
         let groupCalls = 0;
         let soloCalls = 0;
         const base = Date.now();
         const clock = vi.spyOn(Date, 'now').mockReturnValue(base);
+        const monotone = vi.spyOn(performance, 'now').mockReturnValue(0);
         let releaseGate!: () => void;
         const gate = new Promise<void>((resolve) => {
           releaseGate = resolve;
@@ -264,7 +266,8 @@ describe('coalescer property invariants', () => {
           },
           runGroup: async (inputs, ctx) => {
             groupCalls += 1;
-            if (ctx.operation.deadlineAtMs === base + shortDeltaMs) {
+            if (inputs.some((input) => input.tag === 'short')) {
+              expect(ctx.operation.deadlineAtMs).toBe(base + shortDeltaMs - queuedMs);
               clock.mockReturnValue(base + shortDeltaMs - 26);
               throw new RequestDeadlineExceeded();
             }
@@ -296,6 +299,7 @@ describe('coalescer property invariants', () => {
               { signal: new AbortController().signal, deadlineAtMs: base + 10_000 },
             ),
           );
+          monotone.mockReturnValue(queuedMs);
           releaseGate();
           await expect(blocker).resolves.toBe('solo:blk');
           await expect(blocker2).resolves.toBe('solo:blk2');
@@ -310,6 +314,7 @@ describe('coalescer property invariants', () => {
           expect(groupCalls).toBeGreaterThanOrEqual(1);
           expect(soloCalls).toBeGreaterThanOrEqual(2 + longWaiters);
         } finally {
+          monotone.mockRestore();
           clock.mockRestore();
         }
       },

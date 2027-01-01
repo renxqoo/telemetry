@@ -37,14 +37,16 @@ export async function runTlsClusterProbe(
     startupHoldMs: 350,
     commitTimeoutMs: 200,
   },
-): Promise<string[]> {
+) {
   const otherStandby = scenario.promote === 1 ? 2 : 1;
   const pgBin = await postgresBinaries();
-  const fixture = await mkdtemp(join(tmpdir(), 'telemetry-tls-postgres-'));
   const ports: number[] = [];
   if (process.env.TELEMETRY_PG_BASE_PORT) {
     const basePort = Number(process.env.TELEMETRY_PG_BASE_PORT);
-    assert.ok(Number.isInteger(basePort) && basePort > 0 && basePort <= 65533);
+    assert.ok(
+      Number.isInteger(basePort) && basePort > 0 && basePort <= 65533,
+      'TELEMETRY_PG_BASE_PORT must be an integer from 1 to 65533',
+    );
     ports.push(basePort, basePort + 1, basePort + 2);
   } else {
     while (ports.length < 3) {
@@ -52,6 +54,7 @@ export async function runTlsClusterProbe(
       if (!ports.includes(port)) ports.push(port);
     }
   }
+  const fixture = await mkdtemp(join(tmpdir(), 'telemetry-tls-postgres-'));
   const directories = ports.map((_, index) => join(fixture, `node${index}`));
   const certificate = join(fixture, 'server.crt');
   const privateKey = join(fixture, 'server.key');
@@ -1145,16 +1148,15 @@ export async function runTlsClusterProbe(
         stores.delete(cold);
       },
     );
-    console.log(
-      JSON.stringify({
-        postgres: '18',
-        fixture: 'three local TLS nodes; no cross-zone or Patroni claim',
-        passed: results.length,
-        scenario,
-        checks: results,
-      }),
-    );
-    return results;
+    const report = {
+      postgres: readFileSync(join(directories[0], 'PG_VERSION'), 'utf8').trim(),
+      fixture: 'three local TLS nodes; no cross-zone or Patroni claim',
+      passed: results.length,
+      scenario,
+      checks: results,
+    };
+    console.log(JSON.stringify(report));
+    return report;
   } finally {
     await Promise.all(gates.map((gate) => gate.close()));
     for (const pid of paused) {
