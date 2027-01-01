@@ -57,7 +57,7 @@ const metric = [
 ];
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const cohort = { tag: '', segment: '' };
-const time = { time_zone: timezone, time_field: 'received_at' };
+const time = { time_zone: timezone, time_field: 'occurred_at' };
 const models = ['lifecycle', 'sequence', 'attribution', 'metric'];
 const heatmapPageId = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const sessionGroups = [
@@ -188,7 +188,7 @@ function definitions(event: string, second: string, service: string) {
     metric: {
       operation: 'add',
       terms: [{ events: [event], metric: 'count' }],
-      time_field: 'received_at',
+      time_field: 'occurred_at',
     },
     governance: { include_events: false },
     sql: { sql: '', limit: 200 },
@@ -246,7 +246,7 @@ export function Analytics() {
   );
 }
 function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
-  const { project, range, environment, scope, request, can, filters } = useApp();
+  const { project, range, environment, scope, request, can, filters, zoom } = useApp();
   const behavior = Object.hasOwn(behaviorTitles, tab);
   const draft = useAnalysisDraft(behavior || tab === 'metric' ? tab : '');
   const prior = draft.saved;
@@ -670,6 +670,27 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
           )}
         </div>
         <Failure error={error} />
+        {inspection &&
+          error instanceof Error &&
+          error.cause === 'payload_too_large' &&
+          !value.from &&
+          !value.to &&
+          Date.parse(range.to) - Date.parse(range.from) > 1 && (
+            <div className="row">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const midpoint = Math.floor((Date.parse(range.from) + Date.parse(range.to)) / 2);
+                  zoom({ ...range, from: new Date(midpoint).toISOString() });
+                  fail(undefined);
+                }}
+              >
+                缩短至后半段
+              </Button>
+              <small>保留结束时间，调整后请重新执行查询。可在顶部恢复原时间范围。</small>
+            </div>
+          )}
         {!compactView && <Raw value={catalog} label="已登记事件、字段与人群" />}
       </Panel>
       {response && matching && !busy && !error && (

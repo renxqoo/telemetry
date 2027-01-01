@@ -578,6 +578,18 @@ function EventCoverage({
     </section>
   );
 }
+function IdentityBreakdown({totals,partial}:{totals:Row;partial:boolean}){
+  const {accounts,anonymous_devices,sessions,unidentified_events}=totals.identities;
+  const groups=[['账号标识',accounts],['匿名设备',anonymous_devices],['仅会话',sessions]] as const;
+  return <section className="bi-identities" aria-label="去重标识构成">
+    <div>
+      <b>去重标识构成</b>
+      <div className="bi-stack" aria-hidden="true">{groups.map(([label,n])=><i key={label} style={{flex:n}}/>)}</div>
+    </div>
+    <dl>{[...groups,['无身份事件',unidentified_events]].map(([label,n])=><div key={label}><dt>{label}</dt><dd>{display(n)}</dd></div>)}</dl>
+    <small>{partial && '仅含保留期内的数据。'}已排除标记为自动化、测试或内部的流量。按账号、设备、会话依次识别，同一账号跨设备只计一次。无身份事件不计入去重和平均值。未绑定设备可能重复，无法推断真人数。</small>
+  </section>
+}
 export function BiReport({
   value,
   labels,
@@ -674,7 +686,7 @@ export function BiReport({
                         {comparisons[compare]} <Difference now={amount} prior={last} />
                       </>
                     ) : (
-                      (['事件触发总量', '整个时段内去重', '触发次数 / 触发人数'][
+                      (['排除已标记的自动化、测试和内部流量', '整个时段内去重', '有身份事件数 / 去重标识数'][
                         basic.indexOf(id)
                       ] ?? '按所选属性计算')
                     )}
@@ -697,6 +709,7 @@ export function BiReport({
                 </button>
               )}
             </div>
+            {totals?.identities && <IdentityBreakdown totals={totals} partial={partial}/>}
             {dims.includes('page_url') && <UrlGaps data={groups} />}
             <ChangeReview
               data={groups}

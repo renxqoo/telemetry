@@ -4,6 +4,7 @@ import {
   Bar,
   CartesianGrid,
   ComposedChart,
+  type DotItemDotProps,
   Line,
   ReferenceArea,
   ResponsiveContainer,
@@ -51,9 +52,19 @@ export function color(key: string, i = 0) {
   };
   return fixed[key] ?? palette[i % palette.length];
 }
-function lineValues(rows: Row[], key: string): number[] {
-  const values = rows.map((row) => row[key]);
-  return values.some(Number.isFinite) ? values.map((v) => (Number.isFinite(v) ? v : 0)) : [];
+function isolatedDot({ cx, cy, stroke, index, points, dataKey }: DotItemDotProps) {
+  if (cx == null || cy == null || points[index - 1]?.y != null || points[index + 1]?.y != null)
+    return null;
+  return (
+    <circle
+      cx={cx}
+      cy={cy}
+      r={3}
+      stroke={stroke}
+      strokeWidth={1.5}
+      fill={String(dataKey).startsWith('previous.') ? 'var(--card)' : stroke}
+    />
+  );
 }
 const compactTicks = Intl.NumberFormat('en', { notation: 'compact' });
 const moneyTicks = Intl.NumberFormat('en', { notation: 'compact', maximumSignificantDigits: 4 });
@@ -118,15 +129,6 @@ export function Trend({
         ...Object.fromEntries([x, ...shown].map((k) => ['previous.' + k, previous[i]?.[k]])),
       }))
     : rows;
-  function plotRows() {
-    const points: Row[] = tableRows.map((row) => ({ ...row, raw: row }));
-    for (const key of shown) {
-      if (style !== 'bar') lineValues(rows, key).forEach((value, i) => (points[i][key] = value));
-      if (comparing)
-        lineValues(previous, key).forEach((value, i) => (points[i]['previous.' + key] = value));
-    }
-    return points;
-  }
   const format = (v: any) =>
     time && !String(v).startsWith('仅对比 · ')
       ? new Date(v).toLocaleString('zh-CN', {
@@ -228,7 +230,7 @@ export function Trend({
           >
             <ComposedChart
               syncId={time && !expanded ? 'window' : undefined}
-              data={plotRows()}
+              data={tableRows}
               margin={{ top: 12, right: 12, bottom: 0, left: 0 }}
               onMouseDown={(e) => {
                 if (canZoom && e.activeTooltipIndex != null) setStart(Number(e.activeTooltipIndex));
@@ -292,7 +294,7 @@ export function Trend({
                             'affected_users',
                             'unique_users',
                             '触发次数',
-                            '触发人数',
+                            '去重标识数',
                             '属性去重数',
                           ].includes(k),
                       )
@@ -318,10 +320,10 @@ export function Trend({
                     ? { fill: 'var(--tone)' }
                     : { stroke: 'var(--muted-foreground)', strokeDasharray: '3 4' }
                 }
-                formatter={(_, k, { payload }) => [
-                  display(payload.raw[String(k)], String(k)),
-                  label(String(k)),
-                ]}
+                filterNull={false}
+                formatter={(value, k, { hide }) =>
+                  hide ? null : [display(value, String(k)), label(String(k))]
+                }
                 contentStyle={{
                   borderRadius: 10,
                   boxShadow: '0 8px 28px #132d5017',
@@ -338,7 +340,7 @@ export function Trend({
                   isAnimationActive: false,
                   stroke: color(key, i),
                   strokeWidth: 2,
-                  dot: rows.length === 1 && { r: 3, fill: color(key, i) },
+                  dot: isolatedDot,
                 };
                 return style === 'bar' ? (
                   <Bar
@@ -369,7 +371,7 @@ export function Trend({
                     strokeWidth={1.5}
                     strokeOpacity={0.7}
                     strokeDasharray="4 4"
-                    dot={previous.length === 1 && { r: 3, fill: 'var(--card)' }}
+                    dot={isolatedDot}
                   />
                 ))}
               {start !== undefined && end !== undefined && rows[start] && rows[end] && (
@@ -417,20 +419,18 @@ export function Trend({
 }
 export function Spark({ rows, metric }: { rows: Row[]; metric: string }) {
   const id = useId();
-  const values = lineValues(rows, metric);
+  const values = rows.map((row) => row[metric]).filter(Number.isFinite);
   if (!values.length) return null;
   const min = Math.min(0, ...values);
   const span = Math.max(0, ...values) - min || 1;
   const y = (v: number) => 35 - ((v - min) / span) * 32;
-  if (values.length === 1)
-    return (
-      <svg width="86" height="38" viewBox="0 0 86 38" aria-hidden="true">
-        <circle cx={43} cy={y(values[0])} r={2.5} fill={color(metric)} />
-      </svg>
-    );
-  const path = values
-    .map((v, i) => (i ? 'L' : 'M') + (3 + (80 * i) / (values.length - 1)) + ',' + y(v))
-    .join(' ');
+  const segments: { x: number; y: number }[][] = [];
+  rows.forEach((row, i) => {
+    if (!Number.isFinite(row[metric])) return;
+    if (!Number.isFinite(rows[i - 1]?.[metric])) segments.push([]);
+    const x = rows.length === 1 ? 43 : 3 + (80 * i) / (rows.length - 1);
+    segments.at(-1)!.push({ x, y: y(row[metric]) });
+  });
   return (
     <svg width="86" height="38" viewBox="0 0 86 38" aria-hidden="true">
       <defs>
@@ -439,8 +439,27 @@ export function Spark({ rows, metric }: { rows: Row[]; metric: string }) {
           <stop offset="1" stopColor={color(metric)} stopOpacity=".015" />
         </linearGradient>
       </defs>
-      <path fill={`url(#${id})`} d={path + ' L83,' + y(0) + ' L3,' + y(0) + ' Z'} />
-      <path fill="none" stroke={color(metric)} strokeWidth="1.8" strokeLinejoin="round" d={path} />
+      {segments.map((segment) => {
+        const start = segment[0];
+        if (segment.length === 1)
+          return <circle key={start.x} cx={start.x} cy={start.y} r={2.5} fill={color(metric)} />;
+        const path = 'M' + segment.map((p) => p.x + ',' + p.y).join(' L');
+        return (
+          <g key={start.x}>
+            <path
+              fill={`url(#${id})`}
+              d={path + ' L' + segment.at(-1)!.x + ',' + y(0) + ' L' + start.x + ',' + y(0) + ' Z'}
+            />
+            <path
+              fill="none"
+              stroke={color(metric)}
+              strokeWidth="1.8"
+              strokeLinejoin="round"
+              d={path}
+            />
+          </g>
+        );
+      })}
     </svg>
   );
 }

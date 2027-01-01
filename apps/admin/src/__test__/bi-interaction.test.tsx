@@ -180,7 +180,7 @@ it.each([2, ...samples(645, 3, arb.int(4, 99))])(
     await withScreen(
       <EventReport home catalog={{}} />,
       async (root) => {
-        await expect.element(page.getByText('人均次数趋势')).toBeVisible();
+        await expect.element(page.getByText('每标识次数趋势')).toBeVisible();
         const line = root.querySelector<SVGPathElement>(
           '.bi-kpi[aria-pressed="true"] path[stroke]',
         )!;
@@ -225,12 +225,60 @@ it.each([2, ...samples(645, 3, arb.int(4, 99))])(
     );
   },
 );
+it.each([
+  { time_field: 'occurred_at', expected: 1 },
+  { time_field: 'received_at', expected: 2 },
+])(
+  'counts a late arrival in the home breakdown only when $time_field is inside the window',
+  async ({ time_field, expected }) => {
+    const context = reportContext([['order', expected]], [], expected);
+    const events = [
+      { occurred_at: '2026-12-11T09:59:00Z', received_at: range.from },
+      { occurred_at: range.from, received_at: range.from },
+    ];
+    await withScreen(
+      <EventReport home catalog={{}} />,
+      async (root) => {
+        await expect
+          .poll(() => root.querySelector('.bi-ring b')?.textContent)
+          .toBe(String(expected));
+      },
+      {
+        ...context,
+        range,
+        filters: { report: { time_field } },
+        request: async (
+          path: string,
+          args: unknown,
+          method: string,
+          body: Record<string, unknown>,
+        ) =>
+          Array.isArray(body.group_by) && body.group_by.includes('service')
+            ? {
+                range,
+                rows: [
+                  {
+                    group: { service: 'api' },
+                    event_count: events.filter(
+                      (event) =>
+                        event[body.time_field === 'occurred_at' ? 'occurred_at' : 'received_at'] >=
+                        range.from,
+                    ).length,
+                  },
+                ],
+              }
+            : context.request(path, args, method, body),
+      },
+    );
+  },
+);
+
 it.each(
   (['line', 'area'] as const).flatMap((style) =>
     [6, ...samples(631, 3, arb.int(7, 360))].map((peak) => [style, peak] as const),
   ),
 )(
-  'connects sparse %s at %i and comparison curves to zero without changing table values',
+  'keeps isolated %s samples at %i visible without connecting missing current or previous values to zero',
   async (style, peak) => {
     await withScreen(
       <Trend
@@ -241,18 +289,18 @@ it.each(
         previous={[0, null, null].map((p95_ms, from) => ({ from, p95_ms }))}
       />,
       async (root) => {
-        const curves = () =>
-          root.querySelectorAll<SVGPathElement>('.recharts-line-curve, .recharts-area-curve');
-        await expect.poll(() => curves().length).toBe(2);
-        const [current, previous] = Array.from(curves());
-        const baseline = previous.getBBox();
-        expect(baseline.width).toBeGreaterThan(0);
-        expect(baseline.height).toBe(0);
-        expect(current.getBBox().width).toBeCloseTo(baseline.width);
-        const length = current.getTotalLength();
-        expect(current.getPointAtLength(0).y).toBeCloseTo(baseline.y);
-        expect(current.getPointAtLength(length / 2).y).toBeLessThan(baseline.y);
-        expect(current.getPointAtLength(length).y).toBeCloseTo(baseline.y);
+        const dots = () =>
+          Array.from(root.querySelectorAll<SVGCircleElement>('.recharts-surface circle[cy]'));
+        await expect.poll(() => dots().length).toBe(2);
+        const [baseline, peakPoint] = dots().sort(
+          (a, b) => a.cx.baseVal.value - b.cx.baseVal.value,
+        );
+        expect(peakPoint.cx.baseVal.value).toBeGreaterThan(baseline.cx.baseVal.value);
+        expect(peakPoint.cy.baseVal.value).toBeLessThan(baseline.cy.baseVal.value);
+        for (const path of root.querySelectorAll<SVGPathElement>(
+          '.recharts-line-curve, .recharts-area-curve',
+        ))
+          expect(path.getTotalLength()).toBe(0);
         await page.getByRole('application').hover();
         await expect.element(page.getByText('—', { exact: true })).toBeVisible();
         await page.getByRole('button', { name: '表格' }).click();
@@ -272,7 +320,7 @@ it.each(
   },
 );
 it.each([8, ...samples(632, 3, arb.int(9, 300))])(
-  'connects the missing bucket between latency peaks without extending a shorter comparison (%s)',
+  'leaves the missing bucket between latency peaks open without extending a shorter comparison (%s)',
   async (peak) => {
     await withScreen(
       <Trend
@@ -287,12 +335,16 @@ it.each([8, ...samples(632, 3, arb.int(9, 300))])(
           Array.from(root.querySelectorAll<SVGPathElement>('.recharts-line-curve')).filter(
             (line) => line.getTotalLength() > 0,
           );
-        await expect.poll(() => curves().length).toBe(2);
-        const [line, previous] = curves();
-        expect(line.getBBox().width).toBeCloseTo(2 * previous.getBBox().width);
-        const middle = line.getPointAtLength(line.getTotalLength() / 2);
-        expect(middle.y).toBeCloseTo(previous.getBBox().y);
-        expect(middle.y).toBeGreaterThan(line.getPointAtLength(0).y);
+
+        await expect.poll(() => curves().length).toBe(1);
+        const [previous] = curves();
+        const dots = root.querySelectorAll<SVGCircleElement>('.recharts-surface circle[cy]');
+        expect(dots.length).toBe(2);
+        expect(dots[1].cx.baseVal.value - dots[0].cx.baseVal.value).toBeCloseTo(
+          2 * previous.getBBox().width,
+        );
+        expect(dots[1].cy.baseVal.value).toBeCloseTo(dots[0].cy.baseVal.value);
+        expect(dots[1].cy.baseVal.value).toBeLessThan(previous.getBBox().y);
       },
     );
   },
@@ -343,7 +395,7 @@ it.each([1, ...samples(646, 3, arb.int(2, 9))])(
   },
 );
 it.each([8, ...samples(634, 3, arb.int(10, 60))])(
-  'connects a sparkline through missing and zero values while keeping negative values in view (%s)',
+  'breaks a sparkline at missing values while keeping negative and isolated zero values in view (%s)',
   async (magnitude) => {
     await withScreen(
       <Spark metric="sum" rows={[-magnitude, 4, null, 0].map((sum) => ({ sum }))} />,
@@ -352,12 +404,14 @@ it.each([8, ...samples(634, 3, arb.int(10, 60))])(
         const line = plot.querySelector<SVGPathElement>('path[stroke]')!;
         const bounds = line.getBBox();
         expect(bounds.y + bounds.height).toBeLessThanOrEqual(plot.viewBox.baseVal.height);
-        const end = line.getPointAtLength(line.getTotalLength());
-        const zero = line.getPointAtLength(line.getTotalLength() - bounds.width / 3);
-        expect(end.y).toBeGreaterThan(bounds.y);
-        expect(end.y).toBeLessThan(bounds.y + bounds.height);
-        expect(zero.y).toBeCloseTo(end.y);
-        expect(end.x - zero.x).toBeCloseTo(bounds.width / 3);
+
+        const zero = plot.querySelector<SVGCircleElement>('circle[cy]')!;
+        expect(zero.cy.baseVal.value).toBeGreaterThan(bounds.y);
+        expect(zero.cy.baseVal.value).toBeLessThan(bounds.y + bounds.height);
+        expect(zero.cx.baseVal.value - bounds.x).toBeCloseTo(bounds.width * 3);
+        expect(plot.querySelector<SVGPathElement>('path[fill]')!.getBBox().width).toBeCloseTo(
+          bounds.width,
+        );
       },
     );
   },
@@ -725,7 +779,7 @@ it('keeps whole-window changes when group-level user counts stay equal', async (
     <EventReport home catalog={{}} />,
     async (root) => {
       await expect.poll(() => root.querySelectorAll('.bi-kpi').length, { timeout: 1500 }).toBe(4);
-      await page.getByText('触发人数', { exact: true }).first().click();
+      await page.getByText('去重标识数', { exact: true }).first().click();
       await expect
         .poll(() => root.querySelector('[aria-label="变化解读"]')?.textContent, { timeout: 1500 })
         .toContain('+2');
@@ -2543,26 +2597,27 @@ it('shows current coverage incidents with the exact inspection window and separa
   );
 });
 
-it('excluding marked automation keeps existing filters and can be undone', async () => {
-  await withScreen(
-    <EventReport catalog={{}} />,
-    async () => {
-      await page.getByRole('button', { name: '筛选 · 1', exact: true }).click();
-      const exclude = page.getByRole('button', { name: '排除自动化' });
-      await exclude.click();
-      await page.getByRole('button', { name: '高级模式' }).click();
-      const form = page.getByRole('textbox');
-      expect(JSON.parse((form.element() as HTMLTextAreaElement).value).filters).toEqual([
-        { field: 'service', op: 'eq', value: 'web' },
-        { field: 'ctx.device_type', op: 'neq', value: 'bot' },
-      ]);
-      await page.getByRole('button', { name: '表单模式' }).click();
-      await exclude.click();
-      await page.getByRole('button', { name: '高级模式' }).click();
-      expect(JSON.parse((form.element() as HTMLTextAreaElement).value).filters).toEqual([
-        { field: 'service', op: 'eq', value: 'web' },
-      ]);
-    },
-    { filters: { conditions: [{ field: 'service', op: 'eq', value: 'web' }] } },
-  );
+it('excludes marked nonbusiness traffic independently of editable filters',async()=>{
+ await withScreen(<EventReport catalog={{}}/>,async()=>{
+   await page.getByRole('button',{name:'筛选 · 1',exact:true}).click();
+   await expect.element(page.getByText('统计前已排除已标记的自动化、测试和内部流量')).toBeVisible();
+   await page.getByRole('button',{name:'高级模式'}).click();
+   expect(JSON.parse((page.getByRole('textbox').element() as HTMLTextAreaElement).value).filters).toEqual([{field:'service',op:'eq',value:'web'}]);
+ },{filters:{conditions:[{field:'service',op:'eq',value:'web'}]}})
+});
+
+it.each(samples(923,3,arb.int(1,20)))('shows the deduplicated account and anonymous split without counting unidentified records (%i)',async(devices)=>{
+ const calls:Record<string,unknown>[]=[];
+ await withScreen(<EventReport catalog={{}}/>,async(root)=>{
+  await expect.poll(()=>root.querySelector('[aria-label="去重标识构成"]')?.textContent).toContain('匿名设备');
+  const card=root.querySelector('[aria-label="去重标识构成"]')!;
+  expect(card.textContent).toContain('匿名设备'+devices);
+  expect(card.textContent).toContain('账号标识2');
+  expect(card.textContent).toContain('仅会话1');
+  expect(card.textContent).toContain('无身份事件3');
+  expect(calls.every(b=>b.time_field==='occurred_at' && b.include_identities===true)).toBe(true);
+ },{can:()=>true,request:async(_path:string,_params:unknown,_method:string,body:Record<string,unknown>)=>{
+   calls.push(body);
+   return {range:{from:'2026-12-11T10:05:00Z',to:'2026-12-11T10:15:00Z'},rows:body.granularity||body.group_by?[]:[{group:{},event_count:devices+6,unique_users:devices+3,identities:{accounts:2,anonymous_devices:devices,sessions:1,unidentified_events:3}}]};
+ }})
 });

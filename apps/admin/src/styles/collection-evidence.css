@@ -1,0 +1,106 @@
+.collection-evidence {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  min-width: 0;
+}
+.evidence-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@container (max-width: 1070px) {
+  .evidence-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.evidence-swipe {
+  display: none;
+}
+@container (max-width: 540px) {
+  .collection-evidence .bi-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2px;
+    width: 100%;
+  }
+  .collection-evidence .bi-tabs button {
+    padding: 0;
+    font-size: 13px;
+  }
+  .evidence-swipe {
+    display: block;
+  }
+  .evidence-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.evidence-grid section {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  font-size: 13px;
+}
+.evidence-grid strong {
+  color: var(--blue);
+  font-size: 15px;
+}
+.evidence-meter {
+  display: flex;
+  overflow: hidden;
+  border-radius: 5px;
+  height: 9px;
+}
+.evidence-grid ul {
+  flex: 1;
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+}
+.evidence-grid li {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 8px minmax(0, 1fr) auto 4.5em;
+  gap: 8px;
+}
+.evidence-grid li small {
+  text-align: right;
+}
+.evidence-grid li:before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.evidence-meter i,
+.evidence-grid li:before {
+  background: var(--blue);
+}
+.evidence-meter i:nth-child(2),
+.evidence-grid li:nth-child(2):before {
+  background: var(--chart-5);
+}
+.evidence-meter i:nth-child(3),
+.evidence-grid li:nth-child(3):before {
+  background: var(--chart-2);
+}
+.evidence-meter i:nth-child(4),
+.evidence-grid li:nth-child(4):before {
+  background: var(--destructive);
+}
+.evidence-meter i:nth-child(5),
+.evidence-grid li:nth-child(5):before {
+  background: var(--muted-foreground);
+}
+.evidence-grid section > small:last-child {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}

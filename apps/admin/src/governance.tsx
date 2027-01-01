@@ -69,6 +69,37 @@ export function ProjectAdmin() {
       )
     );
   }
+  function editTraffic(projectData:Row) {
+    const all=projectData.traffic_exclusions??{};
+    const current=Object.hasOwn(all,environment)?all[environment]:{};
+    const fields=[['user_ids','内部账号 ID'],['device_ids','内部设备 ID']] as const;
+    edit({
+      ...config(base),
+      method:'PATCH',
+      name:'流量排除名单',
+      note:'仅影响当前环境的业务统计。每行一个核实过的 ID，清空可恢复统计。共享设备上的其他账号也会被排除。',
+      before:current,
+      value:Object.fromEntries(fields.map(([field])=>[field,(current[field]??[]).join('\n')])),
+      render:(row,set)=><>{fields.map(([field,label])=><label className="stack" key={field}>{label}
+        <textarea rows={5} spellCheck={false} value={row[field]} onChange={e=>set({...row,[field]:e.target.value})}/>
+      </label>)}</>,
+      transform:row=>{
+        const next={...all};
+        delete next[environment];
+        const rules:Record<string,string[]>={};
+        for(const [field,label] of fields){
+          const ids:string[]=row[field].split(/\r?\n/).filter(Boolean);
+          if(ids.some(id=>id.trim()!==id || id.includes('\0') || id.length>128)) throw Error(label+' 前后不能有空格，每条最多 128 个字符');
+          const unique=[...new Set(ids)];
+          if(unique.length>1000)throw Error(label+' 最多 1,000 条');
+          if(unique.length)rules[field]=unique;
+        }
+        return {traffic_exclusions:Object.keys(rules).length?{...next,[environment]:rules}:next};
+      },
+      preview:row=><Raw label={'将应用至 '+environment} value={row} expanded/>,
+      confirm:'确认名单后，重新查询历史数据也会应用此规则。原始事件保留。',
+    });
+  }
   const manage = can('manage:sourcemaps', 'admin:control');
   return (
     <>
@@ -113,6 +144,12 @@ export function ProjectAdmin() {
             ) : page === 'governance' ? (
               <>
                 <EventCatalog view={catalogView} project={d} path={path} writable={writable} />
+                <Panel name="业务流量" note="按当前环境排除已标记的自动化、测试、内部事件和部署验证。缺少证据的记录继续保留。">
+                  <div className="between">
+                    <span>{environment} · 内部账号 {d.traffic_exclusions?.[environment]?.user_ids?.length ?? 0} · 内部设备 {d.traffic_exclusions?.[environment]?.device_ids?.length ?? 0}</span>
+                    {writable && <Button variant="outline" onClick={()=>editTraffic(d)}>编辑排除名单</Button>}
+                  </div>
+                </Panel>
                 <Panel name="采集与人群" note="变更前可在质量巡检中提交候选配置预演。">
                   <div className="row">
                     {form(

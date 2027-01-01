@@ -19,7 +19,7 @@ import { ArrowLeftRight, Download } from 'lucide-react';
 
 function useGrouped(def: Row) {
   const { request, session, project, scope, range } = useApp();
-  const body = { ...def, ...scope, ...range, limit: maxRows };
+  const body = { ...def, ...scope, ...range, limit: maxRows,include_identities:true };
   return useQuery<Row>({
     queryKey: [session.id, project.id, 'analytics/query', body],
     queryFn: ({ signal }) => request('analytics/query', {}, 'POST', body, undefined, signal),
@@ -30,20 +30,18 @@ export function UserDirectory() {
   const users = useGrouped({
     kind: 'event',
     metric: 'count',
-    group_by: ['ctx.user_id'],
-    time_field: 'received_at',
+    group_by: ['account_id'],
+    time_field: 'occurred_at',
   });
   return (
     <Panel
       name="活跃用户"
-      note="按接收时间汇总已上报用户 ID 的普通事件。最多显示 200 组，可搜索指定用户查看完整轨迹。"
+      note="按发生时间合并账号别名和已绑定设备，排除已标记的非业务流量。仅列出有账号标识的事件，最多显示 200 组。"
     >
       <Result value={users}>
         {(data) => (
           <DataTable
-            rows={data.rows
-              .filter((r: Row) => r.group['ctx.user_id'] !== 'unknown')
-              .map((r: Row) => ({ user_id: r.group['ctx.user_id'], event_count: r.event_count }))}
+            rows={data.rows.map((r: Row) => ({ user_id: r.group.account_id, event_count: r.event_count }))}
             actions={(r) => (
               <Button
                 variant="ghost"
@@ -67,7 +65,7 @@ export function Pivot() {
   const [event, pick] = useState(initial?.event_name ?? '');
   const [metric, choose] = useState<string>(initial?.metric ?? 'count');
   const [axes, swap] = useState<string[]>(initial?.group_by ?? ['service', 'ctx.platform']);
-  const [time, clock] = useState(initial?.time_field ?? 'received_at');
+  const [time, clock] = useState(initial?.time_field ?? 'occurred_at');
   const [conditions, changeConditions] = useState<Row[]>(initial?.filters ?? []);
   const [a, b] = axes;
   const fields = groupFields(catalog.data ?? {}, event);

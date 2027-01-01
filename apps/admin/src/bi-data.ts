@@ -5,8 +5,8 @@ import { type Row, type Range } from './model';
 
 export const metrics: Record<string, string> = {
   count: '触发次数',
-  unique_users: '触发人数',
-  avg_per_user: '人均次数',
+  unique_users: '去重标识数',
+  avg_per_user: '每标识次数',
   distinct_count: '属性去重数',
   sum: '属性总和',
   avg: '属性平均值',
@@ -87,7 +87,10 @@ export function metricValue(r: Row | undefined, metric: string) {
   if (!r) return null;
   if (metric === 'count') return r.event_count;
   if (metric === 'unique_users') return r.unique_users;
-  if (metric === 'avg_per_user') return r.unique_users ? r.event_count / r.unique_users : null;
+  if (metric === 'avg_per_user')
+    return r.unique_users
+      ? (r.event_count - (r.identities?.unidentified_events ?? 0)) / r.unique_users
+      : null;
   return r.value;
 }
 export function timeline(
@@ -113,7 +116,7 @@ export function timeline(
   while (date.getTime() < end && points.length < maxRows) {
     const bucket = date.getTime();
     const row = byTime.get(bucket);
-    if (grain === 'day') date.setDate(date.getDate() + 1);
+    if (grain === 'day') date.setHours(24, 0, 0, 0);
     else date.setTime(bucket + (grain === 'hour' ? 3600000 : 60000));
     points.push({
       from: new Date(Math.max(start, bucket)).toISOString(),
@@ -126,7 +129,7 @@ export function timeline(
 export function reportQueries(input: Row, range: Range, scope: Row) {
   const { group_by, granularity, ...base } = input;
   const grain = availableGrains(range).includes(granularity) ? granularity : autoGrain(range);
-  const query = compact({ ...base, ...scope, ...range, limit: maxRows });
+  const query = compact({ ...base, ...scope, ...range, include_identities: true, limit: maxRows });
   const detail = {
     ...query,
     granularity: grain,
@@ -162,14 +165,30 @@ export function useReport(input: Row, split: string | undefined, refreshKey: num
     },
   });
   const breakdown = useQuery<Row>({
-    queryKey: [session.id, project.id, 'analytics/query/split', scope, range, split],
+    queryKey: [
+      session.id,
+      project.id,
+      'analytics/query/split',
+      scope,
+      range,
+      split,
+      input.time_field,
+    ],
     enabled: !!split && !!report.data,
     queryFn: ({ signal }) =>
       request(
         'analytics/query',
         {},
         'POST',
-        { ...scope, ...range, metric: 'count', kind: 'event', group_by: [split], limit: maxRows },
+        {
+          ...scope,
+          ...range,
+          time_field: input.time_field,
+          metric: 'count',
+          kind: 'event',
+          group_by: [split],
+          limit: maxRows,
+        },
         undefined,
         signal,
       ),

@@ -172,7 +172,7 @@ function Publication({ reload }: { reload: () => Promise<unknown> }) {
                                 views: x.totals.values.views,
                                 coverage: rate(x.totals.quality.coverage),
                                 goals: x.goals.length,
-                                accounts: x.growth.registered_accounts,
+                                accounts: x.growth.registered_accounts ?? '未配置',
                               }))}
                               cols="version views coverage goals accounts"
                               headers={{
@@ -502,6 +502,13 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
           <small>
             同范围未配对离页有效样本 {data.orphan_leaves.count} · 离页样本 P50{' '}
             {elapsed(data.orphan_leaves.visible_p50_ms)} · 不计入访问时长
+            {!!(data.orphan_leaves.unkeyed || data.orphan_leaves.conflicting) && (
+              <>
+                {' '}
+                · 另有配对键缺失 {data.orphan_leaves.unkeyed} 条、同键冲突{' '}
+                {data.orphan_leaves.conflicting} 条，均已排除
+              </>
+            )}
           </small>
           {!!data.orphan_leaves.count && (
             <details>

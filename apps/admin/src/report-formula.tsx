@@ -103,7 +103,7 @@ export function FormulaFields({
           }
         >
           <Divide />
-          人均次数模板
+          每标识次数模板
         </Button>
       </div>
       <small>点击或拖入指标。运算从左到右，每项可以选择多个事件，人数在该项内去重。</small>

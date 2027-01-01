@@ -34,23 +34,28 @@ function report(
       group_by: [dimension],
       event_name: event,
       compare: 'previous_period',
-      time_field: 'received_at',
+      time_field: 'occurred_at',
     }),
   };
 }
 
 function activationPanels(events: string[]) {
   const [registered, , received] = events;
+  const filters = [{field:'source',op:'eq',value:'server'},{field:'ctx.user_id',op:'exists'}];
+  function accounts(title:string,event?:string){
+    const panel=report(title,'unique_users','service',event);
+    return {...panel,query:{...panel.query,filters}};
+  }
   const funnel = (title: string, names: string[]) => ({
     title,
     metric: 'funnel',
     style: 'bar',
     width: 2,
-    analysis: { steps: names.map((name) => ({ name })), window_seconds: 86400 },
+    analysis: { steps: names.map((name) => ({ name })), filters, window_seconds: 86400 },
   });
   return [
-    report('注册人数', 'unique_users', 'service', registered),
-    report('发起请求人数', 'unique_users', 'service', received),
+    accounts('注册账号数',registered),
+    accounts('发起请求账号数',received),
     funnel('注册后收到 API 请求', [registered!, received!]),
     funnel('注册后创建密钥再发起请求', events),
   ];
@@ -166,7 +171,7 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
     metric: 'sum',
     event_name: event,
     metric_property: 'prop.amount',
-    time_field: 'received_at',
+    time_field: 'occurred_at',
     filters: panels[0]?.query?.filters,
   };
   const preview = useQuery<Row>({

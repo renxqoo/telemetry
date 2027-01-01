@@ -157,7 +157,7 @@ test('operators can inspect populated dashboards, open project policy settings a
   await expect(cards.nth(0)).toContainText('160');
   await expect(cards.nth(1)).toContainText('7');
   await cards.nth(1).click();
-  await expect(page.getByRole('heading', { name: '触发人数趋势' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '去重标识数趋势' })).toBeVisible();
   await page.getByLabel('服务', { exact: true }).selectOption('web');
   await nav('漏斗分析');
   await page.getByLabel('步骤 1 服务').selectOption('api');
@@ -244,7 +244,7 @@ test('operators can inspect populated dashboards, open project policy settings a
   await action('配置指标').click();
   await page
     .locator('.metric-shelf')
-    .getByText('触发人数', { exact: true })
+    .getByText('去重标识数', { exact: true })
     .dragTo(page.locator('.drop-metric'));
   await expect(page.getByLabel('分析指标')).toHaveValue('unique_users');
   await action('常用模板').click();
@@ -254,7 +254,7 @@ test('operators can inspect populated dashboards, open project policy settings a
   await expect(page.getByText('该用户尚无画像')).toBeVisible({ timeout: 2000 });
   await nav('事件分析');
   await action('组合指标').click();
-  await action('人均次数模板').click();
+  await action('每标识次数模板').click();
   await page.getByLabel('第 1 项 事件 1', { exact: true }).selectOption('smoke_event');
   await page.getByLabel('第 2 项 事件 1', { exact: true }).selectOption('smoke_event');
   await action('执行查询').click();
@@ -381,7 +381,7 @@ test('builds a private event board, exports full-window counts and enters presen
   const file = page.waitForEvent('download');
   await action('导出看板').click();
   const csv = await readFile(await (await file).path(), 'utf8');
-  expect(csv).toContain('"用户覆盖","触发人数","","7"');
+  expect(csv).toContain('"用户覆盖","去重标识数","","7"');
   expect(csv).toContain('"smoke_event","接收时间","平台"');
   expect(csv.trim().split('\r\n')).toHaveLength(5);
   await action('演示模式').click();
@@ -660,7 +660,7 @@ test('窄屏事件排行无需横滑就能看变化率，并能展开其他指�
     ).toBeLessThanOrEqual(1);
   }
   await ranking.getByRole('button', { name: '显示全部列' }).click();
-  await expect(ranking.getByRole('button', { name: '按触发人数排序' })).toBeVisible();
+  await expect(ranking.getByRole('button', { name: '按去重标识数排序' })).toBeVisible();
   await ranking.getByRole('button', { name: '收起次要列' }).click();
   await expect(first.getByRole('cell')).toHaveCount(3);
   await page.route('**/v1/console/session', async (route) => {

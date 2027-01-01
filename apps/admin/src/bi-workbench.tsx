@@ -103,9 +103,6 @@ function Conditions({
   const [error, fail] = useState('');
   const update = (key: string, v: unknown) => set({ ...state, [key]: v });
   const rows: Row[] = state.filters;
-  const automatic = Array.isArray(rows)
-    ? rows.findIndex((r) => r?.field === 'ctx.device_type' && r.op === 'neq' && r.value === 'bot')
-    : -1;
   const groups: string[] = state.group_by;
   const { project } = useApp();
   const unsupported = Object.keys(state).filter(
@@ -165,24 +162,7 @@ function Conditions({
           <div className="formbox stack">
             <div className="between">
               <b>筛选条件</b>
-              {fields['ctx.device_type'] && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  aria-pressed={automatic !== -1}
-                  disabled={automatic === -1 && rows.length >= 16}
-                  onClick={() =>
-                    update(
-                      'filters',
-                      automatic === -1
-                        ? [...rows, { field: 'ctx.device_type', op: 'neq', value: 'bot' }]
-                        : rows.filter((_, index) => index !== automatic),
-                    )
-                  }
-                >
-                  排除自动化
-                </Button>
-              )}
+              <small>统计前已排除已标记的自动化、测试和内部流量</small>
               <Button
                 variant="outline"
                 size="sm"
@@ -195,7 +175,7 @@ function Conditions({
                 添加条件
               </Button>
             </div>
-            {!rows.length && <small>未添加条件，统计所选范围内的全部记录。</small>}
+            {!rows.length && <small>未添加额外条件。可在事件明细中核对原始记录。</small>}
             {rows.map((r, i) => {
               const modify = (v: Row) =>
                 update(
@@ -479,7 +459,7 @@ export function EventReport({
     metric_property: '',
     filters: [],
     group_by: ['name'],
-    time_field: 'received_at',
+    time_field: 'occurred_at',
     tag: '',
     segment: '',
     compare: 'previous_period',
@@ -587,7 +567,7 @@ export function EventReport({
       {home ? (
         <div className="bi-welcome">
           {children}
-          <small>包含技术上报 · 按接收时间统计 · 人数在时段内去重</small>
+          <small>按{value.time_field==='occurred_at'?'发生':'接收'}时间统计 · 在所选时段内去重</small>
           <div className="row">
             {compare}
             <Button variant="outline" onClick={() => go('boards')}>
