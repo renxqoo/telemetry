@@ -82,6 +82,12 @@ export default function ProjectReport() {
               {data.outside_retention && (
                 <p className="warn">所选时段超出事件保留期限，部分数据可能已过期。</p>
               )}
+              {data.excluded && (
+                <p className="bi-notice">
+                  报表载入前已排除 · 自动化 {data.excluded.automated} 条 · 测试 {data.excluded.test}{' '}
+                  条 · 内部 {data.excluded.internal} 条（含补传读取期）
+                </p>
+              )}
               <ReportContent report={data.report} />
             </>
           ) : (

@@ -1,5 +1,6 @@
 import { arb, samples, forAll } from '../../../../tests/support/property.js';
 import { expect, it } from 'vitest';
+import { cdp } from 'vitest/browser';
 import { availableGrains, metricValue, timeline, reportQueries } from '../bi-data.js';
 
 it.each([9, ...samples(7022, 8, arb.int(2, 60))])(
@@ -14,7 +15,7 @@ it.each([9, ...samples(7022, 8, arb.int(2, 60))])(
     expect(points.map((p) => p.触发次数)).toEqual([events, 0, 4]);
     expect(points[0].from).toBe(range.from);
     expect(points[2].to).toBe(range.to);
-    expect(timeline({ range, rows }, 'minute', 'avg_per_user').map((p) => p.人均次数)).toEqual([
+    expect(timeline({ range, rows }, 'minute', 'avg_per_user').map((p) => p.每标识次数)).toEqual([
       events / 2,
       0,
       null,
@@ -35,7 +36,7 @@ it.each([-8, ...samples(7023, 8, arb.int(-200, 200))])(
     expect(timeline(period, 'hour', 'p95').map((p) => p.P95)).toEqual([null, amount, null]);
     const partial = { ...period, partial: true };
     expect(timeline(partial, 'hour', 'sum').map((p) => p.属性总和)).toEqual([null, amount, null]);
-    expect(timeline(partial, 'hour', 'avg_per_user').map((p) => p.人均次数)).toEqual([
+    expect(timeline(partial, 'hour', 'avg_per_user').map((p) => p.每标识次数)).toEqual([
       null,
       2,
       null,
@@ -52,6 +53,8 @@ it('keeps the local audience and calendar comparison for both trend and full-win
   const range = { from: '2025-03-31T16:00:00Z', to: '2025-04-30T16:00:00Z' };
   const query = { ...range, granularity: 'day', group_by: ['service'], compare: 'previous_month' };
   const { detail, summary, grouped } = reportQueries(query, range, { environment: 'test' });
+  for (const body of [detail, summary, grouped])
+    expect(body).toHaveProperty('include_identities', true);
   expect(detail).not.toHaveProperty('group_by');
   expect(detail.time_zone).toBeTruthy();
   expect(summary).toMatchObject({ time_zone: detail.time_zone, compare: 'previous_month' });
@@ -94,12 +97,60 @@ it('missing samples stay distinct from idle counts across clipping, partial peri
       expect(timeline(period, grain, 'avg').map((p) => p.属性平均值)).toEqual(
         counts.map((n) => (n ? -n : null)),
       );
-      expect(timeline(period, grain, 'avg_per_user').map((p) => p.人均次数)).toEqual(
+      expect(timeline(period, grain, 'avg_per_user').map((p) => p.每标识次数)).toEqual(
         counts.map((n) => (!n && !partial ? 0 : n % 3 ? n / (n % 3) : null)),
       );
       expect(result[0]!.from).toBe(range.from);
       expect(result.at(-1)!.to).toBe(range.to);
       expect(result.slice(1).map((p) => p.from)).toEqual(result.slice(0, -1).map((p) => p.to));
+    },
+  );
+});
+
+it('does not carry the missing midnight into subsequent daily buckets in Santiago', async () => {
+  const browser = cdp();
+  await browser.send('Emulation.setTimezoneOverride', { timezoneId: 'America/Santiago' });
+  try {
+    const boundaries = [
+      '2026-09-04T04:00:00.000Z',
+      '2026-09-05T04:00:00.000Z',
+      '2026-09-06T04:00:00.000Z',
+      '2026-09-07T03:00:00.000Z',
+      '2026-09-08T03:00:00.000Z',
+      '2026-09-09T03:00:00.000Z',
+    ];
+    forAll(
+      (rng) => Array.from({ length: 5 }, () => rng.int(1, 200)),
+      (counts, rng) => {
+        const range = { from: boundaries[0], to: boundaries[5] };
+        const rows = rng.shuffle(
+          counts.map((event_count, i) => ({ bucket: boundaries[i], event_count })),
+        );
+        const points = timeline({ range, rows }, 'day', 'count');
+        expect(points.map((p) => p.触发次数)).toEqual(counts);
+        expect(points.map((p) => p.from)).toEqual(boundaries.slice(0, -1));
+        expect(points.map((p) => p.to)).toEqual(boundaries.slice(1));
+      },
+    );
+  } finally {
+    await browser.send('Emulation.setTimezoneOverride', { timezoneId: '' });
+  }
+});
+
+it('excludes unidentifiable activity from the numerator of per-user metrics', () => {
+  forAll(
+    (rng) => ({ users: rng.int(1, 200), perUser: rng.int(1, 25), noId: rng.int(1, 500) }),
+    ({ users, perUser, noId }) => {
+      const identities = { unidentified_events: noId };
+      expect(
+        metricValue(
+          { event_count: users * perUser + noId, unique_users: users, identities },
+          'avg_per_user',
+        ),
+      ).toBe(perUser);
+      expect(
+        metricValue({ event_count: noId, unique_users: 0, identities }, 'avg_per_user'),
+      ).toBeNull();
     },
   );
 });

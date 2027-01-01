@@ -98,6 +98,7 @@ export function resolveFieldExpr(
 ): ResolvedField {
   if (field === 'page_url' && directory)
     return { expr: pageUrlExpr(directory, params), needsProfile: false };
+  if (field === 'account_id') return { expr: accountIdSql, needsProfile: false };
   if (field === 'service') return { expr: 'e.service', needsProfile: false };
   if (field === 'source') return { expr: 'e.source', needsProfile: false };
   if (field === 'release') return { expr: 'e.release', needsProfile: false };

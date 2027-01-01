@@ -229,7 +229,7 @@ function matches(v: Pick<Visit, 'start' | 'page'>, q: OperationsReport) {
   );
 }
 export async function operations(
-  store: AnalyticsStore,
+  store: Pick<AnalyticsStore, 'facts'>,
   project: ProjectConfiguration,
   access: ProductAccess,
   op: OperationOptions,
@@ -329,7 +329,16 @@ export async function operations(
         mapping: content || !page.page_key ? page.mapping : undefined,
       };
     }
-    const orphan = model.orphan.filter((v) => matches(v, input));
+    const byKey = group(model.orphan, (v) => v.key);
+    let unkeyed = 0,
+      conflicting = 0;
+    const orphan = model.orphan.filter((v) => {
+      if (!matches(v, input)) return false;
+      if (!v.key) unkeyed++;
+      else if (byKey.get(v.key)!.length > 1) conflicting++;
+      else return true;
+      return false;
+    });
     const totals = { ...stats(views, model, errors, flow), flow: flow.report(views) };
     const alerts = [];
     if (
@@ -365,6 +374,8 @@ export async function operations(
       rules: input.rules,
       orphan_leaves: {
         count: orphan.length,
+        unkeyed,
+        conflicting,
         ...distribution(orphan.map((v) => v.duration)),
         pages: Array.from(
           group(orphan, (v) => JSON.stringify(grouping(v.page))).values(),
@@ -442,24 +453,30 @@ export async function operations(
       (!q.outcome || outcomes(v).some((o) => o.status === q.outcome)),
   );
   if (report === 'visitors') {
-    const rows = Array.from(
-      group(selection, (v) => v.subject),
-      ([id, list]) => ({
-        subject_ref: reference('visitor', id),
-        identity: list[0]!.start.actor?.charAt(0),
-        first_at: list[0]!.start.occurred_at,
-        last_page: list.at(-1)!.page.title,
-        last_at: list.at(-1)!.start.occurred_at,
-        channel: channel(list[0]!),
-        last_activity: list.reduce((at, v) => {
-          const activity =
-            (v.session && model.sessions.get(v.session)?.last_activity) || v.start.occurred_at;
-          return activity > at ? activity : at;
-        }, list[0]!.start.occurred_at),
-        last_result: list.flatMap(outcomes).at(-1),
-        ...stats(list, model, errors, flow),
-      }),
-    ).sort((a, b) => b.last_at.localeCompare(a.last_at));
+    const rows = Array.from(group(selection, (v) => v.subject))
+      .flatMap(([id, list]) => {
+        const first = list.find((v) => !v.continuation);
+        if (!first) return [];
+        const last = list.findLast((v) => !v.continuation)!;
+        return [
+          {
+            subject_ref: reference('visitor', id),
+            identity: first.start.actor?.charAt(0),
+            first_at: first.start.occurred_at,
+            last_page: last.page.title,
+            last_at: last.start.occurred_at,
+            channel: channel(first),
+            last_activity: list.reduce((at, v) => {
+              const activity =
+                (v.session && model.sessions.get(v.session)?.last_activity) || v.start.occurred_at;
+              return activity > at ? activity : at;
+            }, first.start.occurred_at),
+            last_result: list.flatMap(outcomes).at(-1),
+            ...stats(list, model, errors, flow),
+          },
+        ];
+      })
+      .sort((a, b) => b.last_at.localeCompare(a.last_at));
     return { ...base, rows };
   }
   const triggers = new Map<Fact, string>();

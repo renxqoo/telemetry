@@ -210,6 +210,7 @@ export function groupFields(catalog: Row, event?: string) {
   };
   delete opts.error_code;
   delete opts.page_url;
+  delete opts.account_id;
   return opts;
 }
 export function BehaviorForm({

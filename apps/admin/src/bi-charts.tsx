@@ -26,6 +26,7 @@ import {
   eventLabel,
   grains,
   groupLabel,
+  missingGroup,
   groupComparison,
   maxRows,
   metrics,
@@ -43,6 +44,11 @@ function Difference({ now, prior }: { now: number | null; prior: number | null }
       {percent(now, prior)}
     </span>
   );
+}
+function shareText(percentValue: number) {
+  return percentValue > 0 && percentValue < 0.1
+    ? display(percentValue / 100, 'share_rate')
+    : percentValue.toFixed(1) + '%';
 }
 function Split({
   rows,
@@ -93,7 +99,7 @@ function Split({
             <button
               key={i}
               title={label}
-              disabled={!raw || raw === 'unknown'}
+              disabled={!raw || missingGroup(dimension, raw)}
               onMouseEnter={() => set(i)}
               onMouseLeave={() => set(undefined)}
               onFocus={() => set(i)}
@@ -103,7 +109,7 @@ function Split({
               <i style={{ background: colors[i] }} />
               <span>{label}</span>
               <b>{display(count)}</b>
-              <small>{((count / total) * 100).toFixed(1)}%</small>
+              <small>{shareText((count / total) * 100)}</small>
             </button>
           ))}
         </div>
@@ -136,7 +142,7 @@ function GroupTrends({
     filters.length < 16 &&
     groups
       .slice(0, 5)
-      .every((r) => r.group[dims[0]] !== 'unknown' && r.group[dims[0]].length <= 256);
+      .every((r) => !missingGroup(dims[0], r.group[dims[0]]) && r.group[dims[0]].length <= 256);
   const grain =
     order
       .slice(order.indexOf(query.granularity))
@@ -215,6 +221,7 @@ function Groups({
   home: boolean;
 }) {
   const { can, go } = useApp();
+  const accountField = dims.includes('account_id') ? 'account_id' : 'ctx.user_id';
   const [limit, setLimit] = useState(dims.includes('page_url') ? maxRows : 10);
   const [trends, plot] = useState(false);
   const [expanded, expand] = useState(false);
@@ -370,14 +377,14 @@ function Groups({
                   </Button>
                 </>
               )
-            : dims.includes('ctx.user_id') && can('read:events')
+            : dims.includes(accountField) && can('read:events')
               ? (r) =>
-                  r.group['ctx.user_id'] &&
-                  r.group['ctx.user_id'] !== 'unknown' && (
+                  r.group[accountField] &&
+                  !missingGroup(accountField, r.group[accountField]) && (
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => go('people', { user_id: r.group['ctx.user_id'] })}
+                      onClick={() => go('people', { user_id: r.group[accountField] })}
                     >
                       行为轨迹
                     </Button>
@@ -545,7 +552,7 @@ function EventCoverage({
         <div className="between">
           <span>
             <strong>{display(selected.event_count)}</strong> 次　{display(selected.unique_users)}{' '}
-            人触发
+            个标识
           </span>
           <Button variant="ghost" size="sm" onClick={() => open(selected)}>
             查看趋势 <ArrowUpRight />
@@ -562,7 +569,7 @@ function EventCoverage({
         {complete ? (
           <div>
             <div className="between">
-              <span>已登记 {ratio.toFixed(1)}%</span>
+              <span>已登记 {shareText(ratio)}</span>
               <span>
                 未登记 {display(missing)} 次 · {unknown.length} 种
               </span>
@@ -575,6 +582,38 @@ function EventCoverage({
           <small>登记占比未知 · 当前分组未覆盖完整时段或全部事件</small>
         )}
       </div>
+    </section>
+  );
+}
+function IdentityBreakdown({ totals, partial }: { totals: Row; partial: boolean }) {
+  const { accounts, anonymous_devices, sessions, unidentified_events } = totals.identities;
+  const groups = [
+    ['账号标识', accounts],
+    ['匿名设备', anonymous_devices],
+    ['仅会话', sessions],
+  ] as const;
+  return (
+    <section className="bi-identities" aria-label="去重标识构成">
+      <div>
+        <b>去重标识构成</b>
+        <div className="bi-stack" aria-hidden="true">
+          {groups.map(([label, n]) => (
+            <i key={label} style={{ flex: n }} />
+          ))}
+        </div>
+      </div>
+      <dl>
+        {[...groups, ['无身份事件', unidentified_events]].map(([label, n]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{display(n)}</dd>
+          </div>
+        ))}
+      </dl>
+      <small>
+        {partial && '仅含保留期内的数据。'}
+        已排除标记为自动化、测试或内部的流量。按账号、设备、会话依次识别，同一账号跨设备只计一次。无身份事件不计入去重和平均值。未绑定设备可能重复，无法推断真人数。
+      </small>
     </section>
   );
 }
@@ -674,9 +713,11 @@ export function BiReport({
                         {comparisons[compare]} <Difference now={amount} prior={last} />
                       </>
                     ) : (
-                      (['事件触发总量', '整个时段内去重', '触发次数 / 触发人数'][
-                        basic.indexOf(id)
-                      ] ?? '按所选属性计算')
+                      ([
+                        '排除已标记的自动化、测试和内部流量',
+                        '整个时段内去重',
+                        '有身份事件数 / 去重标识数',
+                      ][basic.indexOf(id)] ?? '按所选属性计算')
                     )}
                   </small>
                 </button>
@@ -697,6 +738,7 @@ export function BiReport({
                 </button>
               )}
             </div>
+            {totals?.identities && <IdentityBreakdown totals={totals} partial={partial} />}
             {dims.includes('page_url') && <UrlGaps data={groups} />}
             <ChangeReview
               data={groups}
@@ -753,6 +795,7 @@ export function BiReport({
                             tab: 'query',
                             conditions: [{ field: split, op: 'eq', value: raw }],
                             compare,
+                            report: { time_field: value.time_field },
                           })
                         }
                       />
@@ -771,7 +814,7 @@ export function BiReport({
                 open={(row) => onGroup(row, dims)}
               />
             )}
-            {home && <Geography refreshKey={refreshKey} />}
+            {home && <Geography refreshKey={refreshKey} timeField={value.time_field} />}
             <Groups
               key={dims.join('|')}
               query={detail}

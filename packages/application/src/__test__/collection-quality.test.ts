@@ -33,7 +33,7 @@ function inspect(rows: StoredEvent[], threshold?: number) {
     project.event_governance = {
       quality: { page_url_missing_rate: threshold, country_missing_rate: threshold },
     };
-  return qualityReport(project, rows, [], [], new Set());
+  return qualityReport(project, rows, [], [], new Set(), 0);
 }
 it('coverage alerts exclude server traffic, non-view URLs and empty windows', () => {
   expect(inspect([{ ...visit({}), source: 'server' }]).alerts).toEqual([]);
@@ -118,7 +118,14 @@ it('a published page definition cannot hide views or valid leaves in a candidate
         }));
       });
       rows.push({ ...evidence('page_view', 'old', 0), release: 'r0' });
-      const { pages, collection } = qualityReport(candidate, rng.shuffle(rows), [], [], new Set());
+      const { pages, collection } = qualityReport(
+        candidate,
+        rng.shuffle(rows),
+        [],
+        [],
+        new Set(),
+        0,
+      );
       expect(pages.views).toBe(times.length);
       for (const [release, count] of [
         ['r0', Math.ceil(times.length / 2)],
@@ -198,4 +205,137 @@ it('separates delayed and automated events and accounts for missing, partial and
       }),
     );
   }
+});
+
+it('keeps diagnostic event counts separate from exclusions, device uncertainty and identity evidence across releases', () => {
+  forAll(
+    arb.int(1, 9),
+    (n, rng) => {
+      const project = createTestConfiguration().configuration.projects[0]!;
+      project.traffic_exclusions = { test: { user_ids: ['staff'] } };
+      const rows = Array.from({ length: n }, (_, i) =>
+        [
+          visit({ user_id: 'staff' }),
+          visit({ device_id: 'bot', device_type: 'bot' }),
+          visit({ device_id: 'phone', device_type: 'mobile' }),
+          visit({ session_id: 'guest', device_type: 'unknown' }),
+          { ...visit({ user_id: 'staff' }), environment: 'other' },
+          { ...visit({}, 'deploy.probe'), source: 'server' as const },
+          { ...visit({ device_type: 'bot' }), kind: 'error' as const },
+        ].map((e) => ({ ...e, release: 'test-' + i })),
+      ).flat();
+      const summary = qualityReport(project, rng.shuffle(rows), [], [], new Set(), 0).collection;
+      expect(summary).toMatchObject({
+        events: n * 6,
+        automated: n,
+        test: n,
+        internal: n,
+        included: n * 3,
+        browser_events: n * 5,
+        device_missing: n * 2,
+        device_unknown: n,
+        account: n * 2,
+        device: n * 2,
+        session: n,
+        no_identity: n,
+      });
+      expect(summary.releases).toHaveLength(n * 3);
+      for (const release of summary.releases) {
+        expect(release.automated + release.test + release.internal + release.included).toBe(
+          release.events,
+        );
+        expect(release.account + release.device + release.session + release.no_identity).toBe(
+          release.events,
+        );
+      }
+    },
+    { runs: 12 },
+  );
+});
+
+it('a faster client clock must not masquerade as zero lag and missing timestamps have no percentile', () => {
+  forAll(
+    arb.int(60001, 1800000),
+    (lead) => {
+      const item = evidence('x', 'lead', lead + 1000);
+      const { collection } = inspect([item, visit({})]);
+      expect(collection).toMatchObject({
+        clock_ahead_60s: 1,
+        time_missing: 1,
+        max_lag_ms: null,
+        p95_lag_ms: null,
+        p50_lag_ms: null,
+      });
+    },
+    { runs: 16 },
+  );
+});
+
+it('detects previous-window arrivals and computes global lag quantiles from the records rather than averaging versions', () => {
+  forAll(
+    arb.int(1, 20),
+    (n, rng) => {
+      const rows = Array.from({ length: n }, (_, i) =>
+        [0, 60000, 60001, 3600000, 3600001].map((lag, index) => ({
+          ...evidence('x', String(i), 1000 - lag),
+          release: index < 3 ? 'before' : 'after',
+          sample_rate: index ? 1 : 0.5,
+          truncated: index === 1,
+        })),
+      ).flat();
+      const project = createTestConfiguration().configuration.projects[0]!;
+      const summary = qualityReport(
+        project,
+        rng.shuffle(rows),
+        [],
+        [],
+        new Set(),
+        1000 - 60000,
+      ).collection;
+      expect(summary).toMatchObject({
+        events: n * 5,
+        sampled: n,
+        truncated: n,
+        before_window: n * 3,
+        late_60s: n * 3,
+        late_1h: n,
+        clock_ahead_60s: 0,
+        p50_lag_ms: 60001,
+        p95_lag_ms: 3600001,
+        max_lag_ms: 3600001,
+      });
+      expect(summary.releases).toContainEqual(
+        expect.objectContaining({
+          release: 'before',
+          late_60s: n,
+          late_1h: 0,
+          p50_lag_ms: 60000,
+          p95_lag_ms: 60001,
+        }),
+      );
+    },
+    { runs: 16 },
+  );
+});
+it('empty periods have no field missing rate or type drift but keep real volume changes', () => {
+  const project = createTestConfiguration().configuration.projects[0]!;
+  forAll(
+    arb.int(1, 24),
+    (count) => {
+      const previous = Array.from({ length: count }, () => ({
+        ...visit({}),
+        properties: { entry: 'example' },
+      }));
+      const { quality } = qualityReport(project, [], previous, [], new Set(), 0);
+      expect(quality).toMatchObject([
+        {
+          count: 0,
+          previous_count: count,
+          volume_change: -1,
+          fields: [{ key: 'entry', missing_rate: null, drift: null }],
+        },
+      ]);
+    },
+    { runs: 9 },
+  );
 });

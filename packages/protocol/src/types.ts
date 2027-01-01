@@ -360,6 +360,12 @@ export type AnalyticsMetricOp =
   | 'p99';
 
 export interface AnalyticsQueryRow {
+  identities?: {
+    accounts: number;
+    anonymous_devices: number;
+    sessions: number;
+    unidentified_events: number;
+  };
   page_url_gaps?: { insufficient_evidence: number; restricted: number; missing: number };
   page_title?: string;
   bucket?: string;

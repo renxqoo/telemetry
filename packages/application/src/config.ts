@@ -165,7 +165,28 @@ const account = z.strictObject({
   services: strings,
   permissions: accountPermissions,
 });
+const excludedIds = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .max(128)
+      .refine((v) => !v.includes('\0')),
+  )
+  .max(1000)
+  .refine((v) => new Set(v).size === v.length)
+  .optional();
+export const trafficExclusions = z
+  .record(
+    z.string().min(1).max(32),
+    z.strictObject({
+      user_ids: excludedIds,
+      device_ids: excludedIds,
+    }),
+  )
+  .optional();
 const project = z.strictObject({
+  traffic_exclusions: trafficExclusions,
   id: projectIdSchema,
   name: z.string().min(1).max(128).optional(),
   policy_mode: z.enum(['standard', 'strict']).optional(),
@@ -334,6 +355,10 @@ const schema = z
     const keys = new Set<string>();
     const accounts = new Set<string>();
     for (const item of value.projects) {
+      if (
+        Object.keys(item.traffic_exclusions ?? {}).some((env) => !item.environments.includes(env))
+      )
+        issue();
       if (ids.has(item.id)) issue();
       ids.add(item.id);
       for (const [ids, settings] of [

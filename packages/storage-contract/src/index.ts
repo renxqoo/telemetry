@@ -92,6 +92,7 @@ export interface WriteReceipt {
   acknowledged: Acknowledgement[];
 }
 export interface QueryAccess {
+  trafficExclusions?: import('../../protocol/src/traffic.js').TrafficExclusions;
   projectId: string;
   environment: string;
   allowedServices: string[];
@@ -141,6 +142,7 @@ export interface EventKey {
   id: string;
 }
 export interface SerializedEventPage {
+  internalIndexes?: number[];
   itemsJson: string;
   nextCursor: PageKey | null;
   queryId: string;
@@ -326,6 +328,7 @@ export interface DeliveryFilter {
   to?: string;
 }
 export interface ProductAccess {
+  trafficExclusions?: import('../../protocol/src/traffic.js').TrafficExclusions;
   analysisAlerts?: boolean;
   memberVersion?: number;
   readReplays?: boolean;
@@ -575,7 +578,7 @@ export type AnalysisModelQuery = AudienceSelection & {
         operation: 'add' | 'subtract' | 'multiply' | 'divide';
         terms: {
           events: string[];
-          metric: 'count' | 'unique_users' | 'sum' | 'avg' | 'min' | 'max';
+          metric: 'count' | 'identified_count' | 'unique_users' | 'sum' | 'avg' | 'min' | 'max';
           property?: string;
           filters?: AnalyticsFilter[];
         }[];
@@ -603,6 +606,7 @@ export interface AnalyticsFunnelQuery extends AudienceSelection {
 }
 
 export interface AnalyticsGenericQuery extends AudienceSelection {
+  include_identities?: boolean;
   page_directory?: {
     names?: Record<string, string>;
     route_property?: string;
@@ -744,6 +748,7 @@ export interface AnalyticsStore {
       service?: string;
       time_field: AnalyticsTimeField;
       as_of: string;
+      inventory?: boolean;
       max_bytes: number;
     },
     access: ProductAccess,

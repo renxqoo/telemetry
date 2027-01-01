@@ -1,3 +1,4 @@
+import { PivotTable } from '../pivot';
 import { CollectionAlert, UrlGaps } from '../collection-quality';
 import { arb, samples } from '../../../../tests/support/property.js';
 import Operating from '../operating';
@@ -11,6 +12,7 @@ import { LlmObservability } from '../llm';
 import { createRoot } from 'react-dom/client';
 import { it, expect, vi } from 'vitest';
 import { page } from 'vitest/browser';
+import { FormulaFields } from '../report-formula';
 import { Inbox, JobReport } from '../report-inbox';
 import { QualityReport } from '../quality-report';
 import { Context } from '../common';
@@ -180,7 +182,7 @@ it.each([2, ...samples(645, 3, arb.int(4, 99))])(
     await withScreen(
       <EventReport home catalog={{}} />,
       async (root) => {
-        await expect.element(page.getByText('人均次数趋势')).toBeVisible();
+        await expect.element(page.getByText('每标识次数趋势')).toBeVisible();
         const line = root.querySelector<SVGPathElement>(
           '.bi-kpi[aria-pressed="true"] path[stroke]',
         )!;
@@ -225,12 +227,60 @@ it.each([2, ...samples(645, 3, arb.int(4, 99))])(
     );
   },
 );
+it.each([
+  { time_field: 'occurred_at', expected: 1 },
+  { time_field: 'received_at', expected: 2 },
+])(
+  'counts a late arrival in the home breakdown only when $time_field is inside the window',
+  async ({ time_field, expected }) => {
+    const context = reportContext([['order', expected]], [], expected);
+    const events = [
+      { occurred_at: '2026-12-11T09:59:00Z', received_at: range.from },
+      { occurred_at: range.from, received_at: range.from },
+    ];
+    await withScreen(
+      <EventReport home catalog={{}} />,
+      async (root) => {
+        await expect
+          .poll(() => root.querySelector('.bi-ring b')?.textContent)
+          .toBe(String(expected));
+      },
+      {
+        ...context,
+        range,
+        filters: { report: { time_field } },
+        request: async (
+          path: string,
+          args: unknown,
+          method: string,
+          body: Record<string, unknown>,
+        ) =>
+          Array.isArray(body.group_by) && body.group_by.includes('service')
+            ? {
+                range,
+                rows: [
+                  {
+                    group: { service: 'api' },
+                    event_count: events.filter(
+                      (event) =>
+                        event[body.time_field === 'occurred_at' ? 'occurred_at' : 'received_at'] >=
+                        range.from,
+                    ).length,
+                  },
+                ],
+              }
+            : context.request(path, args, method, body),
+      },
+    );
+  },
+);
+
 it.each(
   (['line', 'area'] as const).flatMap((style) =>
     [6, ...samples(631, 3, arb.int(7, 360))].map((peak) => [style, peak] as const),
   ),
 )(
-  'connects sparse %s at %i and comparison curves to zero without changing table values',
+  'keeps isolated %s samples at %i visible without connecting missing current or previous values to zero',
   async (style, peak) => {
     await withScreen(
       <Trend
@@ -241,18 +291,18 @@ it.each(
         previous={[0, null, null].map((p95_ms, from) => ({ from, p95_ms }))}
       />,
       async (root) => {
-        const curves = () =>
-          root.querySelectorAll<SVGPathElement>('.recharts-line-curve, .recharts-area-curve');
-        await expect.poll(() => curves().length).toBe(2);
-        const [current, previous] = Array.from(curves());
-        const baseline = previous.getBBox();
-        expect(baseline.width).toBeGreaterThan(0);
-        expect(baseline.height).toBe(0);
-        expect(current.getBBox().width).toBeCloseTo(baseline.width);
-        const length = current.getTotalLength();
-        expect(current.getPointAtLength(0).y).toBeCloseTo(baseline.y);
-        expect(current.getPointAtLength(length / 2).y).toBeLessThan(baseline.y);
-        expect(current.getPointAtLength(length).y).toBeCloseTo(baseline.y);
+        const dots = () =>
+          Array.from(root.querySelectorAll<SVGCircleElement>('.recharts-surface circle[cy]'));
+        await expect.poll(() => dots().length).toBe(2);
+        const [baseline, peakPoint] = dots().sort(
+          (a, b) => a.cx.baseVal.value - b.cx.baseVal.value,
+        );
+        expect(peakPoint.cx.baseVal.value).toBeGreaterThan(baseline.cx.baseVal.value);
+        expect(peakPoint.cy.baseVal.value).toBeLessThan(baseline.cy.baseVal.value);
+        for (const path of root.querySelectorAll<SVGPathElement>(
+          '.recharts-line-curve, .recharts-area-curve',
+        ))
+          expect(path.getTotalLength()).toBe(0);
         await page.getByRole('application').hover();
         await expect.element(page.getByText('—', { exact: true })).toBeVisible();
         await page.getByRole('button', { name: '表格' }).click();
@@ -272,7 +322,7 @@ it.each(
   },
 );
 it.each([8, ...samples(632, 3, arb.int(9, 300))])(
-  'connects the missing bucket between latency peaks without extending a shorter comparison (%s)',
+  'leaves the missing bucket between latency peaks open without extending a shorter comparison (%s)',
   async (peak) => {
     await withScreen(
       <Trend
@@ -287,12 +337,16 @@ it.each([8, ...samples(632, 3, arb.int(9, 300))])(
           Array.from(root.querySelectorAll<SVGPathElement>('.recharts-line-curve')).filter(
             (line) => line.getTotalLength() > 0,
           );
-        await expect.poll(() => curves().length).toBe(2);
-        const [line, previous] = curves();
-        expect(line.getBBox().width).toBeCloseTo(2 * previous.getBBox().width);
-        const middle = line.getPointAtLength(line.getTotalLength() / 2);
-        expect(middle.y).toBeCloseTo(previous.getBBox().y);
-        expect(middle.y).toBeGreaterThan(line.getPointAtLength(0).y);
+
+        await expect.poll(() => curves().length).toBe(1);
+        const [previous] = curves();
+        const dots = root.querySelectorAll<SVGCircleElement>('.recharts-surface circle[cy]');
+        expect(dots.length).toBe(2);
+        expect(dots[1].cx.baseVal.value - dots[0].cx.baseVal.value).toBeCloseTo(
+          2 * previous.getBBox().width,
+        );
+        expect(dots[1].cy.baseVal.value).toBeCloseTo(dots[0].cy.baseVal.value);
+        expect(dots[1].cy.baseVal.value).toBeLessThan(previous.getBBox().y);
       },
     );
   },
@@ -343,7 +397,7 @@ it.each([1, ...samples(646, 3, arb.int(2, 9))])(
   },
 );
 it.each([8, ...samples(634, 3, arb.int(10, 60))])(
-  'connects a sparkline through missing and zero values while keeping negative values in view (%s)',
+  'breaks a sparkline at missing values while keeping negative and isolated zero values in view (%s)',
   async (magnitude) => {
     await withScreen(
       <Spark metric="sum" rows={[-magnitude, 4, null, 0].map((sum) => ({ sum }))} />,
@@ -352,12 +406,14 @@ it.each([8, ...samples(634, 3, arb.int(10, 60))])(
         const line = plot.querySelector<SVGPathElement>('path[stroke]')!;
         const bounds = line.getBBox();
         expect(bounds.y + bounds.height).toBeLessThanOrEqual(plot.viewBox.baseVal.height);
-        const end = line.getPointAtLength(line.getTotalLength());
-        const zero = line.getPointAtLength(line.getTotalLength() - bounds.width / 3);
-        expect(end.y).toBeGreaterThan(bounds.y);
-        expect(end.y).toBeLessThan(bounds.y + bounds.height);
-        expect(zero.y).toBeCloseTo(end.y);
-        expect(end.x - zero.x).toBeCloseTo(bounds.width / 3);
+
+        const zero = plot.querySelector<SVGCircleElement>('circle[cy]')!;
+        expect(zero.cy.baseVal.value).toBeGreaterThan(bounds.y);
+        expect(zero.cy.baseVal.value).toBeLessThan(bounds.y + bounds.height);
+        expect(zero.cx.baseVal.value - bounds.x).toBeCloseTo(bounds.width * 3);
+        expect(plot.querySelector<SVGPathElement>('path[fill]')!.getBBox().width).toBeCloseTo(
+          bounds.width,
+        );
       },
     );
   },
@@ -537,12 +593,12 @@ it('restores the quality report service and time for event drilldown', async () 
   await withScreen(
     <QualityReport data={archived} />,
     async () => {
-      await page.getByRole('button', { name: '查看趋势' }).click();
+      await page.getByRole('button', { name: '查看业务趋势' }).click();
       expect(state).toEqual({
         service: 'web',
         range,
         page: 'analytics',
-        filters: { event_name: 'order' },
+        filters: { event_name: 'order', report: { time_field: 'received_at' } },
       });
     },
     {
@@ -725,7 +781,7 @@ it('keeps whole-window changes when group-level user counts stay equal', async (
     <EventReport home catalog={{}} />,
     async (root) => {
       await expect.poll(() => root.querySelectorAll('.bi-kpi').length, { timeout: 1500 }).toBe(4);
-      await page.getByText('触发人数', { exact: true }).first().click();
+      await page.getByText('去重标识数', { exact: true }).first().click();
       await expect
         .poll(() => root.querySelector('[aria-label="变化解读"]')?.textContent, { timeout: 1500 })
         .toContain('+2');
@@ -1276,33 +1332,41 @@ it('regression: interval, sequence, and attribution block incomplete event input
   );
 });
 
-it('regression: custom metric blocks execution and saving when a numeric aggregation lacks a property or an event is empty', async () => {
-  await withScreen(
-    <Analytics />,
-    async () => {
-      const execute = page.getByRole('button', { name: '执行查询', exact: true });
-      const save = page.getByRole('button', { name: '保存到看板', exact: true });
-      await expect.element(execute).toBeEnabled();
-      await expect.element(save).toBeEnabled();
-      await page.getByLabelText('第 1 项 指标', { exact: true }).selectOptions('sum');
-      await expect.element(execute).toBeDisabled();
-      await expect.element(save).toBeDisabled();
-      await expect.element(page.getByRole('alert')).toHaveTextContent('汇总与分位指标须填写属性名');
-      await page.getByLabelText('第 1 项 属性', { exact: true }).fill('prop.amount');
-      await expect.element(execute).toBeEnabled();
-      await expect.element(save).toBeEnabled();
-    },
-    {
-      page: 'metric',
-      filters: {},
-      environment: 'production',
-      scope: { environment: 'production' },
-      can: () => true,
-      go: () => {},
-      request: async () => ({ events: { page_viewed: {} } }),
-    },
-  );
-});
+it.each(samples(9251, 3, arb.hex(8)))(
+  'regression: the identified average template stays executable for %s and numeric metrics require a property',
+  async (name) => {
+    await withScreen(
+      <Analytics />,
+      async () => {
+        const execute = page.getByRole('button', { name: '执行查询', exact: true });
+        const save = page.getByRole('button', { name: '保存到看板', exact: true });
+        await expect.element(execute).toBeEnabled();
+        await expect.element(save).toBeEnabled();
+        await page.getByRole('button', { name: '每标识次数模板' }).click();
+        await expect.element(execute).toBeEnabled();
+        await expect.element(save).toBeEnabled();
+        await page.getByLabelText('第 1 项 指标', { exact: true }).selectOptions('sum');
+        await expect.element(execute).toBeDisabled();
+        await expect.element(save).toBeDisabled();
+        await expect
+          .element(page.getByRole('alert'))
+          .toHaveTextContent('汇总与分位指标须填写属性名');
+        await page.getByLabelText('第 1 项 属性', { exact: true }).fill('prop.amount');
+        await expect.element(execute).toBeEnabled();
+        await expect.element(save).toBeEnabled();
+      },
+      {
+        page: 'metric',
+        filters: {},
+        environment: 'production',
+        scope: { environment: 'production' },
+        can: () => true,
+        go: () => {},
+        request: async () => ({ events: { [name]: {} } }),
+      },
+    );
+  },
+);
 
 it.each([
   { currency: 'CNY', other: 'USD', count: 2, amount: 88 },
@@ -1783,63 +1847,69 @@ it.each([1, ...samples(643, 3, arb.int(2, 30))])(
   },
 );
 
-it('ranks browser users and drills into the selected city without losing parent dimensions', async () => {
-  const original = reportContext([['visit', 80]], []);
-  let selected: unknown, query: unknown;
-  await withScreen(
-    <EventReport home catalog={{ events: {} }} />,
-    async (root) => {
-      await expect.element(page.getByRole('button', { name: '分析地域 中国' })).toBeVisible();
-      expect(root.querySelector('.geo-rank')?.textContent).toContain('7 人');
-      expect(root.textContent).toContain('缺少国家或地区的事件 3 条');
-      await page.getByRole('button', { name: '城市' }).click();
-      await page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' }).click();
-      const browser = { field: 'source', op: 'eq', value: 'browser' };
-      expect(query).toMatchObject({
-        environment: 'test',
-        service: 'web',
-        kind: 'event',
-        metric: 'unique_users',
-        filters: [browser],
-        group_by: ['ctx.country', 'ctx.region', 'ctx.city'],
-      });
-      expect(selected).toMatchObject({
-        metric: 'unique_users',
-        conditions: [
-          browser,
-          { field: 'ctx.country', op: 'eq', value: 'CN' },
-          { field: 'ctx.region', op: 'eq', value: 'GD' },
-          { field: 'ctx.city', op: 'eq', value: 'Shenzhen' },
-        ],
-      });
-    },
-    {
-      ...original,
-      scope: { environment: 'test', service: 'web' },
-      go: (_: string, value: unknown) => {
-        selected = value;
+it.each(['received_at', 'occurred_at'])(
+  'ranks browser identifiers and drills into the selected city without losing parent dimensions or %s',
+  async (time_field) => {
+    const original = reportContext([['visit', 80]], []);
+    let selected: unknown, query: unknown;
+    await withScreen(
+      <EventReport home catalog={{ events: {} }} />,
+      async (root) => {
+        await expect.element(page.getByRole('button', { name: '分析地域 中国' })).toBeVisible();
+        expect(root.querySelector('.geo-rank')?.textContent).toContain('7 个标识');
+        expect(root.textContent).toContain('缺少国家或地区的事件 3 条');
+        await page.getByRole('button', { name: '城市' }).click();
+        await page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' }).click();
+        const browser = { field: 'source', op: 'eq', value: 'browser' };
+        expect(query).toMatchObject({
+          time_field,
+          environment: 'test',
+          service: 'web',
+          kind: 'event',
+          metric: 'unique_users',
+          filters: [browser],
+          group_by: ['ctx.country', 'ctx.region', 'ctx.city'],
+        });
+        expect(selected).toMatchObject({
+          report: { time_field },
+          metric: 'unique_users',
+          conditions: [
+            browser,
+            { field: 'ctx.country', op: 'eq', value: 'CN' },
+            { field: 'ctx.region', op: 'eq', value: 'GD' },
+            { field: 'ctx.city', op: 'eq', value: 'Shenzhen' },
+          ],
+        });
       },
-      request: async (...args: Parameters<typeof original.request>) => {
-        const body = args[3];
-        if (Array.isArray(body.group_by) && body.group_by[0] === 'ctx.country') {
-          query = body;
-          return {
-            range,
-            rows: [
-              {
-                group: { 'ctx.country': 'CN', 'ctx.region': 'GD', 'ctx.city': 'Shenzhen' },
-                unique_users: 7,
-                event_count: 30,
-              },
-              { group: { 'ctx.country': 'unknown' }, unique_users: 2, event_count: 3 },
-            ],
-          };
-        }
-        return original.request(...args);
+      {
+        ...original,
+        filters: { report: { time_field } },
+        scope: { environment: 'test', service: 'web' },
+        go: (_: string, value: unknown) => {
+          selected = value;
+        },
+        request: async (...args: Parameters<typeof original.request>) => {
+          const body = args[3];
+          if (Array.isArray(body.group_by) && body.group_by[0] === 'ctx.country') {
+            query = body;
+            return {
+              range,
+              rows: [
+                {
+                  group: { 'ctx.country': 'CN', 'ctx.region': 'GD', 'ctx.city': 'Shenzhen' },
+                  unique_users: 7,
+                  event_count: 30,
+                },
+                { group: { 'ctx.country': 'unknown' }, unique_users: 2, event_count: 3 },
+              ],
+            };
+          }
+          return original.request(...args);
+        },
       },
-    },
-  );
-});
+    );
+  },
+);
 it('explains failed automatic lookups separately from reported and historical countries', async () => {
   const geography = {
     browser_events: 10,
@@ -2062,50 +2132,54 @@ it('激活看板分别统计注册后收到请求和经创建密钥后收到请�
   );
 });
 
-it('地域来源按浏览器事件统计，旧记录不能被当成解析失败', async () => {
-  let body: Record<string, unknown> = {};
-  await withScreen(
-    <Geography refreshKey={0} />,
-    async (root) => {
-      const toggle = page.getByRole('button', { name: '查看解析来源' });
-      await expect.element(toggle, { timeout: 900 }).toBeVisible();
-      await toggle.click();
-      await expect.poll(() => root.textContent).toContain('未标记 7 条');
-      expect(root.textContent).toContain('未配置解析库 1 条');
-      expect(root.textContent).toContain('本地解析 2 条');
-      expect(root.textContent).toContain('66.67%');
-      expect(root.textContent).toContain('20.00%');
-      expect(body).toMatchObject({
-        kind: 'event',
-        metric: 'count',
-        service: 'web',
-        filters: [{ field: 'source', op: 'eq', value: 'browser' }],
-        group_by: ['ctx.geo_resolution'],
-      });
-    },
-    {
-      scope: { environment: 'test', service: 'web' },
-      request: async (_p: string, _q: unknown, _m: string, v: Record<string, any>) => {
-        if (v.group_by[0] === 'ctx.geo_resolution') {
-          body = v;
+it.each(['received_at', 'occurred_at'])(
+  '地域来源按浏览器事件的 %s 统计，旧记录不能被当成解析失败',
+  async (time_field) => {
+    let body: Record<string, unknown> = {};
+    await withScreen(
+      <Geography refreshKey={0} timeField={time_field} />,
+      async (root) => {
+        const toggle = page.getByRole('button', { name: '查看解析来源' });
+        await expect.element(toggle, { timeout: 900 }).toBeVisible();
+        await toggle.click();
+        await expect.poll(() => root.textContent).toContain('未标记 7 条');
+        expect(root.textContent).toContain('未配置解析库 1 条');
+        expect(root.textContent).toContain('本地解析 2 条');
+        expect(root.textContent).toContain('66.67%');
+        expect(root.textContent).toContain('20.00%');
+        expect(body).toMatchObject({
+          time_field,
+          kind: 'event',
+          metric: 'count',
+          service: 'web',
+          filters: [{ field: 'source', op: 'eq', value: 'browser' }],
+          group_by: ['ctx.geo_resolution'],
+        });
+      },
+      {
+        scope: { environment: 'test', service: 'web' },
+        request: async (_p: string, _q: unknown, _m: string, v: Record<string, any>) => {
+          if (v.group_by[0] === 'ctx.geo_resolution') {
+            body = v;
+            return {
+              rows: [
+                { group: { 'ctx.geo_resolution': 'unknown' }, event_count: 7 },
+                { group: { 'ctx.geo_resolution': 'mmdb' }, event_count: 2 },
+                { group: { 'ctx.geo_resolution': 'not_configured' }, event_count: 1 },
+              ],
+            };
+          }
           return {
             rows: [
-              { group: { 'ctx.geo_resolution': 'unknown' }, event_count: 7 },
-              { group: { 'ctx.geo_resolution': 'mmdb' }, event_count: 2 },
-              { group: { 'ctx.geo_resolution': 'not_configured' }, event_count: 1 },
+              { group: { 'ctx.country': 'unknown' }, event_count: 8, unique_users: 7 },
+              { group: { 'ctx.country': 'US' }, event_count: 2, unique_users: 1 },
             ],
           };
-        }
-        return {
-          rows: [
-            { group: { 'ctx.country': 'unknown' }, event_count: 8, unique_users: 7 },
-            { group: { 'ctx.country': 'US' }, event_count: 2, unique_users: 1 },
-          ],
-        };
+        },
       },
-    },
-  );
-});
+    );
+  },
+);
 
 it('keeps registration LTV and confirmation-day losses separate in authorised CSV and hides the action for readers', async () => {
   const report = (
@@ -2543,26 +2617,253 @@ it('shows current coverage incidents with the exact inspection window and separa
   );
 });
 
-it('excluding marked automation keeps existing filters and can be undone', async () => {
+it('excludes marked nonbusiness traffic independently of editable filters', async () => {
   await withScreen(
     <EventReport catalog={{}} />,
     async () => {
       await page.getByRole('button', { name: '筛选 · 1', exact: true }).click();
-      const exclude = page.getByRole('button', { name: '排除自动化' });
-      await exclude.click();
+      await expect
+        .element(page.getByText('统计前已排除已标记的自动化、测试和内部流量'))
+        .toBeVisible();
       await page.getByRole('button', { name: '高级模式' }).click();
-      const form = page.getByRole('textbox');
-      expect(JSON.parse((form.element() as HTMLTextAreaElement).value).filters).toEqual([
-        { field: 'service', op: 'eq', value: 'web' },
-        { field: 'ctx.device_type', op: 'neq', value: 'bot' },
-      ]);
-      await page.getByRole('button', { name: '表单模式' }).click();
-      await exclude.click();
-      await page.getByRole('button', { name: '高级模式' }).click();
-      expect(JSON.parse((form.element() as HTMLTextAreaElement).value).filters).toEqual([
-        { field: 'service', op: 'eq', value: 'web' },
-      ]);
+      expect(
+        JSON.parse((page.getByRole('textbox').element() as HTMLTextAreaElement).value).filters,
+      ).toEqual([{ field: 'service', op: 'eq', value: 'web' }]);
     },
     { filters: { conditions: [{ field: 'service', op: 'eq', value: 'web' }] } },
   );
 });
+
+it.each(samples(923, 3, arb.int(1, 20)))(
+  'shows the deduplicated account and anonymous split without counting unidentified records (%i)',
+  async (devices) => {
+    const calls: Record<string, unknown>[] = [];
+    await withScreen(
+      <EventReport catalog={{}} />,
+      async (root) => {
+        await expect
+          .poll(() => root.querySelector('[aria-label="去重标识构成"]')?.textContent)
+          .toContain('匿名设备');
+        const card = root.querySelector('[aria-label="去重标识构成"]')!;
+        expect(card.textContent).toContain('匿名设备' + devices);
+        expect(card.textContent).toContain('账号标识2');
+        expect(card.textContent).toContain('仅会话1');
+        expect(card.textContent).toContain('无身份事件3');
+        expect(calls.length).toBeGreaterThan(0);
+        expect(
+          calls.every((b) => b.time_field === 'occurred_at' && b.include_identities === true),
+        ).toBe(true);
+      },
+      {
+        can: () => true,
+        request: async (
+          _path: string,
+          _params: unknown,
+          _method: string,
+          body: Record<string, unknown>,
+        ) => {
+          if (_path !== 'analytics/query') return { items: [] };
+          calls.push(body);
+          return {
+            range: { from: '2026-12-11T10:05:00Z', to: '2026-12-11T10:15:00Z' },
+            rows:
+              body.granularity || body.group_by
+                ? []
+                : [
+                    {
+                      group: {},
+                      event_count: devices + 6,
+                      unique_users: devices + 3,
+                      identities: {
+                        accounts: 2,
+                        anonymous_devices: devices,
+                        sessions: 1,
+                        unidentified_events: 3,
+                      },
+                    },
+                  ],
+          };
+        },
+      },
+    );
+  },
+);
+
+it.each(['unknown', ...samples(940, 2, arb.hex(12))])(
+  'groups aliases by resolved account and opens even a literal account id %s',
+  async (account_id) => {
+    const go = vi.fn();
+    await withScreen(
+      <EventReport catalog={{}} />,
+      async (root) => {
+        await page.getByRole('button', { name: '常用模板' }).click();
+        await page.getByRole('button', { name: /用户行为/ }).click();
+        await expect
+          .element(page.getByLabelText('分组', { exact: true }), { timeout: 600 })
+          .toHaveValue('account_id');
+        await expect.poll(() => root.querySelector('.bi-groupname')?.textContent).toBe(account_id);
+        await page.getByRole('button', { name: '行为轨迹' }).click();
+        expect(go).toHaveBeenCalledWith('people', { user_id: account_id });
+        await page.getByText(account_id, { exact: true }).click();
+        await expect
+          .poll(() => root.querySelector('.conditions')?.textContent)
+          .toContain(account_id);
+      },
+      {
+        go,
+        can: () => true,
+        request: async (_p: string, _q: unknown, _m: string, body: Record<string, any>) => ({
+          range,
+          rows: body.group_by?.includes('account_id')
+            ? [{ group: { account_id }, event_count: 2, unique_users: 1 }]
+            : [],
+        }),
+      },
+    );
+  },
+);
+
+it.each(samples(941, 3, arb.hex(8)))(
+  'keeps unidentified events out of the average formula for %s',
+  async (name) => {
+    const set = vi.fn();
+    await withScreen(
+      <FormulaFields
+        catalog={{ events: { [name]: {} } }}
+        value={{ operation: 'add', terms: [], time_field: 'occurred_at' }}
+        set={set}
+      />,
+      async () => {
+        await page.getByRole('button', { name: '每标识次数模板' }).click();
+        expect(set).toHaveBeenCalledWith(
+          expect.objectContaining({
+            operation: 'divide',
+            terms: [
+              { events: [name], metric: 'identified_count' },
+              { events: [name], metric: 'unique_users' },
+            ],
+          }),
+        );
+      },
+    );
+  },
+);
+
+it.each(samples(942, 3, arb.int(1, 500)))(
+  'preserves delivered averages in tables and trends when %i unidentified events have no breakdown',
+  async (missing) => {
+    const rows = [
+      { group: {}, bucket: range.from, value: 7, event_count: 14 + missing, unique_users: 2 },
+    ];
+    await withScreen(
+      <JobReport job={{ kind: 'query', result: { ...result, rows } }} />,
+      async (root) => {
+        expect(root.querySelector('tbody tr td:nth-child(3)')?.textContent).toBe('7');
+        await page.getByRole('button', { name: '表格' }).click();
+        await expect
+          .poll(() => root.querySelector('.trend tbody tr td:last-child')?.textContent)
+          .toBe('7');
+      },
+    );
+  },
+);
+
+it.each(['received_at', 'occurred_at'])(
+  'preserves inventory %s and selected service in business trend drilldown',
+  async (time_field) => {
+    const go = vi.fn();
+    await withScreen(
+      <Operating />,
+      async () => {
+        await page.getByText('订单创建').click();
+        await page.getByRole('button', { name: /业务趋势/ }).click();
+        expect(go).toHaveBeenCalledWith(
+          'analytics',
+          expect.objectContaining({
+            event_name: 'order',
+            report: expect.objectContaining({ time_field }),
+            conditions: expect.arrayContaining([{ field: 'service', op: 'eq', value: 'web' }]),
+          }),
+        );
+      },
+      {
+        go,
+        page: 'inventory',
+        can: () => true,
+        request: async () => ({
+          range,
+          time_field,
+          services: ['web'],
+          signals: ['event'],
+          sheet: 'events',
+          rows: [
+            {
+              name: 'order',
+              kind: 'event',
+              service: 'web',
+              source: 'server',
+              release: 'stable',
+              label: '订单创建',
+              fields: [],
+            },
+          ],
+        }),
+      },
+    );
+  },
+);
+it.each([
+  ['account_id', 'service'],
+  ['service', 'account_id'],
+  ['service', 'ctx.user_id'],
+])('distinguishes literal unknown and missing ids when drilling from %s × %s', async (a, b) => {
+  const drill = vi.fn();
+  await withScreen(
+    <PivotTable
+      data={{
+        rows: [
+          {
+            group: { service: 'web', account_id: 'unknown', 'ctx.user_id': 'unknown' },
+            event_count: 17,
+          },
+        ],
+      }}
+      definition={{ group_by: [a, b], metric: 'count' }}
+      label={(_field, v) => v}
+      drill={drill}
+    />,
+    async (root) => {
+      const cell = root.querySelector('td button') as HTMLButtonElement;
+      expect(cell.disabled).toBe(b === 'ctx.user_id');
+      cell.click();
+      if (b === 'ctx.user_id') expect(drill).not.toHaveBeenCalled();
+      else
+        expect(drill).toHaveBeenCalledWith(
+          expect.arrayContaining([{ field: 'account_id', op: 'eq', value: 'unknown' }]),
+        );
+    },
+  );
+});
+
+it.each(samples(944, 3, arb.int(10000, 90000)))(
+  'shows a single registered event out of %i in overview coverage',
+  async (total) => {
+    await withScreen(
+      <EventReport home catalog={{ events: { order: {} } }} />,
+      async (root) => {
+        await expect.poll(() => root.textContent).toContain('未登记');
+        const value = Number(root.textContent?.match(/已登记 ([0-9.]+)%/)?.[1]);
+        expect(value).toBeGreaterThan(0);
+        expect(value * total).toBeCloseTo(100, 0);
+      },
+      reportContext(
+        [
+          ['other', total - 1],
+          ['order', 1],
+        ],
+        [],
+        total,
+      ),
+    );
+  },
+);

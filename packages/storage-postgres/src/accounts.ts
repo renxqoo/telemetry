@@ -1,3 +1,4 @@
+import { businessTraffic } from './traffic.js';
 import { randomUUID } from 'node:crypto';
 import { StoreError } from '../../storage-contract/src/index.js';
 import type { AccountStore, AccountChange } from '../../storage-contract/src/accounts.js';
@@ -221,23 +222,27 @@ export function createAccountStore(runtime: ProductStoreRuntime): AccountStore {
             )
           )[0];
         } else {
+          const params: unknown[] = [
+            access.projectId,
+            access.environment,
+            access.allowedServices,
+            input.from,
+            input.to,
+            input.account_id,
+            input.property ?? null,
+          ];
+          const traffic = businessTraffic(access, params);
           result = (
             await run(
               `WITH activity AS MATERIALIZED (
  SELECT CASE WHEN $7::text IS NULL THEN to_jsonb(e.name) ELSE NULLIF(e.properties->$7::text,'null'::jsonb) END AS choice,e.received_at FROM telemetry.telemetry_events e ${identityJoinSql}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[]) AND e.kind='event' AND e.source='server'
- AND e.received_at>=$4 AND e.received_at<$5 AND e.retain_until>statement_timestamp() AND ${accountIdSql}=$6
+ AND e.received_at>=$4 AND e.received_at<$5 AND e.retain_until>statement_timestamp() AND ${accountIdSql}=$6 AND ${traffic}
  ), top AS (SELECT choice,count(*)::bigint AS total FROM activity WHERE choice IS NOT NULL GROUP BY choice ORDER BY total DESC,choice LIMIT 10)
  SELECT count(*)::int AS event_count,count(DISTINCT (received_at AT TIME ZONE 'UTC')::date)::int AS active_days,
  min(received_at) AS first_activity_at,max(received_at) AS last_activity_at,
  COALESCE((SELECT jsonb_agg(jsonb_build_object(CASE WHEN $7::text IS NULL THEN 'name' ELSE 'value' END,choice,'total',total) ORDER BY total DESC,choice) FROM top),'[]') AS preferences FROM activity`,
-              [
-                access.allowedServices,
-                input.from,
-                input.to,
-                input.account_id,
-                input.property ?? null,
-              ],
+              params.slice(2),
             )
           )[0];
         }

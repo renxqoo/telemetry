@@ -236,9 +236,9 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     if (!internal.isEnabled()) return {};
     if (!pages?.emitting) refreshSession();
     return {
-      ...(!interaction && staticContext
-        ? readDynamicBrowserContext(staticContext, utmTracker)
-        : {}),
+      ...(interaction
+        ? { deviceType: staticContext?.deviceType }
+        : staticContext && readDynamicBrowserContext(staticContext, utmTracker)),
       ...getIdentity(),
       ...pages?.context(),
     };

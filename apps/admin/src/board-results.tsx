@@ -73,7 +73,15 @@ export function useBoardReports(panels: Row[], source: Row, enabled: boolean) {
     if (!p.query) return;
     if (p.metric === 'pivot')
       return {
-        keys: [include('analytics/query', { ...p.query, ...source, ...range, limit: 200 })],
+        keys: [
+          include('analytics/query', {
+            ...p.query,
+            ...source,
+            ...range,
+            include_identities: true,
+            limit: 200,
+          }),
+        ],
       };
     const { detail, summary, grouped, grain, dims } = reportQueries(p.query, range, source);
     return {

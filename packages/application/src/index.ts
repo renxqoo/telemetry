@@ -1423,6 +1423,7 @@ export function createQueryApi(options: QueryApiOptions): HttpApplication {
           op,
           () => instance.now(),
           configuration.retention.event_days,
+          identity.project.traffic_exclusions?.[access.environment],
         ),
       ),
     );

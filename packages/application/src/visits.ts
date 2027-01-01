@@ -4,9 +4,7 @@ import { pageUrl, type Definitions } from './definitions.js';
 
 import type { VisitRules } from '../../protocol/src/page.js';
 export function subject(f: Fact) {
-  if (!f.actor) return null;
-  if (f.actor.startsWith('u:')) return f.actor;
-  return JSON.stringify([f.actor, f.epoch ?? '0', f.actor.startsWith('s:') ? f.service : null]);
+  return f.actor ?? null;
 }
 export function session(f: Fact) {
   const ctx = f.context;
@@ -17,7 +15,7 @@ export function session(f: Fact) {
 function key(f: Fact) {
   const c = f.context;
   return c?.page_view_id && c.tab_id && c.session_id
-    ? JSON.stringify([f.service, c.session_id, c.tab_id, c.page_view_id])
+    ? JSON.stringify([f.service, c.device_id, c.session_id, c.tab_id, c.page_view_id])
     : null;
 }
 export function duration(f: Fact) {
@@ -242,7 +240,7 @@ export function reconstruct(
       (a.start.context?.tab_id ?? '').localeCompare(b.start.context?.tab_id ?? '') ||
       compareTab(a.start, b.start),
   );
-  const orphan: { start: Fact; page: Visit['page']; duration: number }[] = [];
+  const orphan: { key: string | null; start: Fact; page: Visit['page']; duration: number }[] = [];
   const unassigned: Fact[] = [];
   for (const f of facts) {
     if (starts.has(f)) continue;
@@ -267,7 +265,7 @@ export function reconstruct(
       if (inWindow(f)) {
         if (evidence === 'leave') {
           const n = duration(f);
-          if (n !== null) orphan.push({ start: f, page: identify(f), duration: n });
+          if (n !== null) orphan.push({ key: id, start: f, page: identify(f), duration: n });
         } else if (!evidence) unassigned.push(f);
       }
       continue;

@@ -4,7 +4,7 @@ import {
   type ProductAccess,
 } from '../../storage-contract/src/index.js';
 import { audienceAccountSql } from './audience.js';
-import { audiencePredicate, memberPageSql } from './analysis-scope.js';
+import { analysisPredicate, memberPageSql } from './analysis-scope.js';
 import {
   actorExprSql,
   identityJoinSql,
@@ -50,7 +50,7 @@ export function buildModelQuery(
     const resolved = field(value);
     return safeNumericSqlExpr(resolved.expr, resolved.jsonExpr);
   };
-  const audience = audiencePredicate(input, access, params);
+  const audience = analysisPredicate(input, access, params);
   const order = 'occurred_at,received_at,service,source,event_id';
   const from = '$4::timestamptz';
   let extra = '';
@@ -119,9 +119,9 @@ export function buildModelQuery(
       needsProfile ||= filters.needsProfile;
       const where = [`e.name=ANY(${bind(term.events)}::text[])`, ...filters.clauses].join(' AND ');
       const metric = term.metric;
-      if (metric === 'count' || metric === 'unique_users') {
+      if (metric === 'count' || metric === 'identified_count' || metric === 'unique_users') {
         fields.push(`(${where}) AS hit_${index}`);
-        return `count(${metric === 'count' ? '*' : 'DISTINCT actor'}) FILTER(WHERE hit_${index})::numeric AS t_${index}`;
+        return `count(${metric === 'count' ? '*' : metric === 'identified_count' ? 'actor' : 'DISTINCT actor'}) FILTER(WHERE hit_${index})::numeric AS t_${index}`;
       }
       if (!term.property || !['sum', 'avg', 'min', 'max'].includes(metric))
         throw new StoreError('invalid_request');

@@ -55,6 +55,7 @@ import type {
 import {
   accountPermissions,
   scopeSettings,
+  trafficExclusions,
   credentialName,
   eventQuotaSchema,
   resourceQuotas,
@@ -202,12 +203,14 @@ export const metricExpression = z.strictObject({
       z
         .strictObject({
           events: eventList,
-          metric: z.enum(['count', 'unique_users', 'sum', 'avg', 'min', 'max']),
+          metric: z.enum(['count', 'identified_count', 'unique_users', 'sum', 'avg', 'min', 'max']),
           property: fieldName.optional(),
           filters: modelFields.filters,
         })
         .refine(
-          (term) => Boolean(term.property) === !['count', 'unique_users'].includes(term.metric),
+          (term) =>
+            Boolean(term.property) ===
+            !['count', 'identified_count', 'unique_users'].includes(term.metric),
         ),
     )
     .min(1)
@@ -272,6 +275,7 @@ const queryFilter = z.union([
   }),
 ]);
 export const analyticsQuerySchema = z.strictObject({
+  include_identities: z.boolean().optional(),
   ...audienceFields,
   compare: z
     .enum(['previous_period', 'previous_week', 'previous_month', 'previous_year', 'custom'])
@@ -592,6 +596,7 @@ const projectCreateSchema = z.strictObject({
       burst: z.number().int().min(1),
     })
     .default({ events_per_second: 60, burst: 120 }),
+  traffic_exclusions: trafficExclusions,
   ...eventCatalogFields,
   trace_policy: tracePolicySchema.optional(),
   logs: logRules,
@@ -640,6 +645,7 @@ const projectPatchSchema = z.strictObject({
       burst: z.number().int().min(1),
     })
     .optional(),
+  traffic_exclusions: trafficExclusions,
   ...eventCatalogFields,
   trace_policy: tracePolicySchema.optional(),
   logs: logRules,
@@ -933,6 +939,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       identity.project.services.every((svc) => identity.services.has(svc));
     return {
       projectId: identity.project.id,
+      trafficExclusions: identity.project.traffic_exclusions?.[environment],
       jobScope: analysisOwner(identity, environment),
       memberVersion: identity.memberVersion,
       environment,
@@ -1336,7 +1343,10 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
     if (queued) return queued;
     return jsonResponse(
       await runHeavyAnalytics(request, configuration, (operation) =>
-        governanceReport(store, project, configuration.revision, input, access, operation),
+        governanceReport(store, project, configuration.revision, input, access, operation, {
+          now: runtime.now(),
+          days: configuration.retention.event_days,
+        }),
       ),
     );
   });
@@ -1476,6 +1486,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       to,
       event_name: body.event_name,
       kind: effectiveKind,
+      include_identities: body.include_identities,
       service: body.service,
       metric: body.metric,
       metric_property: body.metric_property,
@@ -2474,6 +2485,7 @@ export function registerProductRoutes(runtime: ProductRoutesRuntime) {
       environments: body.environments,
       services: body.services,
       events: body.events,
+      traffic_exclusions: body.traffic_exclusions,
       ...(body.event_governance ? { event_governance: body.event_governance } : {}),
       ...(body.visual_rules ? { visual_rules: body.visual_rules } : {}),
       ...(body.page_events ? { page_events: body.page_events } : {}),

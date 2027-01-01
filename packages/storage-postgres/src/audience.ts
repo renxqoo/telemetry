@@ -1,5 +1,6 @@
 import type { AudienceCondition, AudienceDefinition } from '../../protocol/src/types.js';
 import type { AudienceQuery, ProductAccess } from '../../storage-contract/src/index.js';
+import { businessTraffic } from './traffic.js';
 import { StoreError } from '../../storage-contract/src/index.js';
 import { identityJoinSql } from './product-analytics.js';
 
@@ -195,6 +196,7 @@ export function buildAudienceSet(
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
  AND ${errors ? "e.kind IN ('event','error')" : "e.kind='event'"} AND e.retain_until>statement_timestamp()
  AND ${time} >= $4::timestamptz AND ${time} < $5::timestamptz
+ AND ${businessTraffic(access, params)}
  AND ${audienceAccountSql} ${user && !traces ? '=' + user : 'IS NOT NULL'}
 ), activity AS (
  SELECT user_id,count(*) FILTER (WHERE kind='event') AS event_count,
@@ -221,6 +223,7 @@ export function buildAudienceSet(
  activity.first_activity_at,activity.last_activity_at,
  array_remove(ARRAY[${tags.join(',')}]::text[],NULL) AS tags
  FROM population LEFT JOIN activity USING(user_id) LEFT JOIN profile USING(user_id)
+ ${access.trafficExclusions?.user_ids?.length ? 'WHERE NOT (population.user_id=ANY(' + bind(access.trafficExclusions.user_ids) + '::text[]))' : ''}
 ), classified AS (${segmentSql(input.definition, bind)})
  SELECT * FROM classified ${filters.length ? 'WHERE ' + filters.join(' AND ') : ''}`;
   return { sql, params };

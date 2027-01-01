@@ -455,6 +455,8 @@ describe('CLI product commands', () => {
           'production',
           '--metric',
           'p95',
+          '--include_identities',
+          'true',
           '--metric_property',
           'amount',
           '--group_by',
@@ -502,7 +504,9 @@ describe('CLI product commands', () => {
         .code,
     ).toBe(0);
     expect(calls.some((c) => c.path.includes('session_id=sess-123'))).toBe(true);
-    expect(calls.some((c) => c.method === 'POST' && c.path === '/v1/analytics/query')).toBe(true);
+    expect(
+      calls.find((c) => c.method === 'POST' && c.path === '/v1/analytics/query')?.body,
+    ).toMatchObject({ include_identities: true });
     expect(calls.some((c) => c.path.startsWith('/v1/users/u-1/profile'))).toBe(true);
     expect(calls.some((c) => c.path.startsWith('/v1/users/dev-1/timeline'))).toBe(true);
     expect(calls.some((c) => c.path.startsWith('/v1/diagnostics/rejections'))).toBe(true);

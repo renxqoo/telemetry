@@ -1,7 +1,7 @@
 import { useState, useId } from 'react';
 import { ChevronUp, Plus, X } from 'lucide-react';
 import { Input, Button } from './common';
-import { title, type Row } from './model';
+import { title, formulaCounts, formulaOptions, type Row } from './model';
 
 export type Options = Record<string, readonly string[]>;
 const templates: Row = {
@@ -56,7 +56,7 @@ const choicesByParent: Record<string, Options> = {
   profile_rules: { op: ['count', 'first', 'last', 'add'] },
   compute: { op: ['add', 'subtract', 'multiply', 'divide'] },
   filters: { op: ['eq', 'neq', 'in', 'gt', 'gte', 'lt', 'lte', 'contains', 'exists'] },
-  terms: { metric: ['count', 'unique_users', 'sum', 'avg', 'min', 'max'] },
+  terms: { metric: formulaOptions },
   tags: { kind: ['list', 'profile', 'event', 'error', 'sequence', 'trace'] },
   rules: { kind: ['click', 'exposure', 'scroll_depth', 'form_result', 'visibility'] },
   baseline: { direction: ['above', 'below'] },
@@ -107,6 +107,7 @@ const optionNames: Record<string, string> = {
   private: '仅自己',
   project: '项目共享',
   count: '次数',
+  identified_count: '有标识的触发次数',
   hour: '小时',
   day: '天',
   week: '周',
@@ -140,7 +141,7 @@ function nestedChange(parent: string, v: Row, key: string, next: any) {
     return {
       ...rest,
       metric: next,
-      ...(!['count', 'unique_users'].includes(next) && { property: property ?? '' }),
+      ...(!formulaCounts.includes(next) && { property: property ?? '' }),
     };
   }
   if (parent === 'rules' && key === 'kind') {

@@ -151,6 +151,175 @@ afterAll(async () => {
 });
 
 describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and HA alert worker', () => {
+  it.each(samples(4621, 3, (rng) => rng.int(2, 8)))(
+    'property: business traffic excludes automation, probes and internal identities before counting %i devices',
+    async (n) => {
+      const settings = makeConfig();
+      settings.projects[0]!.id = randomUUID();
+      const blocked = randomUUID(),
+        staffDevice = randomUUID();
+      const config = createConfigManager({
+        ...settings,
+        projects: settings.projects.map((project) => ({
+          ...project,
+          traffic_exclusions: { production: { user_ids: ['operator'], device_ids: [blocked] } },
+        })),
+      });
+      const collector = createCollector({ store: makeStore('collector'), config });
+      const query = createQueryApi({ store: makeStore('query'), config, cursorKeys });
+      apps.push(collector, query);
+      const now = new Date().toISOString();
+      const browser = Array.from({ length: n }, () => ({
+        user_id: 'unknown',
+        device_id: randomUUID(),
+      }));
+      const send = async (
+        source: 'browser' | 'server',
+        events: {
+          context?: Record<string, string | number>;
+          properties?: Record<string, string | number>;
+          name?: string;
+        }[],
+      ) => {
+        const r = await inject(collector, {
+          method: 'POST',
+          url: '/v1/ingest/' + source,
+          headers: {
+            'content-type': 'application/json',
+            ...(source === 'browser'
+              ? { origin: 'https://app.example.com' }
+              : { authorization: `Bearer writer.${writeSecret}` }),
+          },
+          payload: {
+            schema_version: '1',
+            ...(source === 'browser' ? { project_key: 'pub_demo' } : {}),
+            environment: 'production',
+            service: 'web',
+            release: '1',
+            build_id: '1',
+            events: events.map((e) => ({
+              id: randomUUID(),
+              occurred_at: now,
+              kind: 'event',
+              name: 'visit',
+              properties: {},
+              ...e,
+            })),
+          },
+        });
+        expect(r.statusCode).toBe(200);
+      };
+      await send('browser', [
+        { context: { device_id: blocked } },
+        { context: { device_id: staffDevice } },
+        { context: { user_id: 'operator' } },
+        ...browser.map((context) => ({
+          context: {
+            ...context,
+            page_url: 'https://app.example.com/',
+            page_title: 'Product',
+            tab_seq: 1,
+          },
+          properties: { channel: 'internal', amount: n / 1000000 },
+        })),
+        { context: { device_id: randomUUID() } },
+        { context: { session_id: randomUUID() } },
+        {
+          context: {
+            device_id: randomUUID(),
+            device_type: 'bot',
+            user_id: 'unknown',
+            page_url: 'https://app.example.com/',
+            page_title: 'Automation',
+            tab_seq: 2,
+          },
+        },
+        { properties: { traffic_type: 'test' }, context: { user_id: 'tester' } },
+      ]);
+      await send('server', [
+        {},
+        { context: { user_id: 'operator', device_id: staffDevice } },
+        { name: 'deploy.probe' },
+        { properties: { traffic_type: 'internal' }, context: { user_id: 'staff' } },
+      ]);
+      const read = async (body: Record<string, unknown>) => {
+        const r = await inject(query, {
+          method: 'POST',
+          url: '/v1/analytics/query',
+          headers: {
+            authorization: `Bearer operator.${readSecret}`,
+            'content-type': 'application/json',
+          },
+          payload: {
+            environment: 'production',
+            kind: 'event',
+            include_identities: true,
+            metric: 'avg_per_user',
+            ...body,
+          },
+        });
+        expect(r.statusCode).toBe(200);
+        return r.json().rows;
+      };
+      const range = {
+        from: new Date(Date.parse(now) - 10000).toISOString(),
+        to: new Date(Date.now() + 1).toISOString(),
+      };
+      const inspect = async (route: string, input: Record<string, unknown> = {}) => {
+        const r = await inject(query, {
+          method: 'POST',
+          url: '/v1/analytics/' + route,
+          headers: { authorization: `Bearer operator.${readSecret}` },
+          payload: { environment: 'production', ...range, ...input },
+        });
+        expect.soft(r.statusCode, r.body).toBe(200);
+        return r.json();
+      };
+      const [total] = await read({});
+      expect
+        .soft(await read({ group_by: ['page_url'] }))
+        .toContainEqual(expect.objectContaining({ page_title: 'Product' }));
+      expect.soft(total.event_count).toBe(n + 3);
+      expect
+        .soft((await inspect('governance')).collection)
+        .toMatchObject({ events: n + 11, internal: 5, test: 2, automated: 1, included: n + 3 });
+      expect.soft(JSON.stringify(await inspect('inventory'))).toContain('deploy.probe');
+      expect
+        .soft((await read({ metric: 'avg', metric_property: 'amount' }))[0].value)
+        .toBeCloseTo(n / 1000000, 9);
+      const formula = await inspect('model', {
+        model: 'metric',
+        operation: 'divide',
+        terms: [
+          { events: ['visit'], metric: 'identified_count' },
+          { events: ['visit'], metric: 'unique_users' },
+        ],
+      });
+      expect.soft(formula).toMatchObject({ terms: [n + 2, 3] });
+      expect(total.unique_users).toBe(3);
+      expect(total.value).toBeCloseTo((n + 2) / 3);
+      expect(total.identities).toEqual({
+        accounts: 1,
+        anonymous_devices: 1,
+        sessions: 1,
+        unidentified_events: 1,
+      });
+      for (const metric of ['distinct_count', 'p50', 'p95', 'p99']) {
+        const [row] = await read({ metric, metric_property: 'amount' });
+        expect(row.identities).toEqual({
+          accounts: 1,
+          anonymous_devices: 1,
+          sessions: 1,
+          unidentified_events: 1,
+        });
+        expect(row.unique_users).toBe(3);
+        expect(row.event_count).toBe(n + 3);
+      }
+      expect(await read({ group_by: ['account_id'] })).toMatchObject([
+        { group: { account_id: 'unknown' }, event_count: n },
+      ]);
+    },
+  );
   it.each([
     ['browser', 'server', 1, 1],
     ['server', 'browser', 1, 1],
@@ -1275,6 +1444,20 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
     });
     expect(distRes.statusCode).toBe(200);
     expect(distRes.json().max).toBe(180);
+    const accountDist = await inject(queryApi, {
+      method: 'POST',
+      url: '/v1/analytics/distribution',
+      headers: { authorization: operatorAuth, 'content-type': 'application/json' },
+      payload: {
+        environment: 'production',
+        event_name: 'order_paid',
+        mode: 'property',
+        property: 'amount',
+        filters: [{ field: 'account_id', op: 'exists' }],
+      },
+    });
+    expect(accountDist.statusCode, accountDist.body).toBe(200);
+    expect(accountDist.json().max).toBe(180);
 
     const intervalRes = await inject(queryApi, {
       method: 'POST',

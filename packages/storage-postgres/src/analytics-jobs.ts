@@ -229,7 +229,7 @@ export function createAnalyticsJobs(runtime: ProductStoreRuntime): AnalyticsJobs
               access.jobScope,
               schedule.name,
               task.kind,
-              JSON.stringify({ task, access }),
+              JSON.stringify({ task, access: { ...access, trafficExclusions: undefined } }),
               schedule.interval_seconds,
               reportRetentionDays(access.auditRetentionDays),
             ],

@@ -99,7 +99,12 @@ const link = (
   account_id: string | null,
   expected_account_id: string | null = null,
 ) => ({ namespace, external_id, account_id, expected_account_id });
-const capture = async (user_id: string, name = 'checkout', device_id?: string) => {
+const capture = async (
+  user_id: string,
+  name = 'checkout',
+  device_id?: string,
+  traffic_type?: string,
+) => {
   const id = randomUUID();
   const response = await inject(collector, {
     method: 'POST',
@@ -115,7 +120,7 @@ const capture = async (user_id: string, name = 'checkout', device_id?: string) =
           id,
           kind: 'event',
           name,
-          properties: { plan: 'p' },
+          properties: { plan: 'p', traffic_type },
           occurred_at: new Date().toISOString(),
           context: { user_id, device_id },
         },
@@ -134,6 +139,18 @@ async function activity(account_id: string) {
   expect(result.statusCode, result.body).toBe(200);
   return result.json();
 }
+it.each(['automated', 'internal', 'test'])(
+  'account preferences exclude %s traffic before ranking',
+  async (type) => {
+    const id = randomUUID();
+    await capture(id);
+    await capture(id, 'trial', undefined, type);
+    expect(await activity(id)).toMatchObject({
+      event_count: 1,
+      preferences: [{ name: 'checkout', total: 1 }],
+    });
+  },
+);
 it('atomic batch receipts, field expiry, scalar and collection updates preserve historical versions', async () => {
   const uid = 'batch-user';
   const key = randomUUID();

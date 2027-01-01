@@ -1,6 +1,8 @@
 import { getLocale } from './i18n';
 import { enColumnLabels } from './i18n/messages';
 export type Row = Record<string, any>;
+export const formulaCounts = ['count', 'identified_count', 'unique_users'];
+export const formulaOptions = [...formulaCounts, 'sum', 'avg', 'min', 'max'];
 export interface Project {
   id: string;
   name: string;
@@ -47,21 +49,32 @@ export function pick(value: Row, keys: string) {
       .map((k) => [k, value[k]]),
   );
 }
+function smallNumber(value: number, locale: string) {
+  return value.toLocaleString(locale, {
+    maximumSignificantDigits: 3,
+    notation: Math.abs(value) < 1e-6 ? 'scientific' : 'standard',
+  });
+}
 export function display(value: unknown, key = '', locale = getLocale()) {
   if (value === null || value === undefined || value === '') return '—';
   if (typeof value === 'boolean')
     return locale === 'en-US' ? (value ? 'Yes' : 'No') : value ? '是' : '否';
+  if (key.startsWith('previous.')) key = key.slice(9);
   if (typeof value === 'number' && key === 'cost_micro_usd') {
     if (!Number.isSafeInteger(value) || value < 0) return '—';
     const digits = String(value).padStart(7, '0');
     return '$' + digits.slice(0, -6) + '.' + digits.slice(-6);
   }
-  if (typeof value === 'number')
-    return key.endsWith('_rate')
-      ? (value * 100).toFixed(2) + '%'
-      : value.toLocaleString(locale, {
-          maximumFractionDigits: key.endsWith('_ms') && Math.abs(value) < 1 ? 6 : 2,
-        });
+  if (typeof value === 'number') {
+    const rate = key.endsWith('_rate');
+    const scaled = rate ? value * 100 : value;
+    const digits = key.endsWith('_ms') && Math.abs(value) < 1 ? 6 : 2;
+    if (scaled !== 0 && Math.abs(scaled) < 10 ** -digits)
+      return smallNumber(scaled, locale) + (rate ? '%' : '');
+    return rate
+      ? scaled.toFixed(2) + '%'
+      : value.toLocaleString(locale, { maximumFractionDigits: digits });
+  }
   if (typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:/.test(value))
     return new Date(value).toLocaleString(locale, { hour12: false });
   return typeof value === 'string' ? value : (JSON.stringify(value) ?? '—');
@@ -399,7 +412,9 @@ export function duration(row: Row) {
 export function percent(current: number, previous: number | undefined) {
   if (previous == null || current == null || !previous) return '—';
   const delta = 100 * (current / previous - 1);
-  return (delta > 0 ? '+' : '') + delta.toFixed(1) + '%';
+  const value =
+    delta !== 0 && Math.abs(delta) < 0.1 ? smallNumber(delta, getLocale()) : delta.toFixed(1);
+  return (delta > 0 ? '+' : '') + value + '%';
 }
 export function homePreference(member: string, project: string, environment: string) {
   return JSON.stringify(['business-home', member, project, environment]);

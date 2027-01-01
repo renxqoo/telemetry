@@ -1,3 +1,4 @@
+import { trafficEvents } from '../../protocol/src/traffic.js';
 import { z } from 'zod';
 import { isValidInstant, redactProperties, validateEvent } from '../../protocol/src/index.js';
 import type { StoredEvent, TelemetryEvent } from '../../protocol/src/types.js';
@@ -73,7 +74,7 @@ async function scan(
   do {
     checkDeadline(operation);
     const page = await store.reader.findEvents({ ...range, after, limit: 500 }, read, operation);
-    const items = JSON.parse(page.itemsJson) as StoredEvent[];
+    const items = trafficEvents(page);
     if (
       items.some(
         (item) =>
@@ -213,17 +214,21 @@ export async function governanceReport(
   input: Input,
   access: ProductAccess,
   operation: OperationOptions,
+  retention: { days: number; now: number },
 ) {
   const { from, to, service } = input;
+  const cutoff = retention.now - retention.days * 86400000;
+  const start = Date.parse(from);
+  const baselineStart = 2 * start - Date.parse(to);
   access.queryDigest = hash({ route: 'governance', input, services: access.allowedServices });
   const range = { from, to, service };
   const baseline = {
-    from: new Date(2 * Date.parse(from) - Date.parse(to)).toISOString(),
+    from: new Date(baselineStart).toISOString(),
     to: from,
     service,
   };
   const rows = await scan(store, access, operation, range);
-  const previous = await scan(store, access, operation, baseline);
+  const previous = baselineStart < cutoff ? null : await scan(store, access, operation, baseline);
   if (!store.diagnostics) throw new HttpError('storage_unavailable');
   const rejections = await store.diagnostics.listRejections(
     { ...range, limit: 200 },
@@ -237,6 +242,7 @@ export async function governanceReport(
     previous,
     rejections.items,
     compiledProjectPolicy(project).redactKeys,
+    start,
   );
   const result = replay(
     project,
@@ -246,5 +252,13 @@ export async function governanceReport(
     operation,
   );
   checkDeadline(operation);
-  return { revision, range, baseline, candidate: !!input.candidate, ...result, ...quality };
+  return {
+    revision,
+    range,
+    partial: start < cutoff,
+    baseline: { ...baseline, partial: previous === null },
+    candidate: !!input.candidate,
+    ...result,
+    ...quality,
+  };
 }

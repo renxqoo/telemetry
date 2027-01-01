@@ -11,7 +11,7 @@ export function elapsed(ms: number | null) {
   return (minutes ? minutes + ' 分 ' : '') + Number(((ms % 60000) / 1000).toFixed(3)) + ' 秒';
 }
 export function rate(value: number | null) {
-  return value == null ? '—' : Number((value * 100).toFixed(2)) + '%';
+  return display(value, 'coverage_rate').replace(/\.00%$/, '%');
 }
 export const states: Record<string, string> = {
   success: '成功',
@@ -35,8 +35,21 @@ export const states: Record<string, string> = {
 export function PageNumbers({ data }: { data: Row }) {
   const { values: v, quality: q } = data.totals;
   const stats = [
-    ['浏览次数', v.views, '续段 ' + q.segments + ' · 采样浏览 ' + q.sampled],
-    ['去重主体', v.visitors, '账号 ' + v.accounts + ' · 匿名设备 ' + v.anonymous],
+    [
+      '浏览次数',
+      v.views,
+      '续段 ' + q.segments + ' · 采样浏览 ' + q.sampled + ' · 缺少身份 ' + q.unidentified,
+    ],
+    [
+      '去重访客标识',
+      v.visitors,
+      '账号 ' +
+        v.accounts +
+        ' · 匿名设备 ' +
+        v.anonymous +
+        ' · 仅会话 ' +
+        (v.visitors - v.accounts - v.anonymous),
+    ],
     ['可见时长 P50', elapsed(v.visible_p50_ms), 'P95 ' + elapsed(v.visible_p95_ms)],
     ['时长覆盖率', rate(q.coverage), q.complete + ' / ' + v.views + ' 条完整'],
     ['运营跳出率', rate(v.bounce_rate), v.bounced + ' / ' + v.bounce_denominator + ' 个合格会话'],
@@ -96,7 +109,9 @@ export function PageRows({ data, inspect }: { data: Row; inspect?: (item: Row) =
           return (
             <span className="op-title">
               {r.complete} / {r.views} · {rate(r.coverage)}
-              <meter min={0} max={1} value={r.coverage ?? 0} />
+              {r.coverage != null && (
+                <meter aria-label="完整样本占比" min={0} max={1} value={r.coverage} />
+              )}
             </span>
           );
         if (key === 'successor')
@@ -110,10 +125,39 @@ export function PageRows({ data, inspect }: { data: Row; inspect?: (item: Row) =
 function Growth({ data }: { data: Row }) {
   return (
     <>
-      <p>
-        活跃账号 {data.active_accounts} · 服务端注册 {data.registered_accounts} · 服务端激活{' '}
-        {data.activated_accounts}
-      </p>
+      <h3>账号活动与服务端确认</h3>
+      <div className="op-stats">
+        <div>
+          <small>活跃账号标识</small>
+          <strong>{display(data.active_accounts)}</strong>
+          <small>按动作去重，含浏览器上报或关联的账号</small>
+        </div>
+        <div>
+          <small>服务端注册</small>
+          <strong>
+            {data.registered_accounts == null ? '未配置' : display(data.registered_accounts)}
+          </strong>
+          <small>窗口内注册的去重账号</small>
+          {!!data.unidentified_registrations && (
+            <small className="warn">
+              排除缺账号的注册记录 {data.unidentified_registrations} 条
+            </small>
+          )}
+        </div>
+        <div>
+          <small>服务端激活</small>
+          <strong>
+            {data.activated_accounts == null ? '未配置' : display(data.activated_accounts)}
+          </strong>
+          <small>窗口内发生明确激活事件的去重账号</small>
+          {!!data.unidentified_activations && (
+            <small className="warn">排除缺账号的激活记录 {data.unidentified_activations} 条</small>
+          )}
+        </div>
+      </div>
+      {(data.registered_accounts == null || data.activated_accounts == null) && (
+        <small>请管理员在「口径管理」核对当前服务和环境的确认注册、确认激活事件。</small>
+      )}
       <DataTable
         rows={[data.periods]}
         cols="day time_zone daily week_to_date month_to_date rolling_7 rolling_30 stickiness"
@@ -164,8 +208,8 @@ function Growth({ data }: { data: Row }) {
             {r.label} · 注册后 {r.days} 天生命周期价值（LTV）
           </h3>
           <p>
-            初始注册 {r.cohort} 人 · 待观察 {r.pending} 人 · 重复 {r.duplicates} 条 · 无效成交{' '}
-            {r.invalid} 条 · 退款冲突 {r.refund_conflicts} 条
+            初始注册 {r.cohort} 个账号 · 待观察 {r.pending} 个账号 · 重复 {r.duplicates} 条 ·
+            无效成交 {r.invalid} 条 · 退款冲突 {r.refund_conflicts} 条
           </p>
           <small>
             {
@@ -199,9 +243,12 @@ function Growth({ data }: { data: Row }) {
       {data.activation.length > 0 && (
         <>
           <h3>注册后的请求与业务成功</h3>
+          <small>
+            按成熟账号计算。缺少业务键、请求或应有的结果时，首次成功率待补齐。未配置失败事件时不判断请求是否缺结果。
+          </small>
           <DataTable
             rows={data.activation}
-            cols="label registered mature arrivals arrival_rate succeeded success_rate pending missing_key"
+            cols="label registered mature arrivals arrival_rate succeeded success_rate pending missing_key unmatched_results unmatched_requests"
             headers={{
               label: '目标',
               registered: '注册',
@@ -212,8 +259,12 @@ function Growth({ data }: { data: Row }) {
               success_rate: '首次成功率',
               pending: '待观察',
               missing_key: '缺业务键',
+              unmatched_results: '结果缺请求',
+              unmatched_requests: '请求缺结果',
             }}
-            format={(k, r) => (k.endsWith('_rate') ? rate(r[k]) : undefined)}
+            format={(k, r) => {
+              if (k.endsWith('_rate')) return r[k] == null && r.mature ? '待补齐' : rate(r[k]);
+            }}
           />
         </>
       )}

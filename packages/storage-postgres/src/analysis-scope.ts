@@ -1,3 +1,4 @@
+import { businessTraffic } from './traffic.js';
 import type {
   AudienceSelection,
   ProductAccess,
@@ -37,12 +38,13 @@ export async function prepareAnalyticsTime(
   }
 }
 
-export function audiencePredicate(
+export function analysisPredicate(
   input: AudienceSelection & { time_field?: AnalyticsTimeField; time_zone?: string },
   access: ProductAccess,
   params: unknown[],
 ) {
-  if (!input.audience) return '';
+  const traffic = ' AND ' + businessTraffic(access, params);
+  if (!input.audience) return traffic;
   if (
     !access.allowWildcardService ||
     (access.allowedKinds && !access.allowedKinds.includes('event'))
@@ -66,7 +68,10 @@ export function audiencePredicate(
     (_, index: string) => '$' + (Number(index) + offset),
   );
   params.push(...audience.params);
-  return ` AND e.kind='event' AND (${audienceAccountSql} IN (SELECT user_id FROM (${select}) members)) IS TRUE`;
+  return (
+    traffic +
+    ` AND e.kind='event' AND (${audienceAccountSql} IN (SELECT user_id FROM (${select}) members)) IS TRUE`
+  );
 }
 
 export function memberPageSql(input: MemberPage, params: unknown[], selection: string) {

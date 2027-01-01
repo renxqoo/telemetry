@@ -107,7 +107,7 @@ function visualHealth(project: ProjectConfiguration, rows: StoredEvent[]) {
   }));
 }
 
-function collection(rows: StoredEvent[], project: ProjectConfiguration) {
+function collection(rows: StoredEvent[], project: ProjectConfiguration, from: number) {
   const rules = pageRules(project.page_events);
   const views = new Set(rules.view);
   const pages = {
@@ -155,7 +155,7 @@ function collection(rows: StoredEvent[], project: ProjectConfiguration) {
   const attempted = browser_events - sources.reported - sources.unmarked;
   const resolved = sources.proxy + sources.mmdb;
   return {
-    collection: collectionIntegrity(rows, project, rules),
+    collection: collectionIntegrity(rows, project, rules, from),
     pages,
     geography: {
       browser_events,
@@ -173,9 +173,10 @@ function collection(rows: StoredEvent[], project: ProjectConfiguration) {
 export function qualityReport(
   project: ProjectConfiguration,
   rows: StoredEvent[],
-  previous: StoredEvent[],
+  previous: StoredEvent[] | null,
   rejections: IngestRejection[],
   redacted: Set<string>,
+  from: number,
 ) {
   const thresholds = project.event_governance?.quality;
   const alerts: {
@@ -193,7 +194,7 @@ export function qualityReport(
       alerts.push({ metric, value, threshold, event, property });
   }
   const { events, visible } = observed(project, rows, redacted);
-  const prior = observed(project, previous, redacted).events;
+  const prior = observed(project, previous ?? [], redacted).events;
   const metrics = {
     unknown_events: 0,
     unknown_properties: 0,
@@ -225,10 +226,10 @@ export function qualityReport(
       const registered =
         !!(schema && Object.hasOwn(schema, key)) ||
         Object.hasOwn(project.event_governance?.common_properties ?? {}, key);
-      const missing_rate = now.count ? (now.count - field.present) / now.count : 0;
+      const missing_rate = now.count ? (now.count - field.present) / now.count : null;
       if (!registered) metrics.unknown_properties += field.present;
       metrics.type_errors += field.type_errors;
-      if (now.count && registered) check('missing_rate', missing_rate, name, key);
+      if (missing_rate !== null && registered) check('missing_rate', missing_rate, name, key);
       let drift = 0;
       if (before.count && now.count) {
         for (const type of new Set([...field.types.keys(), ...old.types.keys()])) {
@@ -251,7 +252,7 @@ export function qualityReport(
         missing_rate,
         types: Object.fromEntries(field.types),
         type_errors: field.type_errors,
-        drift,
+        drift: before.count && now.count ? drift : null,
       });
     }
     details.push({
@@ -260,7 +261,7 @@ export function qualityReport(
       deprecated,
       count: now.count,
       conforming: now.conforming,
-      previous_count: before.count,
+      previous_count: previous ? before.count : null,
       volume_change: volumeChange,
       fields,
     });
@@ -293,7 +294,7 @@ export function qualityReport(
   for (const [name, value] of Object.entries(metrics)) check(name as Metrics, value);
   const inspected = details.reduce((n, row) => n + row.count, 0);
   const conforming = details.reduce((n, row) => n + row.conforming, 0);
-  const { pages, geography, collection: integrity } = collection(rows, project);
+  const { pages, geography, collection: integrity } = collection(rows, project, from);
   if (geography.browser_events)
     check(
       'country_missing_rate',

@@ -1,4 +1,5 @@
-import { audiencePredicate } from './analysis-scope.js';
+import { businessTraffic } from './traffic.js';
+import { analysisPredicate } from './analysis-scope.js';
 import type {
   AnalyticsRetentionQuery,
   AnalyticsTimeseriesQuery,
@@ -63,9 +64,17 @@ function rollupSamples(
  OR EXISTS(SELECT 1 FROM telemetry.account_aliases WHERE project_id=$1 AND environment=$2 AND namespace='user' AND account_id IS NOT NULL)
  OR EXISTS(SELECT 1 FROM telemetry.account_erasure WHERE project_id=$1 AND environment=$2 AND (completed_at IS NULL OR completed_at>=e.bucket_hour)))`
       : `COALESCE(e.first_expiry,e.bucket_hour+interval '24 hours') <= transaction_timestamp()`;
+    const excludedHours = spans
+      ? ''
+      : `UNION
+ SELECT DISTINCT date_trunc('hour',e.received_at,'UTC')
+ FROM telemetry.telemetry_events e ${access.trafficExclusions?.user_ids?.length ? identityJoinSql : ''}
+ WHERE ${where} AND e.received_at >= ${instant(first)} AND e.received_at < ${instant(end)}
+ AND NOT (${businessTraffic(access, params)})`;
     prefix = `WITH recheck AS MATERIALIZED (
  SELECT DISTINCT e.bucket_hour FROM telemetry.${rollups} e
  WHERE ${where} AND ${hourFilter} AND ${recheck}
+ ${excludedHours}
 )`;
     const columns = spans
       ? 'name, service, span_count, error_count, duration_max_ns, hist_buckets'
@@ -83,7 +92,7 @@ function rollupSamples(
     ranges.push(`SELECT ${instant(from)} AS lo, ${instant(to)} AS hi`);
   }
   const bucket = "date_trunc('hour',e.received_at,'UTC') AS bucket_hour";
-  const bounded = `${where} AND e.received_at >= bounds.lo AND e.received_at < bounds.hi${selection ? audiencePredicate(selection, access, params) : ''}`;
+  const bounded = `${where} AND e.received_at >= bounds.lo AND e.received_at < bounds.hi${spans ? '' : selection ? analysisPredicate(selection, access, params) : ' AND ' + businessTraffic(access, params)}`;
   let raw: string;
   if (spans) {
     raw = `SELECT ${bucket}, name, service, count(*) AS span_count,
@@ -96,7 +105,7 @@ function rollupSamples(
  WHERE ${bounded} AND ${actorExprSql} IS NOT NULL`;
   } else {
     raw = `SELECT ${bucket}, e.name, e.service, e.kind, count(*) AS event_count
- FROM telemetry.telemetry_events e ${selection?.audience ? identityJoinSql : ''} WHERE ${bounded} GROUP BY 1,2,3,4`;
+ FROM telemetry.telemetry_events e ${selection?.audience || access.trafficExclusions?.user_ids?.length ? identityJoinSql : ''} WHERE ${bounded} GROUP BY 1,2,3,4`;
   }
   parts.push(
     `SELECT rows.* FROM (${ranges.join(' UNION ALL ')}) bounds CROSS JOIN LATERAL (${raw}) rows`,

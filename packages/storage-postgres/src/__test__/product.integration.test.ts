@@ -863,13 +863,14 @@ describe('PostgreSQL product storage capabilities', () => {
         access(projectId),
         operation(),
       );
-      expect(avg.rows[0]?.value).toBe(0);
+      const mean = small === Number.MIN_VALUE ? Number.MIN_VALUE : small / 2;
+      expect(avg.rows[0]?.value).toBe(mean);
       const distribution = await query.analytics!.distribution(
         { ...range, event_name: 'measurement', mode: 'property', property: 'value', filters },
         access(projectId),
         operation(),
       );
-      expect(distribution).toMatchObject({ total_samples: 2, avg: 0, p50: 0 });
+      expect(distribution).toMatchObject({ total_samples: 2, avg: mean, p50: small / 2 });
       expect(distribution.buckets.reduce((count, bucket) => count + bucket.count, 0)).toBe(2);
     }
   });

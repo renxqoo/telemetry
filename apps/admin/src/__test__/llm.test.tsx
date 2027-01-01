@@ -16,7 +16,7 @@ describe('LlmObservability admin page', () => {
       arb.record({ cost: arb.int(0, Number.MAX_SAFE_INTEGER), trace: arb.hex(32, true, false) }),
     ),
   ])(
-    'shows exact dollar costs in the trend, handles null metrics and opens the selected fallback trace for $cost',
+    'independently loaded details show exact trend costs, null metrics and the selected fallback trace for $cost',
     async ({ cost, trace }) => {
       const usd = '$' + Math.floor(cost / 1000000) + '.' + String(cost % 1000000).padStart(6, '0');
       const host = document.createElement('div');
@@ -133,9 +133,9 @@ describe('LlmObservability admin page', () => {
         );
         await expect.poll(() => host.textContent).toContain(usd);
         expect(host.textContent).toContain('66.67%');
-        expect(host.textContent).toContain('gpt-4.1');
-        expect(host.textContent).toContain('key_alpha');
-        expect(host.textContent).toContain('claude-sonnet-4');
+        await expect.poll(() => host.textContent).toContain('gpt-4.1');
+        await expect.poll(() => host.textContent).toContain('key_alpha');
+        await expect.poll(() => host.textContent).toContain('claude-sonnet-4');
         expect(host.textContent).toContain('平均 TPS —');
         expect(host.textContent).toContain('任务成功 1/2');
         expect(host.textContent).toContain('样本 0/3');

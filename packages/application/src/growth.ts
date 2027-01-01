@@ -1,7 +1,11 @@
 import type { OperationalFact as Fact } from '../../storage-contract/src/index.js';
 import type { Definitions } from './definitions.js';
-import { isAction, group, subject } from './visits.js';
+import { isAction, group } from './visits.js';
 import { ratio, businessKey, money, perUnit, type Goal } from './revenue.js';
+
+function explicitAccount(f: Fact): f is Fact & { actor: string } {
+  return f.source === 'server' && !!f.actor?.startsWith('u:') && !!f.context?.user_id?.trim();
+}
 
 function lifetime(
   goal: Goal,
@@ -15,12 +19,7 @@ function lifetime(
     (f) => f.kind === 'event' && f.source === 'server' && f.service === goal.service,
   );
   for (const f of events)
-    if (
-      f.actor?.startsWith('u:') &&
-      f.name === goal.registration &&
-      inWindow(f) &&
-      !starts.has(f.actor)
-    )
+    if (explicitAccount(f) && f.name === goal.registration && inWindow(f) && !starts.has(f.actor))
       starts.set(f.actor, Date.parse(f.occurred_at));
   let pending = 0;
   const span = days * 86400000;
@@ -129,59 +128,87 @@ export function growth(
   to: number,
   service?: string,
 ) {
-  const accounts = facts.filter((f) => f.kind === 'event' && f.actor?.startsWith('u:'));
+  function visible(g: Goal) {
+    return allowed.includes(g.service) && (!service || service === g.service);
+  }
+  const scoped = goals.filter(visible);
+  const roles = Object.entries(d.actions);
+  const registrations = new Set(
+    roles.filter(([, role]) => role === 'registration').map(([name]) => name),
+  );
+  const hasActivation = roles.some(([, role]) => role === 'activation');
+  for (const g of d.goals) if (g.registration) registrations.delete(g.registration);
+  const registrationGoals = d.goals.filter((g) => g.registration && visible(g));
   const active: Fact[] = [];
   const activated = new Set<string>(),
     registered = new Set<string>();
-  for (const f of accounts) {
-    if (!inWindow(f)) continue;
-    if (isAction(f, d)) active.push(f);
-    if (f.source !== 'server') continue;
-    if (d.actions[f.name] === 'activation') activated.add(f.actor!);
-    if (d.actions[f.name] === 'registration') registered.add(f.actor!);
+  let unidentifiedRegistrations = 0,
+    unidentifiedActivations = 0;
+  for (const f of facts) {
+    if (f.kind !== 'event' || !inWindow(f)) continue;
+    const role = d.actions[f.name];
+    if (f.source === 'server') {
+      const registration =
+        registrations.has(f.name) ||
+        registrationGoals.some((g) => g.registration === f.name && g.service === f.service);
+      if (registration || role === 'activation') {
+        if (!explicitAccount(f)) {
+          if (registration) unidentifiedRegistrations++;
+          if (role === 'activation') unidentifiedActivations++;
+          continue;
+        }
+        if (registration) registered.add(f.actor);
+        if (role === 'activation') activated.add(f.actor);
+      }
+      if (role === 'registration' && !registration) continue;
+    } else if (role === 'activation' || role === 'registration') continue;
+    if (f.actor?.startsWith('u:') && isAction(f, d)) active.push(f);
   }
-  const activation = goals
-    .filter(
-      (g) =>
-        g.registration &&
-        g.service &&
-        allowed.includes(g.service) &&
-        (!service || service === g.service),
-    )
+  const activeAccounts = new Set(active.map((f) => f.actor!));
+  const activation = scoped
+    .filter((g) => g.registration)
     .map((g) => {
-      const eligible = accounts.filter(
+      const eligible = facts.filter(
         (f) =>
+          f.kind === 'event' &&
           f.service === g.service &&
-          f.source === 'server' &&
-          [g.registration, g.entry, g.success].includes(f.name),
+          explicitAccount(f) &&
+          [g.registration, g.entry, g.success, g.failure].includes(f.name),
       );
       let total = 0,
         mature = 0,
         arrivals = 0,
         succeeded = 0,
-        missing = 0;
-      for (const list of group(eligible, subject).values()) {
+        missing = 0,
+        unmatchedRequests = 0,
+        unmatchedResults = 0;
+      for (const list of group(eligible, (f) => f.actor).values()) {
         const registration = list.find((f) => f.name === g.registration && inWindow(f));
         if (!registration) continue;
         total++;
         const end = Date.parse(registration.occurred_at) + g.window_seconds * 1000;
         if (watermark === null || end > watermark) continue;
         mature++;
-        const keys = new Set<string>();
-        let reached = false,
-          won = false;
-        for (const f of list) {
-          if (f.occurred_at < registration.occurred_at || Date.parse(f.occurred_at) >= end)
-            continue;
-          const key = businessKey(f, g.join_property);
-          if (f.name === g.entry) {
-            reached = true;
-            if (key) keys.add(key);
-            else missing++;
-          }
-          if (f.name === g.success && key && keys.has(key)) won = true;
+        const activity = list.filter(
+          (f) =>
+            f.name !== g.registration &&
+            f.occurred_at >= registration.occurred_at &&
+            Date.parse(f.occurred_at) < end,
+        );
+        if (activity.some((f) => f.name === g.entry)) arrivals++;
+        const keyed = group(activity, (f) => businessKey(f, g.join_property));
+        missing += activity.length;
+        let won = false;
+        for (const events of keyed.values()) {
+          missing -= events.length;
+          const entry = events.find((f) => f.name === g.entry);
+          const results = events.filter((f) => f.name !== g.entry);
+          if (!entry || results.some((f) => f.occurred_at < entry.occurred_at)) unmatchedResults++;
+          if (!entry) continue;
+          const confirmed = results.filter((f) => f.occurred_at >= entry.occurred_at);
+          if (g.failure && !confirmed.length) unmatchedRequests++;
+          if (confirmed.some((f) => f.name === g.success)) won = true;
         }
-        if (reached) arrivals++;
         if (won) succeeded++;
       }
       return {
@@ -193,21 +220,23 @@ export function growth(
         arrivals,
         succeeded,
         missing_key: missing,
-        arrival_rate: ratio(arrivals, mature),
-        success_rate: ratio(succeeded, mature),
+        unmatched_requests: g.failure ? unmatchedRequests : null,
+        unmatched_results: unmatchedResults,
+        arrival_rate: unmatchedResults ? null : ratio(arrivals, mature),
+        success_rate:
+          missing || unmatchedRequests || unmatchedResults ? null : ratio(succeeded, mature),
       };
     });
   return {
-    active_accounts: new Set(active.map((f) => f.actor)).size,
+    active_accounts: activeAccounts.size,
     periods: activePeriods(active, d.time_zone, from, to),
-    registered_accounts: registered.size,
-    activated_accounts: activated.size,
+    registered_accounts: registrations.size || registrationGoals.length ? registered.size : null,
+    activated_accounts: hasActivation ? activated.size : null,
+    unidentified_registrations: unidentifiedRegistrations,
+    unidentified_activations: unidentifiedActivations,
     activation,
-    revenue: goals
-      .filter(
-        (g) =>
-          g.amount_property && allowed.includes(g.service) && (!service || service === g.service),
-      )
+    revenue: scoped
+      .filter((g) => g.amount_property)
       .map((g) => {
         const records = facts.filter(
           (f) =>
@@ -217,15 +246,10 @@ export function growth(
             f.service === g.service &&
             [g.success, g.refund].includes(f.name),
         );
-        const accounts = new Set(active.map((f) => f.actor!));
-        const ledger = money(g, records, accounts, 'confirmation')!;
+        const ledger = money(g, records, activeAccounts, 'confirmation')!;
         const sampled = records.some((f) => (f.sample_rate ?? 1) < 1);
         return { key: g.key, label: g.label, sampled, ...ledger };
       }),
-    lifetime: goals
-      .filter(
-        (g) => g.ltv_days && allowed.includes(g.service) && (!service || service === g.service),
-      )
-      .map((g) => lifetime(g, facts, inWindow, watermark)),
+    lifetime: scoped.filter((g) => g.ltv_days).map((g) => lifetime(g, facts, inWindow, watermark)),
   };
 }

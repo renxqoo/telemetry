@@ -215,6 +215,17 @@ it('moves from monitored signals to investigation and checks the authorized mana
     await button('确认提交').click();
     await expect.element(dialog).not.toBeInTheDocument();
   };
+  await button('编辑排除名单').click();
+  await field('内部账号 ID').fill('tester\ntester\noperator');
+  await field('内部设备 ID').fill('automation');
+  await commit();
+  await expect.element(page.getByText(/内部账号 2 · 内部设备 1/)).toBeVisible();
+  await button('编辑排除名单').click();
+  await expect.element(field('内部账号 ID')).toHaveValue('tester\noperator');
+  await field('内部账号 ID').fill('');
+  await field('内部设备 ID').fill('');
+  await commit();
+  await expect.element(page.getByText(/内部账号 0 · 内部设备 0/)).toBeVisible();
   await button('新建事件').click();
   await field('事件标识').fill('smoke_event');
   await field('显示名称').fill('已存在');

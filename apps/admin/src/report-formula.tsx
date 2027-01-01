@@ -2,17 +2,17 @@ import { EventPicker } from './event-picker';
 import { ArrowUp, Plus, X, Equal, Divide, Calculator } from 'lucide-react';
 import { Fields } from './editor';
 import { Input, Button, Failure } from './common';
-import { type Row, display } from './model';
+import { type Row, display, formulaCounts, formulaOptions } from './model';
 import { eventLabel, metrics } from './bi-data';
 import { MetricShelf, dragMetric } from './analysis-presets';
 
-const options = ['count', 'unique_users', 'sum', 'avg', 'min', 'max'];
+const formulaMetrics: Record<string, string> = { ...metrics, identified_count: '有标识的触发次数' };
 const symbols: Record<string, string> = { add: '＋', subtract: '−', multiply: '×', divide: '÷' };
 function describe(term: Row, labels: Record<string, string>) {
   return (
     term.events.map((v: string) => (v ? eventLabel(v, labels) : '未选事件')).join('、') +
     ' · ' +
-    metrics[term.metric] +
+    formulaMetrics[term.metric] +
     (term.property ? ' (' + term.property + ')' : '') +
     (term.filters?.length ? ' · ' + term.filters.length + ' 个条件' : '')
   );
@@ -37,7 +37,7 @@ export function FormulaFields({
         !t ||
         !Array.isArray(t.events) ||
         t.events.some((v: unknown) => typeof v !== 'string') ||
-        !options.includes(t.metric) ||
+        !formulaOptions.includes(t.metric) ||
         (t.property !== undefined && typeof t.property !== 'string'),
     )
   )
@@ -55,7 +55,7 @@ export function FormulaFields({
   }
   function type(term: Row, metric: string) {
     const termCopy: Row = { ...term, metric };
-    if (['count', 'unique_users'].includes(metric)) delete termCopy.property;
+    if (formulaCounts.includes(metric)) delete termCopy.property;
     else termCopy.property = term.property ?? fields(term.events)[0] ?? '';
     return termCopy;
   }
@@ -96,18 +96,18 @@ export function FormulaFields({
               ...value,
               operation: 'divide',
               terms: [
-                { events: [event], metric: 'count' },
+                { events: [event], metric: 'identified_count' },
                 { events: [event], metric: 'unique_users' },
               ],
             })
           }
         >
           <Divide />
-          人均次数模板
+          每标识次数模板
         </Button>
       </div>
-      <small>点击或拖入指标。运算从左到右，每项可以选择多个事件，人数在该项内去重。</small>
-      <MetricShelf select={add} items={options} />
+      <small>点击或拖入指标。运算从左到右，每项可以选择多个事件，标识在该项内去重。</small>
+      <MetricShelf select={add} items={formulaOptions} labels={formulaMetrics} />
       <div
         className="formula-list"
         onDragOver={(e) => {
@@ -116,7 +116,7 @@ export function FormulaFields({
         onDrop={(e) => {
           e.preventDefault();
           const k = e.dataTransfer.getData(dragMetric);
-          if (options.includes(k)) add(k);
+          if (formulaOptions.includes(k)) add(k);
         }}
       >
         {terms.map((term, i) => {
@@ -178,13 +178,13 @@ export function FormulaFields({
                   value={term.metric}
                   onChange={(e) => update(type(term, e.target.value))}
                 >
-                  {options.map((k) => (
+                  {formulaOptions.map((k) => (
                     <option key={k} value={k}>
-                      {metrics[k]}
+                      {formulaMetrics[k]}
                     </option>
                   ))}
                 </select>
-                {!['count', 'unique_users'].includes(term.metric) && (
+                {!formulaCounts.includes(term.metric) && (
                   <>
                     <Input
                       list={'properties' + i}

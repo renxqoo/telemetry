@@ -86,3 +86,56 @@ it.each(['error', 'unhandledrejection', 'handled_result'] as const)(
     );
   },
 );
+
+it.each([
+  'HeadlessChrome/120',
+  'Bingbot',
+  ...samples(8197, 3, arb.string('abcdef', 4, 12)).map((prefix) => prefix + ' crawler'),
+])(
+  'property: interaction telemetry retains automation evidence without copying page context (%s)',
+  async (userAgent) => {
+    const doc = new EventTarget();
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('navigator', { userAgent });
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), {
+        location: { pathname: '/private' },
+        innerWidth: 200,
+        innerHeight: 300,
+      }),
+    );
+    vi.stubGlobal('Element', EventTarget);
+    Object.assign(doc, {
+      ownerDocument: doc,
+      isConnected: true,
+      tagName: 'DIV',
+      closest: () => null,
+    });
+    const { installClickHeatmap } = await import('../browser/visual.js');
+    for (const enabled of [true, false]) {
+      const captured: CaptureEvent[] = [];
+      const client = createBrowserTelemetry({
+        dsn,
+        persistence: 'memory',
+        autoContext: enabled,
+        autoPageView: false,
+        autoPageLeave: false,
+        eventFilter(e) {
+          captured.push(e);
+          return false;
+        },
+      });
+      try {
+        const stop = installClickHeatmap(client, { pageId: 'shop' });
+        doc.dispatchEvent(Object.assign(new Event('click'), { clientX: 80, clientY: 24 }));
+        stop();
+        expect(captured.map((e) => e.name)).toEqual(['interaction_click']);
+        expect(captured[0]?.context?.device_type).toBe(enabled ? 'bot' : undefined);
+        expect(captured[0]?.context?.route).toBeUndefined();
+      } finally {
+        await client.close();
+      }
+    }
+  },
+);

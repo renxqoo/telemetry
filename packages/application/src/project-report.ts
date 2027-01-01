@@ -1,3 +1,8 @@
+import {
+  excludedTraffic,
+  trafficEvents,
+  type TrafficExclusions,
+} from '../../protocol/src/traffic.js';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
@@ -100,6 +105,7 @@ export async function runProjectReport(
   op: OperationOptions,
   clock: () => number,
   retentionDays: number,
+  exclusions?: TrafficExclusions,
 ) {
   const now = clock();
   const period = reportPeriod(input, now);
@@ -115,6 +121,7 @@ export async function runProjectReport(
   }
   const events: unknown[] = [];
   let bytes = 0;
+  const excluded = { automated: 0, test: 0, internal: 0 };
   for (const stream of match.sources) {
     for (let start = from; start < asOf; start += week) {
       let query: EventQuery = {
@@ -128,13 +135,22 @@ export async function runProjectReport(
         checkDeadline();
         const page = await reader.findEvents(
           query,
-          { ...access, allowedKinds: ['event'], queryDigest: hash({ report: input, query }) },
+          {
+            ...access,
+            trafficExclusions: exclusions,
+            allowedKinds: ['event'],
+            queryDigest: hash({ report: input, query }),
+          },
           op,
         );
         bytes += Buffer.byteLength(page.itemsJson);
         if (bytes > 64 * 1024 * 1024) throw new HttpError('payload_too_large');
-        const rows: unknown[] = JSON.parse(page.itemsJson);
-        events.push(...rows);
+        const rows = trafficEvents(page);
+        for (const row of rows) {
+          const reason = excludedTraffic(row, exclusions);
+          if (reason) excluded[reason]++;
+          else events.push(row);
+        }
         if (!page.nextCursor) break;
         const cursor = JSON.stringify(page.nextCursor);
         if (!rows.length || cursors.has(cursor)) throw new HttpError('storage_unavailable');
@@ -152,6 +168,7 @@ export async function runProjectReport(
   checkDeadline();
   return {
     report,
+    excluded,
     as_of: new Date(asOf).toISOString(),
     outside_retention: from < now - retentionDays * 86400000,
   };

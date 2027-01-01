@@ -204,7 +204,10 @@ async function compute(
     };
   if (task.kind === 'governance')
     return {
-      result: await governanceReport(store, owner.project, revision, task.input, access, op),
+      result: await governanceReport(store, owner.project, revision, task.input, access, op, {
+        days,
+        now: Date.now(),
+      }),
     };
   if ('drilldown' in task.input && task.input.drilldown) task.input.drilldown.limit = 50001;
   const observed = Date.now();
@@ -259,6 +262,7 @@ export async function runAnalysisJob(
       : compiled.serviceAccountsByKeyId.get(actorKeyId);
     if (!owner || analysisOwner(owner, job.access.environment) !== job.access.jobScope)
       throw new StoreError('forbidden');
+    job.access.trafficExclusions = owner.project.traffic_exclusions?.[job.access.environment];
     const output = await compute(
       store,
       job,

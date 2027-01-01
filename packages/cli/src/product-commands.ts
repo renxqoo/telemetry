@@ -176,6 +176,7 @@ export const productCommandOptions: Record<string, string[]> = {
   ],
   'analytics query': [
     ...taskOptions,
+    'include_identities',
     'compare_from',
     'compare_to',
     'event_names',
@@ -794,6 +795,11 @@ export async function runProductCommand(
       environment: options.environment,
       metric: options.metric ?? 'count',
     };
+    if (options.include_identities !== undefined) {
+      if (!['true', 'false'].includes(options.include_identities))
+        helpers.fail('Invalid --include_identities.', 2);
+      body.include_identities = options.include_identities === 'true';
+    }
     if (options.metric_property) body.metric_property = options.metric_property;
     if (options.time_field) body.time_field = options.time_field;
     if (options.time_zone) body.time_zone = options.time_zone;

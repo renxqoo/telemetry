@@ -10,7 +10,9 @@ import { createReplayStore } from './replays.js';
 import { createMetricsStore } from './metrics.js';
 import { createAccountStore } from './accounts.js';
 import { createConsoleStore } from './console.js';
-import { createProductStores } from './product.js';
+import { createProductStores, setScopeSql } from './product.js';
+import { identityJoinSql } from './product-analytics.js';
+import { internalAccountSql } from './traffic.js';
 import type {
   CanonicalBatch,
   EventKey,
@@ -844,6 +846,34 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           'telemetry_find_events_tx',
         );
         const row = res.rows[0]!;
+        let internalIndexes: number[] | undefined;
+        const ids = access.trafficExclusions?.user_ids;
+        if (ids?.length && access.queryKind === 'events' && Number(row.row_count) > 0) {
+          const scope = setScopeSql(access, ['event']);
+          await connections.query(connection, scope.sql, scope.params, value);
+          const matches = await connections.query(
+            connection,
+            `
+            SELECT (item.ordinality-1)::int AS position
+            FROM jsonb_array_elements($6::jsonb) WITH ORDINALITY item
+            JOIN telemetry.telemetry_events e
+              ON e.event_id=item.value->>'id' AND e.source=item.value->>'source' AND e.service=item.value->>'service'
+            ${identityJoinSql}
+            WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[]) AND e.kind='event'
+              AND e.received_at>=$4 AND e.received_at<$5 AND ${internalAccountSql('$7')}`,
+            [
+              access.projectId,
+              access.environment,
+              access.allowedServices,
+              query.from,
+              query.to,
+              row.items_json,
+              ids,
+            ],
+            value,
+          );
+          internalIndexes = matches.rows.map((m) => Number(m.position));
+        }
         const nextCursor =
           row.has_more && row.last_received_at
             ? {
@@ -857,6 +887,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           verified: true,
           result: {
             itemsJson: String(row.items_json),
+            ...(internalIndexes?.length ? { internalIndexes } : {}),
             nextCursor,
             queryId: randomUUID(),
             consistency: 'primary_committed',

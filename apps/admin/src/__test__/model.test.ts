@@ -197,3 +197,28 @@ it('report links preserve the board only for authorized services and positive wi
     },
   );
 });
+
+it('preserves nonzero signs and magnitude for small samples and rates', () => {
+  expect(display(0.0041)).toBe('0.0041');
+  forAll(
+    (rng) => (rng.bool() ? 1 : -1) * rng.int(1, 99) * 10 ** -rng.int(9, 18),
+    (n) => {
+      for (const locale of ['zh-CN', 'en-US'] as const) {
+        const percentValue = display(n, 'error_rate', locale);
+        expect(percentValue.endsWith('%')).toBe(true);
+        expect(Number(percentValue.slice(0, -1)) / (n * 100)).toBeCloseTo(1, 6);
+        for (const key of ['', 'p95_ms'])
+          expect(Number(display(n, key, locale)) / n).toBeCloseTo(1, 6);
+      }
+    },
+  );
+});
+
+it('does not round small period changes to zero or show previous USD values in micro units', () => {
+  expect(display(1000000, 'previous.cost_micro_usd')).toBe('$1.000000');
+  forAll(arb.int(1, 40), (change) => {
+    for (const delta of [change, -change]) {
+      expect(Number(percent(100000 + delta, 100000).slice(0, -1))).toBeCloseTo(delta / 1000, 6);
+    }
+  });
+});

@@ -1,7 +1,8 @@
+import { businessTraffic } from './traffic.js';
 import { pageRules } from '../../protocol/src/page.js';
 import { accountActivity } from './activity.js';
 import {
-  audiencePredicate,
+  analysisPredicate,
   memberPage,
   memberPageSql,
   comparisonRange,
@@ -102,7 +103,6 @@ import {
 import type { Budget, Connection } from './connections.js';
 import {
   actorExprSql,
-  analyticsActorSql,
   identityBindingsSql,
   identityJoinSql,
   buildFilterClauses,
@@ -196,7 +196,9 @@ function round2(value: number): number {
 }
 
 function round4(value: number): number {
-  return Math.abs(value) >= 1e12 ? value : Math.round(value * 10000) / 10000;
+  return Math.abs(value) >= 1e12 || Math.abs(value) < 0.0001
+    ? value
+    : Math.round(value * 10000) / 10000;
 }
 
 function percentileInput(expr: string): string {
@@ -246,7 +248,13 @@ export function estimateQuantileMs(
   return maxDurationMs;
 }
 
-export function setScopeSql(access: ProductAccess, kinds: string[]) {
+export function setScopeSql(
+  access: Pick<
+    ProductAccess,
+    'projectId' | 'environment' | 'allowedServices' | 'audienceKinds' | 'jobScope'
+  >,
+  kinds: string[],
+) {
   return {
     sql: `SELECT set_config('telemetry.project_id',$1,true),set_config('telemetry.environment',$2,true),set_config('telemetry.services',$3::text[]::text,true),set_config('telemetry.kinds',$4::text[]::text,true),set_config('telemetry.analytics_scope',$5,true)`,
     params: [
@@ -1392,6 +1400,18 @@ RETURNING o.*`,
       return transaction(operation, 'telemetry_events', async (connection, value) => {
         const scope = setScopeSql(access, kinds);
         await query(connection, scope.sql, scope.params, value);
+        const params: unknown[] = [
+          access.projectId,
+          access.environment,
+          access.allowedServices,
+          input.service ?? null,
+          kinds,
+          input.from,
+          input.to,
+          input.as_of,
+          analyticsInputLimit + 1,
+          input.max_bytes,
+        ];
         const result = await query(
           connection,
           `WITH selected AS MATERIALIZED (
@@ -1402,24 +1422,13 @@ RETURNING o.*`,
           WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
             AND ($4::text IS NULL OR e.service=$4) AND e.kind=ANY($5::text[])
             AND e.${clock}>=$6 AND e.${clock}<$7 AND e.received_at<=$8
-            AND e.retain_until>transaction_timestamp()
+            AND e.retain_until>transaction_timestamp() AND ${input.inventory ? 'TRUE' : businessTraffic(access, params)}
           LIMIT $9
         ), budget AS (
           SELECT count(*)<$9 AND coalesce(sum(pg_column_size(s)),0)<=$10 AS ok FROM selected s
         )
         SELECT s.*,b.ok FROM budget b LEFT JOIN selected s ON b.ok ORDER BY occurred_at,received_at,service,source,event_id`,
-          [
-            access.projectId,
-            access.environment,
-            access.allowedServices,
-            input.service ?? null,
-            kinds,
-            input.from,
-            input.to,
-            input.as_of,
-            analyticsInputLimit + 1,
-            input.max_bytes,
-          ],
+          params,
           value,
         );
         if (!result.rows[0]?.ok) throw new StoreError('payload_too_large');
@@ -1514,12 +1523,22 @@ RETURNING o.*`,
       return transaction(operation, 'telemetry_events', async (connection, value) => {
         const scope = setScopeSql(access, kinds);
         await query(connection, scope.sql, scope.params, value);
+        const params: unknown[] = [
+          access.projectId,
+          access.environment,
+          input.service,
+          input.from,
+          input.to,
+          input.page_id,
+          input.columns,
+          input.rows,
+        ];
         const response = await query(
           connection,
           `WITH points AS (
           SELECT properties->'x_ratio' AS x, properties->'y_ratio' AS y
-          FROM telemetry.telemetry_events
-          WHERE project_id=$1 AND environment=$2 AND service=$3 AND received_at>=$4 AND received_at<$5
+          FROM telemetry.telemetry_events e ${identityJoinSql}
+          WHERE e.project_id=$1 AND e.environment=$2 AND e.service=$3 AND e.received_at>=$4 AND e.received_at<$5 AND ${businessTraffic(access, params)}
           AND source='browser' AND kind='event' AND name='interaction_click'
           AND properties->'page_id'=to_jsonb($6::text) AND retain_until>statement_timestamp()
         )
@@ -1527,16 +1546,7 @@ RETURNING o.*`,
           least($8::int-1,floor(y::numeric*$8::int)::int) AS y,count(*)::text AS clicks FROM points
         WHERE x BETWEEN '0'::jsonb AND '1'::jsonb AND y BETWEEN '0'::jsonb AND '1'::jsonb
         GROUP BY 1,2 ORDER BY 2,1`,
-          [
-            access.projectId,
-            access.environment,
-            input.service,
-            input.from,
-            input.to,
-            input.page_id,
-            input.columns,
-            input.rows,
-          ],
+          params,
           value,
         );
         const cells = response.rows.map((row) => ({
@@ -1744,7 +1754,7 @@ RETURNING o.*`,
         const windowIdx = params.length;
 
         const profileJoin = needsProfile ? profileJoinSql : '';
-        const membership = audiencePredicate(input, access, params);
+        const membership = analysisPredicate(input, access, params);
         const extraWhere = globalFilters.clauses.length
           ? ` AND ${globalFilters.clauses.join(' AND ')}`
           : '';
@@ -2015,20 +2025,15 @@ ${perActorCte}${finalSql}`,
           input.event_name ?? null,
           limit,
         ];
-        const membership = audiencePredicate(input, access, params);
+        const membership = analysisPredicate(input, access, params);
         const res = await query(
           connection,
-          `WITH raw_agg AS (
- SELECT COALESCE(${dimExpr}, 'unknown') AS dim_value,
-  e.ctx_user_id,
-  e.ctx_device_id,
-  e.identity_epoch,
-  CASE WHEN NULLIF(e.ctx_user_id,'') IS NULL AND NULLIF(e.ctx_device_id,'') IS NULL THEN NULLIF(e.ctx_session_id,'') ELSE NULL END AS sid,
+          `SELECT COALESCE(${dimExpr}, 'unknown') AS dim_value,
   count(*) FILTER (WHERE e.kind='event')::bigint AS event_count,
   count(*) FILTER (WHERE e.kind='error')::bigint AS error_count,
-  count(*)::bigint AS total_count
+  count(DISTINCT ${actorExprSql})::bigint AS unique_users
  FROM telemetry.telemetry_events e
- ${input.audience ? identityJoinSql : ''}
+ ${identityJoinSql}
  WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
    AND e.received_at >= $4::timestamptz AND e.received_at < $5::timestamptz
    AND e.retain_until > statement_timestamp()
@@ -2036,23 +2041,9 @@ ${perActorCte}${finalSql}`,
    AND ($7::text IS NULL OR e.source=$7)
    AND ($8::text IS NULL OR e.kind=$8)
    AND ($9::text IS NULL OR e.name=$9)${membership}
- GROUP BY 1, 2, 3, 4, 5
-)
-SELECT r.dim_value,
-  sum(r.event_count)::bigint AS event_count,
-  sum(r.error_count)::bigint AS error_count,
-  count(DISTINCT ${analyticsActorSql("COALESCE(mapped.account_id,NULLIF(r.ctx_user_id,''), il.user_id)", "NULLIF(r.ctx_device_id,'')", 'r.sid')})::bigint AS unique_users
-FROM raw_agg r
-LEFT JOIN ${identityBindingsSql} il
-  ON il.project_id=$1 AND il.environment=$2 AND il.identity_epoch=COALESCE(r.identity_epoch,0)
- AND NULLIF(r.ctx_user_id,'') IS NULL
- AND r.ctx_device_id IS NOT NULL
- AND il.device_id=NULLIF(r.ctx_device_id,'')
-LEFT JOIN telemetry.account_aliases mapped ON mapped.project_id=$1 AND mapped.environment=$2 AND mapped.namespace='user'
- AND mapped.external_id=COALESCE(NULLIF(r.ctx_user_id,''),il.user_id)
-GROUP BY 1
-ORDER BY sum(r.total_count) DESC, 1 ASC
-LIMIT $10`,
+ GROUP BY 1
+ ORDER BY count(*) DESC, 1 ASC
+ LIMIT $10`,
           params,
           value,
         );
@@ -2161,6 +2152,7 @@ LIMIT $10`,
           params.push(input.event_name);
           whereParts.push(`e.name=$${params.length}`);
         }
+        whereParts.push(businessTraffic(access, params));
         if (input.event_names)
           whereParts.push(`e.name=ANY($${params.push(input.event_names)}::text[])`);
         if (cohort)
@@ -2195,6 +2187,7 @@ LIMIT $10`,
           const field = groupBy[i]!;
           const resolved = resolveFieldExpr(field, params, input.page_directory);
           needsProfile ||= resolved.needsProfile;
+          if (field === 'account_id') whereParts.push(`${resolved.expr} IS NOT NULL`);
           const alias = `g_${i}`;
           innerGroupSelects.push(`COALESCE(NULLIF(${resolved.expr},''), 'unknown') AS ${alias}`);
           outerGroupSelects.push(alias);
@@ -2231,7 +2224,7 @@ LIMIT $10`,
             outerMetricSql = 'count(actor)::double precision';
           } else if (input.metric === 'avg_per_user') {
             outerMetricSql =
-              'CASE WHEN count(actor) > 0 THEN COALESCE(sum(event_count), 0)::double precision / count(actor)::double precision ELSE NULL END';
+              'CASE WHEN count(actor) > 0 THEN sum(event_count) FILTER (WHERE actor IS NOT NULL)::double precision / count(actor)::double precision ELSE NULL END';
           } else if (
             input.metric === 'sum' ||
             input.metric === 'avg' ||
@@ -2278,6 +2271,14 @@ LIMIT $10`,
 )
 SELECT ${outerSelectPrefix}${outerMetricSql} AS metric_value,
  COALESCE(sum(event_count), 0)::bigint AS event_count,
+ ${
+   input.include_identities
+     ? `count(*) FILTER(WHERE actor LIKE 'u:%') AS accounts,
+ count(*) FILTER(WHERE actor LIKE 'd:%') AS devices,
+ count(*) FILTER(WHERE actor LIKE 's:%') AS sessions,
+ COALESCE(sum(event_count) FILTER(WHERE actor IS NULL),0) AS unidentified,`
+     : ''
+ }
  count(actor)::bigint AS unique_users${gapCounts.map(({ reason }) => `, sum(${reason}) AS ${reason}`).join('')}
 FROM per_actor
 ${outerGroupClause}
@@ -2304,6 +2305,15 @@ LIMIT $${params.length}`;
             `${metricSql} AS metric_value`,
             'count(*)::bigint AS event_count',
             `count(DISTINCT ${actorExpr})::bigint AS unique_users`,
+            ...(input.include_identities
+              ? [
+                  ...['accounts', 'devices', 'sessions'].map(
+                    (name, i) =>
+                      `count(DISTINCT ${actorExpr}) FILTER(WHERE ${actorExpr} LIKE '${'uds'[i]}:%') AS ${name}`,
+                  ),
+                  `count(*) FILTER(WHERE ${actorExpr} IS NULL) AS unidentified`,
+                ]
+              : []),
           ];
           const profileJoin = needsProfile ? profileJoinSql : '';
           const groupClause = groupCols.length ? `GROUP BY ${groupCols.join(', ')}` : '';
@@ -2341,26 +2351,28 @@ ORDER BY period.is_previous, ${rowOrder}`;
             ),
           ];
           if (urls.length) {
+            const titleParams: unknown[] = [
+              access.projectId,
+              access.environment,
+              input.service ? [input.service] : access.allowedServices,
+              input.from,
+              input.to,
+              previous?.from ?? null,
+              previous?.to ?? null,
+              urls,
+            ];
             const samples = await query(
               connection,
               `SELECT DISTINCT ON (e.context->>'page_url')
             e.context->>'page_url' AS url,e.context->>'page_title' AS title
-            FROM telemetry.telemetry_events e
+            FROM telemetry.telemetry_events e ${identityJoinSql}
             WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
             AND e.kind='event' AND e.source='browser' AND e.retain_until>statement_timestamp()
             AND ((${timeColumn}>=$4 AND ${timeColumn}<$5) OR (${timeColumn}>=$6 AND ${timeColumn}<$7))
             AND e.context->>'page_url'=ANY($8::text[]) AND e.context->>'page_title' IS NOT NULL
+            AND ${businessTraffic(access, titleParams)}
             ORDER BY e.context->>'page_url',e.occurred_at DESC,(e.context->>'tab_seq')::bigint DESC NULLS LAST,e.event_id DESC`,
-              [
-                access.projectId,
-                access.environment,
-                input.service ? [input.service] : access.allowedServices,
-                input.from,
-                input.to,
-                previous?.from ?? null,
-                previous?.to ?? null,
-                urls,
-              ],
+              titleParams,
               value,
             );
             for (const sample of samples.rows) titles.set(String(sample.url), String(sample.title));
@@ -2392,6 +2404,16 @@ ORDER BY period.is_previous, ${rowOrder}`;
                   Number(row.restricted),
               },
             }),
+            ...(input.include_identities
+              ? {
+                  identities: {
+                    accounts: Number(row.accounts),
+                    anonymous_devices: Number(row.devices),
+                    sessions: Number(row.sessions),
+                    unidentified_events: Number(row.unidentified),
+                  },
+                }
+              : {}),
             value: numericVal,
             event_count: Number(row.event_count ?? 0),
             unique_users: Number(row.unique_users ?? 0),
@@ -2595,7 +2617,7 @@ ORDER BY period.is_previous, ${rowOrder}`;
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
  ${profileJoin}
- WHERE ${whereParts.join(' AND ')}${audiencePredicate(input, access, params)}`,
+ WHERE ${whereParts.join(' AND ')}${analysisPredicate(input, access, params)}`,
           )},
 actor_streams AS (
  SELECT actor,
@@ -2728,7 +2750,7 @@ SELECT
           pageRules(input.page_events).view,
           pageRules(input.page_events).leave,
         ];
-        const membership = audiencePredicate(input, access, params);
+        const membership = analysisPredicate(input, access, params);
         const result = await query(
           connection,
           `WITH sessions AS (
@@ -2846,7 +2868,7 @@ LIMIT $8`,
  FROM telemetry.telemetry_events e
  ${identityJoinSql}
  ${profileJoin}
- WHERE ${whereParts.join(' AND ')}${audiencePredicate(input, access, params)}
+ WHERE ${whereParts.join(' AND ')}${analysisPredicate(input, access, params)}
    AND e.context IS NOT NULL
    AND ${actorExprSql} IS NOT NULL
  GROUP BY ${actorExprSql}
@@ -2857,16 +2879,15 @@ LIMIT $8`,
               : `prop.${input.property!}`;
             const resolvedProp = resolveFieldExpr(propField, params);
             needsProfile ||= resolvedProp.needsProfile;
-            const idJoin = needsProfile || input.audience ? identityJoinSql : '';
             const profileJoin = needsProfile ? profileJoinSql : '';
             samplesCte = `samples AS MATERIALIZED (
  SELECT v AS val
  FROM (
   SELECT ${safeNumericSqlExpr(resolvedProp.expr, resolvedProp.jsonExpr)} AS v
   FROM telemetry.telemetry_events e
-  ${idJoin}
+  ${identityJoinSql}
   ${profileJoin}
-  WHERE ${whereParts.join(' AND ')}${audiencePredicate(input, access, params)}
+  WHERE ${whereParts.join(' AND ')}${analysisPredicate(input, access, params)}
  ) t
  WHERE v IS NOT NULL
 )`;
@@ -3090,7 +3111,7 @@ CROSS JOIN edge_arr ea`,
    AND e.name = ANY($6::text[])
    AND e.context IS NOT NULL
    AND ${actorExprSql} IS NOT NULL
-   AND ((${startCond}) OR (${endCond}))${joinWhere}${serviceClause}${audiencePredicate(input, access, params)}`,
+   AND ((${startCond}) OR (${endCond}))${joinWhere}${serviceClause}${analysisPredicate(input, access, params)}`,
             )},
 streams AS (
  SELECT actor,

@@ -35,7 +35,15 @@ import { Trend } from './charts';
 import { FormulaResult } from './report-formula';
 import { ShareBoard } from './report-tools';
 import { PageRows, GoalRows, PageNumbers } from './operating-report';
-import { dimensions, metrics, timeline, comparisons, groupLabel, metricValue } from './bi-data';
+import {
+  dimensions,
+  metrics,
+  timeline,
+  comparisons,
+  groupLabel,
+  missingGroup,
+  metricValue,
+} from './bi-data';
 import { homePreference, display, interval, period, signals, title, type Row } from './model';
 
 const requirements: Record<string, string[]> = {
@@ -693,7 +701,7 @@ export function BoardPlots({ board }: { board: Row }) {
                               });
                             }}
                             disabled={
-                              dims.some((k: string) => r.group[k] === 'unknown') ||
+                              dims.some((k: string) => missingGroup(k, r.group[k])) ||
                               (p.query.filters?.length ?? 0) + dims.length > 16
                             }
                           >

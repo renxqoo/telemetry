@@ -893,6 +893,36 @@ describe('scoped project reports', () => {
     apps.push(app);
     return { app, generate, store };
   }
+  it.each(sampleCases(2817, 4, arb.int(1, 12), 1, 12))(
+    'project reports count only included traffic across %i distinct marked events',
+    async (n) => {
+      const { app, store } = reportApp();
+      vi.mocked(store.reader.findEvents).mockImplementation(async (query) => ({
+        itemsJson: JSON.stringify([
+          ...Array.from({ length: n }, (_, i) => ({
+            source: 'browser',
+            kind: 'event',
+            name: 'visit',
+            id: String(i),
+            context: { device_type: 'bot' },
+          })),
+          { source: 'browser', kind: 'event', properties: { traffic_type: 'test' } },
+          { source: 'browser', kind: 'event', properties: { traffic_type: 'internal' } },
+          { source: 'browser', kind: 'event', properties: { channel: 'internal' } },
+          { source: 'browser', kind: 'event', context: { device_type: 'unknown' } },
+        ]),
+        queryId: 'q',
+        consistency: 'primary_committed',
+        range: { from: query.from, to: query.to },
+        nextCursor: null,
+      }));
+      const response = await inject(app, { url, headers });
+      expect(response.json()).toMatchObject({
+        excluded: { automated: n, test: 1, internal: 1 },
+        report: { summary: [['Count', 2]] },
+      });
+    },
+  );
   it('binds to the authenticated project, pages only authorized events and returns aggregates', async () => {
     const { app, store } = reportApp();
     const read = vi.mocked(store.reader.findEvents);
@@ -2824,3 +2854,66 @@ it.each(
     }
   },
 );
+
+it('governance cannot show an expired comparison window as zero previous events or zero drift', async () => {
+  const config = configuration();
+  const current = Date.now();
+  config.created_at = config.not_before = new Date(current - 1000).toISOString();
+  config.expires_at = new Date(current + 60000).toISOString();
+  const { app, store } = setup(true, config, () => current);
+  store.diagnostics = {
+    recordRejection: vi.fn(),
+    listRejections: async () => ({ items: [], summary: [] }),
+  };
+  const cutoff = current - config.retention.event_days * 86400000;
+  const at = new Date(cutoff + 30000).toISOString();
+  const event = {
+    ...envelope().events[0],
+    project_id: config.projects[0]!.id,
+    environment: 'production',
+    service: 'web',
+    source: 'server',
+    received_at: at,
+    occurred_at: at,
+    release: 'r',
+  };
+  store.reader.findEvents = async ({ from, to }) => ({
+    itemsJson: JSON.stringify(
+      Date.parse(from) <= Date.parse(at) && Date.parse(at) < Date.parse(to) ? [event] : [],
+    ),
+    nextCursor: null,
+    queryId: 'q',
+    consistency: 'primary_committed',
+    range: { from, to },
+  });
+  await forAllAsync(
+    arb.int(-59000, 29000),
+    async (offset) => {
+      const response = await inject(app, {
+        method: 'POST',
+        url: '/v1/analytics/governance',
+        headers,
+        payload: {
+          environment: 'production',
+          from: new Date(cutoff + offset).toISOString(),
+          to: new Date(cutoff + offset + 90000).toISOString(),
+        },
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toMatchObject({
+        partial: offset < 0,
+        baseline: { partial: true },
+        quality: [
+          {
+            name: 'model_viewed',
+            count: 1,
+            previous_count: null,
+            volume_change: null,
+            fields: [{ key: 'model_id', drift: null }],
+          },
+        ],
+      });
+    },
+    { runs: 9 },
+  );
+});

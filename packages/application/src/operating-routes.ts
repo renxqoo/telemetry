@@ -363,7 +363,7 @@ export function registerOperatingRoutes(
     if (!store.analytics) throw new HttpError('storage_unavailable');
     const facts = await runHeavyAnalytics(request, configuration, (op) =>
       store.analytics!.facts(
-        { ...input, as_of: page.asOf, max_bytes: byteLimit(identity.project) },
+        { ...input, inventory: true, as_of: page.asOf, max_bytes: byteLimit(identity.project) },
         access,
         op,
       ),

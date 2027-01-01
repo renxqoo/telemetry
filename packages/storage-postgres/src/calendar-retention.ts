@@ -4,7 +4,7 @@ import {
   type ProductAccess,
 } from '../../storage-contract/src/index.js';
 import { actorExprSql, identityJoinSql } from './product-analytics.js';
-import { audiencePredicate, memberPageSql } from './analysis-scope.js';
+import { analysisPredicate, memberPageSql } from './analysis-scope.js';
 
 export function calendarRetention(
   input: AnalyticsRetentionQuery,
@@ -27,7 +27,7 @@ export function calendarRetention(
     input.time_zone ?? 'UTC',
     periods,
   ];
-  const audience = audiencePredicate(input, access, params);
+  const audience = analysisPredicate(input, access, params);
   const bucket = (instant: string) => `date_trunc('${unit}',${instant} AT TIME ZONE $9::text)`;
   const diff =
     unit === 'month'

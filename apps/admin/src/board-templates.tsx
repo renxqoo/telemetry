@@ -34,23 +34,31 @@ function report(
       group_by: [dimension],
       event_name: event,
       compare: 'previous_period',
-      time_field: 'received_at',
+      time_field: 'occurred_at',
     }),
   };
 }
 
 function activationPanels(events: string[]) {
   const [registered, , received] = events;
+  const filters = [
+    { field: 'source', op: 'eq', value: 'server' },
+    { field: 'ctx.user_id', op: 'exists' },
+  ];
+  function accounts(title: string, event?: string) {
+    const panel = report(title, 'unique_users', 'service', event);
+    return { ...panel, query: { ...panel.query, filters } };
+  }
   const funnel = (title: string, names: string[]) => ({
     title,
     metric: 'funnel',
     style: 'bar',
     width: 2,
-    analysis: { steps: names.map((name) => ({ name })), window_seconds: 86400 },
+    analysis: { steps: names.map((name) => ({ name })), filters, window_seconds: 86400 },
   });
   return [
-    report('注册人数', 'unique_users', 'service', registered),
-    report('发起请求人数', 'unique_users', 'service', received),
+    accounts('注册账号数', registered),
+    accounts('发起请求账号数', received),
     funnel('注册后收到 API 请求', [registered!, received!]),
     funnel('注册后创建密钥再发起请求', events),
   ];
@@ -68,7 +76,7 @@ function templatePanels(mode: string, event: string, currency: string, technical
       report('金额总计', 'sum', 'service', event, 'prop.amount'),
       report('单次平均金额', 'avg', 'ctx.platform', event, 'prop.amount'),
       report('交易次数', 'count', 'release', event),
-      report('交易人数', 'unique_users', 'ctx.country', event),
+      report('交易去重标识数', 'unique_users', 'ctx.country', event),
     ].map((panel) => ({
       ...panel,
       title: panel.title + ' · ' + currency,
@@ -143,9 +151,14 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
     ...(can('read:traces') ? ['span_count', 'span_error_count', 'p95_ms'] : []),
   ];
   const templates = [
-    { id: 'usage', name: '事件运营', note: '触发、人数、频次与来源', icon: ChartNoAxesCombined },
+    {
+      id: 'usage',
+      name: '事件运营',
+      note: '触发、去重标识、频次与来源',
+      icon: ChartNoAxesCombined,
+    },
     { id: 'activation', name: 'API 激活', note: '注册、创建密钥与请求转化', icon: Workflow },
-    { id: 'trade', name: '交易分析', note: '金额、均值、次数与人数', icon: Wallet },
+    { id: 'trade', name: '交易分析', note: '金额、均值、次数与去重标识', icon: Wallet },
     { id: 'health', name: '服务健康', note: '自动匹配可读监控指标', icon: Activity },
   ].filter((t) => business || t.id === 'health');
   const active = templates.find((t) => t.id === mode)!;
@@ -166,7 +179,7 @@ function TemplatePicker({ create, close }: { create: (v: Row) => void; close: ()
     metric: 'sum',
     event_name: event,
     metric_property: 'prop.amount',
-    time_field: 'received_at',
+    time_field: 'occurred_at',
     filters: panels[0]?.query?.filters,
   };
   const preview = useQuery<Row>({
