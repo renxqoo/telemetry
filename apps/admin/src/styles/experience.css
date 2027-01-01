@@ -289,12 +289,6 @@ aside .profile[aria-current='page'] {
   background: var(--tone);
   color: var(--blue);
 }
-.plot-note {
-  display: block;
-  text-align: right;
-  font-size: 11px;
-  margin-top: 5px;
-}
 .recharts-cartesian-axis-tick-value {
   fill: var(--muted-foreground);
 }

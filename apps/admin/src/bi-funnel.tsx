@@ -164,14 +164,9 @@ export function FunnelChart({
           {display(steps.at(-1)!.users)} / {display(steps[0].users)} 人
           {steps[0].users === 1 && <small className="warn"> · 样本仅 1 人</small>}
         </h3>
-        <small>
-          {drill ? '按账号、设备或会话去重，名单仅显示可识别账号' : '历史报告只读，按首步人数绘制'}
-        </small>
+        {!drill && <small>历史报告只读</small>}
       </div>
-      <div className="funnel-note">
-        {short && <b>观察时间不足，查询范围短于转化窗口。</b>}
-        各步限所选接收时段，按发生时间匹配。临近结束进入漏斗的用户可能尚未走完整个转化窗口。可关联人数按身份去重，设置关联字段时仅计入有值的身份。到达人数还需匹配顺序、关联值和时间窗口。
-      </div>
+      {short && <p className="warn">观察时间不足，查询范围短于转化窗口。</p>}
       <FunnelDiagnostics steps={steps} labels={labels} />
       <ol className="bi-funnel">
         {steps.map((row, i) => {

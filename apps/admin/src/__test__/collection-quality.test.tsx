@@ -104,7 +104,8 @@ it.each([1, ...samples(4101, 2, arb.int(2, 20))])(
     await mount(report({ ...row, releases: [row] }), async (host) => {
       const area = host.querySelector('[aria-label="版本采集完整性"]')!;
       expect(area.textContent).toContain('60.00%');
-      expect(area.textContent).toContain('字段按事件计数');
+      expect(area.textContent).toContain('有账号 60.00%');
+      expect(area.textContent).not.toMatch(/不能用来推算|无法推断真人数/);
       expect(area.textContent).toContain('采样');
       expect(area.querySelector('td[data-field="included"]')?.textContent).toBe(String(4 * n));
       for (const [label, key, expected] of [

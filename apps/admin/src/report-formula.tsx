@@ -2,11 +2,14 @@ import { EventPicker } from './event-picker';
 import { ArrowUp, Plus, X, Equal, Divide, Calculator } from 'lucide-react';
 import { Fields } from './editor';
 import { Input, Button, Failure } from './common';
-import { type Row, display, formulaCounts, formulaOptions } from './model';
+import { labels as fieldLabels, type Row, display, formulaCounts, formulaOptions } from './model';
 import { eventLabel, metrics } from './bi-data';
 import { MetricShelf, dragMetric } from './analysis-presets';
 
-const formulaMetrics: Record<string, string> = { ...metrics, identified_count: '有标识的触发次数' };
+const formulaMetrics: Record<string, string> = {
+  ...metrics,
+  identified_count: fieldLabels.identified_count,
+};
 const symbols: Record<string, string> = { add: '＋', subtract: '−', multiply: '×', divide: '÷' };
 function describe(term: Row, labels: Record<string, string>) {
   return (
@@ -103,10 +106,9 @@ export function FormulaFields({
           }
         >
           <Divide />
-          每标识次数模板
+          人均次数模板
         </Button>
       </div>
-      <small>点击或拖入指标。运算从左到右，每项可以选择多个事件，标识在该项内去重。</small>
       <MetricShelf select={add} items={formulaOptions} labels={formulaMetrics} />
       <div
         className="formula-list"

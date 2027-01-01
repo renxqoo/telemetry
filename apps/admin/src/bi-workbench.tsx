@@ -142,11 +142,7 @@ function Conditions({
     close();
   }
   return (
-    <Drawer
-      name="筛选与分组"
-      desc="条件之间为「且」的关系，趋势展示筛选后的整体数据。分组明细按整个时段计算。"
-      close={close}
-    >
+    <Drawer name="筛选与分组" desc={rows.length > 1 ? '同时满足所有条件' : undefined} close={close}>
       <div className="between">
         <h3>分析条件</h3>
         <Button
@@ -170,7 +166,6 @@ function Conditions({
           <div className="formbox stack">
             <div className="between">
               <b>筛选条件</b>
-              <small>统计前已排除已标记的自动化、测试和内部流量</small>
               <Button
                 variant="outline"
                 size="sm"
@@ -183,7 +178,6 @@ function Conditions({
                 添加条件
               </Button>
             </div>
-            {!rows.length && <small>未添加额外条件。可在事件明细中核对原始记录。</small>}
             {rows.map((r, i) => {
               const modify = (v: Row) =>
                 update(
@@ -412,9 +406,7 @@ export function BusinessOverview() {
       {!events && !id ? (
         <div className="signal-help formbox">
           <b>为当前项目选择业务指标</b>
-          <span>
-            从看板选择注册、激活、付费或留存指标，打开看板后点击「设为业务首页」。技术上报和埋点覆盖可在采集概览查看。
-          </span>
+          <span>打开看板，点击「设为业务首页」。</span>
           <div className="row">
             <Button onClick={() => go('boards')}>选择业务看板</Button>
             <Button variant="outline" onClick={() => go('funnel')}>
@@ -576,9 +568,6 @@ export function EventReport({
       {home ? (
         <div className="bi-welcome">
           {children}
-          <small>
-            按{value.time_field === 'occurred_at' ? '发生' : '接收'}时间统计 · 在所选时段内去重
-          </small>
           <div className="row">
             {compare}
             <Button variant="outline" onClick={() => go('boards')}>

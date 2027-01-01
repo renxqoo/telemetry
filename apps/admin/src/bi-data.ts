@@ -1,12 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
 import { useApp } from './common';
 import { compact } from './editor';
-import { type Row, type Range } from './model';
+import { labels as fieldLabels, type Row, type Range } from './model';
 
 export const metrics: Record<string, string> = {
   count: '触发次数',
-  unique_users: '去重标识数',
-  avg_per_user: '每标识次数',
+  unique_users: fieldLabels.unique_users,
+  avg_per_user: '人均次数',
   distinct_count: '属性去重数',
   sum: '属性总和',
   avg: '属性平均值',

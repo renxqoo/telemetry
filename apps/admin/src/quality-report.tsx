@@ -86,9 +86,6 @@ export function QualityReport({
           </strong>
         </div>
       </div>
-      <small>
-        质量分按实收事件的合规占比计算，包含测试和自动化流量。检查未登记、弃用或停用、必填字段与可见属性类型，每条最多扣一次。拒收样本和地域覆盖率单独统计。
-      </small>
       {data.collection && <CollectionEvidence data={data.collection} />}
       {data.pages && <PageCoverage data={data.pages} />}
       {data.geography && <GeographyQuality data={data.geography} />}

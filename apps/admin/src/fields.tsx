@@ -1,7 +1,7 @@
 import { useState, useId } from 'react';
 import { ChevronUp, Plus, X } from 'lucide-react';
 import { Input, Button } from './common';
-import { title, formulaCounts, formulaOptions, type Row } from './model';
+import { labels, title, formulaCounts, formulaOptions, type Row } from './model';
 
 export type Options = Record<string, readonly string[]>;
 const templates: Row = {
@@ -107,7 +107,8 @@ const optionNames: Record<string, string> = {
   private: '仅自己',
   project: '项目共享',
   count: '次数',
-  identified_count: '有标识的触发次数',
+  identified_count: labels.identified_count,
+  unique_users: labels.unique_users,
   hour: '小时',
   day: '天',
   week: '周',

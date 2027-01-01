@@ -1,4 +1,4 @@
-import { PivotTable } from '../pivot';
+import { PivotTable, UserDirectory } from '../pivot';
 import { CollectionAlert, UrlGaps } from '../collection-quality';
 import { arb, samples } from '../../../../tests/support/property.js';
 import Operating from '../operating';
@@ -182,7 +182,7 @@ it.each([2, ...samples(645, 3, arb.int(4, 99))])(
     await withScreen(
       <EventReport home catalog={{}} />,
       async (root) => {
-        await expect.element(page.getByText('每标识次数趋势')).toBeVisible();
+        await expect.element(page.getByText('人均次数趋势')).toBeVisible();
         const line = root.querySelector<SVGPathElement>(
           '.bi-kpi[aria-pressed="true"] path[stroke]',
         )!;
@@ -781,7 +781,7 @@ it('keeps whole-window changes when group-level user counts stay equal', async (
     <EventReport home catalog={{}} />,
     async (root) => {
       await expect.poll(() => root.querySelectorAll('.bi-kpi').length, { timeout: 1500 }).toBe(4);
-      await page.getByText('去重标识数', { exact: true }).first().click();
+      await page.getByText('访客数', { exact: true }).first().click();
       await expect
         .poll(() => root.querySelector('[aria-label="变化解读"]')?.textContent, { timeout: 1500 })
         .toContain('+2');
@@ -1342,7 +1342,7 @@ it.each(samples(9251, 3, arb.hex(8)))(
         const save = page.getByRole('button', { name: '保存到看板', exact: true });
         await expect.element(execute).toBeEnabled();
         await expect.element(save).toBeEnabled();
-        await page.getByRole('button', { name: '每标识次数模板' }).click();
+        await page.getByRole('button', { name: '人均次数模板' }).click();
         await expect.element(execute).toBeEnabled();
         await expect.element(save).toBeEnabled();
         await page.getByLabelText('第 1 项 指标', { exact: true }).selectOptions('sum');
@@ -1563,7 +1563,7 @@ it.each([
       async (root) => {
         await expect.element(page.getByRole('button', { name: '执行查询' })).toBeVisible();
         expect(root.textContent).not.toContain('整体转化率');
-        expect(root.textContent).not.toContain('已应用当前条件');
+        expect(root.textContent).not.toMatch(/已应用当前条件|条件已更改/);
         await expect.element(page.getByLabelText('步骤 2 事件', { exact: true })).toHaveValue(done);
       },
       workspace,
@@ -1856,7 +1856,7 @@ it.each(['received_at', 'occurred_at'])(
       <EventReport home catalog={{ events: {} }} />,
       async (root) => {
         await expect.element(page.getByRole('button', { name: '分析地域 中国' })).toBeVisible();
-        expect(root.querySelector('.geo-rank')?.textContent).toContain('7 个标识');
+        expect(root.querySelector('.geo-rank')?.textContent).toContain('7 位访客');
         expect(root.textContent).toContain('缺少国家或地区的事件 3 条');
         await page.getByRole('button', { name: '城市' }).click();
         await page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' }).click();
@@ -2617,14 +2617,20 @@ it('shows current coverage incidents with the exact inspection window and separa
   );
 });
 
-it('excludes marked nonbusiness traffic independently of editable filters', async () => {
+it('流量排除规则不重复展示，也不会混入可编辑筛选', async () => {
   await withScreen(
     <EventReport catalog={{}} />,
     async () => {
       await page.getByRole('button', { name: '筛选 · 1', exact: true }).click();
-      await expect
-        .element(page.getByText('统计前已排除已标记的自动化、测试和内部流量'))
-        .toBeVisible();
+      const drawer = page.getByRole('dialog', { name: '筛选与分组' });
+      expect(drawer.element().textContent).not.toMatch(/统计前已排除|当前项目与权限范围内的记录/);
+      expect(drawer.element().hasAttribute('aria-describedby')).toBe(false);
+      await page.getByRole('button', { name: '添加条件' }).click();
+      const description = drawer.element().getAttribute('aria-describedby');
+      expect(description && document.getElementById(description)?.textContent).toBe(
+        '同时满足所有条件',
+      );
+      await page.getByRole('button', { name: '删除条件 2' }).click();
       await page.getByRole('button', { name: '高级模式' }).click();
       expect(
         JSON.parse((page.getByRole('textbox').element() as HTMLTextAreaElement).value).filters,
@@ -2635,26 +2641,30 @@ it('excludes marked nonbusiness traffic independently of editable filters', asyn
 });
 
 it.each(samples(923, 3, arb.int(1, 20)))(
-  'shows the deduplicated account and anonymous split without counting unidentified records (%i)',
+  '不同设备数下指标卡只显示访客和人均结果，缺少身份的事件不稀释均值（%i）',
   async (devices) => {
     const calls: Record<string, unknown>[] = [];
     await withScreen(
       <EventReport catalog={{}} />,
       async (root) => {
-        await expect
-          .poll(() => root.querySelector('[aria-label="去重标识构成"]')?.textContent)
-          .toContain('匿名设备');
-        const card = root.querySelector('[aria-label="去重标识构成"]')!;
-        expect(card.textContent).toContain('匿名设备' + devices);
-        expect(card.textContent).toContain('账号标识2');
-        expect(card.textContent).toContain('仅会话1');
-        expect(card.textContent).toContain('无身份事件3');
+        await expect.poll(() => root.querySelectorAll('.bi-kpi').length).toBe(3);
+        expect(root.textContent).not.toMatch(
+          /去重标识|每标识|整个时段内去重|无法推断真人数|已排除标记|排除已标记/,
+        );
+        expect(page.getByTitle('查看触发次数趋势').element().textContent).toBe(
+          '触发次数' + (devices + 6),
+        );
+        expect(page.getByTitle('查看访客数趋势').element().textContent).toBe(
+          '访客数' + (devices + 3),
+        );
+        expect(page.getByTitle('查看人均次数趋势').element().textContent).toBe('人均次数1');
         expect(calls.length).toBeGreaterThan(0);
         expect(
           calls.every((b) => b.time_field === 'occurred_at' && b.include_identities === true),
         ).toBe(true);
       },
       {
+        filters: { compare: '' },
         can: () => true,
         request: async (
           _path: string,
@@ -2723,6 +2733,24 @@ it.each(['unknown', ...samples(940, 2, arb.hex(12))])(
   },
 );
 
+it.each([1, 199, 200])('活跃用户仅在达到上限时提示列表可能不完整（%i）', async (count) => {
+  await withScreen(
+    <UserDirectory />,
+    async (root) => {
+      await expect.poll(() => root.textContent).toContain('visitor-0');
+      expect(root.textContent?.includes('结果可能不完整')).toBe(count === 200);
+    },
+    {
+      request: async () => ({
+        rows: Array.from({ length: count }, (_, i) => ({
+          group: { account_id: 'visitor-' + i },
+          event_count: count - i,
+        })),
+      }),
+    },
+  );
+});
+
 it.each(samples(941, 3, arb.hex(8)))(
   'keeps unidentified events out of the average formula for %s',
   async (name) => {
@@ -2734,7 +2762,7 @@ it.each(samples(941, 3, arb.hex(8)))(
         set={set}
       />,
       async () => {
-        await page.getByRole('button', { name: '每标识次数模板' }).click();
+        await page.getByRole('button', { name: '人均次数模板' }).click();
         expect(set).toHaveBeenCalledWith(
           expect.objectContaining({
             operation: 'divide',

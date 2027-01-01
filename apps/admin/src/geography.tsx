@@ -59,7 +59,6 @@ export function Geography({ refreshKey, timeField }: { refreshKey: number; timeF
   return (
     <Panel
       name="用户地域分布"
-      note="浏览器业务事件在各地区内按标识去重。同一标识可出现在多个地区，请勿直接相加。"
       tools={
         <div className="bi-switch" role="group" aria-label="地域层级">
           {levels.map((name, i) => (
@@ -117,7 +116,7 @@ export function Geography({ refreshKey, timeField }: { refreshKey: number; timeF
                         <span className="geo-track">
                           <i style={{ width: (100 * unique_users) / top[0]!.unique_users + '%' }} />
                         </span>
-                        <b>{display(unique_users)} 个标识</b>
+                        <b>{display(unique_users)} 位访客</b>
                         <ArrowUpRight size={15} />
                       </button>
                     );
@@ -245,7 +244,6 @@ function GeographySources({
               {attempted
                 ? display(resolved) + ' / ' + display(attempted) + ' 条自动解析事件'
                 : '暂无需要自动解析且有结果标记的记录'}
-              {' · '}按当前时间和服务范围内的浏览器业务事件统计
             </small>
             <SourceDetails sources={sources} />
           </section>
@@ -300,7 +298,6 @@ function SourceDetails({ sources }: { sources: Record<string, number> }) {
             ),
         )}
       </div>
-      <small>以获得国家或地区代码为成功。业务自报和未标记记录不计入自动解析率。</small>
       {sources.unmarked > 0 && (
         <small>未标记记录无法判断解析来源，请检查新事件的 geo_resolution 和采集器版本。</small>
       )}

@@ -268,11 +268,7 @@ function Groups({
     <Panel
       className={expanded ? 'bi-ranking' : 'bi-ranking compact-ranking'}
       name={home ? '事件排行' : '分组明细'}
-      note={
-        clipped
-          ? '每期最多返回 200 组，结果可能不完整'
-          : '按' + metrics[metric] + '从高到低排列' + (compare ? ' · 无可比数据时显示 —' : '')
-      }
+      note={clipped ? '每期最多返回 200 组，结果可能不完整' : undefined}
       tools={
         <div className="row">
           <Button
@@ -552,7 +548,7 @@ function EventCoverage({
         <div className="between">
           <span>
             <strong>{display(selected.event_count)}</strong> 次　{display(selected.unique_users)}{' '}
-            个标识
+            位访客
           </span>
           <Button variant="ghost" size="sm" onClick={() => open(selected)}>
             查看趋势 <ArrowUpRight />
@@ -582,38 +578,6 @@ function EventCoverage({
           <small>登记占比未知 · 当前分组未覆盖完整时段或全部事件</small>
         )}
       </div>
-    </section>
-  );
-}
-function IdentityBreakdown({ totals, partial }: { totals: Row; partial: boolean }) {
-  const { accounts, anonymous_devices, sessions, unidentified_events } = totals.identities;
-  const groups = [
-    ['账号标识', accounts],
-    ['匿名设备', anonymous_devices],
-    ['仅会话', sessions],
-  ] as const;
-  return (
-    <section className="bi-identities" aria-label="去重标识构成">
-      <div>
-        <b>去重标识构成</b>
-        <div className="bi-stack" aria-hidden="true">
-          {groups.map(([label, n]) => (
-            <i key={label} style={{ flex: n }} />
-          ))}
-        </div>
-      </div>
-      <dl>
-        {[...groups, ['无身份事件', unidentified_events]].map(([label, n]) => (
-          <div key={label}>
-            <dt>{label}</dt>
-            <dd>{display(n)}</dd>
-          </div>
-        ))}
-      </dl>
-      <small>
-        {partial && '仅含保留期内的数据。'}
-        已排除标记为自动化、测试或内部的流量。按账号、设备、会话依次识别，同一账号跨设备只计一次。无身份事件不计入去重和平均值。未绑定设备可能重复，无法推断真人数。
-      </small>
     </section>
   );
 }
@@ -684,8 +648,8 @@ export function BiReport({
                     : value.kind === 'event'
                       ? '全部事件'
                       : '全部异常'}{' '}
-                  · {report.isFetching ? '正在查询' : '条件已自动应用'} ·{' '}
-                  {value.time_field === 'occurred_at' ? '发生时间' : '接收时间'}
+                  · {value.time_field === 'occurred_at' ? '发生时间' : '接收时间'}
+                  {report.isFetching && ' · 正在查询'}
                 </small>
               </div>
             )}
@@ -707,19 +671,11 @@ export function BiReport({
                     metric={id}
                     rows={timeline(series, grain, id).map((r) => ({ [id]: r[label] }))}
                   />
-                  <small>
-                    {compare ? (
-                      <>
-                        {comparisons[compare]} <Difference now={amount} prior={last} />
-                      </>
-                    ) : (
-                      ([
-                        '排除已标记的自动化、测试和内部流量',
-                        '整个时段内去重',
-                        '有身份事件数 / 去重标识数',
-                      ][basic.indexOf(id)] ?? '按所选属性计算')
-                    )}
-                  </small>
+                  {compare && (
+                    <small>
+                      {comparisons[compare]} <Difference now={amount} prior={last} />
+                    </small>
+                  )}
                 </button>
               ))}
               {home && (
@@ -738,7 +694,6 @@ export function BiReport({
                 </button>
               )}
             </div>
-            {totals?.identities && <IdentityBreakdown totals={totals} partial={partial} />}
             {dims.includes('page_url') && <UrlGaps data={groups} />}
             <ChangeReview
               data={groups}

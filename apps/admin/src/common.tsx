@@ -514,7 +514,7 @@ export function Drawer({
   name,
   close,
   children,
-  desc = '当前项目与权限范围内的记录',
+  desc,
 }: {
   name: string;
   close: () => void;
@@ -528,10 +528,10 @@ export function Drawer({
         if (!v) close();
       }}
     >
-      <SheetContent className="drawer">
+      <SheetContent className="drawer" {...(desc ? {} : { 'aria-describedby': undefined })}>
         <SheetHeader>
           <SheetTitle>{name}</SheetTitle>
-          <SheetDescription>{desc}</SheetDescription>
+          {desc && <SheetDescription>{desc}</SheetDescription>}
         </SheetHeader>
         <div className="stack">{children}</div>
       </SheetContent>

@@ -25,14 +25,14 @@ const reports = [
   {
     name: '用户覆盖',
     icon: Users,
-    note: '比较不同服务的去重标识数',
+    note: '各服务访客数',
     metric: 'unique_users',
     field: 'service',
   },
   {
     name: '使用频次',
     icon: Repeat2,
-    note: '比较不同事件的每标识触发次数',
+    note: '各事件人均次数',
     metric: 'avg_per_user',
     field: 'name',
   },
@@ -53,7 +53,7 @@ const reports = [
   {
     name: '用户行为',
     icon: ChartColumn,
-    note: '合并账号别名和已绑定设备，查看账号活动时间线',
+    note: '账号活动时间线',
     metric: 'count',
     field: 'account_id',
   },

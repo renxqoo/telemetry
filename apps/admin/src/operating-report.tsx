@@ -41,7 +41,7 @@ export function PageNumbers({ data }: { data: Row }) {
       '续段 ' + q.segments + ' · 采样浏览 ' + q.sampled + ' · 缺少身份 ' + q.unidentified,
     ],
     [
-      '去重访客标识',
+      '访客数',
       v.visitors,
       '账号 ' +
         v.accounts +
@@ -88,7 +88,7 @@ export function PageRows({ data, inspect }: { data: Row; inspect?: (item: Row) =
       headers={{
         label: '页面 / 内容',
         views: '浏览',
-        visitors: '主体',
+        visitors: '访客数',
         visible_p50_ms: '可见 P50',
         visible_p95_ms: '可见 P95',
         coverage: '完整样本',
@@ -128,16 +128,14 @@ function Growth({ data }: { data: Row }) {
       <h3>账号活动与服务端确认</h3>
       <div className="op-stats">
         <div>
-          <small>活跃账号标识</small>
+          <small>活跃账号</small>
           <strong>{display(data.active_accounts)}</strong>
-          <small>按动作去重，含浏览器上报或关联的账号</small>
         </div>
         <div>
           <small>服务端注册</small>
           <strong>
             {data.registered_accounts == null ? '未配置' : display(data.registered_accounts)}
           </strong>
-          <small>窗口内注册的去重账号</small>
           {!!data.unidentified_registrations && (
             <small className="warn">
               排除缺账号的注册记录 {data.unidentified_registrations} 条
@@ -149,7 +147,6 @@ function Growth({ data }: { data: Row }) {
           <strong>
             {data.activated_accounts == null ? '未配置' : display(data.activated_accounts)}
           </strong>
-          <small>窗口内发生明确激活事件的去重账号</small>
           {!!data.unidentified_activations && (
             <small className="warn">排除缺账号的激活记录 {data.unidentified_activations} 条</small>
           )}
@@ -173,9 +170,6 @@ function Growth({ data }: { data: Row }) {
         }}
         format={(k, r) => (k === 'stickiness' ? rate(r.stickiness) : undefined)}
       />
-      <small>
-        截至所选窗口末端，按可见记录去重。未覆盖周期起点时显示 —。过期与缺报会影响结果。
-      </small>
       {data.revenue?.map((r: Row) => (
         <section key={r.key} className="op-goal">
           <h3>{r.label} · 期间收支</h3>

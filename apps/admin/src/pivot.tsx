@@ -37,7 +37,9 @@ export function UserDirectory() {
   return (
     <Panel
       name="活跃用户"
-      note="按发生时间合并账号别名和已绑定设备，排除已标记的非业务流量。仅列出有账号标识的事件，最多显示 200 组。"
+      note={
+        users.data?.rows.length >= maxRows ? `已达 ${maxRows} 组上限，结果可能不完整` : undefined
+      }
     >
       <Result value={users}>
         {(data) => (
@@ -103,7 +105,6 @@ export function Pivot() {
     <>
       <Panel
         name="交叉分析"
-        note="选择两个维度查看交叉分布。点击单元格，带入两个筛选条件继续分析。"
         tools={
           <SavePanel
             panel={{
@@ -238,7 +239,6 @@ export function PivotTable({
       {rows.length >= maxRows && (
         <p className="warn">结果达到 200 组上限，请缩小范围。缺失组合不代表零。</p>
       )}
-      <small>颜色越深数值越高。横线表示未返回该组合。去重标识数不可跨组相加。</small>
       <div className="gridscroll cohort">
         <table>
           <thead>

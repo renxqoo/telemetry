@@ -15,7 +15,7 @@ it.each([9, ...samples(7022, 8, arb.int(2, 60))])(
     expect(points.map((p) => p.触发次数)).toEqual([events, 0, 4]);
     expect(points[0].from).toBe(range.from);
     expect(points[2].to).toBe(range.to);
-    expect(timeline({ range, rows }, 'minute', 'avg_per_user').map((p) => p.每标识次数)).toEqual([
+    expect(timeline({ range, rows }, 'minute', 'avg_per_user').map((p) => p.人均次数)).toEqual([
       events / 2,
       0,
       null,
@@ -36,7 +36,7 @@ it.each([-8, ...samples(7023, 8, arb.int(-200, 200))])(
     expect(timeline(period, 'hour', 'p95').map((p) => p.P95)).toEqual([null, amount, null]);
     const partial = { ...period, partial: true };
     expect(timeline(partial, 'hour', 'sum').map((p) => p.属性总和)).toEqual([null, amount, null]);
-    expect(timeline(partial, 'hour', 'avg_per_user').map((p) => p.每标识次数)).toEqual([
+    expect(timeline(partial, 'hour', 'avg_per_user').map((p) => p.人均次数)).toEqual([
       null,
       2,
       null,
@@ -97,7 +97,7 @@ it('missing samples stay distinct from idle counts across clipping, partial peri
       expect(timeline(period, grain, 'avg').map((p) => p.属性平均值)).toEqual(
         counts.map((n) => (n ? -n : null)),
       );
-      expect(timeline(period, grain, 'avg_per_user').map((p) => p.每标识次数)).toEqual(
+      expect(timeline(period, grain, 'avg_per_user').map((p) => p.人均次数)).toEqual(
         counts.map((n) => (!n && !partial ? 0 : n % 3 ? n / (n % 3) : null)),
       );
       expect(result[0]!.from).toBe(range.from);

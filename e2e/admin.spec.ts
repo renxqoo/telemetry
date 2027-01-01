@@ -139,6 +139,10 @@ test('operators can inspect populated dashboards, open project policy settings a
   await expect(cards.nth(0)).toContainText('480');
   await expect(cards.nth(1)).toContainText('7');
   await expect(cards.nth(2)).toContainText('68.57');
+  await expect(cards.nth(1)).toContainText('访客数');
+  await expect(page.locator('article')).not.toContainText(
+    /去重标识|每标识|在所选时段内去重|请勿直接相加|拖选时间段放大/,
+  );
   await expect(page.getByRole('button', { name: '接入验证', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '接入验证', exact: true }).click();
   await expect(page.getByLabel('事件名', { exact: true })).toHaveValue('smoke_event');
@@ -157,7 +161,7 @@ test('operators can inspect populated dashboards, open project policy settings a
   await expect(cards.nth(0)).toContainText('160');
   await expect(cards.nth(1)).toContainText('7');
   await cards.nth(1).click();
-  await expect(page.getByRole('heading', { name: '去重标识数趋势' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: '访客数趋势' })).toBeVisible();
   await page.getByLabel('服务', { exact: true }).selectOption('web');
   await nav('漏斗分析');
   await page.getByLabel('步骤 1 服务').selectOption('api');
@@ -244,7 +248,7 @@ test('operators can inspect populated dashboards, open project policy settings a
   await action('配置指标').click();
   await page
     .locator('.metric-shelf')
-    .getByText('去重标识数', { exact: true })
+    .getByText('访客数', { exact: true })
     .dragTo(page.locator('.drop-metric'));
   await expect(page.getByLabel('分析指标')).toHaveValue('unique_users');
   await action('常用模板').click();
@@ -254,7 +258,7 @@ test('operators can inspect populated dashboards, open project policy settings a
   await expect(page.getByText('该用户尚无画像')).toBeVisible({ timeout: 2000 });
   await nav('事件分析');
   await action('组合指标').click();
-  await action('每标识次数模板').click();
+  await action('人均次数模板').click();
   await page.getByLabel('第 1 项 事件 1', { exact: true }).selectOption('smoke_event');
   await page.getByLabel('第 2 项 事件 1', { exact: true }).selectOption('smoke_event');
   await action('执行查询').click();
@@ -381,7 +385,7 @@ test('builds a private event board, exports full-window counts and enters presen
   const file = page.waitForEvent('download');
   await action('导出看板').click();
   const csv = await readFile(await (await file).path(), 'utf8');
-  expect(csv).toContain('"用户覆盖","去重标识数","","7"');
+  expect(csv).toContain('"用户覆盖","访客数","","7"');
   expect(csv).toContain('"smoke_event","发生时间","平台"');
   expect(csv.trim().split('\r\n')).toHaveLength(5);
   await action('演示模式').click();
@@ -660,7 +664,7 @@ test('窄屏事件排行无需横滑就能看变化率，并能展开其他指�
     ).toBeLessThanOrEqual(1);
   }
   await ranking.getByRole('button', { name: '显示全部列' }).click();
-  await expect(ranking.getByRole('button', { name: '按去重标识数排序' })).toBeVisible();
+  await expect(ranking.getByRole('button', { name: '按访客数排序' })).toBeVisible();
   await ranking.getByRole('button', { name: '收起次要列' }).click();
   await expect(first.getByRole('cell')).toHaveCount(3);
   await page.route('**/v1/console/session', async (route) => {
@@ -752,7 +756,7 @@ test.describe('产品运营', () => {
     adminPage: page,
   }) => {
     const country = page.getByRole('button', { name: '分析地域 中国', exact: true });
-    await expect(country).toContainText('1 个标识');
+    await expect(country).toContainText('1 位访客');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('button', { name: '查看解析来源' }).click();
     const sources = page.getByLabel('地域解析来源', { exact: true });
@@ -766,7 +770,7 @@ test.describe('产品运营', () => {
       .getByRole('button', { name: '城市' })
       .click();
     const city = page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' });
-    await expect(city).toContainText('1 个标识');
+    await expect(city).toContainText('1 位访客');
     expect(
       await page.locator('.geo-rank').evaluate((el) => el.scrollWidth - el.clientWidth),
     ).toBeLessThanOrEqual(1);

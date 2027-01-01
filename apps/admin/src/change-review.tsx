@@ -169,8 +169,6 @@ export function ChangeReview({
               : zero
                 ? '未出现的分组按零计算。'
                 : '只比较两期均有数据的分组。'}
-            按变化量绝对值排序，仅列有变化的分组。
-            {metric !== 'count' && '整体数值独立统计，不累加分组。'}
           </small>
           <div className="change-columns" aria-hidden="true">
             <span>{dimension}</span>

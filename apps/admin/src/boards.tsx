@@ -340,7 +340,7 @@ function LinkedFilter({
       )}
       <small>
         {condition ? dimensions[condition.field] + ' = ' + condition.value + ' · ' : ''}联动 {count}{' '}
-        / {total} 个面板 · 保留原条件，仅本次查看有效
+        / {total} 个面板
       </small>
     </form>
   );
@@ -522,8 +522,7 @@ export function BoardPlots({ board }: { board: Row }) {
             </>
           ) : (
             <small>
-              {scope.environment} · {d.service ?? '全部授权服务'} ·
-              时间范围联动全部面板，点击数据继续分析
+              {scope.environment} · {d.service ?? '全部授权服务'}
             </small>
           )}
           {loading > 0 ? (
@@ -714,9 +713,7 @@ export function BoardPlots({ board }: { board: Row }) {
                           </button>
                         ))}
                       </div>
-                      {groups.rows.length > 5 && (
-                        <small>仅列前 5 组，点击「继续分析」查看详细排名</small>
-                      )}
+                      {groups.rows.length > 5 && <small>仅列前 5 组</small>}
                       {!groups.rows.length && <small>当前时段没有匹配的事件</small>}
                     </>
                   );

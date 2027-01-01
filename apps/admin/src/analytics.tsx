@@ -517,25 +517,13 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
               : titles[tab]
         }
         note={
-          compactView
-            ? undefined
-            : behavior
-              ? (
-                  {
-                    funnel: '按顺序选择转化事件，可分别设置服务与属性条件。',
-                    retention: '按项目可用的历史数据建组，回访观察期可延伸至所选日期之后。',
-                    path: '选定起点或终点，查看同一会话内的行为流向。',
-                  } as Record<string, string>
-                )[tab]
-              : sql
-                ? '仅执行授权数据的只读查询，可用表包括 ' + sqlTables + '。导出将重新执行当前语句。'
-                : tab === 'heatmap'
-                  ? '按页面标识聚合点击坐标网格；页面标识须以字母开头，仅含字母、数字、下划线、点或短横线。'
-                  : inspection
-                    ? '检查当前与上一时段的合规率和异常变化。每期最多 5,000 条，超限请缩短时间范围或选择服务。'
-                    : customMetric
-                      ? '拖入指标、选择事件，计算自定义指标并保存统计口径。'
-                      : '选择事件和指标，可直接添加筛选条件与分组。'
+          sql
+            ? '只读查询 · 可用表 ' + sqlTables + '。导出将重新执行当前语句。'
+            : tab === 'heatmap'
+              ? '页面标识须以字母开头，仅含字母、数字、下划线、点或短横线。'
+              : inspection
+                ? '每期最多 5,000 条'
+                : undefined
         }
         tools={
           compactView ? (
@@ -616,18 +604,8 @@ function Workbench({ tab, catalog }: { tab: string; catalog: Row }) {
               重置分析
             </Button>
           )}
-          {(behavior || customMetric) && (
-            <small role="status">
-              {busy
-                ? '正在查询'
-                : error
-                  ? '查询失败，请重试'
-                  : matching
-                    ? '已应用当前条件'
-                    : submitted
-                      ? '条件已更改，请重新查询'
-                      : '待执行查询'}
-            </small>
+          {(behavior || customMetric) && !busy && !error && submitted && !matching && (
+            <small role="status">条件已更改，请重新查询</small>
           )}
           {sql && can('export:csv') && (
             <Button disabled={busy || blocked} variant="outline" onClick={() => void run('csv')}>

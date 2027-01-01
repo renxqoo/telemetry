@@ -54,7 +54,7 @@ function Breakdown({
   title: string;
   stat: string;
   parts: [string, number][];
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const total = parts.reduce((n, [, count]) => n + count, 0);
   return (
@@ -83,7 +83,7 @@ function Breakdown({
       ) : (
         <small>无可用样本</small>
       )}
-      <small>{children}</small>
+      {children && <small>{children}</small>}
     </section>
   );
 }
@@ -119,7 +119,7 @@ function EvidenceSummary({ data: d }: { data: Row }) {
             <>
               浏览器事件 {display(d.browser_events)} 条，缺设备类型 {display(d.device_missing)} 条（
               {display(d.device_missing / d.browser_events, 'missing_rate')}），类型未知{' '}
-              {display(d.device_unknown)} 条。未标记流量仍可能含自动化。
+              {display(d.device_unknown)} 条。
             </>
           ) : (
             '没有浏览器事件，无法判断设备类型覆盖。'
@@ -136,9 +136,8 @@ function EvidenceSummary({ data: d }: { data: Row }) {
             ['时间缺失', d.time_missing],
           ]}
         >
-          在此窗口前发生 {display(d.before_window)} 条。中位数 {delay(d.p50_lag_ms)}，最大{' '}
-          {delay(d.max_lag_ms)}。分位数仅取非负时差 {display(d.lag_samples)}{' '}
-          条，包含传输耗时和时钟差异。
+          窗口前发生 {display(d.before_window)} 条 · 中位数 {delay(d.p50_lag_ms)} · 最大{' '}
+          {delay(d.max_lag_ms)} · 非负样本 {display(d.lag_samples)} 条
         </Breakdown>
         <Breakdown
           title="身份字段"
@@ -149,9 +148,7 @@ function EvidenceSummary({ data: d }: { data: Row }) {
             ['仅会话', d.session],
             ['无标识', d.no_identity],
           ]}
-        >
-          身份字段按事件计数，每条只取首个可用标识。账号、设备和会话均可能重复出现，不能用来推算真人数。
-        </Breakdown>
+        />
         <Breakdown
           title="页面时长"
           stat={views ? '完整 ' + display(sum('complete') / views, 'complete_rate') : '无访问'}
@@ -163,8 +160,11 @@ function EvidenceSummary({ data: d }: { data: Row }) {
             ['未知时长', sum('missing')],
           ]}
         >
-          按服务和版本匹配 {display(views)} 次访问。另有 {display(sum('orphan_leaves'))}{' '}
-          条带时长的离开未关联。检查点仅为下界，缺失时长不按零计算。
+          {views || sum('orphan_leaves') ? (
+            <>
+              访问 {display(views)} 次 · 未关联离开 {display(sum('orphan_leaves'))} 条
+            </>
+          ) : null}
         </Breakdown>
       </div>
     </>

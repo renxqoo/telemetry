@@ -21,7 +21,7 @@ import {
   GitCompareArrows,
 } from 'lucide-react';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from './components/ui/dialog';
-import { display, title, type Row } from './model';
+import { display, labels, title, type Row } from './model';
 import { Empty, useApp, DataTable } from './common';
 
 const palette = ['#346ce3', '#05a58b', '#f39b35', '#9a68ee', '#ee6170', '#6298bd'];
@@ -294,7 +294,7 @@ export function Trend({
                             'affected_users',
                             'unique_users',
                             '触发次数',
-                            '去重标识数',
+                            labels.unique_users,
                             '属性去重数',
                           ].includes(k),
                       )
@@ -385,13 +385,6 @@ export function Trend({
             </ComposedChart>
           </ResponsiveContainer>
         </div>
-      )}
-      {!table && hasData && (canZoom || comparing) && (
-        <small className="plot-note">
-          {comparing && '虚线为前期数据'}
-          {comparing && canZoom && ' · '}
-          {canZoom && '拖选时间段放大'}
-        </small>
       )}
     </div>
   );
