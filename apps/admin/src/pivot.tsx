@@ -9,6 +9,7 @@ import {
   metricValue,
   maxRows,
   groupLabel,
+  missingGroup,
   downloadCsv,
   basic,
 } from './bi-data';
@@ -19,7 +20,7 @@ import { ArrowLeftRight, Download } from 'lucide-react';
 
 function useGrouped(def: Row) {
   const { request, session, project, scope, range } = useApp();
-  const body = { ...def, ...scope, ...range, limit: maxRows,include_identities:true };
+  const body = { ...def, ...scope, ...range, limit: maxRows, include_identities: true };
   return useQuery<Row>({
     queryKey: [session.id, project.id, 'analytics/query', body],
     queryFn: ({ signal }) => request('analytics/query', {}, 'POST', body, undefined, signal),
@@ -41,7 +42,10 @@ export function UserDirectory() {
       <Result value={users}>
         {(data) => (
           <DataTable
-            rows={data.rows.map((r: Row) => ({ user_id: r.group.account_id, event_count: r.event_count }))}
+            rows={data.rows.map((r: Row) => ({
+              user_id: r.group.account_id,
+              event_count: r.event_count,
+            }))}
             actions={(r) => (
               <Button
                 variant="ghost"
@@ -70,6 +74,7 @@ export function Pivot() {
   const [a, b] = axes;
   const fields = groupFields(catalog.data ?? {}, event);
   fields.page_url = dimensions.page_url;
+  fields.account_id = dimensions.account_id;
   const def = compact({
     kind: 'event',
     metric,
@@ -233,7 +238,7 @@ export function PivotTable({
       {rows.length >= maxRows && (
         <p className="warn">结果达到 200 组上限，请缩小范围。缺失组合不代表零。</p>
       )}
-      <small>颜色越深数值越高。横线表示未返回该组合。去重人数不可跨组相加。</small>
+      <small>颜色越深数值越高。横线表示未返回该组合。去重标识数不可跨组相加。</small>
       <div className="gridscroll cohort">
         <table>
           <thead>
@@ -266,7 +271,7 @@ export function PivotTable({
                         <button
                           disabled={
                             (definition.filters?.length ?? 0) > 14 ||
-                            [r, c].some((x) => x === 'unknown' || x.length > 256)
+                            [r, c].some((x, i) => missingGroup(i ? b : a, x) || x.length > 256)
                           }
                           onClick={() =>
                             drill([a, b].map((field, i) => ({ field, op: 'eq', value: i ? c : r })))

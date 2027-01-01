@@ -37,7 +37,7 @@ export function VisitGeography({ data }: { data: Row }) {
   );
 }
 
-export function Geography({ refreshKey }: { refreshKey: number }) {
+export function Geography({ refreshKey, timeField }: { refreshKey: number; timeField: string }) {
   const { session, project, scope, range, request, go } = useApp();
   const [level, select] = useState(0);
   const [showSources, toggleSources] = useState(false);
@@ -45,6 +45,7 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
   const body = {
     ...scope,
     ...range,
+    time_field: timeField,
     kind: 'event',
     metric: 'unique_users',
     filters: [browser],
@@ -58,7 +59,7 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
   return (
     <Panel
       name="用户地域分布"
-      note="浏览器用户按地域去重，点击排名查看事件。"
+      note="浏览器业务事件在各地区内按标识去重。同一标识可出现在多个地区，请勿直接相加。"
       tools={
         <div className="bi-switch" role="group" aria-label="地域层级">
           {levels.map((name, i) => (
@@ -99,6 +100,7 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
                           go('analytics', {
                             tab: 'query',
                             metric: body.metric,
+                            report: { time_field: timeField },
                             conditions: [
                               browser,
                               ...group_by.map((field, i) => ({
@@ -115,7 +117,7 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
                         <span className="geo-track">
                           <i style={{ width: (100 * unique_users) / top[0]!.unique_users + '%' }} />
                         </span>
-                        <b>{display(unique_users)} 人</b>
+                        <b>{display(unique_users)} 个标识</b>
                         <ArrowUpRight size={15} />
                       </button>
                     );
@@ -152,7 +154,11 @@ export function Geography({ refreshKey }: { refreshKey: number }) {
                 </Button>
               </div>
               {(showSources || missing > 0) && (
-                <GeographySources expanded={showSources} refreshKey={refreshKey} />
+                <GeographySources
+                  expanded={showSources}
+                  refreshKey={refreshKey}
+                  timeField={timeField}
+                />
               )}
               {missing > 0 && (
                 <Button size="sm" variant="ghost" onClick={() => go('inspection')}>
@@ -174,12 +180,21 @@ const reasons: Record<string, string> = {
   no_match: '地址未命中',
   resolver_error: '解析异常',
 };
-function GeographySources({ refreshKey, expanded }: { refreshKey: number; expanded: boolean }) {
+function GeographySources({
+  refreshKey,
+  expanded,
+  timeField,
+}: {
+  refreshKey: number;
+  expanded: boolean;
+  timeField: string;
+}) {
   const { session, project, scope, range, request } = useApp();
   const field = 'ctx.geo_resolution';
   const body = {
     ...scope,
     ...range,
+    time_field: timeField,
     kind: 'event',
     filters: [browser],
     metric: 'count',
@@ -230,7 +245,7 @@ function GeographySources({ refreshKey, expanded }: { refreshKey: number; expand
               {attempted
                 ? display(resolved) + ' / ' + display(attempted) + ' 条自动解析事件'
                 : '暂无需要自动解析且有结果标记的记录'}
-              {' · '}按当前时间和服务范围内的浏览器普通事件统计
+              {' · '}按当前时间和服务范围内的浏览器业务事件统计
             </small>
             <SourceDetails sources={sources} />
           </section>

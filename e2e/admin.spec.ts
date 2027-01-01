@@ -376,13 +376,13 @@ test('builds a private event board, exports full-window counts and enters presen
   const users = page
     .locator('.board-grid .panel')
     .filter({ has: page.getByRole('heading', { name: '用户覆盖' }) });
-  await expect(users).toContainText('接入验证 · 接收时间');
+  await expect(users).toContainText('接入验证 · 发生时间');
   await expect(users).toContainText('按平台分组');
   const file = page.waitForEvent('download');
   await action('导出看板').click();
   const csv = await readFile(await (await file).path(), 'utf8');
   expect(csv).toContain('"用户覆盖","去重标识数","","7"');
-  expect(csv).toContain('"smoke_event","接收时间","平台"');
+  expect(csv).toContain('"smoke_event","发生时间","平台"');
   expect(csv.trim().split('\r\n')).toHaveLength(5);
   await action('演示模式').click();
   await expect(page.locator('nav')).toBeHidden();
@@ -752,7 +752,7 @@ test.describe('产品运营', () => {
     adminPage: page,
   }) => {
     const country = page.getByRole('button', { name: '分析地域 中国', exact: true });
-    await expect(country).toContainText('1 人');
+    await expect(country).toContainText('1 个标识');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole('button', { name: '查看解析来源' }).click();
     const sources = page.getByLabel('地域解析来源', { exact: true });
@@ -766,7 +766,7 @@ test.describe('产品运营', () => {
       .getByRole('button', { name: '城市' })
       .click();
     const city = page.getByRole('button', { name: '分析地域 中国 / GD / Shenzhen' });
-    await expect(city).toContainText('1 人');
+    await expect(city).toContainText('1 个标识');
     expect(
       await page.locator('.geo-rank').evaluate((el) => el.scrollWidth - el.clientWidth),
     ).toBeLessThanOrEqual(1);

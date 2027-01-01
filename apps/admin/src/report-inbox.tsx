@@ -380,7 +380,7 @@ function QueryResult({ data: d }: { data: Row }) {
           rows={rows.map((r) => ({
             ...r,
             group: Object.values(r.group).join(' / ') || '整体',
-            value: metricValue(r, metric),
+            value: metricValue(r, metric, d.metric),
           }))}
           cols={(granularity ? 'bucket ' : '') + 'group value event_count unique_users'}
           headers={{
@@ -388,7 +388,7 @@ function QueryResult({ data: d }: { data: Row }) {
             group: '分组',
             value: label,
             event_count: '记录数',
-            unique_users: '人数',
+            unique_users: metrics.unique_users,
           }}
         />
       </>
@@ -398,10 +398,12 @@ function QueryResult({ data: d }: { data: Row }) {
     <>
       {granularity && canTrend(d) && (
         <Trend
-          rows={timeline({ range, rows: d.rows, partial: d.partial }, granularity, metric)}
+          rows={timeline({ range, rows: d.rows, partial: d.partial, metric }, granularity, metric)}
           keys={label}
           previous={
-            previous && canTrend(previous) ? timeline(previous, granularity, metric) : undefined
+            previous && canTrend(previous)
+              ? timeline({ ...previous, metric }, granularity, metric)
+              : undefined
           }
           comparisonLabel="对比期"
           zoom={false}

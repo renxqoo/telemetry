@@ -11,7 +11,7 @@ export function elapsed(ms: number | null) {
   return (minutes ? minutes + ' 分 ' : '') + Number(((ms % 60000) / 1000).toFixed(3)) + ' 秒';
 }
 export function rate(value: number | null) {
-  return value == null ? '—' : Number((value * 100).toFixed(2)) + '%';
+  return display(value, 'coverage_rate').replace(/\.00%$/, '%');
 }
 export const states: Record<string, string> = {
   success: '成功',

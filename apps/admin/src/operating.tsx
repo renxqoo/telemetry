@@ -324,7 +324,21 @@ function InventoryReport({ data }: { data: Row }) {
             cols="name present missing types"
             headers={{ name: '属性', present: '有值', missing: '缺失', types: '类型' }}
           />
-          <Button onClick={() => go('analytics', { event_name: selected.name })}>事件分析</Button>
+          {selected.kind !== 'log' && (
+            <Button
+              onClick={() =>
+                go('analytics', {
+                  event_name: selected.name,
+                  report: { kind: selected.kind, time_field: data.time_field },
+                  conditions: ['service', 'source', 'release']
+                    .filter((field) => selected[field])
+                    .map((field) => ({ field, op: 'eq', value: selected[field] })),
+                })
+              }
+            >
+              查看业务趋势
+            </Button>
+          )}
         </Drawer>
       )}
     </>

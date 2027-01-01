@@ -6,7 +6,15 @@ import { compact, JsonInput } from './editor';
 import { useAnalysisDraft, useRememberAnalysis } from './analysis-draft';
 import { homePreference, encode, type Row } from './model';
 import { BiReport } from './bi-charts';
-import { basic, dimensions, eventLabel, metrics, comparisons, availableGrains } from './bi-data';
+import {
+  basic,
+  dimensions,
+  eventLabel,
+  metrics,
+  comparisons,
+  missingGroup,
+  availableGrains,
+} from './bi-data';
 import { SavePanel, Subscription } from './report-tools';
 import { MetricShelf, Presets, dragMetric } from './analysis-presets';
 
@@ -544,11 +552,12 @@ export function EventReport({
         conditions: [],
         metric: value.metric,
         compare: value.compare,
+        report: { time_field: value.time_field },
       });
       return;
     }
     const conditions = dims.map((field) => ({ field, op: 'eq', value: row.group[field] }));
-    if (conditions.some((c) => c.value === 'unknown')) {
+    if (conditions.some((c) => missingGroup(c.field, c.value))) {
       notify('未知分组包含缺失值，无法直接按值筛选');
       return;
     }
@@ -567,7 +576,9 @@ export function EventReport({
       {home ? (
         <div className="bi-welcome">
           {children}
-          <small>按{value.time_field==='occurred_at'?'发生':'接收'}时间统计 · 在所选时段内去重</small>
+          <small>
+            按{value.time_field === 'occurred_at' ? '发生' : '接收'}时间统计 · 在所选时段内去重
+          </small>
           <div className="row">
             {compare}
             <Button variant="outline" onClick={() => go('boards')}>

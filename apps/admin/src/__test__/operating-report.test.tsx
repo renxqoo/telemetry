@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { it, expect } from 'vitest';
 import { Context, type Workspace } from '../common';
-import { GoalRows, PageNumbers } from '../operating-report';
+import { GoalRows, PageNumbers, rate } from '../operating-report';
 import { arb, samples } from '../../../../tests/support/property.js';
 
 it('distinguishes unavailable and measured-zero growth, requests lacking evidence and session-only visitors', async () => {
@@ -53,4 +53,14 @@ it('distinguishes unavailable and measured-zero growth, requests lacking evidenc
     root.unmount();
     host.remove();
   }
+});
+
+it('keeps nonzero coverage visible when only one duration is complete', () => {
+  for (const total of samples(943, 20, arb.int(20001, 900000))) {
+    const shown = parseFloat(rate(1 / total));
+    expect(shown).toBeGreaterThan(0);
+    expect(shown * total).toBeCloseTo(100, 0);
+  }
+  expect(rate(0)).toBe('0%');
+  expect(rate(null)).toBe('—');
 });

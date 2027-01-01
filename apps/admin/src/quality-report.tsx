@@ -211,11 +211,11 @@ export function QualityReport({
               size="sm"
               onClick={() => {
                 select(data.range.service ?? '');
-                go('analytics', { event_name: r.name });
+                go('analytics', { event_name: r.name, report: { time_field: 'received_at' } });
                 focus({ from: data.range.from, to: data.range.to });
               }}
             >
-              查看趋势
+              查看业务趋势
             </Button>
           </>
         )}

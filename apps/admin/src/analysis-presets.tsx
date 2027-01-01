@@ -25,14 +25,14 @@ const reports = [
   {
     name: '用户覆盖',
     icon: Users,
-    note: '比较不同服务的独立用户数',
+    note: '比较不同服务的去重标识数',
     metric: 'unique_users',
     field: 'service',
   },
   {
     name: '使用频次',
     icon: Repeat2,
-    note: '哪些事件的人均触发次数更高',
+    note: '比较不同事件的每标识触发次数',
     metric: 'avg_per_user',
     field: 'name',
   },
@@ -53,9 +53,9 @@ const reports = [
   {
     name: '用户行为',
     icon: ChartColumn,
-    note: '按用户查看触发次数，继续进入活动时间线',
+    note: '合并账号别名和已绑定设备，查看账号活动时间线',
     metric: 'count',
-    field: 'ctx.user_id',
+    field: 'account_id',
   },
 ];
 export function Presets({ apply }: { apply: (patch: Row) => void }) {
@@ -100,10 +100,12 @@ export function MetricShelf({
   select,
   active,
   items,
+  labels = metrics,
 }: {
   select: (key: string) => void;
   active?: string;
   items: string[];
+  labels?: Record<string, string>;
 }) {
   return (
     <div className="metric-shelf">
@@ -120,7 +122,7 @@ export function MetricShelf({
           onClick={() => select(key)}
         >
           <GripVertical size={12} />
-          {metrics[key]}
+          {labels[key]}
         </button>
       ))}
     </div>

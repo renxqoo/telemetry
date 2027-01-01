@@ -37,7 +37,8 @@ export const dimensions: Record<string, string> = {
   'ctx.utm_campaign': '推广活动',
   'ctx.referrer_host': '来源网站',
   'ctx.locale': '语言',
-  'ctx.user_id': '用户 ID',
+  account_id: '归并账号 ID',
+  'ctx.user_id': '原始用户 ID',
   'ctx.session_id': '会话 ID',
   'ctx.device_id': '设备 ID',
   error_code: '错误码',
@@ -64,9 +65,12 @@ export function availableGrains(range: Range) {
 export function eventLabel(name: string, labels: Record<string, string>) {
   return Object.hasOwn(labels, name) ? labels[name] : name;
 }
+export function missingGroup(field: string, value: string) {
+  return field !== 'account_id' && value === 'unknown';
+}
 export function groupLabel(k: string, v: string, labels: Record<string, string>, title?: string) {
   if (k === 'page_url' && title) return title + ' · ' + v;
-  if (v === 'unknown') return k === 'page_url' ? '未解析具体 URL' : '未知';
+  if (missingGroup(k, v)) return k === 'page_url' ? '未解析具体 URL' : '未知';
   if (k === 'name') return eventLabel(v, labels);
   const path = k + ':' + v;
   if (Object.hasOwn(labels, path)) return labels[path] + ' · ' + v;
@@ -83,18 +87,19 @@ export function groupComparison(groups: Row, metric: string) {
   const zero = !!prior && !limited && ['count', 'unique_users', 'distinct_count'].includes(metric);
   return { limited, zero };
 }
-export function metricValue(r: Row | undefined, metric: string) {
+export function metricValue(r: Row | undefined, metric: string, sourceMetric?: string) {
   if (!r) return null;
   if (metric === 'count') return r.event_count;
   if (metric === 'unique_users') return r.unique_users;
-  if (metric === 'avg_per_user')
-    return r.unique_users
-      ? (r.event_count - (r.identities?.unidentified_events ?? 0)) / r.unique_users
-      : null;
+  if (metric === 'avg_per_user') {
+    if (!r.unique_users) return null;
+    if (!r.identities && sourceMetric === metric && r.value !== undefined) return r.value;
+    return (r.event_count - (r.identities?.unidentified_events ?? 0)) / r.unique_users;
+  }
   return r.value;
 }
 export function timeline(
-  period: { range: Range; rows: Row[]; partial?: boolean },
+  period: { range: Range; rows: Row[]; partial?: boolean; metric?: string },
   grain: string,
   metric: string,
 ) {
@@ -121,7 +126,7 @@ export function timeline(
     points.push({
       from: new Date(Math.max(start, bucket)).toISOString(),
       to: new Date(Math.min(end, date.getTime())).toISOString(),
-      [metrics[metric]]: row ? metricValue(row, metric) : idle,
+      [metrics[metric]]: row ? metricValue(row, metric, period.metric) : idle,
     });
   }
   return points;

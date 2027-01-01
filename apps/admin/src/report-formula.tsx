@@ -6,13 +6,15 @@ import { type Row, display } from './model';
 import { eventLabel, metrics } from './bi-data';
 import { MetricShelf, dragMetric } from './analysis-presets';
 
-const options = ['count', 'unique_users', 'sum', 'avg', 'min', 'max'];
+const counts = ['count', 'identified_count', 'unique_users'];
+const formulaMetrics: Record<string, string> = { ...metrics, identified_count: '有标识的触发次数' };
+const options = [...counts, 'sum', 'avg', 'min', 'max'];
 const symbols: Record<string, string> = { add: '＋', subtract: '−', multiply: '×', divide: '÷' };
 function describe(term: Row, labels: Record<string, string>) {
   return (
     term.events.map((v: string) => (v ? eventLabel(v, labels) : '未选事件')).join('、') +
     ' · ' +
-    metrics[term.metric] +
+    formulaMetrics[term.metric] +
     (term.property ? ' (' + term.property + ')' : '') +
     (term.filters?.length ? ' · ' + term.filters.length + ' 个条件' : '')
   );
@@ -55,7 +57,7 @@ export function FormulaFields({
   }
   function type(term: Row, metric: string) {
     const termCopy: Row = { ...term, metric };
-    if (['count', 'unique_users'].includes(metric)) delete termCopy.property;
+    if (counts.includes(metric)) delete termCopy.property;
     else termCopy.property = term.property ?? fields(term.events)[0] ?? '';
     return termCopy;
   }
@@ -96,7 +98,7 @@ export function FormulaFields({
               ...value,
               operation: 'divide',
               terms: [
-                { events: [event], metric: 'count' },
+                { events: [event], metric: 'identified_count' },
                 { events: [event], metric: 'unique_users' },
               ],
             })
@@ -106,8 +108,8 @@ export function FormulaFields({
           每标识次数模板
         </Button>
       </div>
-      <small>点击或拖入指标。运算从左到右，每项可以选择多个事件，人数在该项内去重。</small>
-      <MetricShelf select={add} items={options} />
+      <small>点击或拖入指标。运算从左到右，每项可以选择多个事件，标识在该项内去重。</small>
+      <MetricShelf select={add} items={options} labels={formulaMetrics} />
       <div
         className="formula-list"
         onDragOver={(e) => {
@@ -180,11 +182,11 @@ export function FormulaFields({
                 >
                   {options.map((k) => (
                     <option key={k} value={k}>
-                      {metrics[k]}
+                      {formulaMetrics[k]}
                     </option>
                   ))}
                 </select>
-                {!['count', 'unique_users'].includes(term.metric) && (
+                {!counts.includes(term.metric) && (
                   <>
                     <Input
                       list={'properties' + i}
