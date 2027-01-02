@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { it, expect } from 'vitest';
 import { Context, type Workspace } from '../common';
-import { GoalRows, PageNumbers, rate } from '../operating-report';
+import { GoalRows, PageNumbers, PageRows, rate } from '../operating-report';
 import { arb, samples } from '../../../../tests/support/property.js';
 
 it('distinguishes unavailable and measured-zero growth, requests lacking evidence and session-only visitors', async () => {
@@ -63,4 +63,77 @@ it('keeps nonzero coverage visible when only one duration is complete', () => {
   }
   expect(rate(0)).toBe('0%');
   expect(rate(null)).toBe('—');
+});
+
+it('keeps reported visitors separate from fingerprint estimates and uses each page’s anonymous views for coverage', async () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    for (const n of samples(277, 4, arb.int(5, 90))) {
+      const values = { views: n + 10, visitors: n, accounts: 2, anonymous: n - 2 };
+      const page = { label: '首页', successors: [], values, quality: { complete: 0 } };
+      const data = {
+        totals: {
+          values: { ...values, views: n + 18, visitors: n + 1, anonymous_visitor_estimate: 3 },
+          quality: { anonymous_views: n + 7, fingerprinted_views: n + 2 },
+        },
+        rows: [
+          {
+            ...page,
+            values: { ...values, anonymous_visitor_estimate: 2 },
+            quality: { ...page.quality, anonymous_views: n, fingerprinted_views: n - 1 },
+          },
+          {
+            ...page,
+            label: '详情',
+            values: {
+              views: 4,
+              visitors: 1,
+              accounts: 0,
+              anonymous: 1,
+              anonymous_visitor_estimate: null,
+            },
+            quality: { ...page.quality, anonymous_views: 4, fingerprinted_views: 0 },
+          },
+          {
+            ...page,
+            label: '账号访问',
+            values: { ...values, accounts: n, anonymous: 0, anonymous_visitor_estimate: null },
+            quality: { ...page.quality, anonymous_views: 0, fingerprinted_views: 0 },
+          },
+        ],
+      };
+      root.render(
+        <>
+          <PageNumbers data={data} />
+          <PageRows data={data} />
+        </>,
+      );
+      await expect.poll(() => host.textContent).toContain('指纹覆盖 ' + (n + 2) + ' / ' + (n + 7));
+      const stat = (label: string) =>
+        Array.from(host.querySelectorAll('small'))
+          .find((node) => node.textContent === label)
+          ?.parentElement?.querySelector('strong')?.textContent;
+      expect(stat('访客数')).toBe(String(n + 1));
+      expect(stat('匿名访客估算')).toBe('3');
+      expect(host.querySelector('td[data-label="访客数"]')?.textContent).toBe(String(n));
+      const estimates = host.querySelectorAll('td[data-label="匿名访客估算"]');
+      expect(estimates[0]?.textContent).toBe('2指纹覆盖 ' + (n - 1) + ' / ' + n + ' 次浏览');
+      expect(estimates[1]?.textContent).toBe('—指纹覆盖 0 / 4 次浏览');
+      expect(estimates[2]?.textContent).toBe('—');
+      root.render(
+        <>
+          <PageNumbers data={{ totals: page }} />
+          <PageRows data={{ rows: [page] }} />
+        </>,
+      );
+      await expect.poll(() => stat('匿名访客估算')).toBe('—');
+      expect(host.querySelector('td[data-label="匿名访客估算"]')?.textContent).toBe('—');
+      expect(host.textContent).not.toContain('指纹覆盖');
+    }
+  } finally {
+    root.unmount();
+    host.remove();
+  }
 });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { createDeviceSync } from '../../../sdk/src/identity/server.js';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { createTestConfiguration } from '../../../../tests/support/config.js';
 import { startPostgres } from '../../../../tests/support/postgres.js';
 import { createPostgresStore, migrate, maintain } from '../../../storage-postgres/src/index.js';
@@ -598,4 +599,230 @@ it('automatic profiles ignore browser-supplied identities, count concurrent retr
     version: 1,
     properties: { web_orders: 1 },
   });
+});
+
+it.each(['rejected', 'lost_ack', 'late_login', 'late_unavailable'])(
+  'property: %s converges anonymous and signed-in UV, and a late callback cannot rebind a retired device',
+  async (fault) => {
+    const deviceId = randomUUID();
+    const userId = randomUUID();
+    const name = 'journey_' + fault;
+    const sent = await inject(collector, {
+      method: 'POST',
+      url: '/v1/ingest/browser',
+      headers: { origin: f.configuration.endpoints[0]! },
+      payload: {
+        schema_version: '1',
+        environment: 'test',
+        service: 'web',
+        project_key: 'pub_smoke',
+        release: 'r',
+        build_id: 'b',
+        events: [undefined, userId].map((user_id) => ({
+          id: randomUUID(),
+          kind: 'event',
+          name,
+          properties: {},
+          occurred_at: new Date().toISOString(),
+          context: { device_id: deviceId, user_id },
+        })),
+      },
+    });
+    expect(sent.statusCode, sent.body).toBe(200);
+    async function report() {
+      const result = await inject(query, {
+        method: 'POST',
+        url: '/v1/analytics/query',
+        headers: { authorization: 'Bearer ' + f.readToken },
+        payload: {
+          environment: 'test',
+          kind: 'event',
+          event_name: name,
+          include_identities: true,
+          metric: 'unique_users',
+        },
+      });
+      expect(result.statusCode, result.body).toBe(200);
+      return result.json().rows[0];
+    }
+    expect(await report()).toMatchObject({ event_count: 2, unique_users: 2 });
+    const operation = {
+      dsn: 'https://' + f.writeToken + '@collector.example/test/web',
+      userId,
+      deviceId,
+      bindingId: randomUUID(),
+    };
+    async function run(unlink = false) {
+      const callbacks: (() => Promise<void>)[] = [];
+      const send = createDeviceSync((work) => callbacks.push(work), {
+        retryBaseMs: 1,
+        maxAttempts: 3,
+      });
+      send({ ...operation, unlink });
+      await callbacks[0]!();
+    }
+    let calls = 0;
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls++;
+      if (
+        fault === 'late_unavailable' &&
+        calls <= 3 &&
+        url.endsWith('/server') &&
+        typeof init.body === 'string' &&
+        !JSON.parse(init.body).unlink
+      )
+        return new Response(null, { status: 503 });
+      if (fault === 'rejected' && calls === 1) return new Response(null, { status: 503 });
+      const response = await collector.fetch(new Request(url, init), {
+        remoteAddress: '127.0.0.1',
+      });
+      if (fault === 'lost_ack' && calls === 1) {
+        await response.body?.cancel();
+        throw new TypeError('response lost');
+      }
+      return response;
+    });
+    try {
+      if (!fault.startsWith('late_')) {
+        await run();
+        expect(calls).toBe(2);
+        expect((await get(userId)).json().linked_device_ids).toEqual([deviceId]);
+        expect(await report()).toMatchObject({ event_count: 2, unique_users: 1 });
+      }
+      await run(true);
+      expect((await get(userId)).json().linked_device_ids).toEqual([]);
+      await Promise.all([run(), run()]);
+      expect((await get(userId)).json().linked_device_ids).toEqual([]);
+      expect(await report()).toMatchObject({ event_count: 2, unique_users: 1 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it('shared browser fingerprints count once in the estimate, never bind accounts, and leave the sample when both devices link', async () => {
+  const devices = [randomUUID(), randomUUID()];
+  const user_id = randomUUID();
+  const fp = 'a'.repeat(64);
+  const events = [
+    ...devices.map((device_id) => ({ device_id, browser_fingerprint: fp })),
+    { user_id },
+    { device_id: randomUUID() },
+    { device_type: 'bot', device_id: randomUUID() },
+    ...['internal', 'test', 'automated'].map(() => ({
+      device_id: randomUUID(),
+      browser_fingerprint: 'b'.repeat(64),
+    })),
+  ].map((context, i) => ({
+    id: randomUUID(),
+    kind: 'event',
+    name: 'page_view',
+    occurred_at: new Date().toISOString(),
+    properties: i < 5 ? {} : { traffic_type: ['internal', 'test', 'automated'][i - 5] },
+    context: {
+      ...context,
+      browser_version: '131.0.2.8',
+      screen: '1280x960',
+      cpu_cores: 8,
+      session_id: randomUUID(),
+      page_view_id: randomUUID(),
+    },
+  }));
+  const sent = await inject(collector, {
+    method: 'POST',
+    url: '/v1/ingest/browser',
+    headers: { origin: f.configuration.endpoints[0]! },
+    payload: {
+      schema_version: '1',
+      environment: 'test',
+      service: 'web',
+      project_key: 'pub_smoke',
+      release: 'r',
+      build_id: 'b',
+      events,
+    },
+  });
+  expect(sent.statusCode, sent.body).toBe(200);
+  const range = { environment: 'test', service: 'web', ...timeRange() };
+  async function analysis(path: string, extras: object = {}) {
+    const r = await inject(query, {
+      method: 'POST',
+      url: '/v1/analytics/' + path,
+      headers: { authorization: 'Bearer ' + f.readToken },
+      payload: { ...range, ...extras },
+    });
+    expect(r.statusCode, r.body).toBe(200);
+    return r.json();
+  }
+  const grouping = ['ctx.browser_version', 'ctx.screen', 'ctx.cpu_cores'];
+  expect(
+    (
+      await analysis('query', {
+        event_name: 'page_view',
+        group_by: grouping,
+        metric: 'unique_users',
+      })
+    ).rows,
+  ).toMatchObject([
+    {
+      event_count: 4,
+      unique_users: 4,
+      group: { 'ctx.browser_version': '131.0.2.8', 'ctx.screen': '1280x960', 'ctx.cpu_cores': '8' },
+    },
+  ]);
+  for (const remaining of [2, 1, 0]) {
+    const report = await analysis('pages');
+    expect(report.totals).toMatchObject({
+      values: {
+        views: 4,
+        visitors: remaining + 2,
+        accounts: 1,
+        anonymous: remaining + 1,
+        anonymous_visitor_estimate: remaining ? 1 : null,
+      },
+      quality: { anonymous_views: remaining + 1, fingerprinted_views: remaining },
+    });
+    expect(JSON.stringify(report)).not.toContain(fp);
+    if (remaining) {
+      const bound = await post(
+        { ...scope, user_id, device_id: devices[remaining - 1] },
+        randomUUID(),
+      );
+      expect(bound.statusCode, bound.body).toBe(200);
+    }
+  }
+});
+
+it('property: retiring a device rejects independent late binding keys without changing its history or a new owner', async () => {
+  const user_id = randomUUID(),
+    device_id = randomUUID(),
+    other = randomUUID();
+  const link = { ...scope, user_id, device_id };
+  const bind = (owner: string) =>
+    post({ ...link, user_id: owner, initial_binding: true }, randomUUID());
+  expect((await bind(user_id)).statusCode).toBe(200);
+  expect((await bind(other)).statusCode).toBe(409);
+  expect((await get(user_id)).json().linked_device_ids).toEqual([device_id]);
+  expect((await post({ ...link, unlink: true }, randomUUID())).statusCode).toBe(200);
+  for (const owner of [user_id, other]) expect((await bind(owner)).statusCode).toBe(409);
+  expect((await get(user_id)).json().linked_device_ids).toEqual([]);
+  expect((await post({ ...link, user_id: other }, randomUUID())).statusCode).toBe(200);
+  expect((await bind(user_id)).statusCode).toBe(409);
+  expect((await get(other)).json().linked_device_ids).toEqual([device_id]);
+});
+
+it('property: initial binding rejects unrelated writes, missing devices and conflicting actions without creating a profile', async () => {
+  const user_id = randomUUID();
+  const owner = { ...scope, user_id, initial_binding: true };
+  const link = { ...owner, device_id: randomUUID() };
+  for (const mutation of [
+    owner,
+    { ...link, initial_binding: false },
+    { ...link, unlink: true },
+    { ...link, set: { plan: 'pro' } },
+    { ...link, increment: { credits: 1 } },
+  ]) {
+    expect((await post(mutation, randomUUID())).statusCode).toBe(400);
+  }
+  expect((await get(user_id)).statusCode).toBe(404);
 });

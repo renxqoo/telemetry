@@ -1,3 +1,7 @@
+import { createPageLifecycle, type PageTransition } from './browser/page-lifecycle.js';
+import type { createPageDeliveries } from './browser/details.js';
+import { createPageSession } from './browser/visibility.js';
+import { controls } from './browser/controls.js';
 import { observeJourney, type JourneyOptions } from './browser/journey.js';
 import { publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
 import { redactText, validPageField } from '../../protocol/src/index.js';
@@ -35,8 +39,7 @@ type Visit = {
   page: Page;
   id: string;
   identity: BrowserIdentity;
-  visible: number | null;
-  elapsed: number;
+  snapshot: Partial<CaptureContext> | undefined;
 };
 function descriptor(input: PageDescriptor | undefined): Page | undefined {
   if (!input) return;
@@ -51,43 +54,63 @@ function descriptor(input: PageDescriptor | undefined): Page | undefined {
     return;
   return { pageKey, contentId, route };
 }
-function visibleNow() {
-  return typeof document === 'undefined' || document.visibilityState !== 'hidden'
-    ? performance.now()
-    : null;
-}
 export function trackPages(
   options: BrowserOptions,
   client: BrowserClient,
+  deliveries: ReturnType<typeof createPageDeliveries>,
+  snapshot: () => Partial<CaptureContext> | undefined,
   touch: () => void,
   optionsJourney?: JourneyOptions,
 ) {
-  let tabId = crypto.randomUUID();
-  let sequence = 0;
-  let active: Visit | undefined;
+  const session = createPageSession<Visit, Page>({
+    resume: touch,
+    minimumDuration: options.events?.page_leave?.duration_ms?.minimum,
+    checkpoint(_visit, duration_ms) {
+      if (options.checkpointOnHide && !emitting) emit('page_checkpoint', { duration_ms });
+    },
+    leave(_visit, duration_ms, reason, next) {
+      deliveries.drain();
+      let evidence: TrackProperties | undefined;
+      emitting = true;
+      try {
+        controls(client)?.vitals?.forEach((stop) => stop());
+        evidence = journey?.end();
+      } finally {
+        emitting = false;
+      }
+      const rotating = reason === 'identity_change' || reason === 'session_rotate';
+      const withReason = declared('page_leave', 'leave_reason');
+      if (duration_ms !== undefined && options.autoPageLeave && (!rotating || withReason))
+        emit('page_leave', {
+          ...evidence,
+          duration_ms,
+          ...(withReason ? { leave_reason: reason } : {}),
+          ...(next && declared('page_leave', 'next_route') ? { next_route: next.route } : {}),
+        });
+      if (reason === 'pagehide') lifecycle.hide();
+    },
+  });
   const journey =
     optionsJourney &&
     typeof document !== 'undefined' &&
     document.documentElement &&
     typeof document.querySelectorAll === 'function'
-      ? observeJourney(client, optionsJourney, () => active)
+      ? observeJourney(client, optionsJourney, () => session.active)
       : undefined;
-  let initial = true;
+  const lifecycle = createPageLifecycle(journey?.nav);
   let suspended: Page | undefined;
   let stopNavigation: (() => void) | undefined;
   let staleTitle: string | undefined;
   let observer: MutationObserver | undefined;
   function updateTitle() {
+    const { active } = session;
     if (!active?.page.pageUrl || stopped || emitting) return;
     const next = title();
     if (next === staleTitle) return;
     staleTitle = undefined;
     if (!next || active.page.pageTitle === next) return;
     active.page.pageTitle = next;
-    const duration =
-      active.elapsed +
-      (active.visible === null ? 0 : Math.max(0, performance.now() - active.visible));
-    emit('page_checkpoint', { duration_ms: Math.round(duration) });
+    emit('page_checkpoint', { duration_ms: session.duration() });
   }
   let emitting = false,
     stopped = false;
@@ -96,69 +119,49 @@ export function trackPages(
     const schema = options.events?.[event];
     return !!schema && (!property || Object.hasOwn(schema, property));
   }
-  function emit(name: string, properties: TrackProperties) {
+  function emit(name: string, properties: TrackProperties, context?: CaptureContext) {
+    deliveries.drain();
     emitting = true;
     try {
-      return client.track(name, properties);
+      return client.track(name, properties, context);
     } finally {
       emitting = false;
     }
   }
-  function pause(visit: Visit) {
-    if (visit.visible === null) return;
-    visit.elapsed += Math.max(0, performance.now() - visit.visible);
-    visit.visible = null;
+  function view(properties: TrackProperties, occurredAt: Date) {
+    const details = !options.manualPages && deliveries.prepare(!session.active?.identity.userId);
+    if (!details) return emit('page_view', properties, { occurredAt });
+    deliveries.submit(() => {
+      if (stopped || !client.isEnabled()) return;
+      emit('page_view', properties, { ...details(), occurredAt });
+    });
+    return null;
   }
-  function close(reason: string, next?: Page) {
-    const visit = active;
-    if (!visit) return;
-    let evidence: TrackProperties | undefined;
-    emitting = true;
-    try {
-      evidence = journey?.end();
-    } finally {
-      emitting = false;
-    }
-    pause(visit);
-    if (options.autoPageLeave)
-      emit('page_leave', {
-        ...evidence,
-        duration_ms: Math.round(visit.elapsed),
-        ...(declared('page_leave', 'leave_reason') ? { leave_reason: reason } : {}),
-        ...(next && declared('page_leave', 'next_route') ? { next_route: next.route } : {}),
-      });
-    if (reason === 'pagehide') journey?.nav.hide(visit, tabId, sequence);
-    active = undefined;
-  }
-  function enter(page: Page, continuation = false, from?: string, link?: TrackProperties) {
+  function enter(page: Page, reason: PageTransition = 'navigation', from?: string) {
     if (stopped || !client.isEnabled()) return null;
-    if (!continuation) touch();
-    active = {
+    if (reason === 'navigation') touch();
+    const active = {
       page,
       id: crypto.randomUUID(),
       identity: client.getIdentity(),
-      visible: visibleNow(),
-      elapsed: 0,
+      snapshot: snapshot(),
     };
-    const first = initial;
-    initial = false;
-    if (first) {
-      const restored = journey?.nav.initial(active.identity, page.pageUrl);
-      if (restored?.entry) {
-        tabId = restored.entry.tab;
-        sequence = restored.entry.sequence;
-      }
-      link = restored?.properties;
-    }
+    const occurredAt = new Date();
+    session.begin(active);
+    const begin = lifecycle.prepare(active, reason);
+    const { first, arrival, segment } = begin(active.identity);
     if (options.autoPageView || options.manualPages) {
-      const result = continuation
+      const result = segment
         ? declared('page_segment')
-          ? emit('page_segment', options.mode === 'standard' ? (link ?? {}) : {})
+          ? emit('page_segment', options.mode === 'standard' ? segment : {}, { occurredAt })
           : null
-        : emit('page_view', {
-            ...(from && declared('page_view', 'from_route') ? { from_route: from } : {}),
-            ...link,
-          });
+        : view(
+            {
+              ...(from && declared('page_view', 'from_route') ? { from_route: from } : {}),
+              ...arrival,
+            },
+            occurredAt,
+          );
       if (!stopped) journey?.begin(first);
       return result;
     }
@@ -166,7 +169,7 @@ export function trackPages(
   }
   function navigate(next: Page | undefined) {
     if (stopped || emitting) return null;
-    const previous = active?.page;
+    const previous = session.active?.page;
     if (
       previous &&
       next &&
@@ -176,9 +179,9 @@ export function trackPages(
       previous.contentId === next.contentId
     )
       return null;
-    const link = active ? journey?.nav.arrive(active, next?.pageUrl) : undefined;
-    close('route_change', next);
-    if (next) return enter(next, false, previous?.route, link);
+    session.end('route_change', next);
+    if (next) return enter(next, 'navigation', previous?.route);
+    lifecycle.clear();
     return null;
   }
   function automatic() {
@@ -196,7 +199,7 @@ export function trackPages(
                   ? '/[redacted]'
                   : path,
             };
-      const previous = active?.page ?? suspended;
+      const previous = session.active?.page ?? suspended;
       if (page?.pageUrl && previous) {
         if (
           page.pageTitle === staleTitle ||
@@ -212,30 +215,22 @@ export function trackPages(
     }
     return navigate(page);
   }
-  function visibility() {
-    if (!active || emitting) return;
-    if (document.visibilityState === 'hidden') {
-      if (active.visible === null) return;
-      pause(active);
-      if (options.checkpointOnHide)
-        emit('page_checkpoint', { duration_ms: Math.round(active.elapsed) });
-    } else if (active.visible === null) active.visible = performance.now();
-  }
   function restore(event: PageTransitionEvent) {
-    if (!event.persisted || active) return;
+    if (!event.persisted || session.active) return;
     if (options.manualPages) {
       if (suspended) enter(suspended);
     } else automatic();
     suspended = undefined;
   }
   return {
+    get viewContext() {
+      return emitting ? session.active?.snapshot : undefined;
+    },
     get emitting() {
       return emitting;
     },
     start() {
       window.addEventListener('pageshow', restore);
-      if (typeof document !== 'undefined')
-        document.addEventListener('visibilitychange', visibility);
       if (!options.manualPages) {
         try {
           stopNavigation = watchBrowserNavigation(automatic);
@@ -263,46 +258,30 @@ export function trackPages(
       return navigate(descriptor(page));
     },
     hide() {
+      const { active } = session;
       if (!active || emitting) return;
       suspended = active.page;
-      close('pagehide');
+      session.end('pagehide');
     },
     request() {
+      const { active } = session;
       if (!active?.page.pageUrl || !journey || stopped || emitting) return;
       touch();
       return { page: active.id, trigger: journey.trigger() };
     },
     rotate(reason: 'identity_change' | 'session_rotate') {
+      const { active } = session;
       if (!active || emitting) return;
-      journey?.nav.clear();
-      const { page, identity, id } = active;
-      const next = client.getIdentity();
-      const login =
-        reason === 'identity_change' &&
-        !identity.userId &&
-        next.userId &&
-        next.deviceId === identity.deviceId &&
-        next.sessionId === identity.sessionId;
-      if (declared('page_leave', 'leave_reason')) close(reason);
-      else active = undefined;
-      enter(page, true, undefined, {
-        segment_reason:
-          reason === 'session_rotate'
-            ? 'session_rotate'
-            : login
-              ? 'login'
-              : next.userId
-                ? 'switch'
-                : 'logout',
-        ...(login ? { source_page_view_id: id } : {}),
-      });
+      const { page } = active;
+      session.end(reason);
+      enter(page, reason);
     },
     context(): Partial<CaptureContext> {
+      const { active } = session;
       if (!active) return { route: undefined };
       return {
         ...active.page,
-        tabId,
-        tabSeq: ++sequence,
+        ...lifecycle.context(),
         pageViewId: active.id,
         ...(emitting ? { userId: undefined, deviceId: undefined, ...active.identity } : {}),
       };
@@ -310,13 +289,11 @@ export function trackPages(
     stop() {
       stopped = true;
       journey?.stop();
-      active = undefined;
+      session.stop();
       suspended = undefined;
       observer?.disconnect();
       stopNavigation?.();
       window.removeEventListener('pageshow', restore);
-      if (typeof document !== 'undefined')
-        document.removeEventListener?.('visibilitychange', visibility);
     },
   };
 }

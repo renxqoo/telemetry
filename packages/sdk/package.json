@@ -1,13 +1,17 @@
 {
   "name": "@oneaster/telemetry",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "exports": {
     "./browser": "./src/browser.ts",
+    "./browser/analytics": "./src/browser/analytics.ts",
     "./browser/plugins": "./src/browser/plugins.ts",
     "./browser/visual": "./src/browser/visual.ts",
     "./browser/replay": "./src/browser/replay.ts",
+    "./analytics": "./src/analytics.ts",
+    "./requests": "./src/requests.ts",
+    "./identity/server": "./src/identity/server.ts",
     "./server": "./src/server.ts",
     "./react": "./src/react.tsx",
     "./next/client": "./src/next/client.ts",

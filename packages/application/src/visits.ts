@@ -1,3 +1,10 @@
+import {
+  comparePageStarts,
+  matchesPage,
+  pageIdentity,
+  pageTimeline,
+  precedes,
+} from '../../protocol/src/page-measurements.js';
 import { sha256Hex } from './security.js';
 import type { OperationalFact as Fact } from '../../storage-contract/src/index.js';
 import { pageUrl, type Definitions } from './definitions.js';
@@ -14,8 +21,14 @@ export function session(f: Fact) {
 }
 function key(f: Fact) {
   const c = f.context;
-  return c?.page_view_id && c.tab_id && c.session_id
-    ? JSON.stringify([f.service, c.device_id, c.session_id, c.tab_id, c.page_view_id])
+  const scope = c?.session_id ? JSON.stringify([f.service, c.device_id, c.session_id]) : undefined;
+  return pageIdentity(scope, c?.tab_id, c?.page_view_id);
+}
+export function leaveReason(end: Fact) {
+  const reason = end.properties.leave_reason;
+  return typeof reason === 'string' &&
+    ['pagehide', 'route_change', 'session_rotate', 'identity_change', 'unmount'].includes(reason)
+    ? reason
     : null;
 }
 export function duration(f: Fact) {
@@ -123,13 +136,8 @@ function compareTab(a: Fact, b: Fact) {
     (a.context?.tab_seq ?? 0) - (b.context?.tab_seq ?? 0)
   );
 }
-function precedes(a: Fact, b: Fact) {
-  const first = a.context?.tab_seq;
-  const second = b.context?.tab_seq;
-  return (
-    a.occurred_at <= b.occurred_at &&
-    (first === undefined || second === undefined || first < second)
-  );
+export function moment(f: Fact) {
+  return { at: Date.parse(f.occurred_at), sequence: f.context?.tab_seq };
 }
 type PageEvent = Pick<Fact, 'kind' | 'source' | 'name'>;
 export function isVisitStart(f: PageEvent, rules: VisitRules) {
@@ -145,30 +153,20 @@ export function durationEvidence(f: PageEvent, rules: VisitRules) {
   if (rules.leave.includes(f.name)) return 'leave';
 }
 function reconcile(v: Visit, rules: VisitRules) {
-  let floor: number | null = null;
   v.related.sort(compareTab);
-  let seq = v.start.context?.tab_seq;
-  for (const f of v.related) {
+  const timeline = pageTimeline(moment(v.start), v.related, (f) => {
     const evidence = durationEvidence(f, rules);
-    if (!evidence) continue;
-    const current = f.context?.tab_seq;
-    if (current !== undefined && seq !== undefined && current <= seq) v.status = 'conflict';
-    if (current !== undefined) seq = current;
-    const n = duration(f);
-    const elapsed = Date.parse(f.occurred_at) - Date.parse(v.start.occurred_at);
-    if (n === null || n > elapsed + 1 || n < (floor ?? 0) || v.terminal || elapsed < 0) {
-      v.status = 'conflict';
-      continue;
-    }
-    if (evidence === 'checkpoint') floor = n;
-    else v.terminal = f;
-  }
-  if (v.status === 'conflict') {
-    v.terminal = undefined;
+    if (!evidence) return;
+    return { ...moment(f), leave: evidence === 'leave', duration: f.properties.duration_ms };
+  });
+  if (!timeline || v.status === 'conflict') {
+    v.status = 'conflict';
     return;
   }
+  const { floor, terminal } = timeline;
+  if (terminal) v.terminal = terminal;
   if (v.terminal) {
-    const reason = v.terminal.properties.leave_reason;
+    const reason = leaveReason(v.terminal);
     v.status =
       v.continuation || reason === 'identity_change' || reason === 'session_rotate'
         ? 'interrupted'
@@ -211,10 +209,11 @@ export function reconstruct(
     const continuation = f.name === 'page_segment';
     if (previous) {
       previous.status = 'conflict';
-      if (previous.continuation === continuation) {
-        const order = compareTab(previous.start, f) || previous.start.id.localeCompare(f.id);
-        if (order <= 0) continue;
-      } else if (continuation) continue;
+      const order = comparePageStarts(
+        { ...moment(previous.start), name: previous.start.name, id: previous.start.id },
+        { ...moment(f), name: f.name, id: f.id },
+      );
+      if (order <= 0) continue;
     }
     const page = identify(f);
     const v: Visit = {
@@ -270,14 +269,9 @@ export function reconstruct(
       }
       continue;
     }
-    const ctx = f.context,
-      a = v.start.context;
     if (
-      (ctx?.content_id && ctx.content_id !== a?.content_id) ||
-      (ctx?.page_key && ctx.page_key !== a?.page_key) ||
-      (!serverView && ctx?.route && ctx.route !== a?.route) ||
-      (!serverView && ctx?.page_url && ctx.page_url !== a?.page_url) ||
-      (serverView ? f.occurred_at < v.start.occurred_at : !precedes(v.start, f))
+      !matchesPage(v.start.context, f.context, !!serverView) ||
+      (serverView ? f.occurred_at < v.start.occurred_at : !precedes(moment(v.start), moment(f)))
     ) {
       if (evidence) v.status = 'conflict';
       if (inWindow(f)) unassigned.push(f);
@@ -290,7 +284,7 @@ export function reconstruct(
     const end = v.terminal;
     if (end)
       v.related = v.related.filter((f) => {
-        if (f.source !== 'browser' || f === end || precedes(f, end)) return true;
+        if (f.source !== 'browser' || f === end || precedes(moment(f), moment(end))) return true;
         if (inWindow(f)) unassigned.push(f);
         return false;
       });

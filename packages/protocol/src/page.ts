@@ -1,4 +1,4 @@
-import { utf8Bytes } from './schema.js';
+import { utf8Bytes } from './bytes.js';
 import { redactText } from './redact.js';
 export function validPageField(key: 'page_key' | 'content_id', value: unknown): value is string {
   return (

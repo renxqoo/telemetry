@@ -213,9 +213,13 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
         { context: { device_id: blocked } },
         { context: { device_id: staffDevice } },
         { context: { user_id: 'operator' } },
-        ...browser.map((context) => ({
+        ...browser.map((context, i) => ({
           context: {
             ...context,
+            user_agent:
+              i % 2
+                ? 'Mozilla/5.0 (Linux; Android 14; CUBOT/1.0) Mobile Chrome/133'
+                : 'Mozilla/5.0 Robot/2.0 Chrome/132',
             page_url: 'https://app.example.com/',
             page_title: 'Product',
             tab_seq: 1,
@@ -242,6 +246,43 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
         { name: 'deploy.probe' },
         { properties: { traffic_type: 'internal' }, context: { user_id: 'staff' } },
       ]);
+      const historical = [
+        'Googlebot/2.1',
+        'Mozilla/5.0 HEADLESSCHROME/132',
+        'Chrome-Lighthouse',
+        'GPTBot/1.1',
+        'ClaudeBot/1.0',
+        'PerplexityBot/1.0',
+        'Mozilla/5.0 (compatible; OAI-SearchBot/1.0)',
+        'Baiduspider/2.0',
+      ];
+      await makeStore('collector').writer.appendBatch(
+        {
+          scope: {
+            projectId: settings.projects[0]!.id,
+            environment: 'production',
+            service: 'web',
+            source: 'browser',
+            release: '1',
+            buildId: '1',
+            policyVersion: '1',
+            retentionDays: 30,
+            receiptDays: 7,
+          },
+          events: historical.map((user_agent) => ({
+            digest: sha256Hex(user_agent),
+            payload: {
+              id: randomUUID(),
+              kind: 'event',
+              name: 'visit',
+              occurred_at: now,
+              properties: {},
+              context: { device_id: randomUUID(), user_agent, device_type: 'desktop' },
+            },
+          })),
+        },
+        operation(),
+      );
       const read = async (body: Record<string, unknown>) => {
         const r = await inject(query, {
           method: 'POST',
@@ -280,9 +321,13 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
         .soft(await read({ group_by: ['page_url'] }))
         .toContainEqual(expect.objectContaining({ page_title: 'Product' }));
       expect.soft(total.event_count).toBe(n + 3);
-      expect
-        .soft((await inspect('governance')).collection)
-        .toMatchObject({ events: n + 11, internal: 5, test: 2, automated: 1, included: n + 3 });
+      expect.soft((await inspect('governance')).collection).toMatchObject({
+        events: n + 11 + historical.length,
+        internal: 5,
+        test: 2,
+        automated: 1 + historical.length,
+        included: n + 3,
+      });
       expect.soft(JSON.stringify(await inspect('inventory'))).toContain('deploy.probe');
       expect
         .soft((await read({ metric: 'avg', metric_property: 'amount' }))[0].value)

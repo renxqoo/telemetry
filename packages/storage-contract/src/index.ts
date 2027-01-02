@@ -844,6 +844,7 @@ export interface ProfileMutationInput {
   userId: string;
   deviceId?: string;
   unlink?: true;
+  initialBinding?: true;
   set?: Properties;
   setOnce?: Properties;
   increment?: Record<string, number>;

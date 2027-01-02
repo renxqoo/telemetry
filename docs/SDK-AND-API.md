@@ -139,7 +139,7 @@ await telemetry.close({ timeoutMs: 2000 });
 
 每事件从首次发送开始最多 5 次 HTTP 尝试、总重试预算 60 秒，指数退避加抖动，单次等待上限 16 秒。超过队列或重试预算的未确认事件允许丢失；这是 SDK 明确能力边界，不计为服务端已确认事件丢失。
 
-`flush` 返回 `acknowledgedIds`、`pendingIds`、`droppedCount` 和 `timedOut`。只有完整校验过成功响应的 ID 才进入 acknowledged；离页 `keepalive` 补发只进入未知送达状态，不算已确认。close 截止后释放剩余内存，记录未确认丢弃数量。
+`flush` 返回 `acknowledgedIds`、`pendingIds`、`droppedCount` 和 `timedOut`。只有完整校验过成功响应的 ID 才进入 acknowledged；离页 `keepalive` 补发只进入未知送达状态，不算已确认。close 截止后释放剩余内存。开启离线队列时，浏览器明确离线则暂停发送，联网后恢复。已持久化的未确认记录可在下次初始化时按原身份和剩余预算重试，重建实例不会重新计时。停用采集会清空对应待发队列。
 
 ## 4. 接收 API、成功与重试
 
@@ -250,11 +250,13 @@ v1 分页与导出始终采用 live-pagination，不提供跨页严格快照。�
 
 ### 项目报表
 
-工作台的项目报表使用 `GET /v1/analytics/project-report`，参数为 `environment`、`from`、`to` 和可选 `as_of`。时间统一传 UTC 毫秒格式（例如 `2026-01-01T00:00:00.000Z`）。即使未绑定模块也会校验时间范围。调用账号须有 `read:events` 和模块声明的全部服务权限。统计区间左闭右开，最长 31 天。未指定 `as_of` 且区间跨越服务器当前时刻时，统计终点与入库截止均取服务器当前时刻，工作台会提示截断。完全在未来的区间、原始跨度超限或显式指定未来快照均拒绝。按入库时间读取从起点到截止时刻之前的 event，截止在统计终点至其后七天之间，默认取当前时间与终点后七天的较早值。模块负责按发生时间筛选和聚合。扫描上限 64 MiB，结果上限 4 MiB，超限可缩短时段或在工作台取消勾选「包含统计期结束后补到的事件」，此时截止时间等于统计终点。表格按原始文本和数值展示、搜索。响应含 `report`、`as_of`、`outside_retention`，未配置时只返回 `{"report":null}`。
+工作台的项目报表使用 `GET /v1/analytics/project-report`，参数为 `environment`、`from`、`to` 和可选 `as_of`。时间统一传 UTC 毫秒格式（例如 `2026-01-01T00:00:00.000Z`）。即使未绑定模块也会校验时间范围。调用账号须有 `read:events` 和模块声明的全部服务权限。统计区间左闭右开，最长 31 天。未指定 `as_of` 且区间跨越服务器当前时刻时，统计终点与入库截止均取服务器当前时刻，工作台会提示截断。完全在未来的区间、原始跨度超限或显式指定未来快照均拒绝。按入库时间读取从起点到截止时刻之前的 event，截止在统计终点至其后七天之间，默认取当前时间与终点后七天的较早值。模块负责按发生时间筛选和聚合。扫描上限 64 MiB，结果上限 4 MiB，超限可缩短时段或在工作台取消勾选「包含统计期结束后补到的事件」，此时截止时间等于统计终点。表格按原始文本和数值展示、搜索。服务端 SDK 的 `readProjectReport` 与工作台共用该接口。响应含 `report`、实际统计区间 `from`、`to`、入库截止 `as_of`、`excluded` 和 `outside_retention`，未配置时只返回 `{"report":null}`。
 
 在查询服务配置 `TELEMETRY_PROJECT_REPORTS`，值为 JSON 数组，每项指定 `project_id`（UUID）、`environment` 与 `module`（本机 ESM 文件绝对路径）。每个项目和环境最多绑定一个模块。部署人员只应安装受审查的只读文件。模块拥有查询进程的执行权限，无沙箱隔离。配置变更后须重启查询进程，删除绑定并重启可停用。请求不能提供代码或文件路径。
 
-模块导出 `sources` 数组，每项为 `{service, source}`，来源为 browser 或 server。模块必须自行限制运算量，同步执行期间无法被计时器抢占，超过请求期限的结果会被丢弃。同步纯函数 `generate(events, {from, to, asOf})` 接收事件信封数组与毫秒时间戳。返回 `{title, summary, notices, sections}`。summary 为标题和值的二元组数组，notices 为字符串数组，sections 为含标题 title、可选说明 note、列名数组 columns 与等宽行数组 rows 的表格数组。单元格只接受文本、数字或 null。模块仅输出聚合信息，不输出原始标识、私人属性或可执行内容。
+浏览器 SDK 使用 WebDriver、已知自动化品牌与 UA 中的独立标识判断自动化流量。明确的爬虫即使自称兼容 Chrome，浏览器仍归为 Bot。HeadlessChrome 和 Lighthouse 保留能识别的浏览器家族。Collector 也核对浏览器请求头和已有事件 UA，命中时将设备标为 bot 并移除匿名指纹，不把请求头内容复制到事件。统计时同一套标识规则可识别保留了 UA 的历史浏览器事件。仅有相似的设备名称、同账号或相同指纹都不能推断为自动化。已标记的流量仍保留在原始记录和质量统计中。
+
+模块导出 `sources` 数组，每项为 `{service, source}`，来源为 browser 或 server。模块可导出同步纯函数 `trafficKey(event)`，为同一业务事实返回稳定的非空字符串，无法关联时返回 `null`。查询服务在整个入库快照内按来源、服务与事件 ID 传播排除标记，再按业务键排除相关记录，并将排除标记传回同一事件缺少业务键的副本。规则覆盖不同分页中的重试和请求两端。`generate` 仅收到保留的事件。响应 `excluded` 按原始事件统计各类排除条数。模块必须自行限制运算量，同步执行期间无法被计时器抢占，超过请求期限的结果会被丢弃。同步纯函数 `generate(events, {from, to, asOf})` 接收事件信封数组与毫秒时间戳。返回 `{title, summary, notices, sections}`。summary 为标题和值的二元组数组，notices 为字符串数组，sections 为含标题 title、可选说明 note、列名数组 columns 与等宽行数组 rows 的表格数组。单元格只接受文本、数字或 null。模块仅输出聚合信息，不输出原始标识、私人属性或可执行内容。
 
 ## 6. CLI 与版本演进
 

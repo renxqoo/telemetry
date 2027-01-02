@@ -4,15 +4,16 @@ import {
   type ReplayEnvelope,
   type ReplayFrame,
 } from '../../../protocol/src/replay.js';
-import { utf8Bytes } from '../../../protocol/src/schema.js';
-import { resolveInternalClient } from '../adapters.js';
+import { utf8Bytes } from '../../../protocol/src/bytes.js';
+import { permitted, resolveInternalClient } from '../adapters.js';
 import type { BrowserClient } from '../types.js';
 import { captureLayout, observeReplay } from './replay-capture.js';
 import { replayUploader, type ReplayPart } from './replay-upload.js';
 
 export interface SessionReplayOptions {
-  consent: true;
+  consent: true | (() => boolean);
   visual?: boolean;
+  deviceId?: string;
   flushIntervalMs?: number;
   layoutIntervalMs?: number;
   moveIntervalMs?: number;
@@ -56,7 +57,9 @@ export function startSessionReplay(
   client: BrowserClient,
   options: SessionReplayOptions,
 ): SessionReplay {
-  if (options?.consent !== true) throw new Error('Session replay requires explicit consent');
+  const consent = options?.consent;
+  const authorized = () => consent === true || permitted(consent);
+  if (!authorized()) throw new Error('Session replay requires explicit consent');
   if (typeof window === 'undefined' || typeof document === 'undefined' || !document.documentElement)
     throw new Error('Session replay requires a browser document');
   const active = resolveInternalClient(client)?.browserSession;
@@ -68,11 +71,12 @@ export function startSessionReplay(
   const layoutIntervalMs = interval(options.layoutIntervalMs ?? 250, 100);
   const moveIntervalMs = interval(options.moveIntervalMs ?? 50, 16);
   const { config } = session;
-  const { sessionId, deviceId, userId } = client.getIdentity();
+  const { sessionId, deviceId: initialDevice, userId } = client.getIdentity();
+  const deviceId = options.deviceId ?? initialDevice;
   const replayId = crypto.randomUUID();
   const delivery = new AbortController();
   const capture = new AbortController();
-  const upload = replayUploader(config, replayId, delivery.signal);
+  const upload = replayUploader(config, replayId, delivery.signal, current);
   function envelope(seq: number, frames: ReplayFrame[]): ReplayEnvelope {
     return {
       schema_version: '1',
@@ -139,13 +143,18 @@ export function startSessionReplay(
     stopCapture();
     delivery.abort();
   }
+  function current() {
+    if (delivery.signal.aborted) return false;
+    if (!authorized()) discard('revoked', 'consent_revoked');
+    return !delivery.signal.aborted;
+  }
   function checkIdentity(change?: 'disabled' | 'closed') {
     if (change) return discard('revoked', change);
     if (!client.isEnabled()) return discard('revoked', 'disabled');
     const current = client.getIdentity();
     if (
       current.userId !== userId ||
-      current.deviceId !== deviceId ||
+      current.deviceId !== initialDevice ||
       current.sessionId !== sessionId
     )
       discard('revoked', 'identity_changed');
@@ -178,7 +187,7 @@ export function startSessionReplay(
     running ??= Promise.resolve().then(drain);
   }
   function finish(why?: ReplayDiagnostics['reason'], keepalive = false) {
-    if (state !== 'recording') return;
+    if (state !== 'recording' || !current()) return;
     if (why !== 'queue_limit' && why !== 'chunk_limit') flushLayout?.();
     if (state !== 'recording') return;
     state = 'stopping';
@@ -189,7 +198,7 @@ export function startSessionReplay(
   }
   function flush(keepalive = false) {
     if (keepalive) for (const part of parts) part.keepalive = true;
-    if (state !== 'recording' || !frames.length) return;
+    if (state !== 'recording' || !current() || !frames.length) return;
     if (acknowledgedChunks + parts.length === replayLimits.chunks - 1)
       finish('chunk_limit', keepalive);
     else if (parts.length === maxBuffered - 1) finish('queue_limit', keepalive);
@@ -215,7 +224,7 @@ export function startSessionReplay(
   }
   session.notify = checkIdentity;
   checkIdentity();
-  if (capture.signal.aborted) throw new Error('Replay identity changed during setup');
+  if (!current()) throw new Error('Replay identity or consent changed during setup');
   try {
     emit(initial);
     if (document.visibilityState === 'hidden') emit({ type: 'hidden', t: 0 });
@@ -225,6 +234,7 @@ export function startSessionReplay(
       initial,
       visual,
       signal: capture.signal,
+      current,
       layoutIntervalMs,
       moveIntervalMs,
       now,

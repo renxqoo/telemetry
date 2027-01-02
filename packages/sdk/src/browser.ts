@@ -1,22 +1,21 @@
+import { captureSource, createAttribution } from './browser/attribution.js';
+import { createPageDeliveries } from './browser/details.js';
+import { observeBrowserErrors } from './browser/error-listeners.js';
 import { trackPages } from './pages.js';
 import { configuration } from './config.js';
 import { createClient } from './core.js';
+import { captureAdapted, forwardLogs, registerClient, resolveInternalClient } from './adapters.js';
 import {
-  captureAdapted,
-  forwardLogs,
-  registerClient,
-  registerClientResolver,
-  resolveInternalClient,
-} from './adapters.js';
-import {
+  browserScope,
   createBrowserIdentityManager,
   createLocalQueueStorage,
-  createUtmTracker,
   readDynamicBrowserContext,
   readStaticBrowserContext,
 } from './browser-env.js';
 import {
   getDefaultBrowserClient,
+  pendingDefaultControls,
+  registerDefaultBrowserFacade,
   setDefaultBrowserClient,
   setPendingDefaultUser,
 } from './singleton.js';
@@ -57,15 +56,13 @@ export type {
 } from './types.js';
 
 interface Subscription {
-  captureGlobalErrors: boolean;
-  capture: (error: unknown, mechanism: 'window_error' | 'unhandled_rejection') => void;
   visibility: (pageHide: boolean) => void;
 }
 interface ListenerRegistry {
   groups: Map<string, Subscription[]>;
   remove: () => void;
 }
-const registryKey = Symbol.for('oneaster.telemetry.browser.listeners.v1');
+const registryKey = Symbol.for('oneaster.telemetry.browser.visibility');
 
 function listen(
   client: BrowserClient,
@@ -79,21 +76,6 @@ function listen(
   let registry = target[registryKey];
   if (!registry) {
     const groups = new Map<string, Subscription[]>();
-    function dispatch(error: unknown, mechanism: 'window_error' | 'unhandled_rejection'): void {
-      for (const subscriptions of groups.values()) {
-        let current: Subscription | undefined;
-        for (let index = subscriptions.length - 1; index >= 0; index -= 1) {
-          if (subscriptions[index]!.captureGlobalErrors) {
-            current = subscriptions[index];
-            break;
-          }
-        }
-        current?.capture(error, mechanism);
-      }
-    }
-    const onError = (event: ErrorEvent) => dispatch(event.error, 'window_error');
-    const onRejection = (event: PromiseRejectionEvent) =>
-      dispatch(event.reason, 'unhandled_rejection');
     const onPageHide = () => {
       for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility(true);
     };
@@ -101,16 +83,12 @@ function listen(
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden')
         for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility(false);
     };
-    window.addEventListener('error', onError);
-    window.addEventListener('unhandledrejection', onRejection);
     window.addEventListener('pagehide', onPageHide);
     if (typeof document !== 'undefined')
       document.addEventListener('visibilitychange', onVisibility);
     registry = {
       groups,
       remove() {
-        window.removeEventListener('error', onError);
-        window.removeEventListener('unhandledrejection', onRejection);
         window.removeEventListener('pagehide', onPageHide);
         if (typeof document !== 'undefined')
           document.removeEventListener('visibilitychange', onVisibility);
@@ -119,11 +97,14 @@ function listen(
     };
     target[registryKey] = registry;
   }
+  const stopErrors = captureGlobalErrors
+    ? observeBrowserErrors(key, {
+        exception: (error, mechanism) => {
+          captureAdapted(client, error, undefined, mechanism, false);
+        },
+      })
+    : undefined;
   const subscription: Subscription = {
-    captureGlobalErrors,
-    capture: (error, mechanism) => {
-      captureAdapted(client, error, undefined, mechanism, false);
-    },
     visibility: (pageHide) => {
       if (pageHide) flushPageLeave();
       internal.supplementWithKeepalive();
@@ -133,6 +114,7 @@ function listen(
   subscriptions.push(subscription);
   registry.groups.set(key, subscriptions);
   return () => {
+    stopErrors?.();
     const index = subscriptions.indexOf(subscription);
     if (index >= 0) subscriptions.splice(index, 1);
     if (subscriptions.length === 0) registry.groups.delete(key);
@@ -140,13 +122,6 @@ function listen(
   };
 }
 
-function browserScope(config: Pick<ReturnType<typeof configuration>, 'endpoints' | 'envelope'>) {
-  return JSON.stringify([
-    config.endpoints,
-    config.envelope.project_key,
-    config.envelope.environment,
-  ]);
-}
 function startBrowserClient(options: BrowserOptions, asDefault: boolean): BrowserClient {
   if (options.manualPages && (options.autoPageView || options.resolvePage))
     throw new Error('Choose automatic or manual page tracking');
@@ -181,21 +156,11 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     config.debug !== 'dry_run' &&
     persistence === 'localStorage' &&
     typeof window !== 'undefined';
-  const queuePersistence = useOfflineQueue
-    ? createLocalQueueStorage(
-        JSON.stringify([
-          scope,
-          config.envelope.service,
-          config.envelope.release,
-          config.envelope.build_id,
-          config.mode,
-        ]),
-      )
-    : undefined;
+  const queuePersistence = useOfflineQueue ? createLocalQueueStorage(config) : undefined;
   const internal = createClient(config, queuePersistence);
   const session: NonNullable<InternalClient['browserSession']> = {
     config,
-    controls: { clicks: 0, exposures: 0 },
+    controls: asDefault ? pendingDefaultControls() : { exposures: 0 },
     plugins: new Map(),
     track: internal.captureInteraction,
   };
@@ -203,6 +168,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     for (const stop of session.plugins.values()) stop();
   }
   internal.onClose(stopPlugins);
+  internal.onClose(() => session.controls?.clicks?.stop());
   internal.browserSession = session;
   internal.onClose(() => session.notify?.('closed'));
   const enableDeviceId = config.mode === 'standard' || options.persistence !== undefined;
@@ -213,7 +179,9 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     enableDeviceId,
     sessionTimeoutMs: options.sessionTimeoutMs,
   });
-  const utmTracker = autoContext ? createUtmTracker(persistence, scope) : undefined;
+  const attribution = createAttribution(
+    persistence === 'localStorage' ? '__oa_telemetry_source:' + scope : undefined,
+  );
   let userId = options.initialUserId;
 
   function getIdentity(): BrowserIdentity {
@@ -226,19 +194,35 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
   }
 
   let pages: ReturnType<typeof trackPages> | undefined;
+  const deliveries = createPageDeliveries(
+    () => ({
+      endpoint: new URL(config.endpoints[0]!, window.location.href).origin,
+      credential: config.envelope.project_key,
+      environment: config.envelope.environment,
+    }),
+    options.browserDetails,
+  );
   function refreshSession() {
     const previous = identityManager.getSessionId();
     if (identityManager.touchSession() !== previous) pages?.rotate('session_rotate');
     session.notify?.();
   }
   const staticContext = autoContext ? readStaticBrowserContext(options.platform) : undefined;
+  function snapshot() {
+    if (!staticContext) return;
+    const { tags } = attribution(identityManager.getSessionId(), captureSource());
+    return { ...readDynamicBrowserContext(staticContext), ...tags };
+  }
   internal.setContextProvider((interaction) => {
     if (!internal.isEnabled()) return {};
-    if (!pages?.emitting) refreshSession();
+    if (!pages?.emitting) {
+      deliveries.drain();
+      refreshSession();
+    }
     return {
       ...(interaction
         ? { deviceType: staticContext?.deviceType }
-        : staticContext && readDynamicBrowserContext(staticContext, utmTracker)),
+        : (pages?.viewContext ?? snapshot())),
       ...getIdentity(),
       ...pages?.context(),
     };
@@ -258,8 +242,14 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
     trackTimerPause: internal.trackTimerPause,
     trackTimerResume: internal.trackTimerResume,
     trackTimerEnd: internal.trackTimerEnd,
-    flush: internal.flush,
-    close: internal.close,
+    flush(options) {
+      deliveries.drain();
+      return internal.flush(options);
+    },
+    close(options) {
+      deliveries.drain();
+      return internal.close(options);
+    },
     getDiagnostics: internal.getDiagnostics,
     setEnabled(enabled) {
       const before = internal.isEnabled();
@@ -324,6 +314,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
   registerClient(client, internal);
   internal.onClose(identityManager.observeDevice(() => client.reset()));
   function stopPageTracking() {
+    deliveries.drain();
     pages?.stop();
     pages = undefined;
   }
@@ -340,10 +331,9 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
       pages = trackPages(
         pageOptions,
         client,
-        () => {
-          identityManager.touchSession();
-          session.notify?.();
-        },
+        deliveries,
+        snapshot,
+        refreshSession,
         automatic && pageOptions.autoPageView && options.autoJourney !== false
           ? {
               owner: session.controls!,
@@ -507,4 +497,4 @@ export const telemetry: DefaultTelemetry = {
   },
 };
 
-registerClientResolver(telemetry, () => getDefaultBrowserClient() ?? undefined);
+registerDefaultBrowserFacade(telemetry);

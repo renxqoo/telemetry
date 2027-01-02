@@ -1,3 +1,4 @@
+import { setBrowserField } from '../../protocol/src/browser-info.js';
 import { publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
 import {
   clipUtf8,
@@ -108,6 +109,7 @@ export function safeProperties(
 export function normalizeContext(
   input: CaptureContext | undefined,
   defaults?: Partial<CaptureContext>,
+  browserDetails?: boolean,
 ): { context: EventContext; truncated: boolean } {
   const result: EventContext = {};
   const pageUrl = read(input, 'pageUrl') ?? defaults?.pageUrl;
@@ -168,6 +170,7 @@ export function normalizeContext(
   let rawSpan: string | undefined;
   let rawTrace: string | undefined;
   for (const [key, wireKey, maximum] of mappings) {
+    if (key === 'viewport' && browserDetails === false) continue;
     let value: unknown;
     if (key === 'traceId') value = useActiveTrace ? defaults?.traceId : traceId;
     else if (key === 'spanId') value = useActiveTrace ? defaults?.spanId : spanId;
@@ -179,7 +182,8 @@ export function normalizeContext(
     if (key === 'traceId') rawTrace = value;
     if (key === 'deviceType') {
       if (!validDeviceTypes.has(value)) throw new Error('Invalid capture context');
-      result.device_type = value as EventContext['device_type'];
+      result.device_type =
+        defaults?.deviceType === 'bot' ? 'bot' : (value as EventContext['device_type']);
       continue;
     }
     if (key === 'platform') {
@@ -236,6 +240,14 @@ export function normalizeContext(
       throw new Error('Invalid span context');
     result.span_id = rawSpan.toLowerCase();
     result.trace_id = rawTrace.toLowerCase();
+  }
+  const details = browserDetails && read(input, 'browserInfo');
+  if (details && typeof details === 'object') {
+    for (const key of Object.keys(details)) {
+      if (key === 'browser_fingerprint' && (result.user_id || result.device_type === 'bot'))
+        continue;
+      setBrowserField(result, key, read(details, key));
+    }
   }
   return { context: result, truncated };
 }

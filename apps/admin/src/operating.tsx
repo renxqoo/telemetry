@@ -23,6 +23,7 @@ import {
   rate,
   states,
   PageRows,
+  anonymousEstimate,
   PageNumbers,
   GoalRows,
   JourneyRows,
@@ -675,8 +676,17 @@ function Results({ data, report, body }: { data: Row; report: string; body: Row 
           <h3>浏览来源</h3>
           <DataTable
             rows={data.channels}
-            cols="channel views visitors sessions"
-            headers={{ channel: 'UTM 来源', views: '浏览', visitors: '主体', sessions: '会话' }}
+            cols="channel views visitors anonymous_visitor_estimate sessions"
+            headers={{
+              channel: 'UTM 来源',
+              views: '浏览',
+              visitors: '访客数',
+              anonymous_visitor_estimate: '匿名访客估算',
+              sessions: '会话',
+            }}
+            format={(key, row) =>
+              key === 'anonymous_visitor_estimate' ? anonymousEstimate(row) : undefined
+            }
             open={(r) => r.channel && go('indicators', { ...filter, channel: r.channel })}
           />
         </>

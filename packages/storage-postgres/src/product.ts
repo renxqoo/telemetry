@@ -3529,6 +3529,7 @@ FROM summary s`,
               input.unlink ?? false,
               JSON.stringify({
                 actor: input.actorKeyId,
+                initial_binding: input.initialBinding,
                 add: input.add,
                 remove: input.remove,
                 expires: input.expires,
@@ -3537,6 +3538,8 @@ FROM summary s`,
             value,
           );
         } catch (error) {
+          if (error instanceof Error && error.message.includes('device_binding_conflict'))
+            throw new StoreError('event_conflict');
           if (error instanceof Error && error.message.includes('profile_limit_exceeded')) {
             throw new StoreError('payload_too_large');
           }

@@ -314,3 +314,33 @@ describe('protocol redaction, DSN, stack parsing, and standard trace projection'
     );
   });
 });
+
+it('refuses malformed browser fields, sensitive user agents and signed-in or automated fingerprints', () => {
+  const event = {
+    id: crypto.randomUUID(),
+    kind: 'event',
+    name: 'page_viewed',
+    occurred_at: new Date().toISOString(),
+    properties: {},
+  };
+  const browser_fingerprint = 'b'.repeat(64);
+  for (const context of [
+    { browser_fingerprint, user_id: 'customer' },
+    { browser_fingerprint, device_type: 'bot' },
+    { browser_fingerprint: 'b'.repeat(63) },
+    { user_agent: 'a'.repeat(1025) },
+    { user_agent: 'Client test@example.org' },
+    { user_agent: 'Browser\nfailed' },
+    { browser_version: 'Unknown' },
+    { pixel_ratio: 0 },
+    { time_zone: 'not a time zone' },
+    { screen: '1920x0' },
+    { device_memory_gb: -1 },
+    { cpu_cores: 0.1 },
+    { network_type: '10g' },
+    { effective_connection: 'wifi' },
+    { browser_language: 'xx?' },
+    { os_version: 'x64' },
+  ])
+    expect(() => validateEvent({ ...event, context })).toThrow('invalid_event');
+});

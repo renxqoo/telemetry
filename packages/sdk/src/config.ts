@@ -24,6 +24,7 @@ import type {
   ServerOptions,
 } from './types.js';
 
+export const maximumRetryBudgetMs = 60000;
 export const maximumTimerDelayMs = 2 ** 31 - 1;
 
 const defaults: Limits = {
@@ -34,7 +35,7 @@ const defaults: Limits = {
   batchBytes: 32768,
   flushIntervalMs: 1000,
   maxAttempts: 5,
-  retryBudgetMs: 60000,
+  retryBudgetMs: maximumRetryBudgetMs,
   retryBaseMs: 1000,
   retryMaxMs: 16000,
   requestTimeoutMs: 10000,
@@ -61,6 +62,7 @@ export interface Configuration {
   safeMessages: Readonly<Record<string, string>>;
   sampleRate: { event: number; error: number; log: number };
   eventFilter?: CommonOptions['eventFilter'];
+  browserDetails?: BrowserOptions['browserDetails'];
   compression: Compression;
   limits: Limits;
   transport: typeof fetch;
@@ -202,7 +204,7 @@ export function configuration(
     limits.batchSize > 20 ||
     limits.batchBytes > 32768 ||
     limits.maxAttempts > 5 ||
-    limits.retryBudgetMs > 60000 ||
+    limits.retryBudgetMs > maximumRetryBudgetMs ||
     limits.retryMaxMs > 16000
   )
     throw new Error('Telemetry limit exceeds protocol bounds');
@@ -265,6 +267,7 @@ export function configuration(
     safeMessages,
     sampleRate,
     eventFilter: options.eventFilter,
+    browserDetails: source === 'browser' ? options.browserDetails : undefined,
     compression,
     limits,
     transport,

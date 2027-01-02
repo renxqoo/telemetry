@@ -19,7 +19,7 @@ async function files(directory: string): Promise<string[]> {
   ).flat();
 }
 function sdkServerPath(relative: string): boolean {
-  return /^(?:src\/)?(?:(?:next\/)?server(?:-client)?(?:\.[cm]?[jt]sx?)?$|tracing\/)/.test(
+  return /^(?:src\/)?(?:(?:(?:next|identity)\/)?server(?:-client)?(?:\.[cm]?[jt]sx?)?$|tracing\/)/.test(
     relative.split(path.sep).join('/'),
   );
 }

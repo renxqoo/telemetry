@@ -339,3 +339,25 @@ it('empty periods have no field missing rate or type drift but keep real volume 
     { runs: 9 },
   );
 });
+
+it('property: historical browser automation is excluded without removing visits from the same device or account', () => {
+  forAll(
+    arb.int(1, 8),
+    (n, rng) => {
+      const account = { user_id: 'customer', device_id: 'device' };
+      const human = visit({
+        ...account,
+        user_agent: 'Mozilla/5.0 (Android; CUBOT KingKong) Chrome/130 Mobile',
+      });
+      const bot = visit({
+        ...account,
+        user_agent: 'Mozilla/5.0 HeadlessChrome/145',
+        device_type: 'desktop',
+      });
+      const server = { ...bot, source: 'server' as const };
+      const rows = rng.shuffle([human, server, ...Array.from({ length: n }, () => bot)]);
+      expect(inspect(rows).collection).toMatchObject({ events: n + 2, automated: n, included: 2 });
+    },
+    { seed: 9225, runs: 6 },
+  );
+});

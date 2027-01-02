@@ -87,7 +87,7 @@
     },
     "packages/sdk": {
       "name": "@oneaster/telemetry",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "dependencies": {
         "@oneaster/telemetry-protocol": "workspace:*",
         "zod": "4.6.7",

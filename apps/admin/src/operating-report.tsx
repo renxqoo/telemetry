@@ -28,10 +28,25 @@ export const states: Record<string, string> = {
   logout: '已登出',
   observing: '观察中',
   route_change: '跳转',
+  unmount: '页面卸载',
   pagehide: '页面离开',
   session_rotate: '会话轮换',
   identity_change: '身份变更',
 };
+function fingerprintCoverage(quality: Row) {
+  const { fingerprinted_views, anonymous_views } = quality;
+  if (fingerprinted_views == null || !anonymous_views) return null;
+  return '指纹覆盖 ' + display(fingerprinted_views) + ' / ' + display(anonymous_views) + ' 次浏览';
+}
+export function anonymousEstimate(row: Row) {
+  const coverage = fingerprintCoverage(row);
+  return (
+    <span className="op-title">
+      {display(row.anonymous_visitor_estimate)}
+      {coverage && <small>{coverage}</small>}
+    </span>
+  );
+}
 export function PageNumbers({ data }: { data: Row }) {
   const { values: v, quality: q } = data.totals;
   const stats = [
@@ -50,6 +65,7 @@ export function PageNumbers({ data }: { data: Row }) {
         ' · 仅会话 ' +
         (v.visitors - v.accounts - v.anonymous),
     ],
+    ['匿名访客估算', display(v.anonymous_visitor_estimate), fingerprintCoverage(q)],
     ['可见时长 P50', elapsed(v.visible_p50_ms), 'P95 ' + elapsed(v.visible_p95_ms)],
     ['时长覆盖率', rate(q.coverage), q.complete + ' / ' + v.views + ' 条完整'],
     ['运营跳出率', rate(v.bounce_rate), v.bounced + ' / ' + v.bounce_denominator + ' 个合格会话'],
@@ -66,7 +82,7 @@ export function PageNumbers({ data }: { data: Row }) {
           <div key={label}>
             <small>{label}</small>
             <strong>{value}</strong>
-            <small>{note}</small>
+            {note && <small>{note}</small>}
           </div>
         ))}
       </div>
@@ -84,11 +100,12 @@ export function PageRows({ data, inspect }: { data: Row; inspect?: (item: Row) =
     <DataTable
       rows={rows}
       open={inspect}
-      cols="label views visitors visible_p50_ms visible_p95_ms coverage entries last successor"
+      cols="label views visitors anonymous_visitor_estimate visible_p50_ms visible_p95_ms coverage entries last successor"
       headers={{
         label: '页面 / 内容',
         views: '浏览',
         visitors: '访客数',
+        anonymous_visitor_estimate: '匿名访客估算',
         visible_p50_ms: '可见 P50',
         visible_p95_ms: '可见 P95',
         coverage: '完整样本',
@@ -104,6 +121,7 @@ export function PageRows({ data, inspect }: { data: Row; inspect?: (item: Row) =
               <small>{r.page_url ?? r.route ?? '请检查页面目录'}</small>
             </span>
           );
+        if (key === 'anonymous_visitor_estimate') return anonymousEstimate(r);
         if (key.startsWith('visible')) return elapsed(r[key]);
         if (key === 'coverage')
           return (

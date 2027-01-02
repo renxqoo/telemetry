@@ -1,3 +1,4 @@
+import { automatedAgentPattern } from '../../protocol/src/browser-info.js';
 import { deploymentCheck, deploymentProbe, trafficMarkers } from '../../protocol/src/traffic.js';
 import type { ProductAccess } from '../../storage-contract/src/index.js';
 import { accountIdSql } from './accounts-sql.js';
@@ -9,7 +10,7 @@ export function internalAccountSql(ids: string) {
 export function businessTraffic(access: ProductAccess, params: unknown[]) {
   const rules = access.trafficExclusions;
   const excluded = [
-    "(e.source='browser' AND e.context->>'device_type'='bot')",
+    `(e.source='browser' AND (e.context->>'device_type'='bot' OR (e.context->>'user_agent') COLLATE "C" ~* '${automatedAgentPattern.source}'))`,
     `(e.source='server' AND e.kind='event' AND e.name='${deploymentProbe}')`,
     `(e.source='server' AND e.kind='error' AND e.error->>'type'='${deploymentCheck}')`,
     `e.properties->>'traffic_type' IN ('${trafficMarkers.join("','")}')`,

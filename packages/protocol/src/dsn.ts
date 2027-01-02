@@ -1,6 +1,6 @@
+import { utf8Bytes } from './bytes.js';
 import {
   hasDisallowedUrlChars,
-  utf8Bytes,
   validateEndpointUrl,
   type EndpointValidationOptions,
 } from './schema.js';

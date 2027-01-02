@@ -1,4 +1,4 @@
-import { utf8Bytes } from '../schema.js';
+import { utf8Bytes } from '../bytes.js';
 import type { TraceStateRules } from './types.js';
 export interface SpanContext {
   readonly traceId: string;

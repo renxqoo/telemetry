@@ -1,6 +1,7 @@
+import { controlKey } from '../../protocol/src/page-measurements.js';
 import type { OperationalFact as Fact } from '../../storage-contract/src/index.js';
 import { navigationWindowMs, validPageTitle } from '../../protocol/src/page.js';
-import { group, type JourneyModel, type Visit } from './visits.js';
+import { group, leaveReason, type JourneyModel, type Visit } from './visits.js';
 import { ratio } from './revenue.js';
 
 function text(v: unknown) {
@@ -14,8 +15,8 @@ function control(f: Fact) {
   return {
     element_id: text(p.element_id),
     label: text(p.element_name) ?? text(p.element_id) ?? f.name,
-    position: number(p.position) ?? number(p.rank),
-    region: text(p.region) ?? text(p.slot),
+    position: number(p.position),
+    region: text(p.region),
   };
 }
 function browser(f: Fact) {
@@ -143,7 +144,7 @@ function transitions(model: JourneyModel) {
   }
   return { arrivals, destinations, failed };
 }
-function signals(v: Visit, inWindow: JourneyModel['inWindow']) {
+function signals(v: Visit, inWindow: JourneyModel['inWindow'], impressions?: WeakSet<Fact>) {
   let depth: number | undefined,
     stalls = 0,
     blocked_ms = 0,
@@ -154,6 +155,7 @@ function signals(v: Visit, inWindow: JourneyModel['inWindow']) {
     friction = 0,
     skipped = 0;
   const recent = new Map<string, number[]>();
+  const seen = new Set<string>();
   for (const f of v.related) {
     if (!browser(f) || !inWindow(f)) continue;
     const p = f.properties;
@@ -172,8 +174,20 @@ function signals(v: Visit, inWindow: JourneyModel['inWindow']) {
     if (f.name === 'page_load_failure' || f.name === 'resource_failure') load_errors++;
     if (f.name === 'rage_click' || f.name === 'dead_click') friction++;
     if (f.name === 'journey_limit') skipped += number(p.skipped) ?? 0;
+    if (
+      impressions &&
+      v.status !== 'conflict' &&
+      v.start.context?.page_view_id &&
+      f.name === 'element_expose'
+    ) {
+      const key = controlKey(p);
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        impressions.add(f);
+      }
+    }
     if (f.name === 'element_click' && text(p.element_id)) {
-      const id = String(p.element_id);
+      const id = controlKey(p)!;
       const at = Date.parse(f.occurred_at);
       const times = (recent.get(id) ?? []).filter((t) => at - t <= 1000);
       times.push(at);
@@ -238,7 +252,7 @@ function predecessors(visits: Visit[], arrivals: Map<Visit, Transition>) {
       if (
         samePage &&
         (v.page.page_key || v.page.page_url) &&
-        end.properties.leave_reason === 'identity_change' &&
+        leaveReason(end) === 'identity_change' &&
         p.segment_reason === 'login' &&
         b.user_id &&
         !prior.start.context?.user_id &&
@@ -248,7 +262,7 @@ function predecessors(visits: Visit[], arrivals: Map<Visit, Transition>) {
         roots.set(v, prior);
       }
     } else if (
-      end.properties.leave_reason === 'pagehide' &&
+      leaveReason(end) === 'pagehide' &&
       !p.trigger_event_id &&
       (p.navigation_type === 'document' ||
         p.navigation_type === 'history' ||
@@ -303,7 +317,8 @@ export function journeyFlow(
         actions.slice(-3).map((f) => (f.name === 'element_click' ? control(f).label : f.name)),
       );
   }
-  const metrics = new Map(model.visits.map((v) => [v, signals(v, model.inWindow)]));
+  const impressions = new WeakSet<Fact>();
+  const metrics = new Map(model.visits.map((v) => [v, signals(v, model.inWindow, impressions)]));
   function destination(f: Fact) {
     const t = destinations.get(f);
     if (t) return describe(t);
@@ -360,7 +375,7 @@ export function journeyFlow(
       if (v.start.properties.trigger_event_id && !arrivals.has(v)) unmatched++;
       for (const f of v.related) {
         if (!browser(f) || !model.inWindow(f)) continue;
-        if (f.name === 'element_expose') exposures++;
+        if (impressions.has(f)) exposures++;
         if (f.name !== 'element_click') continue;
         clicks++;
         if (!text(f.properties.element_id)) missing_controls++;
@@ -424,15 +439,12 @@ export function journeyFlow(
     const exits = new Map<string, RecordRow>(),
       entries = new Map<string, RecordRow>();
     function find(map: Map<string, RecordRow>, source: Visit, f: Fact) {
-      const info = control(f);
       const key = JSON.stringify([
         source.start.service,
         source.page.page_key,
         source.page.page_url,
         source.page.content_id,
-        info.element_id,
-        info.region,
-        info.position,
+        controlKey(f.properties),
       ]);
       let bucket = map.get(key);
       if (!bucket) {
@@ -501,10 +513,7 @@ export function journeyFlow(
       for (const f of v.related) {
         if (!browser(f) || !model.inWindow(f)) continue;
 
-        if (
-          (f.name !== 'element_click' && f.name !== 'element_expose') ||
-          !text(f.properties.element_id)
-        )
+        if ((f.name !== 'element_click' && !impressions.has(f)) || !text(f.properties.element_id))
           continue;
         const exit = find(exits, v, f);
         if (f.name === 'element_expose') {

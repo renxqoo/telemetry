@@ -373,6 +373,55 @@ describe('collector authentication and ingestion', () => {
       ).statusCode,
     ).toBe(400);
   });
+  it.each([
+    'Googlebot/2.1',
+    'Mozilla/5.0 HEADLESSCHROME/145.2',
+    'Chrome-Lighthouse',
+    'GPTBot/1.0',
+    'Mozilla/5.0 (compatible; Claude-SearchBot/1.0)',
+    'ChatGPT-User/1.0',
+  ])(
+    'property: browser automation from HTTP or event metadata excludes anonymous fingerprints without changing the receipt digest (%s)',
+    async (agent) => {
+      const { app, store } = setup();
+      const normal = 'Mozilla/5.0 (Android; CUBOT KingKong) Chrome/130 Mobile';
+      const context = { device_type: 'mobile', browser_fingerprint: 'a'.repeat(64) };
+      const browser = envelope(true);
+      const send = async (ua: string, eventAgent?: string) => {
+        const response = await inject(app, {
+          method: 'POST',
+          url: '/v1/ingest/browser',
+          headers: { origin: 'https://example.com', 'user-agent': ua },
+          payload: {
+            ...browser,
+            events: [{ ...browser.events[0], context: { ...context, user_agent: eventAgent } }],
+          },
+        });
+        expect(response.statusCode).toBe(200);
+        return vi.mocked(store.writer.appendBatch).mock.calls.at(-1)![0].events[0]!;
+      };
+      const control = await send(normal);
+      expect(control.payload.context).toMatchObject(context);
+      const viaHeader = await send(agent);
+      expect(viaHeader.digest).toBe(control.digest);
+      expect(viaHeader.payload.context).not.toHaveProperty('user_agent');
+      for (const item of [viaHeader, await send(normal, agent)]) {
+        expect(item.payload.context?.device_type).toBe('bot');
+        expect(item.payload.context).not.toHaveProperty('browser_fingerprint');
+      }
+      const server = await inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/server',
+        headers: { ...writeHeaders, 'user-agent': agent },
+        payload: envelope(),
+      });
+      expect(server.statusCode).toBe(200);
+      expect(
+        vi.mocked(store.writer.appendBatch).mock.calls.at(-1)![0].events[0]!.payload.context
+          ?.device_type,
+      ).toBeUndefined();
+    },
+  );
   it('rejects browser ambient credentials and provides bounded preflight', async () => {
     const { app } = setup();
     expect(
@@ -867,7 +916,11 @@ describe('collector authentication and ingestion', () => {
 describe('scoped project reports', () => {
   const url =
     '/v1/analytics/project-report?environment=production&from=2026-10-31T00:00:00.000Z&to=2026-11-01T00:00:00.000Z';
-  function reportApp(service = 'web', clock = () => now) {
+  function reportApp(
+    service = 'web',
+    clock = () => now,
+    trafficKey?: (event: unknown) => string | null,
+  ) {
     const store = storeFixture();
     const generate = vi.fn((rows: unknown[], range: { asOf: number }) => ({
       title: 'Totals',
@@ -886,6 +939,7 @@ describe('scoped project reports', () => {
           project_id: configuration().projects[0]!.id,
           environment: 'production',
           sources: [{ service, source: 'browser' }],
+          trafficKey,
           generate,
         },
       ],
@@ -923,6 +977,52 @@ describe('scoped project reports', () => {
       });
     },
   );
+  it.each(['automated', 'internal', 'test'] as const)(
+    'property: %s evidence excludes the same business fact across report pages in either order',
+    async (marker) => {
+      for (const first of [true, false]) {
+        const { app, store } = reportApp('web', undefined, (row) => (row as { key: string }).key);
+        vi.mocked(store.reader.findEvents).mockImplementation(async (query) => {
+          const marked = !query.after === first;
+          return {
+            itemsJson: JSON.stringify([
+              {
+                id: marked ? 'start' : 'end',
+                key: 'order',
+                source: 'browser',
+                kind: 'event',
+                properties: marker !== 'internal' && marked ? { traffic_type: marker } : {},
+              },
+              {
+                id: query.after ? 'a' : 'b',
+                key: query.after ? 'a' : 'b',
+                source: 'browser',
+                kind: 'event',
+              },
+              ...(marked ? [{ id: 'end', source: 'browser', kind: 'event', key: null }] : []),
+            ]),
+            internalIndexes: marker === 'internal' && marked ? [0] : [],
+            queryId: 'q',
+            consistency: 'primary_committed',
+            range: { from: query.from, to: query.to },
+            nextCursor: query.after
+              ? null
+              : {
+                  received_at: '2026-10-31T12:30:00.000Z',
+                  service: 'web',
+                  source: 'browser' as const,
+                  id,
+                },
+          };
+        });
+        const response = await inject(app, { url, headers });
+        expect(response.json()).toMatchObject({
+          excluded: { [marker]: 3 },
+          report: { summary: [['Count', 2]] },
+        });
+      }
+    },
+  );
   it('binds to the authenticated project, pages only authorized events and returns aggregates', async () => {
     const { app, store } = reportApp();
     const read = vi.mocked(store.reader.findEvents);
@@ -951,6 +1051,50 @@ describe('scoped project reports', () => {
       after: nextCursor,
     });
     expect(read.mock.calls[0]?.[1].allowedKinds).toEqual(['event']);
+  });
+  it.each(['empty', 'repeated'])(
+    'property: %s report cursors cannot publish a partial aggregate',
+    async (failure) => {
+      const { app, store, generate } = reportApp();
+      vi.mocked(store.reader.findEvents).mockImplementation(async (query) => ({
+        itemsJson: failure === 'empty' ? '[]' : '[{"id":"saved"}]',
+        nextCursor: {
+          received_at: '2026-10-31T12:30:00.000Z',
+          service: 'web',
+          source: 'browser' as const,
+          id,
+        },
+        queryId: 'q',
+        consistency: 'primary_committed',
+        range: { from: query.from, to: query.to },
+      }));
+      const response = await inject(app, { url, headers });
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).not.toHaveProperty('report');
+      expect(generate).not.toHaveBeenCalled();
+    },
+  );
+  it('property: all readers observe the same effective time bounds and late cutoff', async () => {
+    const day = 86400000;
+    const { app } = reportApp();
+    for (const lag of [-3600000, -1, 0, 1, 7 * day - 1, 7 * day, 7 * day + 1, 31 * day]) {
+      const end = now - lag;
+      const from = new Date(end - 7 * day).toISOString();
+      const to = new Date(end).toISOString();
+      const query =
+        '/v1/analytics/project-report?' +
+        new URLSearchParams({ environment: 'production', from, to });
+      const result = await inject(app, { url: query, headers });
+      expect(result.statusCode).toBe(200);
+      expect(result.json()).toMatchObject({
+        from,
+        to: lag < 0 ? new Date(now).toISOString() : to,
+        as_of: lag > 7 * day ? new Date(end + 7 * day).toISOString() : new Date(now).toISOString(),
+      });
+      const cutoff = await inject(app, { url: query + '&as_of=' + to, headers });
+      if (lag < 0) expect(cutoff.statusCode).toBe(400);
+      else expect(cutoff.json()).toMatchObject({ from, to, as_of: to });
+    }
   });
   it('does not load events if service, permission or time boundaries fail', async () => {
     const { app, store } = reportApp('worker');

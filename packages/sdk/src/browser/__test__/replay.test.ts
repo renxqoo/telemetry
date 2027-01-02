@@ -8,6 +8,7 @@ import {
   type BrowserOptions,
 } from '../../browser.js';
 import { startSessionReplay } from '../replay.js';
+import { createPageAnalytics } from '../analytics.js';
 
 class Box {
   parentElement: Box | null = null;
@@ -524,6 +525,50 @@ describe('optional session replay', () => {
     expect(rejected.requests).toHaveLength(1);
   });
 
+  it.each([1, 512, 1000])(
+    'property: a shared device is budgeted before sealing %i layout elements',
+    async (count) => {
+      vi.useFakeTimers();
+      const deviceId = 'a'.repeat(64);
+      const { body, client, requests, mutate, win, pointer } = setup();
+      body.append(...Array.from({ length: count }, () => new Box('BUTTON')));
+      const recording = startSessionReplay(client, {
+        consent: true,
+        visual: true,
+        deviceId,
+        layoutIntervalMs: 100,
+        flushIntervalMs: 60000,
+      });
+      for (let i = 1; i <= 10; i++) {
+        win.scrollY = i;
+        mutate();
+        await vi.advanceTimersByTimeAsync(100);
+        pointer('click', undefined, 10 + i);
+      }
+      const result = await recording.stop();
+      expect(result.droppedFrames).toBe(0);
+      expect(requests.length).toBeGreaterThan(count === 1 ? 0 : 1);
+      for (const { init, payload } of requests) {
+        expect(payload.chunk.device_id).toBe(deviceId);
+        expect(new TextEncoder().encode(bodyOf(init)).length).toBeLessThanOrEqual(32768);
+      }
+      const frames = requests.flatMap((r) => r.payload.chunk.frames);
+      expect(frames.filter((x) => x.type === 'click')).toHaveLength(10);
+      expect(frames.at(-1)?.type).toBe('end');
+      const before = client.getIdentity();
+      const concurrent = startSessionReplay(client, { consent: true, deviceId });
+      client.logout();
+      expect(concurrent.getDiagnostics()).toMatchObject({
+        state: 'revoked',
+        reason: 'identity_changed',
+      });
+      const after = client.getIdentity();
+      expect(after.deviceId).not.toBe(before.deviceId);
+      expect(after.deviceId).not.toBe(deviceId);
+      expect(after.sessionId).not.toBe(before.sessionId);
+    },
+  );
+
   it('keeps chunks within the byte budget on large layouts and bounds buffered work while offline', async () => {
     vi.useFakeTimers();
     const { body, client, requests, mutate, win } = setup(() => new Promise<Response>(() => {}));
@@ -661,3 +706,108 @@ it('keeps fixed shapes and coarse color in consented replay without serializing 
   expect(frame).toMatchObject({ boxes: [{ kind: 'button', tone: 39, radius: 12, fixed: true }] });
   expect(JSON.stringify(frame)).not.toMatch(/private|rgb|background/);
 });
+
+it.each(['click', 'retry', 'pagehide', 'error'])(
+  'property: revoked page replay cannot capture, flush or retry after permission changes on %s',
+  async (mode) => {
+    const { win, doc, pointer, button, mutate, disconnect } = dom();
+    vi.stubGlobal('location', win.location);
+    Object.assign(doc, { cookie: '' });
+    let authorized = true;
+    const chunks: ReplayEnvelope[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (!url.endsWith('/replay')) return new Response(null, { status: 400 });
+      const payload = replayEnvelopeSchema.parse(JSON.parse(bodyOf(init)));
+      chunks.push(payload);
+      if (mode === 'retry') {
+        authorized = false;
+        return new Response(null, { status: 503 });
+      }
+      return ack(payload);
+    });
+    const tracker = pageRecorder();
+    try {
+      tracker.visit('en', '/');
+      tracker.replay(() => {
+        if (!authorized && mode === 'error') throw Error('permission unavailable');
+        return authorized;
+      });
+      await vi.waitFor(() => expect(chunks).toHaveLength(1));
+      const reads = button.reads;
+      authorized = false;
+      if (mode === 'click' || mode === 'error') {
+        mutate();
+        pointer('click');
+        expect(button.reads).toBe(reads);
+      }
+      if (mode !== 'retry') win.dispatchEvent(new Event('pagehide'));
+      await vi.waitFor(() => expect(disconnect).toHaveBeenCalled(), { timeout: 1400 });
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0]!.chunk.frames.map((f) => f.type)).toEqual(['layout']);
+    } finally {
+      tracker.stop();
+      await vi.dynamicImportSettled();
+    }
+  },
+);
+
+function pageRecorder() {
+  return createPageAnalytics({
+    dsn: 'https://pub_replay@collector.example/test/web',
+    deviceCookie: 'device',
+    allowed: () => true,
+    events: {},
+    errorCodes: [],
+    monitor: () => ({ start: vi.fn(), clear: vi.fn(), suspend: vi.fn() }),
+    journey: {
+      scope: 'shop',
+      pagePath: (page) => page.page_path,
+      destination: (url) => url.pathname,
+    },
+    dimensions: [],
+    resolvePage: (locale, path) => ({ page_type: 'home', page_path: path, locale }),
+    content: () => ({}),
+    replayAllowed: () => true,
+  });
+}
+it.each([true, false])(
+  'property: a delayed acknowledgement on back-forward cache restore restarts recording only with current consent (%s)',
+  async (allowed) => {
+    const { win, doc } = dom();
+    vi.stubGlobal('location', win.location);
+    Object.assign(doc, { cookie: '' });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chunks: ReplayEnvelope[] = [];
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (!url.endsWith('/replay')) return new Response(null, { status: 400 });
+      const payload = replayEnvelopeSchema.parse(JSON.parse(bodyOf(init)));
+      chunks.push(payload);
+      if (chunks.length === 2) await pending;
+      return ack(payload);
+    });
+    const tracker = pageRecorder();
+    let consent = true;
+    try {
+      tracker.visit('en', '/');
+      const revoke = tracker.replay(() => consent);
+      await vi.waitFor(() => expect(chunks).toHaveLength(1));
+      win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
+      await vi.waitFor(() => expect(chunks).toHaveLength(2));
+      win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+      await vi.dynamicImportSettled();
+      consent = allowed;
+      if (!allowed) revoke();
+      release();
+      if (allowed) await vi.waitFor(() => expect(chunks).toHaveLength(3));
+      await vi.dynamicImportSettled();
+      expect(chunks.map((c) => c.chunk.seq)).toEqual(allowed ? [0, 1, 0] : [0, 1]);
+    } finally {
+      release();
+      tracker.stop();
+      await vi.dynamicImportSettled();
+    }
+  },
+);

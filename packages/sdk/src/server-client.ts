@@ -14,7 +14,33 @@ type ProfilePatch = Pick<
   unset?: readonly string[];
 };
 
+export function createDeviceQueue() {
+  const pending = new Map<string, () => Promise<unknown>>();
+  return function enqueue<T>(
+    device: string,
+    work: () => Promise<T>,
+    after?: (run: () => Promise<void>) => void,
+  ) {
+    const previous = pending.get(device);
+    let result: Promise<T> | undefined;
+    function run() {
+      return (result ??= Promise.resolve()
+        .then(previous)
+        .then(work, work)
+        .finally(() => {
+          if (pending.get(device) === run) pending.delete(device);
+        }));
+    }
+    after?.(async () => {
+      await run();
+    });
+    pending.set(device, run);
+    return run;
+  };
+}
+
 export function createServerClient(options: ServerOptions): ServerClient {
+  const enqueue = createDeviceQueue();
   const config = configuration(options, 'server');
   const internal = createClient(config);
   let profileLifetime = new AbortController();
@@ -23,6 +49,7 @@ export function createServerClient(options: ServerOptions): ServerClient {
   async function mutateProfile(
     userId: string,
     prepare: () => ProfilePatch | null,
+    idempotencyKey?: string,
   ): Promise<boolean> {
     if (!internal.isEnabled() || !config.profileEndpoints.length) return false;
     const { signal } = profileLifetime;
@@ -42,16 +69,9 @@ export function createServerClient(options: ServerOptions): ServerClient {
       return false;
     }
     if (signal.aborted) return false;
-    return sendProfileMutation(
-      config.transport,
-      config.profileEndpoints,
-      mutation,
-      config.token,
-      config.limits.requestTimeoutMs,
-      signal,
-      config.debug === 'dry_run',
-      config.compression,
-    );
+    const send = async () =>
+      (await sendProfileMutation(config, mutation, signal, idempotencyKey)) === true;
+    return mutation.device_id ? enqueue(mutation.device_id, send)() : send();
   }
 
   function profileProperties(userId: string, properties: TrackProperties, once: boolean) {
@@ -82,11 +102,19 @@ export function createServerClient(options: ServerOptions): ServerClient {
       else if (profileLifetime.signal.aborted) profileLifetime = new AbortController();
     },
     isEnabled: internal.isEnabled,
-    bindDevice(userId, deviceId) {
-      return mutateProfile(userId, () => ({ device_id: deviceId }));
+    bindDevice(userId, deviceId, idempotencyKey) {
+      return mutateProfile(
+        userId,
+        () => ({ device_id: deviceId }),
+        idempotencyKey ?? crypto.randomUUID(),
+      );
     },
-    unlinkDevice(userId, deviceId) {
-      return mutateProfile(userId, () => ({ device_id: deviceId, unlink: true }));
+    unlinkDevice(userId, deviceId, idempotencyKey) {
+      return mutateProfile(
+        userId,
+        () => ({ device_id: deviceId, unlink: true }),
+        idempotencyKey ?? crypto.randomUUID(),
+      );
     },
     profileSet(userId, properties) {
       return profileProperties(userId, properties, false);

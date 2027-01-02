@@ -11,6 +11,7 @@ import {
 import type { BrowserClient, BrowserOptions, CaptureContext } from '../types.js';
 
 export { TelemetryErrorBoundary, useTelemetry };
+export { usePageAnalytics } from '../react.js';
 export { createBrowserClient, createBrowserTelemetry, telemetry };
 export type {
   BrowserClient,

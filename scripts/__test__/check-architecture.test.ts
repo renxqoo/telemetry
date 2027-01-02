@@ -141,6 +141,7 @@ it.each([
   ['storage-postgres', "import { StoreError } from '@oneaster/storage-contract';", 'probe.ts'],
   ['sdk', "import { AsyncLocalStorage } from 'node:async_hooks';", 'server.ts'],
   ['sdk', "import { AsyncLocalStorage } from 'node:async_hooks';", 'next/server.ts'],
+  ['sdk', "import { createHash } from 'node:crypto';", 'identity/server.ts'],
   ['sdk', "import { AsyncLocalStorage } from 'node:async_hooks';", 'tracing/server.ts'],
   ['sdk', 'const example = "from \'@oneaster/telemetry-application\'";', 'probe.ts'],
 ])('allows the current %s boundary for %s', async (module, source, file) => {
@@ -180,9 +181,11 @@ it('property: every browser SDK entry rejects bare builtins and relative or expo
     'bun:sqlite',
     './server.js',
     './next/server.js',
+    './identity/server.js',
     './tracing/server.js',
     `${names.sdk}/server`,
     `${names.sdk}/next/server`,
+    `${names.sdk}/identity/server`,
     `${names.sdk}/tracing/server`,
   ];
   const manifest = JSON.parse(

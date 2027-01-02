@@ -1,3 +1,5 @@
+import { createPageMeasurements } from '../../protocol/src/page-measurements.js';
+import { percentile } from '../../protocol/src/web-vitals.js';
 import { journeyFlow } from './flow.js';
 import { validPageTitle } from '../../protocol/src/page.js';
 import { growth } from './growth.js';
@@ -19,7 +21,9 @@ import { boundedWindow, byteLimit, operationWindow } from './inventory.js';
 import {
   group,
   reconstruct,
+  moment,
   durationEvidence,
+  leaveReason,
   subject,
   session,
   isAction,
@@ -62,13 +66,6 @@ export const operationsQuery = z
   .refine((q) => (!q.outcome || !!q.goal) && !(q.user_id && q.subject_ref));
 export type OperationsQuery = z.infer<typeof operationsQuery>;
 type Report = 'pages' | 'indicators' | 'visits' | 'visitors' | 'journey';
-function percentile(sorted: number[], q: number) {
-  if (!sorted.length) return null;
-  const i = (sorted.length - 1) * q,
-    a = sorted[Math.floor(i)]!,
-    b = sorted[Math.ceil(i)]!;
-  return a + (b - a) * (i - Math.floor(i));
-}
 function distribution(times: number[]) {
   times.sort((a, b) => a - b);
   const total = times.reduce((a, b) => a + b, 0);
@@ -95,50 +92,30 @@ function stats(
   const complete = views.filter((v) => v.status === 'complete').map((v) => v.duration_ms!);
   const last = views.filter((v) => v.last).length;
   const paired = views.filter((v) => v.status !== 'conflict' && v.start.context?.page_view_id);
-  let exposed = 0,
-    clicked = 0,
-    unexposed = 0,
-    friction = 0;
-  const measures = new Map<string, number[]>();
-  for (const v of paired) {
-    const final = new Map<string, number>();
-    const seen = new Set<string>(),
-      hits = new Set<string>();
-    let flagged = false;
+  const friction = paired.filter((v) =>
+    v.related.some(
+      (f) =>
+        f.kind === 'event' &&
+        f.source === 'browser' &&
+        model.inWindow(f) &&
+        (f.name === 'rage_click' || f.name === 'dead_click'),
+    ),
+  ).length;
+  const measures = createPageMeasurements();
+  for (const v of visits) {
+    if (v.status === 'conflict' || !v.start.context?.page_view_id) continue;
+    const add = measures.visit(v.start.id, v.continuation);
     for (const f of v.related) {
-      if (f.kind !== 'event' || f.source !== 'browser') continue;
-      if (f.name === 'web_vital') {
-        const { metric, value } = f.properties;
-        if (
-          typeof metric === 'string' &&
-          ['LCP', 'CLS', 'INP', 'TTFB', 'FCP'].includes(metric) &&
-          typeof value === 'number' &&
-          Number.isFinite(value) &&
-          value >= 0
-        )
-          final.set(metric, value);
-      }
-      if (f.name === 'rage_click' || f.name === 'dead_click') flagged = true;
-      const id = f.properties.element_id;
-      if (typeof id !== 'string' || !id) continue;
-      if (f.name === 'element_expose') seen.add(id);
-      if (f.name === 'element_click') {
-        if (seen.has(id)) hits.add(id);
-        else unexposed++;
-      }
+      if (f.kind === 'event' && f.source === 'browser' && model.inWindow(f))
+        add(f.name, f.properties, moment(f));
     }
-    for (const [metric, value] of final) {
-      const samples = measures.get(metric) ?? [];
-      samples.push(value);
-      measures.set(metric, samples);
-    }
-    exposed += seen.size;
-    clicked += hits.size;
-    if (flagged) friction++;
   }
+  const exposed = measures.exposures.length;
+  const clicked = measures.exposures.filter((slot) => slot.clicked).length;
+  const unexposed = measures.unmatched.length;
   const affected = errors
     ? Array.from(sessions.values()).filter((list) =>
-        list.some((v) => v.related.some((f) => f.kind === 'error')),
+        list.some((v) => v.related.some((f) => f.kind === 'error' && model.inWindow(f))),
       ).length
     : null;
   function neighbors(direction: 'previous' | 'next') {
@@ -155,6 +132,19 @@ function stats(
     ).sort((a, b) => b.count - a.count);
   }
   const bounced = eligible.filter((s) => s.bounce).length;
+  const fingerprints = new Set<string>();
+  let anonymousViews = 0,
+    fingerprintedViews = 0;
+  for (const { start } of views) {
+    if (start.source !== 'browser' || start.actor?.startsWith('u:') || start.context?.user_id)
+      continue;
+    anonymousViews++;
+    const fingerprint = start.context?.browser_fingerprint;
+    if (fingerprint) {
+      fingerprints.add(fingerprint);
+      fingerprintedViews++;
+    }
+  }
   const anonymous = Array.from(subjects.values()).filter((list) =>
     list[0]!.start.actor?.startsWith('d:'),
   ).length;
@@ -165,6 +155,7 @@ function stats(
     values: {
       views: views.length,
       visitors: subjects.size,
+      anonymous_visitor_estimate: fingerprints.size || null,
       exposed,
       clicked,
       unexposed,
@@ -190,17 +181,16 @@ function stats(
     },
     successors: neighbors('next'),
     predecessors: neighbors('previous'),
-    vitals: Array.from(measures, ([metric, samples]) => ({
+    vitals: measures.summary().map(({ metric, samples, p75 }) => ({
       metric,
-      samples: samples.length,
-      p75: percentile(
-        samples.sort((a, b) => a - b),
-        0.75,
-      ),
+      samples,
+      p75,
       unit: metric === 'CLS' ? 'score' : 'ms',
-      coverage: ratio(samples.length, views.length),
+      coverage: ratio(samples, views.length),
     })),
     quality: {
+      anonymous_views: anonymousViews,
+      fingerprinted_views: fingerprintedViews,
       complete: complete.length,
       carry_in: allSessions.size - sessions.size,
       interrupted: views.filter((v) => v.status === 'interrupted').length,
@@ -392,7 +382,13 @@ export async function operations(
     const rows = results.map((r) => r.summary);
     const channels = Array.from(
       group(views, (v) => JSON.stringify(channel(v))).values(),
-      (list) => ({ channel: channel(list[0]!), ...stats(list, model, errors, flow).values }),
+      (list) => {
+        const {
+          values,
+          quality: { anonymous_views, fingerprinted_views },
+        } = stats(list, model, errors, flow);
+        return { channel: channel(list[0]!), ...values, anonymous_views, fingerprinted_views };
+      },
     );
     const population = populationScope
       ? growth(
@@ -447,7 +443,8 @@ export async function operations(
       (!q.release || v.start.release === q.release) &&
       (!q.action ||
         v.related.some((f) => f.kind === 'event' && f.name === q.action && model.inWindow(f))) &&
-      (q.has_error === undefined || v.related.some((f) => f.kind === 'error') === q.has_error) &&
+      (q.has_error === undefined ||
+        v.related.some((f) => f.kind === 'error' && model.inWindow(f)) === q.has_error) &&
       (!q.session_ref || q.session_ref === reference('session', v.session)) &&
       (!q.status || (!v.continuation && q.status === v.status)) &&
       (!q.outcome || outcomes(v).some((o) => o.status === q.outcome)),
@@ -577,13 +574,7 @@ export async function operations(
       elapsed_ms: end ? Date.parse(end.occurred_at) - Date.parse(v.start.occurred_at) : null,
       leave_received_at: end?.received_at ?? null,
       ended_at: end?.occurred_at ?? null,
-      leave_reason:
-        end &&
-        ['pagehide', 'route_change', 'session_rotate', 'identity_change'].includes(
-          String(end.properties.leave_reason),
-        )
-          ? end.properties.leave_reason
-          : null,
+      leave_reason: end ? leaveReason(end) : null,
       status: v.status,
       duration_ms: v.duration_ms,
       entry: v.entry,

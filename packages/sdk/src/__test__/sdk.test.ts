@@ -1308,6 +1308,201 @@ describe('additional delivery boundaries', () => {
   });
 });
 
+describe('durable browser delivery', () => {
+  function network() {
+    const values = new Map<string, string>();
+    const target = Object.assign(new EventTarget(), {
+      localStorage: {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => values.set(key, value),
+        removeItem: (key: string) => values.delete(key),
+      },
+    });
+    const connection = { onLine: false };
+    vi.stubGlobal('window', target);
+    vi.stubGlobal('navigator', connection);
+    const transport = vi.fn<typeof fetch>(async (_url, init) => {
+      if (!connection.onLine) throw new Error('offline');
+      return acknowledgement(payload(init));
+    });
+    const create = (maxAttempts = 2) =>
+      browser({
+        transport,
+        persistence: 'localStorage',
+        offlineQueue: true,
+        limits: { flushIntervalMs: 20, maxAttempts, retryBaseMs: 10 },
+      });
+    return { target, connection, transport, create };
+  }
+
+  it.each(['online', 'reload', 'disabled'])(
+    'property: offline attempts cannot erase a queued batch before %s',
+    async (mode) => {
+      const { target, connection, transport, create } = network();
+      const client = create();
+      client.identify('original');
+      const ids = samples(7192, 7, arb.int(1, 99)).map((amount) =>
+        client.track('model_viewed', { amount }),
+      );
+      client.identify('other');
+      target.dispatchEvent(new Event('pagehide'));
+      await settle(61000);
+      if (mode === 'disabled') client.setEnabled(false);
+      if (mode !== 'online') await client.close({ timeoutMs: 0 });
+      const active = mode === 'online' ? client : create();
+      expect(transport).not.toHaveBeenCalled();
+      connection.onLine = true;
+      target.dispatchEvent(new Event('online'));
+      target.dispatchEvent(new Event('online'));
+      await settle(100);
+      const sent = transport.mock.calls.flatMap((call) => payload(call[1]).events);
+      expect(sent.map((event) => event.id)).toEqual(mode === 'disabled' ? [] : ids);
+      for (const item of sent) expect(item.context?.user_id).toBe('original');
+      expect(active.getDiagnostics().queuedEvents).toBe(0);
+      expect(create().getDiagnostics().queuedEvents).toBe(0);
+    },
+  );
+
+  it.each([1, 2, 5])(
+    'property: repeatedly reopening an unconfirmed batch cannot grant more than %i attempts',
+    async (attempts) => {
+      const { create, connection, transport } = network();
+      connection.onLine = true;
+      transport.mockImplementation(() => new Promise(() => {}));
+      const first = create(attempts);
+      const id = first.track('model_viewed');
+      for (let i = 0; i < attempts + 2; i++) {
+        const result = (i === 0 ? first : create(attempts)).close({ timeoutMs: 5 });
+        await settle(5);
+        expect((await result).acknowledgedIds).toEqual([]);
+      }
+      expect(transport.mock.calls.map((call) => payload(call[1]).events[0].id)).toEqual(
+        Array.from({ length: attempts }, () => id),
+      );
+      expect(create(attempts).getDiagnostics().queuedEvents).toBe(0);
+    },
+  );
+
+  it.each([59999, 60000, 60001])(
+    'property: a restored attempt is eligible only inside its original retry window at %i ms',
+    async (elapsed) => {
+      const { create, connection, transport } = network();
+      connection.onLine = true;
+      transport.mockImplementationOnce(() => new Promise(() => {}));
+      const first = create();
+      const id = first.track('model_viewed');
+      const close = first.close({ timeoutMs: 1 });
+      await settle(elapsed);
+      await close;
+      const result = create().flush();
+      await settle(5);
+      expect((await result).acknowledgedIds).toEqual(elapsed < 60000 ? [id] : []);
+      expect(transport).toHaveBeenCalledTimes(elapsed < 60000 ? 2 : 1);
+    },
+  );
+
+  it.each([0, 1])(
+    'property: a stale peer closing after %i ms cannot undo another tab’s durable retry deadline',
+    async (timeoutMs) => {
+      const { create, connection, transport, target } = network();
+      connection.onLine = true;
+      transport.mockResolvedValueOnce(
+        new Response(null, { status: 429, headers: { 'retry-after': '10' } }),
+      );
+      const first = create(5);
+      const id = first.track('model_viewed');
+      const stale = create(5);
+      const close = first.close({ timeoutMs: 25 });
+      await settle(25);
+      await close;
+      const discard = stale.close({ timeoutMs });
+      await settle(1);
+      await discard;
+      const active = create(5);
+      target.dispatchEvent(new Event('pagehide'));
+      await settle(9973);
+      expect(transport).toHaveBeenCalledTimes(1);
+      await settle(5);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(payload(transport.mock.calls[1]![1]).events[0].id).toBe(id);
+      expect(active.getDiagnostics().queuedEvents).toBe(0);
+    },
+  );
+
+  it.each(['regular', 'pagehide'])(
+    'property: restoring after %s does not forget Retry-After or reset the same event',
+    async (mode) => {
+      const { create, connection, transport, target } = network();
+      connection.onLine = true;
+      transport.mockResolvedValueOnce(
+        new Response(null, { status: 429, headers: { 'retry-after': '10' } }),
+      );
+      const first = create(5);
+      const id = first.track('model_viewed');
+      if (mode === 'pagehide') target.dispatchEvent(new Event('pagehide'));
+      let closing = first.close({ timeoutMs: 25 });
+      for (let i = 0; i < 6; i++) {
+        if (i) closing = create(5).close({ timeoutMs: 25 });
+        await settle(25);
+        expect((await closing).acknowledgedIds).toEqual([]);
+      }
+      const restored = create(5);
+      await settle(9849);
+      expect(transport).toHaveBeenCalledTimes(1);
+      await settle(2);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(payload(transport.mock.calls[1]![1]).events[0].id).toBe(id);
+      expect(restored.getDiagnostics().queuedEvents).toBe(0);
+    },
+  );
+
+  it.each([1, 8, 32])(
+    'property: an unknown in-flight outcome after %i ms can be retried only with its original ID and payload',
+    async (timeoutMs) => {
+      const { create, connection, transport } = network();
+      connection.onLine = true;
+      transport.mockImplementationOnce(() => new Promise(() => {}));
+      const client = create();
+      client.identify('original');
+      const id = client.track('model_viewed');
+      const result = client.close({ timeoutMs });
+      await settle(timeoutMs);
+      expect(await result).toMatchObject({
+        pendingIds: [id],
+        acknowledgedIds: [],
+        droppedCount: 0,
+        timedOut: true,
+      });
+      const next = create();
+      next.identify('other');
+      const pending = next.flush();
+      await settle();
+      expect((await pending).acknowledgedIds).toEqual([id]);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(payload(transport.mock.calls[1]![1])).toEqual(payload(transport.mock.calls[0]![1]));
+      expect(create().getDiagnostics().queuedEvents).toBe(0);
+    },
+  );
+
+  it.each(sampleCases(8831, 3, arb.int(1, 15), 0, 20))(
+    'property: close timeout keeps %i unconfirmed offline events recoverable without acknowledging them',
+    async (count) => {
+      const { create, connection } = network();
+      const client = create();
+      const ids = Array.from({ length: count }, () => client.track('model_viewed'));
+      const result = await client.close({ timeoutMs: 0 });
+      expect(result.acknowledgedIds).toEqual([]);
+      expect(result.pendingIds).toEqual(ids);
+      expect(result.droppedCount).toBe(0);
+      connection.onLine = true;
+      const pending = create().flush();
+      await settle(10);
+      expect((await pending).acknowledgedIds).toEqual(ids);
+      expect(create().getDiagnostics().queuedEvents).toBe(0);
+    },
+  );
+});
+
 describe('framework and browser lifecycle', () => {
   it.each(['pagehide', 'visibilitychange'])(
     'regression: disabling global errors must preserve %s Beacon delivery for manual events',

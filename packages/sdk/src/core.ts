@@ -14,6 +14,8 @@ import type {
   PropertyValue,
   TelemetryEvent,
 } from '../../protocol/src/types.js';
+import { browserDetailFields } from '../../protocol/src/browser-info.js';
+import { permitted } from './adapters.js';
 import { maximumTimerDelayMs, type Configuration } from './config.js';
 import { normalizeContext, normalizeError, read, safeProperties } from './normalize.js';
 import { sendKeepalive, sendAttempt, type AttemptResult } from './transport.js';
@@ -23,12 +25,20 @@ import type {
   FlushResult,
   InternalClient,
   QueuePersistenceAdapter,
+  StoredEvent,
   SuperProperties,
   SuperPropertyValue,
   TrackProperties,
 } from './types.js';
 
+const detailKeys = ['viewport', ...browserDetailFields] as const;
+
+function hasDetails({ context }: TelemetryEvent) {
+  return context && detailKeys.some((key) => Object.hasOwn(context, key));
+}
+
 interface Entry {
+  details?: 'pending' | 'sent';
   event: TelemetryEvent;
   bytes: number;
   attempts: number;
@@ -109,6 +119,7 @@ export function createClient(
   queuePersistence?: QueuePersistenceAdapter,
 ): InternalClient {
   const queue: Entry[] = [];
+  const epoch = queuePersistence ? Date.now() - performance.now() : 0;
   const dropped: Record<string, number> = {};
   const observers = new Set<Observer>();
   const cleanups = new Set<() => void>();
@@ -155,9 +166,22 @@ export function createClient(
     for (const observer of observers) observer.wake();
   }
 
-  function persistQueue(): void {
-    if (!queuePersistence) return;
-    queuePersistence.save(queue.map((entry) => entry.event));
+  function persistQueue() {
+    return queuePersistence?.save(
+      queue.map(({ event, details, firstSent, attempts, readyAt }) => {
+        const snapshot =
+          details === 'pending' ? { ...event, pendingDetails: true as const } : event;
+        if (firstSent === undefined) return snapshot;
+        return {
+          ...snapshot,
+          retry: {
+            attempts,
+            expiresAt: Math.floor(epoch + firstSent + config.limits.retryBudgetMs),
+            readyAt: Math.ceil(epoch + Math.max(readyAt, cooldownUntil)),
+          },
+        };
+      }),
+    );
   }
 
   function debugLog(level: 'debug' | 'warn', message: string, detail?: unknown): void {
@@ -201,9 +225,14 @@ export function createClient(
     return Object.freeze(event);
   }
 
+  function offline() {
+    return queuePersistence && read(read(globalThis, 'navigator'), 'onLine') === false;
+  }
+
   function schedule(delay?: number): void {
     if (state === 'closed' || running || queue.length === 0) return;
     if (timer !== undefined) clearTimeout(timer);
+    if (offline()) return;
     const now = performance.now();
     const readyAt = Math.max(
       cooldownUntil,
@@ -226,10 +255,106 @@ export function createClient(
     return { ...config.envelope, events: entries.map((entry) => entry.event) };
   }
 
+  function applyDetailChoice(entries: Entry[], phase: 'restore' | 'send' | 'keepalive') {
+    const detailed = entries.filter((entry) => entry.details);
+    if (!detailed.length) {
+      if (phase === 'send') persistQueue();
+      return;
+    }
+    const before = generation;
+    const authorized = permitted(config.browserDetails);
+    if (generation !== before) {
+      entries.length = 0;
+      return;
+    }
+    if (authorized && phase === 'restore') return;
+    let changed = false;
+    for (const entry of detailed) {
+      const saved = queuePersistence?.get(entry.event.id);
+      const removed = saved === 'removed';
+      const sealed = entry.details === 'sent' || (saved && !removed && !saved.pendingDetails);
+      const stripped = saved && !removed && !hasDetails(saved);
+      if (removed || (sealed && !stripped && !authorized)) {
+        removeQuiet(entry, removed ? 'no_longer_pending' : 'details_revoked');
+        entries.splice(entries.indexOf(entry), 1);
+        changed = true;
+        continue;
+      }
+      if (!authorized || stripped) {
+        const context = { ...entry.event.context };
+        for (const key of detailKeys) delete context[key];
+        entry.event = freezeEvent({ ...entry.event, context });
+        const bytes = utf8Bytes(canonicalize(entry.event));
+        queuedBytes += bytes - entry.bytes;
+        entry.bytes = bytes;
+        entry.details = undefined;
+        changed = true;
+      } else if (entry.details === 'pending') {
+        entry.details = 'sent';
+        changed = true;
+      }
+    }
+    if (!changed && phase !== 'send') return;
+    const notSaved = persistQueue();
+    if (notSaved?.size) {
+      for (const entry of detailed) {
+        if (!notSaved.has(entry.event.id) || !entries.includes(entry)) continue;
+        entry.details = 'pending';
+        entries.splice(entries.indexOf(entry), 1);
+        if (phase === 'send') {
+          entry.inFlight = false;
+          retry(entry);
+        }
+      }
+    }
+    notify();
+  }
+
+  function prepareDelivery(
+    entries: Entry[],
+    batch: Envelope,
+    phase: 'send' | 'keepalive',
+  ): Envelope {
+    applyDetailChoice(entries, phase);
+    return entries.length === batch.events.length &&
+      entries.every((entry, i) => entry.event === batch.events[i])
+      ? batch
+      : envelope(entries);
+  }
+
+  function validRetry(retry: StoredEvent['retry'], now: number) {
+    return (
+      !!retry &&
+      Number.isSafeInteger(retry.attempts) &&
+      retry.attempts > 0 &&
+      retry.attempts < config.limits.maxAttempts &&
+      Number.isSafeInteger(retry.expiresAt) &&
+      retry.expiresAt > epoch + now &&
+      retry.expiresAt <= epoch + now + config.limits.retryBudgetMs &&
+      Number.isSafeInteger(retry.readyAt) &&
+      retry.readyAt < retry.expiresAt
+    );
+  }
+
   function select(forBeacon = false): Entry[] {
     const now = performance.now();
     let removedAny = false;
+    const saved =
+      queuePersistence && new Map(queuePersistence.snapshot().map((row) => [row.id, row.retry]));
     for (const entry of queue.slice()) {
+      const retry = saved?.get(entry.event.id);
+      if (retry && !entry.inFlight && retry.attempts >= entry.attempts) {
+        if (!validRetry(retry, now)) {
+          if (removeQuiet(entry, 'retry_budget')) removedAny = true;
+          continue;
+        }
+        entry.attempts = retry.attempts;
+        entry.firstSent = Math.min(
+          entry.firstSent ?? Infinity,
+          retry.expiresAt - epoch - config.limits.retryBudgetMs,
+        );
+        entry.readyAt = Math.max(entry.readyAt, retry.readyAt - epoch);
+      }
       if (entry.firstSent !== undefined && now - entry.firstSent >= config.limits.retryBudgetMs) {
         if (removeQuiet(entry, 'retry_budget')) removedAny = true;
       }
@@ -238,7 +363,7 @@ export function createClient(
       persistQueue();
       notify();
     }
-    if (now < cooldownUntil) return [];
+    if (offline() || now < cooldownUntil) return [];
     function eligibleForAttempt(entry: Entry): boolean {
       return entry.attempts < config.limits.maxAttempts && (!forBeacon || !entry.supplemented);
     }
@@ -286,6 +411,7 @@ export function createClient(
 
   function noteRateLimit(delay: number) {
     cooldownUntil = Math.max(cooldownUntil, performance.now() + delay);
+    persistQueue();
   }
 
   async function attempt(entries: Entry[]): Promise<AttemptResult> {
@@ -329,6 +455,9 @@ export function createClient(
           },
           dryRunMode,
           config.compression,
+          config.source === 'browser'
+            ? (batch) => prepareDelivery(entries, batch, 'send')
+            : undefined,
         ).catch(() => abortResult),
         cutoff,
       ]);
@@ -367,10 +496,8 @@ export function createClient(
       if (removeQuiet(entry, reason)) mutated = true;
     };
     const finish = () => {
-      if (mutated) {
-        persistQueue();
-        notify();
-      }
+      persistQueue();
+      if (mutated) notify();
     };
     if (result.dryRun) {
       expectedProject ??= result.dryRun.projectId;
@@ -493,7 +620,7 @@ export function createClient(
         if (selected.length === 0) break;
         const attemptGeneration = generation;
         const result = await attempt(selected);
-        if (generation === attemptGeneration) handle(selected, result);
+        if (selected.length && generation === attemptGeneration) handle(selected, result);
       }
     } finally {
       running = false;
@@ -558,6 +685,7 @@ export function createClient(
     const enqueuedAt = performance.now();
     queue.push({
       event: snapshot,
+      details: config.source === 'browser' && hasDetails(snapshot) ? 'pending' : undefined,
       bytes,
       attempts: 0,
       readyAt: enqueuedAt + (snapshot.kind === 'error' ? 0 : config.limits.flushIntervalMs),
@@ -598,12 +726,22 @@ export function createClient(
   }
 
   if (queuePersistence) {
+    const target = window;
+    const resume = () => schedule();
+    target.addEventListener('online', resume);
+    cleanups.add(() => target.removeEventListener('online', resume));
     const restored = queuePersistence.load();
     const seenIds = new Set<string>();
     let pruned = false;
     for (const rawEvent of restored) {
       try {
-        const validated = freezeEvent(validateEvent(rawEvent));
+        const { pendingDetails, retry, ...event } = rawEvent;
+        const now = performance.now();
+        if (retry !== undefined && !validRetry(retry, now)) {
+          pruned = true;
+          continue;
+        }
+        const validated = freezeEvent(validateEvent(event));
         if (seenIds.has(validated.id)) {
           pruned = true;
           continue;
@@ -622,9 +760,15 @@ export function createClient(
           if (validated.kind !== 'error') ordinaryCount += 1;
           queue.push({
             event: validated,
+            details: hasDetails(validated)
+              ? pendingDetails === true
+                ? 'pending'
+                : 'sent'
+              : undefined,
             bytes,
-            attempts: 0,
-            readyAt: performance.now(),
+            attempts: retry?.attempts ?? 0,
+            firstSent: retry ? retry.expiresAt - epoch - config.limits.retryBudgetMs : undefined,
+            readyAt: retry ? retry.readyAt - epoch : now,
             inFlight: false,
             supplemented: false,
             regrouped: false,
@@ -640,6 +784,7 @@ export function createClient(
       }
     }
     if (pruned) persistQueue();
+    applyDetailChoice(queue.slice(), 'restore');
     if (queue.length > 0) schedule(0);
   }
 
@@ -715,7 +860,11 @@ export function createClient(
           captureSafeMessage: config.captureSafeMessage,
         },
       );
-      const normalizedContext = normalizeContext(context, contextProvider?.(false));
+      const normalizedContext = normalizeContext(
+        context,
+        contextProvider?.(false),
+        config.source === 'browser' ? false : undefined,
+      );
       const operation = read(context, 'operation');
       const propertiesResult = safeProperties(
         operation === undefined ? {} : { operation },
@@ -844,7 +993,15 @@ export function createClient(
         count('invalid_event');
         return null;
       }
-      const normalized = normalizeContext(context, contextProvider?.(interaction));
+      const normalized = normalizeContext(
+        context,
+        contextProvider?.(interaction),
+        config.source === 'browser'
+          ? !level &&
+              (name === 'page_view' || name === 'page_viewed') &&
+              permitted(config.browserDetails)
+          : undefined,
+      );
       const wasTruncated = normalized.truncated || sanitized.truncated;
       return enqueue(
         {
@@ -963,7 +1120,14 @@ export function createClient(
         cleanups.clear();
         const before = totalDropped;
         const result = await flush(options);
-        for (const entry of queue.slice()) removeQuiet(entry, 'close_unconfirmed');
+        if (queuePersistence) {
+          applyDetailChoice(queue.slice(), 'restore');
+          persistQueue();
+        }
+        for (const entry of queue.slice()) {
+          const saved = queuePersistence?.get(entry.event.id);
+          removeQuiet(entry, saved && saved !== 'removed' ? undefined : 'close_unconfirmed');
+        }
         state = 'closed';
         if (timer !== undefined) {
           clearTimeout(timer);
@@ -979,9 +1143,9 @@ export function createClient(
         config.errorCodes = [];
         config.safeMessages = {};
         config.eventFilter = undefined;
+        config.browserDetails = undefined;
         superProps.clear();
         timers.clear();
-        queuePersistence?.clear();
         result.droppedCount = totalDropped - before;
         notify();
         return result;
@@ -1012,6 +1176,8 @@ export function createClient(
         for (const entry of queue) if (entry.attempts === 0) entry.readyAt = now;
         const entries = select(true);
         if (!entries.length) return;
+        const batch = prepareDelivery(entries, envelope(entries), 'keepalive');
+        if (!entries.length) return;
         keepalive ??= new AbortController();
         const signal = AbortSignal.any([
           keepalive.signal,
@@ -1020,7 +1186,7 @@ export function createClient(
         sendKeepalive(
           config.transport,
           config.endpoints[endpoint],
-          envelope(entries),
+          batch,
           dryRunMode,
           signal,
           (delay) => {
@@ -1034,6 +1200,7 @@ export function createClient(
           if (entry.inFlight) entry.supplemented = true;
           else retry(entry);
         }
+        persistQueue();
       } catch {
       } finally {
         supplementing = false;

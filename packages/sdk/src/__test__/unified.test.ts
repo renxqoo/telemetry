@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBrowserTelemetry, telemetry } from '../browser.js';
-import { detectBrowser, detectDeviceType, detectOS } from '../browser-env.js';
+import { readStaticBrowserContext } from '../browser-env.js';
 import { createTelemetry, deterministicEventId, readJourneyContext } from '../server.js';
 import {
   initNextTelemetry,
@@ -296,8 +296,8 @@ describe('unified ergonomic SDKs', () => {
       browser: 'Safari 18',
       referrer_host: 'search.example.com',
       locale: 'zh-CN',
-      viewport: '1440x900',
     });
+    expect(checkout.context).not.toHaveProperty('viewport');
 
     const errEv = sent.find((e) => e.id === errId)!;
     expect(errEv.error.handled).toBe(false);
@@ -319,29 +319,33 @@ describe('unified ergonomic SDKs', () => {
   });
 
   it('detects common desktop, tablet, mobile, and bot browsers and OS cleanly', () => {
+    function context(userAgent: string, maxTouchPoints = 0) {
+      vi.stubGlobal('navigator', { userAgent, maxTouchPoints });
+      return readStaticBrowserContext();
+    }
     const chromeMac =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
-    expect(detectDeviceType(chromeMac)).toBe('desktop');
-    expect(detectOS(chromeMac)).toBe('macOS 10.15');
-    expect(detectBrowser(chromeMac)).toBe('Chrome 134');
+    expect(context(chromeMac).deviceType).toBe('desktop');
+    expect(context(chromeMac).os).toBe('macOS 10.15');
+    expect(context(chromeMac).browser).toBe('Chrome 134');
 
     const edgeWin =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0';
-    expect(detectOS(edgeWin)).toBe('Windows 10');
-    expect(detectBrowser(edgeWin)).toBe('Edge 133');
+    expect(context(edgeWin).os).toBe('Windows 10');
+    expect(context(edgeWin).browser).toBe('Edge 133');
 
     const ipadDesktopUa =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15';
-    expect(detectDeviceType(ipadDesktopUa, false, 5)).toBe('tablet');
-    expect(detectOS(ipadDesktopUa, 5)).toBe('iPadOS');
-    expect(detectBrowser(ipadDesktopUa)).toBe('Safari 18');
+    expect(context(ipadDesktopUa, 5).deviceType).toBe('tablet');
+    expect(context(ipadDesktopUa, 5).os).toBe('iPadOS');
+    expect(context(ipadDesktopUa).browser).toBe('Safari 18');
 
     const androidFirefox = 'Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0';
-    expect(detectDeviceType(androidFirefox)).toBe('mobile');
-    expect(detectOS(androidFirefox)).toBe('Android 15');
-    expect(detectBrowser(androidFirefox)).toBe('Firefox 136');
+    expect(context(androidFirefox).deviceType).toBe('mobile');
+    expect(context(androidFirefox).os).toBe('Android 15');
+    expect(context(androidFirefox).browser).toBe('Firefox 136');
 
-    expect(detectDeviceType('Googlebot/2.1')).toBe('bot');
+    expect(context('Googlebot/2.1').deviceType).toBe('bot');
   });
 
   it('supports pre-init identify buffering, SSR safe no-ops, and TelemetryProvider/useTelemetry', async () => {
@@ -861,4 +865,32 @@ it('ignores partial and forged identities in journey request headers', () => {
   expect(readJourneyContext(h)).toEqual({ sessionId, pageViewId, requestId });
   h.append('x-telemetry-request', requestId);
   expect(readJourneyContext(h)).toEqual({});
+});
+
+it('property: reusing browser context cannot drop errors or contaminate a server batch', async () => {
+  for (const userId of [undefined, 'signed']) {
+    const { requests, transport } = ackTransport();
+    const client = createTelemetry({
+      dsn: 'https://writer.0123456789abcdef0123456789abcdef@telemetry.example.com/production/core-api',
+      transport,
+    });
+    const context = {
+      userId,
+      browserInfo: { user_agent: 'Agent/1.2', browser_fingerprint: 'a'.repeat(64) },
+    };
+    try {
+      client.track('view', {}, context);
+      client.track('checkout');
+      client.captureError(new Error('failed'), context);
+    } finally {
+      await client.close();
+    }
+    const events = requests.flatMap((r) => r.body.events);
+    expect(events.map((e) => String(e.kind)).sort((a, b) => a.localeCompare(b))).toEqual([
+      'error',
+      'event',
+      'event',
+    ]);
+    expect(JSON.stringify(events)).not.toMatch(/browser_fingerprint|user_agent/);
+  }
 });

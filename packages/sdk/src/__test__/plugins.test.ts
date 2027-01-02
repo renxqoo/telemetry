@@ -122,22 +122,72 @@ describe('browser optional plugins', () => {
     Object.defineProperty(globalThis, 'performance', { value: originalPerf, configurable: true });
   });
 
-  it.each(['hidden', 'recycled', 'stopped'] as const)(
-    'property: local exposure never borrows dwell from a %s target',
+  it('property: standalone click tracking never sends external, private or malformed destinations', () => {
+    const handlers = new Set<(event: unknown) => void>();
+    class ElementStub {}
+    vi.stubGlobal('Element', ElementStub);
+    vi.stubGlobal('window', { location: new URL('https://shop.example/') });
+    vi.stubGlobal('document', {
+      addEventListener(type: string, handler: (event: unknown) => void) {
+        if (type === 'click') handlers.add(handler);
+      },
+      removeEventListener(_type: string, handler: (event: unknown) => void) {
+        handlers.delete(handler);
+      },
+    });
+    const events: TrackProperties[] = [];
+    const stop = installAutoClickPlugin({
+      track(_name, props) {
+        if (props) events.push(props);
+        return 'id';
+      },
+    });
+    try {
+      for (const id of samples(4189, 8, arb.int(1, 1000))) {
+        const token = 'private-' + id;
+        const paths = [
+          '/pricing?token=' + token,
+          '/orders/' + token,
+          'https://other.example/' + token,
+          'https://[bad/' + token,
+        ];
+        for (const href of paths) {
+          const target = Object.assign(
+            new ElementStub(),
+            makeFakeElement('a', { href, 'data-telemetry-click': 'pricing' }),
+          );
+          for (const handler of handlers) handler({ type: 'click', button: 0, target });
+        }
+        expect(events.splice(0).map((event) => [event.href_host, event.href_path])).toEqual([
+          ['shop.example', '/pricing'],
+          [undefined, undefined],
+          [undefined, undefined],
+          [undefined, undefined],
+        ]);
+      }
+    } finally {
+      stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(['hidden', 'recycled', 'stopped', 'masked', 'inert'] as const)(
+    'property: local exposure cannot borrow dwell across %s boundaries',
     (cause) => {
       vi.useFakeTimers();
       forAll(
         arb.record({ dwell: arb.int(20, 700), part: arb.int(1, 9), once: arb.boolean() }),
         ({ dwell, part, once }) => {
           const attr = 'data-telemetry-expose';
-          const card = makeFakeElement('div', { [attr]: 'before' });
+          const container = makeFakeElement('div');
+          const card = makeFakeElement('div', { [attr]: 'before' }, '', container);
           const page = Object.assign(new EventTarget(), {
             hidden: false,
             documentElement: {},
             querySelectorAll: () => [card],
           });
           let intersect!: () => void;
-          let change!: () => void;
+          let change!: (target?: FakeNode, key?: string) => void;
           vi.stubGlobal('document', page);
           vi.stubGlobal('window', {});
           vi.stubGlobal(
@@ -156,12 +206,13 @@ describe('browser optional plugins', () => {
             'MutationObserver',
             class {
               constructor(cb: (entries: unknown[]) => void) {
-                change = () =>
+                change = (target = card, key = attr) =>
                   cb([
                     {
                       type: 'attributes',
-                      target: card,
-                      attributeName: attr,
+                      target,
+                      attributeName: key,
+                      oldValue: null,
                       addedNodes: [],
                       removedNodes: [],
                     },
@@ -193,6 +244,12 @@ describe('browser optional plugins', () => {
             } else if (cause === 'recycled') {
               card.attrs[attr] = 'next';
               change();
+            } else if (cause === 'masked' || cause === 'inert') {
+              const key = cause === 'masked' ? 'data-telemetry-mask' : 'inert';
+              container.attrs[key] = '';
+              change(container, key);
+              delete container.attrs[key];
+              change(container, key);
             } else stop();
             intersect();
             vi.advanceTimersByTime(dwell - 1);
@@ -273,6 +330,8 @@ describe('browser optional plugins', () => {
     };
 
     const root = makeFakeElement('html');
+    const item = makeFakeElement('li', { 'data-telemetry-region': 'featured' }, '', root);
+    Object.assign(item, { parentElement: root });
     const banner = makeFakeElement(
       'div',
       {
@@ -280,7 +339,7 @@ describe('browser optional plugins', () => {
         'data-telemetry-props': JSON.stringify({ slot: 'top', rank: 1, ignored: { nested: true } }),
       },
       '',
-      root,
+      item,
     );
     const ignoredParent = makeFakeElement('div', { 'data-telemetry-ignore': '' }, '', root);
     const ignoredBanner = makeFakeElement(
@@ -359,6 +418,8 @@ describe('browser optional plugins', () => {
           slot: 'top',
           rank: 1,
           element_id: 'hero_banner',
+          region: 'featured',
+          position: 1,
           tag: 'div',
           visible_ratio: 0.75,
           duration_ms: 300,
@@ -438,7 +499,7 @@ describe('browser optional plugins', () => {
 
     const cleanup = installAutoClickPlugin(client, { explicitOnly: true, captureText: false });
     const dispatchClick = (target: unknown) => {
-      for (const fn of listeners.get('click') ?? []) fn({ target });
+      for (const fn of listeners.get('click') ?? []) fn({ type: 'click', button: 0, target });
     };
 
     dispatchClick(link);
@@ -469,6 +530,16 @@ describe('browser optional plugins', () => {
         text: 'Plain',
       },
     });
+    for (const id of samples(3201, 4, arb.int(1, 1000))) {
+      const exposed = 'subscribe-' + id;
+      plainBtn.attrs['data-telemetry-expose'] = exposed;
+      dispatchClick(plainBtn);
+      expect(events.at(-1)?.properties?.element_id).toBe(exposed);
+      plainBtn.attrs['data-telemetry-click'] = 'explicit';
+      dispatchClick(plainBtn);
+      expect(events.at(-1)?.properties?.element_id).toBe('explicit');
+      delete plainBtn.attrs['data-telemetry-click'];
+    }
     cleanup2();
   });
 

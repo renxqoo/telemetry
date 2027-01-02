@@ -5,12 +5,59 @@ import {
   createContext,
   useContext,
   useState,
+  useLayoutEffect,
+  useRef,
   type ErrorInfo,
   type ReactNode,
 } from 'react';
+import type { createPageAnalytics } from './browser/analytics.js';
 import { captureAdapted, type AdaptableTelemetryClient } from './adapters.js';
 import { getDefaultBrowserClient } from './singleton.js';
 import type { BrowserClient, CaptureContext } from './types.js';
+
+type PageTracker = Pick<
+  ReturnType<typeof createPageAnalytics>,
+  'observe' | 'pause' | 'stop' | 'replay' | 'visit'
+>;
+
+interface PageState {
+  locale: string;
+  pathname: string;
+  ready: boolean;
+  userId?: string;
+  revision?: string | number;
+  transition?: 'login' | 'logout';
+  replay?: () => boolean;
+}
+
+export function usePageAnalytics(
+  tracker: PageTracker,
+  { locale, pathname, ready, userId, revision, transition, replay }: PageState,
+) {
+  const previous = useRef<Pick<PageState, 'revision' | 'userId'> | null>(null);
+  useLayoutEffect(
+    () => () => {
+      previous.current = null;
+      tracker.stop();
+    },
+    [tracker],
+  );
+  useLayoutEffect(() => {
+    if (!ready) {
+      tracker.pause('restoring');
+      return;
+    }
+    const prior = previous.current;
+    const changed = prior && prior.revision !== revision;
+    tracker.visit(locale, pathname, userId, changed ? transition : undefined);
+    previous.current = { revision, userId };
+    tracker.observe();
+  }, [tracker, locale, pathname, ready, userId, revision, transition]);
+  useLayoutEffect(() => {
+    if (ready && replay)
+      return tracker.replay(() => previous.current?.userId === userId && replay());
+  }, [tracker, ready, userId, replay]);
+}
 
 export const TelemetryReactContext = createContext<BrowserClient | null>(null);
 

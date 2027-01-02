@@ -15,6 +15,14 @@ export function forwardLogs(resolve: () => LogMethods | null): LogMethods {
   };
 }
 
+export function permitted(check?: () => boolean) {
+  try {
+    return check?.() === true;
+  } catch {
+    return false;
+  }
+}
+
 export function read(value: unknown, key: PropertyKey): unknown {
   try {
     if ((typeof value === 'object' && value !== null) || typeof value === 'function')

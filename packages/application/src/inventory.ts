@@ -236,6 +236,14 @@ function metrics(rows: InventoryRow[], definition: Definitions, services: string
       source: definition.rules.view.join(' / '),
       inputs: count(views),
     },
+    {
+      ...common,
+      key: 'anonymous_visitor_estimate',
+      label: '匿名访客估算',
+      formula: '按未归属账号的浏览器进入事件中的有效指纹去重，无样本时留空',
+      source: definition.rules.view.join(' / '),
+      inputs: count(views),
+    },
     { ...common, key: 'coverage', label: '时长覆盖率', formula: '完整配对数 / 真实浏览次数' },
     {
       ...common,

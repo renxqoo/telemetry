@@ -510,3 +510,190 @@ it.each(['pushState', 'replaceState'] as const)(
     );
   },
 );
+
+it.each(['first', undefined])(
+  'pending browser details preserve the original campaign %s across immediate navigation',
+  async (source) => {
+    const { win, events, options } = browser();
+    const location = new URL('https://shop.example/home');
+    if (source) location.search = '?utm_source=' + source;
+    Object.assign(win, { location });
+    vi.stubGlobal('navigator', { userAgent: 'Linux Chrome/135.0.0.0', language: 'en-US' });
+    const client = createBrowserTelemetry({ ...options, browserDetails: () => true });
+    try {
+      location.href = 'https://shop.example/products?utm_source=second';
+      win.dispatchEvent(new Event('popstate'));
+      await client.flush();
+      const views = events.filter((e) => e.name === 'page_view');
+      expect(views.map((e) => e.context?.utm_source)).toEqual([source, source]);
+      client.reset();
+      client.track('action');
+      expect(events.at(-1)?.context?.utm_source).toBe('second');
+      expect(views.map((e) => e.context?.page_url)).toEqual([
+        'https://shop.example/home',
+        'https://shop.example/products',
+      ]);
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+it.each([
+  undefined,
+  () => false,
+  () => {
+    throw Error('unavailable');
+  },
+])(
+  'property: a manually supplied browser snapshot cannot override the details choice (%#)',
+  async (browserDetails) => {
+    const { events, options } = browser();
+    const client = createBrowserTelemetry({ ...options, browserDetails, autoPageView: false });
+    try {
+      for (const name of ['page_view', 'page_viewed'])
+        client.track(
+          name,
+          {},
+          { browserInfo: { user_agent: 'Agent/1.2', browser_fingerprint: 'a'.repeat(64) } },
+        );
+      expect(events.map((e) => e.name)).toEqual(['page_view', 'page_viewed']);
+      for (const event of events) {
+        expect(event.context).not.toHaveProperty('user_agent');
+        expect(event.context).not.toHaveProperty('browser_fingerprint');
+      }
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+it('property: private campaign tags are excluded even after a valid first touch and session rotation', async () => {
+  for (const length of samples(4780, 6, arb.int(7, 14))) {
+    const { win, events, options } = browser();
+    const location = new URL(
+      'https://shop.example/?utm_source=partner&utm_term=ref' + '9'.repeat(length),
+    );
+    Object.assign(win, { location });
+    const client = createBrowserTelemetry(options);
+    try {
+      location.search = '?utm_source=another';
+      client.track('action');
+      expect(events.at(-1)?.context?.utm_source).toBe('partner');
+      location.search = '';
+      client.reset();
+      client.track('next');
+      expect(events.at(-1)?.context?.utm_source).toBeUndefined();
+      expect(events.every((e) => !e.context?.utm_term)).toBe(true);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+it.each(['reset', 'timeout', 'switch'])(
+  'property: %s cannot replace the departing visit’s first campaign with the new session’s source',
+  async (reason) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100);
+    for (const first of ['first', undefined]) {
+      const { win, events, options } = browser();
+      const location = new URL('https://shop.example/home');
+      if (first) location.search = '?utm_source=' + first;
+      Object.assign(win, { location });
+      const client = createBrowserTelemetry({
+        ...options,
+        sessionTimeoutMs: 1000,
+        initialUserId: reason === 'switch' ? 'previous' : undefined,
+      });
+      try {
+        location.search = '?utm_source=second&utm_term=brand';
+        client.track('before');
+        if (reason === 'timeout') clock.mockReturnValue(Date.now() + 1001);
+        else if (reason === 'switch') client.identify('next');
+        else client.reset();
+        client.track('after');
+        expect(events.map((e) => e.name)).toEqual([
+          'page_view',
+          'before',
+          'page_leave',
+          'page_segment',
+          'after',
+        ]);
+        for (const event of events.slice(0, 3)) {
+          expect(event.context?.utm_source).toBe(first);
+          expect(event.context?.utm_term).toBeUndefined();
+          expect(event.context?.session_id).toBe(events[0]?.context?.session_id);
+        }
+        for (const event of events.slice(3)) {
+          expect(event.context).toMatchObject({ utm_source: 'second', utm_term: 'brand' });
+          expect(event.context?.session_id).not.toBe(events[0]?.context?.session_id);
+        }
+      } finally {
+        await client.close();
+      }
+    }
+  },
+);
+
+it.each([true, false])(
+  'synchronous detail checks cannot make dwell exceed the page interval (authorized %s)',
+  async (authorized) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { now, options, events, win } = browser();
+    const origin = Date.now();
+    const client = createBrowserTelemetry({
+      ...options,
+      browserDetails: () => {
+        if (Date.now() === origin) {
+          vi.setSystemTime(origin + 20);
+          now.mockReturnValue(20);
+        }
+        return authorized;
+      },
+    });
+    try {
+      vi.setSystemTime(origin + 50);
+      now.mockReturnValue(50);
+      win.dispatchEvent(new Event('pagehide'));
+      expect(events[0]?.name).toBe('page_view');
+      const leave = events.find((e) => e.name === 'page_leave')!;
+      expect(leave.properties.duration_ms).toBe(50);
+      expect(
+        Date.parse(leave.occurred_at) - Date.parse(events[0]!.occurred_at),
+      ).toBeGreaterThanOrEqual(49);
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+it.each([999, 1000, 1001, 3200])(
+  'property: after %i ms idle, resumed reading belongs to the active session even before the first action',
+  async (idle) => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    const { win, doc, events, now, options } = browser();
+    const client = createBrowserTelemetry({
+      ...options,
+      manualPages: true,
+      sessionTimeoutMs: 1000,
+    });
+    try {
+      client.viewPage({ pageKey: 'shop', route: '/shop' });
+      now.mockReturnValue(75);
+      doc.visibilityState = 'hidden';
+      doc.dispatchEvent(new Event('visibilitychange'));
+      clock.mockReturnValue(Date.now() + idle);
+      now.mockReturnValue(75 + idle);
+      doc.visibilityState = 'visible';
+      doc.dispatchEvent(new Event('visibilitychange'));
+      now.mockReturnValue(325 + idle);
+      win.dispatchEvent(new Event('pagehide'));
+      expect(
+        events.filter((e) => e.name === 'page_leave').map((e) => e.properties.duration_ms),
+      ).toEqual(idle > 1000 ? [75, 250] : [325]);
+      expect(new Set(events.map((e) => e.context?.session_id)).size).toBe(idle > 1000 ? 2 : 1);
+    } finally {
+      await client.close();
+    }
+  },
+);

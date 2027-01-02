@@ -54,7 +54,21 @@ export interface ErrorData {
   safe_message?: string;
   frames: ErrorFrame[];
 }
-export interface EventContext {
+export interface BrowserInfo {
+  browser_version?: string;
+  os_version?: string;
+  screen?: string;
+  pixel_ratio?: number;
+  browser_language?: string;
+  time_zone?: string;
+  network_type?: string;
+  effective_connection?: string;
+  cpu_cores?: number;
+  device_memory_gb?: number;
+  user_agent?: string;
+  browser_fingerprint?: string;
+}
+export interface EventContext extends BrowserInfo {
   request_id?: string;
   trace_id?: string;
   span_id?: string;
@@ -574,6 +588,7 @@ export interface ProfileMutationRequest {
   user_id: string;
   device_id?: string;
   unlink?: true;
+  initial_binding?: true;
   set?: Properties;
   set_once?: Properties;
   increment?: Record<string, number>;

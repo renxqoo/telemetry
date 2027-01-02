@@ -1,3 +1,4 @@
+import { automatedAgentPattern } from '../../protocol/src/browser-info.js';
 import { replayEnvelopeSchema, replayLimits } from '../../protocol/src/replay.js';
 import { runProjectReport, type ProjectReport } from './project-report.js';
 import { typeMap } from './event-quality.js';
@@ -1086,8 +1087,17 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         source === 'browser'
           ? resolveRequestGeo(peerRequest, configuration, options.geoResolver, clientIp)
           : undefined;
+      const automated =
+        source === 'browser' && automatedAgentPattern.test(request.headers.get('user-agent') ?? '');
       for (const item of projected) {
         const { country, region, city, ...other } = item.context ?? {};
+        if (
+          automated ||
+          (source === 'browser' && automatedAgentPattern.test(other.user_agent ?? ''))
+        ) {
+          other.device_type = 'bot';
+          delete other.browser_fingerprint;
+        }
         const reported = sanitizeGeoInfo({ country, region, city });
         const location = mergeGeo(reported, automatic?.geo);
         const context = {
@@ -1276,6 +1286,7 @@ export function createCollector(options: ApplicationOptions): HttpApplication {
         userId: m.user_id,
         deviceId: m.device_id,
         unlink: m.unlink,
+        initialBinding: m.initial_binding,
         set: m.set,
         setOnce: m.set_once,
         increment: m.increment,

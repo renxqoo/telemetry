@@ -1,5 +1,5 @@
 import { readBoundedBytes } from '../../../protocol/src/schema.js';
-import { parseRetryAfterMs } from '../transport.js';
+import { parseRetryAfterMs, waitForRetry } from '../transport.js';
 import type { InternalClient } from '../types.js';
 
 type Config = NonNullable<InternalClient['browserSession']>['config'];
@@ -20,25 +20,17 @@ function replayEndpoints(config: Config) {
 
 type Outcome = 'stored' | 'rejected' | 'unacknowledged';
 
-function wait(delay: number, signal: AbortSignal) {
-  return new Promise<void>((resolve) => {
-    if (signal.aborted) return resolve();
-    const timer = setTimeout(done, delay);
-    function done() {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      resolve();
-    }
-    signal.addEventListener('abort', done, { once: true });
-  });
-}
-
-export function replayUploader(config: Config, replayId: string, signal: AbortSignal) {
+export function replayUploader(
+  config: Config,
+  replayId: string,
+  signal: AbortSignal,
+  current: () => boolean,
+) {
   const endpoints = replayEndpoints(config);
   const { transport, limits } = config;
   return async (part: ReplayPart): Promise<Outcome> => {
     const deadline = performance.now() + limits.retryBudgetMs;
-    for (let attempt = 0; attempt < limits.maxAttempts && !signal.aborted; attempt++) {
+    for (let attempt = 0; attempt < limits.maxAttempts && current(); attempt++) {
       const remaining = deadline - performance.now();
       if (remaining <= 0) break;
       const controller = new AbortController();
@@ -94,8 +86,9 @@ export function replayUploader(config: Config, replayId: string, signal: AbortSi
       }
       const backoff = Math.min(limits.retryMaxMs, limits.retryBaseMs * 2 ** attempt);
       const delay = Math.max(retryAfter, backoff);
-      if (attempt + 1 >= limits.maxAttempts || performance.now() + delay >= deadline) break;
-      await wait(delay, signal);
+      if (!current() || attempt + 1 >= limits.maxAttempts || performance.now() + delay >= deadline)
+        break;
+      await waitForRetry(delay, signal);
     }
     return 'unacknowledged';
   };

@@ -1,14 +1,18 @@
 import { resolveInternalClient } from '../adapters.js';
 import type { TelemetryClient, TrackProperties } from '../types.js';
 import type { PropertyValue } from '../../../protocol/src/types.js';
-import { getDefaultBrowserClient } from '../singleton.js';
+import { getDefaultBrowserClient, pendingDefaultControls } from '../singleton.js';
 export function controls(client?: Pick<TelemetryClient, 'track'> | null) {
   const target = client ?? getDefaultBrowserClient();
-  if (target && 'captureError' in target)
-    return resolveInternalClient(target as TelemetryClient)?.browserSession?.controls;
+  if (target && 'captureError' in target) {
+    const active = resolveInternalClient(target as TelemetryClient)?.browserSession?.controls;
+    if (active) return active;
+  }
+  return pendingDefaultControls(client);
 }
 export interface Controls {
-  clicks: number;
+  vitals?: Set<() => void>;
+  clicks?: import('./gestures.js').ClickSource;
   exposures: number;
   refresh?: () => void;
   capture?: (

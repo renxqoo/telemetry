@@ -90,6 +90,15 @@ it.each(['error', 'unhandledrejection', 'handled_result'] as const)(
 it.each([
   'HeadlessChrome/120',
   'Bingbot',
+  'Mozilla/5.0 (compatible; GPTBot/1.0)',
+  'Mozilla/5.0 (compatible; OAI-SearchBot/1.0)',
+  'ClaudeBot/1.0',
+  'PerplexityBot/1.0',
+  'Baiduspider/2.0',
+  'Googlebot-Image/1.0',
+  'YandexBot/3.0',
+  'Bytespider',
+  'DuckDuckBot/1.0',
   ...samples(8197, 3, arb.string('abcdef', 4, 12)).map((prefix) => prefix + ' crawler'),
 ])(
   'property: interaction telemetry retains automation evidence without copying page context (%s)',
@@ -136,6 +145,142 @@ it.each([
       } finally {
         await client.close();
       }
+    }
+  },
+);
+
+it('property: WebDriver sessions cannot count as human traffic under ordinary browser signatures', async () => {
+  for (const [browser, expected] of [
+    ['Chrome/132', 'Chrome 132'],
+    ['Version/18 Safari/604', 'Safari 18'],
+    ['Firefox/128', 'Firefox 128'],
+  ]) {
+    for (const webdriver of [false, true]) {
+      vi.stubGlobal('navigator', { userAgent: 'Windows NT 10.0 ' + browser, webdriver });
+      const captured: CaptureEvent[] = [];
+      const client = createBrowserTelemetry({
+        dsn,
+        persistence: 'memory',
+        autoPageView: false,
+        eventFilter(event) {
+          captured.push(event);
+          return false;
+        },
+      });
+      try {
+        client.track('intent');
+        expect(captured).toHaveLength(1);
+        expect(captured[0]!.context?.device_type).toBe(webdriver ? 'bot' : 'desktop');
+        expect(captured[0]!.context?.browser).toBe(expected);
+      } finally {
+        await client.close();
+      }
+    }
+  }
+});
+
+it.each([
+  ['Mozilla/5.0 Chrome/120', true, 'bot'],
+  ['Mozilla/5.0 Chrome/131', false, 'bot', 'HeadlessChrome'],
+  ['Mozilla/5.0 HeadlessChrome/134.0', false, 'bot'],
+  ['Mozilla/5.0 (Linux; Android 14; CUBOT KingKong) Mobile Chrome/133', false, 'mobile'],
+  ['Mozilla/5.0 (Linux; Android 14; CUBOT/1.0) Mobile Chrome/133', false, 'mobile'],
+  ['Mozilla/5.0 Robot/2.0 Chrome/132', false, 'desktop'],
+  ['Mozilla/5.0 Bot-Store/2.0 Chrome/132', false, 'desktop'],
+  ['Mozilla/5.0 Robotics/2.0 Chrome/132', false, 'desktop'],
+  ['Mozilla/5.0 Yandex/23.1 Chrome/132', false, 'desktop'],
+  ['Mozilla/5.0 (Android; Mobile) WhatsApp/2.0', false, 'mobile'],
+  ['Mozilla/5.0 LighthouseKeeper/1.0 Chrome/132', false, 'desktop'],
+] as const)(
+  'property: positive automation evidence survives device overrides without excluding unrelated product names (%s)',
+  async (userAgent, webdriver, expected, brand?: string) => {
+    vi.stubGlobal('navigator', {
+      userAgent,
+      webdriver,
+      userAgentData: brand ? { brands: [{ brand, version: '131' }] } : undefined,
+    });
+    const captured: CaptureEvent[] = [];
+    const client = createBrowserTelemetry({
+      dsn,
+      persistence: 'memory',
+      autoPageView: false,
+      eventFilter(event) {
+        captured.push(event);
+        return false;
+      },
+    });
+    try {
+      client.track('first');
+      for (const deviceType of ['desktop', 'mobile', 'tablet', 'unknown'] as const)
+        client.track('intent', {}, { deviceType });
+      expect(captured.map((e) => e.context?.device_type)).toEqual(
+        expected === 'bot'
+          ? Array(5).fill('bot')
+          : [expected, 'desktop', 'mobile', 'tablet', 'unknown'],
+      );
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+it.each(['Chrome/131', 'HeadlessChrome/133'])(
+  'property: denied brand hints cannot prevent a %s event or erase UA automation evidence',
+  async (userAgent) => {
+    vi.stubGlobal('navigator', {
+      userAgent,
+      userAgentData: {
+        get brands() {
+          throw new Error('restricted');
+        },
+      },
+    });
+    const captured: CaptureEvent[] = [];
+    const client = createBrowserTelemetry({
+      dsn,
+      persistence: 'memory',
+      autoPageView: false,
+      eventFilter(event) {
+        captured.push(event);
+        return false;
+      },
+    });
+    try {
+      client.track('ready');
+      expect(captured.map((e) => e.context?.device_type)).toEqual([
+        userAgent === 'Chrome/131' ? 'desktop' : 'bot',
+      ]);
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+it.each([
+  ['Mozilla/5.0 Chrome/122.1 Googlebot/2.1', 'Bot', 'bot'],
+  ['Mozilla/5.0 GPTBot/1.0 Chrome/131.5', 'Bot', 'bot'],
+  ['Mozilla/5.0 HeadlessChrome/133.1', 'Chrome 133', 'bot'],
+  ['Mozilla/5.0 Chrome/132.0 Chrome-Lighthouse', 'Chrome 132', 'bot'],
+  ['Mozilla/5.0 (Linux; Android 14; CUBOT) Mobile Chrome/133.0', 'Chrome 133', 'mobile'],
+] as const)(
+  'property: browser family identifies crawlers even when the UA also advertises Chrome (%s)',
+  async (userAgent, browser, device_type) => {
+    vi.stubGlobal('navigator', { userAgent });
+    const captured: CaptureEvent[] = [];
+    const client = createBrowserTelemetry({
+      dsn,
+      persistence: 'memory',
+      autoPageView: false,
+      eventFilter(event) {
+        captured.push(event);
+        return false;
+      },
+    });
+    try {
+      client.track('visit');
+      expect(captured[0]?.context).toMatchObject({ browser, device_type });
+    } finally {
+      await client.close();
     }
   },
 );

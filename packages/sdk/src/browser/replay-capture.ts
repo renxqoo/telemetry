@@ -121,6 +121,7 @@ interface Capture {
   initial: Layout;
   visual: boolean;
   signal: AbortSignal;
+  current: () => boolean;
   layoutIntervalMs: number;
   moveIntervalMs: number;
   now: () => number;
@@ -134,6 +135,7 @@ export function observeReplay({
   initial,
   visual,
   signal,
+  current,
   layoutIntervalMs,
   moveIntervalMs,
   now,
@@ -163,7 +165,7 @@ export function observeReplay({
   );
   function listen(target: EventTarget, type: string, fn: EventListener) {
     const safe = (event: Event) => {
-      if (signal.aborted) return;
+      if (signal.aborted || !current()) return;
       try {
         fn(event);
       } catch {
@@ -176,7 +178,7 @@ export function observeReplay({
   function refresh(t = now()) {
     clearTimeout(layoutTimer);
     layoutTimer = undefined;
-    if (!visible || signal.aborted) return;
+    if (!visible || signal.aborted || !current()) return;
     try {
       const frame = captureLayout(t, visual);
       if (
@@ -210,7 +212,7 @@ export function observeReplay({
     }
   }
   function layout() {
-    if (signal.aborted || !visible || layoutTimer !== undefined) return;
+    if (signal.aborted || !visible || layoutTimer !== undefined || !current()) return;
     layoutTimer = setTimeout(refresh, layoutIntervalMs);
   }
   function pointer(event: Event) {
@@ -239,12 +241,12 @@ export function observeReplay({
   }
   function scroll() {
     scrollTimer = undefined;
-    if (!visible || signal.aborted) return;
+    if (!visible || signal.aborted || !current()) return;
     lastScroll = now();
     emit({ type: 'scroll', t: lastScroll, ...scrollPosition() });
   }
   function navigate() {
-    if (signal.aborted || !visible) return;
+    if (signal.aborted || !visible || !current()) return;
     const url = window.location?.href;
     if (url === currentUrl) return;
     currentUrl = url;

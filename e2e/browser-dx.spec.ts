@@ -1,5 +1,5 @@
 import { gunzipSync } from 'node:zlib';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
 import type { Envelope } from '../packages/protocol/src/types.js';
 
@@ -12,6 +12,13 @@ function decodePostJson<T>(request: {
   const decoded =
     request.headers()['content-encoding']?.toLowerCase() === 'gzip' ? gunzipSync(raw) : raw;
   return JSON.parse(decoded.toString('utf8')) as T;
+}
+
+async function setConnection(page: Page, online: boolean) {
+  await page.evaluate((value) => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value });
+    window.dispatchEvent(new Event(value ? 'online' : 'offline'));
+  }, online);
 }
 
 let bundleSource: string;
@@ -87,6 +94,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
   });
 
   await page.goto(`${origin}/landing?utm_source=google&utm_campaign=launch&token=secret_query`);
+  await setConnection(page, true);
   await page.addScriptTag({ content: bundleSource });
 
   const firstRun = await page.evaluate(async () => {
@@ -97,6 +105,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
     ).TelemetrySDK;
     sdk.telemetry.init({
       dsn: 'https://pub_dx@dx-app.example:8443/production/web',
+      browserDetails: () => true,
       autoPageView: true,
       autoPageLeave: true,
     });
@@ -113,6 +122,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
   });
 
   await page.reload();
+  await setConnection(page, true);
   await page.addScriptTag({ content: bundleSource });
 
   const secondRun = await page.evaluate(async () => {
@@ -164,7 +174,9 @@ test('browser telemetry persists device_id and session_id across reload, capture
   expect(click?.context?.platform).toBe('web');
   expect(click?.context?.device_type).toBeTruthy();
   expect(click?.context?.browser).toMatch(/Chrome \d+/);
-  expect(click?.context?.viewport).toMatch(/^\d+x\d+$/);
+  expect(pageViews[0]?.context?.viewport).toMatch(/^\d+x\d+$/);
+  expect(click?.context).not.toHaveProperty('viewport');
+  expect(click?.context).not.toHaveProperty('user_agent');
   expect(click?.context?.utm_source).toBe('google');
   expect(click?.context?.utm_campaign).toBe('launch');
   expect(JSON.stringify(received)).not.toContain('secret_query');
@@ -176,7 +188,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
   expect(gzipRequests).toBeGreaterThanOrEqual(1);
 });
 
-test('browser optional plugins capture data-telemetry-click, data-telemetry-expose, and web_vital in Chromium', async ({
+test('browser plugins retain click, exposure and web_vital events while offline and deliver their original IDs on reconnect', async ({
   page,
 }) => {
   const origin = 'https://plugins-app.example:8443';
@@ -222,6 +234,7 @@ test('browser optional plugins capture data-telemetry-click, data-telemetry-expo
   });
 
   await page.goto(`${origin}/`);
+  await setConnection(page, false);
   await page.addScriptTag({ content: bundleSource });
   await page.addScriptTag({ content: pluginsBundleSource });
 
@@ -253,6 +266,22 @@ test('browser optional plugins capture data-telemetry-click, data-telemetry-expo
   await page.click('#ignored');
   await page.waitForTimeout(150);
 
+  const pending = await page.evaluate(() => {
+    const sdk = (
+      globalThis as unknown as {
+        TelemetrySDK: typeof import('../packages/sdk/src/browser.js');
+      }
+    ).TelemetrySDK;
+    return sdk.telemetry.flush({ timeoutMs: 100 });
+  });
+  expect(pending.acknowledgedIds).toEqual([]);
+  expect(pending.pendingIds.length).toBeGreaterThan(0);
+  expect(received).toHaveLength(0);
+  await setConnection(page, true);
+  await expect
+    .poll(() => received.map((e) => e.id))
+    .toEqual(expect.arrayContaining(pending.pendingIds));
+
   await page.evaluate(async () => {
     const sdk = (
       globalThis as unknown as {
@@ -264,6 +293,7 @@ test('browser optional plugins capture data-telemetry-click, data-telemetry-expo
   });
 
   const clickEv = received.find((e) => e.name === 'element_click');
+  for (const id of pending.pendingIds) expect(received.filter((e) => e.id === id)).toHaveLength(1);
   expect(clickEv?.properties).toMatchObject({
     element_id: 'cta_pricing',
     tier: 'pro',

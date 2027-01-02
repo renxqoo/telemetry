@@ -1,4 +1,5 @@
 import type {
+  BrowserInfo,
   DeviceType,
   ErrorData,
   ErrorFrame,
@@ -71,6 +72,7 @@ export interface CaptureContext {
   referrerHost?: string;
   locale?: string;
   viewport?: string;
+  browserInfo?: BrowserInfo;
   utmSource?: string;
   utmMedium?: string;
   utmCampaign?: string;
@@ -131,6 +133,7 @@ export interface BrowserOptions extends CommonOptions {
   captureGlobalErrors?: boolean;
   persistence?: BrowserPersistence;
   autoContext?: boolean;
+  browserDetails?: () => boolean;
   autoJourney?: boolean;
   initialUserId?: string;
   autoPageView?: boolean;
@@ -196,8 +199,18 @@ export interface TelemetryClient extends LogMethods {
   isEnabled(this: void): boolean;
 }
 export interface ServerClient extends TelemetryClient {
-  bindDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
-  unlinkDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
+  bindDevice(
+    this: void,
+    userId: string,
+    deviceId: string,
+    idempotencyKey?: string,
+  ): Promise<boolean>;
+  unlinkDevice(
+    this: void,
+    userId: string,
+    deviceId: string,
+    idempotencyKey?: string,
+  ): Promise<boolean>;
   profileSet(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileSetOnce(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileIncrement(
@@ -215,9 +228,15 @@ export interface BrowserClient extends TelemetryClient {
   reset(this: void, options?: ResetOptions): void;
   getIdentity(this: void): BrowserIdentity;
 }
+export type StoredEvent = TelemetryEvent & {
+  pendingDetails?: true;
+  retry?: { attempts: number; expiresAt: number; readyAt: number };
+};
 export interface QueuePersistenceAdapter {
-  load(): TelemetryEvent[];
-  save(events: readonly TelemetryEvent[]): void;
+  load(): StoredEvent[];
+  snapshot(): readonly StoredEvent[];
+  get(id: string): StoredEvent | 'removed' | undefined;
+  save(events: readonly StoredEvent[]): ReadonlySet<string> | undefined;
   clear(): void;
 }
 export interface DefaultTelemetry extends BrowserClient {

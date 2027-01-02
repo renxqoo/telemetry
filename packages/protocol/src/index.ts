@@ -1,9 +1,10 @@
+import { utf8Bytes } from './bytes.js';
+import { localePattern, viewportPattern, setBrowserField, hasControlChar } from './browser-info.js';
 import {
   isValidCalendarDate,
   isValidInstant,
   projectIdSchema,
   readBoundedBytes,
-  utf8Bytes,
   uuidSchema,
   validateEndpointUrl,
   type EndpointValidationOptions,
@@ -96,17 +97,9 @@ const hex16Pattern = /^[a-fA-F0-9]{16}$/;
 const allZeroPattern = /^0+$/;
 export const platformPattern = /^[a-z][a-z0-9_-]{0,31}$/;
 export const referrerHostPattern = /^[A-Za-z0-9.-]{1,128}$/;
-export const localePattern = /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/;
-export const viewportPattern = /^[1-9][0-9]{0,4}x[1-9][0-9]{0,4}$/;
+export { localePattern, viewportPattern, hasControlChar };
 export const countryPattern = /^[A-Za-z]{2}$/;
 
-export function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const c = value.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f) return true;
-  }
-  return false;
-}
 export const validDeviceTypes: ReadonlySet<string> = new Set([
   'desktop',
   'mobile',
@@ -375,7 +368,7 @@ function parseContext(raw: unknown, code: string): { context: EventContext; cano
       const city = validateText(val, 64, 1, code);
       if (hasControlChar(city)) throw new ProtocolError(code);
       context.city = city;
-    } else {
+    } else if (!setBrowserField(context, key, val)) {
       throw new ProtocolError(code);
     }
   }
@@ -544,6 +537,11 @@ function parseEventDirect(
   if (kind === 'error' ? errorPayload === undefined : errorPayload !== undefined)
     throw new ProtocolError(code);
 
+  if (
+    ctxResult?.context.browser_fingerprint &&
+    (kind !== 'event' || ctxResult.context.user_id || ctxResult.context.device_type === 'bot')
+  )
+    throw new ProtocolError(code);
   const event: TelemetryEvent = {
     id,
     occurred_at: occurredAt,
@@ -699,6 +697,8 @@ export function parseEnvelopeWithCanonicals(
       const desc = Object.getOwnPropertyDescriptor(rawEvents, String(index));
       if (!desc || !('value' in desc)) throw new ProtocolError('invalid_request');
       const parsed = parseEventDirect(desc.value, 'invalid_request');
+      if (source !== 'browser' && parsed.event.context?.browser_fingerprint)
+        throw new ProtocolError('invalid_request');
       events.push(parsed.event);
       eventCanonicals.push(parsed.canonical);
       eventCanonicalBytes.push(parsed.canonicalBytes);
@@ -775,6 +775,7 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
   let userId: string | undefined;
   let deviceId: string | undefined;
   let unlink = false;
+  let initial = false;
   const extensions: Pick<ProfileMutationRequest, 'add' | 'remove' | 'expires_at'> = {};
   let setProps: Properties | undefined;
   let setOnceProps: Properties | undefined;
@@ -823,6 +824,9 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
           (extensions[key] ??= {})[field] = [...new Set(members)];
         }
       }
+    } else if (key === 'initial_binding') {
+      if (val !== true) throw new ProtocolError('invalid_request');
+      initial = true;
     } else if (key === 'unlink') {
       if (val !== true) throw new ProtocolError('invalid_request');
       unlink = true;
@@ -863,7 +867,8 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
   if (
     !environment ||
     !userId ||
-    (unlink &&
+    (initial && unlink) ||
+    ((unlink || initial) &&
       (Object.keys(extensions).length ||
         !deviceId ||
         setProps ||
@@ -888,6 +893,7 @@ export function parseProfileMutation(input: unknown): ProfileMutationRequest {
     ...(service !== undefined ? { service } : {}),
     user_id: userId,
     ...(deviceId !== undefined ? { device_id: deviceId } : {}),
+    ...(initial ? { initial_binding: true as const } : {}),
     ...(unlink ? { unlink: true as const } : {}),
     ...(setProps !== undefined ? { set: setProps } : {}),
     ...(setOnceProps !== undefined ? { set_once: setOnceProps } : {}),

@@ -12,6 +12,7 @@ import type {
   ProfileMutationRequest,
   Source,
 } from '../../protocol/src/types.js';
+import type { Configuration } from './config.js';
 import type { Compression } from './types.js';
 
 const gzipMinBytes = 512;
@@ -148,10 +149,19 @@ export async function sendAttempt(
   onRejection: (result: AttemptResult) => void,
   dryRun = false,
   compression: Compression = 'gzip',
+  prepare?: (batch: Envelope) => Envelope,
 ): Promise<AttemptResult> {
   const targetUrl = ingestRequestEndpoint(endpoint, dryRun);
-  const serialized = canonicalize(envelope);
-  const compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
+  let serialized = canonicalize(envelope);
+  let compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
+  controller.signal.throwIfAborted();
+  const batch = prepare?.(envelope) ?? envelope;
+  if (!batch.events.length) return { status: 0 };
+  if (batch !== envelope) {
+    envelope = batch;
+    serialized = canonicalize(batch);
+    compressed = null;
+  }
   controller.signal.throwIfAborted();
   const response = await transport(targetUrl, {
     method: 'POST',
@@ -216,30 +226,56 @@ export async function sendAttempt(
   return { status: response.status, error: data, retryAfterMs };
 }
 
+export function waitForRetry(delay: number, signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(done, delay);
+    function done() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    }
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
+
 export async function sendProfileMutation(
-  transport: typeof fetch,
-  endpoints: readonly string[],
-  mutation: ProfileMutationRequest,
-  token: string | undefined,
-  timeoutMs: number,
+  config: Configuration,
+  mutation: ProfileMutationRequest | readonly ProfileMutationRequest[],
   lifetime: AbortSignal,
-  dryRun = false,
-  compression: Compression = 'gzip',
-): Promise<boolean> {
-  if (!endpoints.length) return false;
+  idempotencyKey?: string,
+  remainingMs?: () => number,
+): Promise<boolean | 'conflict'> {
+  const { transport, profileEndpoints: endpoints, token, limits } = config;
+  const dryRun = config.debug === 'dry_run';
+  if (
+    !endpoints.length ||
+    (idempotencyKey !== undefined && !/^[A-Za-z0-9_.:-]{1,128}$/.test(idempotencyKey))
+  )
+    return false;
+  const retryDevice = !!idempotencyKey && !dryRun;
   const serialized = canonicalize(mutation);
-  const compressed = compression === 'gzip' ? await compressGzip(serialized) : null;
-  for (const endpoint of endpoints) {
-    if (lifetime.aborted) return false;
+  const compressed = config.compression === 'gzip' ? await compressGzip(serialized) : null;
+  const attempts = retryDevice ? limits.maxAttempts : endpoints.length;
+  const deadline = retryDevice ? performance.now() + limits.retryBudgetMs : Infinity;
+  for (let attempt = 0; attempt < attempts && !lifetime.aborted; attempt++) {
+    const remaining = Math.min(deadline - performance.now(), remainingMs?.() ?? Infinity);
+    if (remaining <= 0) break;
+    const profileEndpoint = endpoints[attempt % endpoints.length]!;
+    const endpoint = Array.isArray(mutation)
+      ? new URL('batch', profileEndpoint).href
+      : profileEndpoint;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, lifetime]);
-    const timer = setTimeout(() => controller.abort(), Math.max(100, timeoutMs));
+    const timeout = Math.min(remaining, limits.requestTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeout);
     if (typeof timer === 'object' && 'unref' in timer) timer.unref();
     let onAbort!: () => void;
     const aborted = new Promise<never>((_, reject) => {
       onAbort = () => reject(signal.reason);
       signal.addEventListener('abort', onAbort, { once: true });
     });
+    let retryAfter = 0;
     try {
       const pending = transport(ingestRequestEndpoint(endpoint, dryRun), {
         method: 'POST',
@@ -247,6 +283,7 @@ export async function sendProfileMutation(
           'content-type': 'application/json',
           ...(compressed ? { 'content-encoding': 'gzip' } : {}),
           ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(retryDevice ? { 'idempotency-key': idempotencyKey } : {}),
         },
         body: compressed ?? serialized,
         signal,
@@ -258,27 +295,43 @@ export async function sendProfileMutation(
         return response;
       });
       const response = await Promise.race([pending, aborted]);
-      if (signal.aborted) return false;
-      if (!dryRun && response.status >= 500) {
+      if (lifetime.aborted) return false;
+      signal.throwIfAborted();
+      if (
+        !dryRun &&
+        (response.status >= 500 || (retryDevice && [408, 429].includes(response.status)))
+      ) {
+        retryAfter = parseRetryAfterMs(response.headers.get('retry-after'));
         const parsed = errorSchema.safeParse(
           await Promise.race([readBody(response, signal), aborted]),
         );
-        if (
-          !parsed.success ||
-          !parsed.data.error.retryable ||
-          parsed.data.error.outcome !== 'not_committed'
-        )
-          return false;
-        continue;
+        if (parsed.success) {
+          if (
+            !parsed.data.error.retryable ||
+            (!retryDevice && parsed.data.error.outcome !== 'not_committed')
+          )
+            return false;
+          retryAfter = Math.max(retryAfter, parsed.data.error.retry_after_ms ?? 0);
+        } else if (!retryDevice) return false;
+      } else {
+        void response.body?.cancel().catch(() => undefined);
+        if (response.status === 200) return true;
+        if (response.status === 409 && Array.isArray(mutation)) return 'conflict';
+        if (!dryRun || (response.status >= 400 && response.status < 500)) return false;
       }
-      void response.body?.cancel().catch(() => undefined);
-      if (response.status === 200) return true;
-      if (!dryRun || (response.status >= 400 && response.status < 500)) return false;
     } catch {
-      if (!dryRun) return false;
+      if (!dryRun && !retryDevice) return false;
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', onAbort);
+    }
+    if (retryDevice && attempt + 1 < attempts) {
+      const delay = Math.max(
+        retryAfter,
+        Math.min(limits.retryMaxMs, limits.retryBaseMs * 2 ** attempt),
+      );
+      if (performance.now() + delay >= deadline || delay >= (remainingMs?.() ?? Infinity)) break;
+      await waitForRetry(delay, lifetime);
     }
   }
   return false;

@@ -35,6 +35,7 @@ import type {
 import type { PropertyValue } from '../../protocol/src/types.js';
 
 export { createServerClient };
+export { readProjectReport } from './project-report.js';
 
 export function readJourneyContext(headers: Pick<Headers, 'get'>): CaptureContext {
   const [requestId, sessionId, pageViewId] = ['request', 'session', 'page'].map((k) =>
@@ -120,8 +121,18 @@ export interface UnifiedTelemetry extends LogMethods {
     properties?: TrackProperties,
     context?: CaptureContext,
   ): string | null;
-  bindDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
-  unlinkDevice(this: void, userId: string, deviceId: string): Promise<boolean>;
+  bindDevice(
+    this: void,
+    userId: string,
+    deviceId: string,
+    idempotencyKey?: string,
+  ): Promise<boolean>;
+  unlinkDevice(
+    this: void,
+    userId: string,
+    deviceId: string,
+    idempotencyKey?: string,
+  ): Promise<boolean>;
   profileSet(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileSetOnce(this: void, userId: string, properties: TrackProperties): Promise<boolean>;
   profileIncrement(

@@ -1,27 +1,21 @@
+import type { Configuration } from './config.js';
+import { read } from './adapters.js';
+import { automatedAgentPattern } from '../../protocol/src/browser-info.js';
+import { browserFamily, detectOS } from './browser/versions.js';
 import { publicPageUrl } from '../../protocol/src/page.js';
 import { localePattern, platformPattern, referrerHostPattern } from '../../protocol/src/index.js';
-import type { DeviceType, TelemetryEvent } from '../../protocol/src/types.js';
-import type { BrowserPersistence, CaptureContext, QueuePersistenceAdapter } from './types.js';
+import type { DeviceType } from '../../protocol/src/types.js';
+import type {
+  BrowserPersistence,
+  CaptureContext,
+  QueuePersistenceAdapter,
+  StoredEvent,
+} from './types.js';
 
 const queueStoragePrefix = '__oa_telemetry_q_';
 const queueStorageLimit = 100;
 const queueStorageCharLimit = 131072;
 const defaultSessionTimeoutMs = 30 * 60 * 1000;
-const utmKeys = [
-  ['utm_source', 'utmSource'],
-  ['utm_medium', 'utmMedium'],
-  ['utm_campaign', 'utmCampaign'],
-  ['utm_term', 'utmTerm'],
-  ['utm_content', 'utmContent'],
-] as const;
-
-interface NavigatorWithUAData extends Navigator {
-  userAgentData?: {
-    mobile?: boolean;
-    platform?: string;
-    brands?: readonly { brand: string; version: string }[];
-  };
-}
 
 interface StoredSession {
   id: string;
@@ -45,13 +39,15 @@ function readStorage(kind: 'local' | 'session', key: string): string | null {
   }
 }
 
-function writeStorage(kind: 'local' | 'session', key: string, value: string): void {
-  if (typeof window === 'undefined') return;
+function writeStorage(kind: 'local' | 'session', key: string, value: string) {
+  if (typeof window === 'undefined') return false;
   try {
     const store = kind === 'local' ? window.localStorage : window.sessionStorage;
-    store?.setItem(key, value);
+    if (!store) return false;
+    store.setItem(key, value);
+    return true;
   } catch {
-    return;
+    return false;
   }
 }
 
@@ -179,7 +175,7 @@ export function createBrowserIdentityManager(options: {
 }
 
 export function detectDeviceType(ua: string, uaMobile?: boolean, maxTouchPoints = 0): DeviceType {
-  if (/bot|crawler|spider|headlesschrome|lighthouse/i.test(ua)) return 'bot';
+  if (automatedAgentPattern.test(ua)) return 'bot';
   if (/iPad|Tablet|PlayBook|Silk/i.test(ua)) return 'tablet';
   if (/Macintosh/i.test(ua) && maxTouchPoints > 1) return 'tablet';
   if (/Android/i.test(ua) && !/Mobile/i.test(ua)) return 'tablet';
@@ -189,66 +185,41 @@ export function detectDeviceType(ua: string, uaMobile?: boolean, maxTouchPoints 
   return 'unknown';
 }
 
-export function detectOS(ua: string, maxTouchPoints = 0): string | undefined {
-  if (!ua) return undefined;
-  const ios = /(?:iPhone|iPad|iPod).*?OS (\d+)[._](\d+)/i.exec(ua);
-  if (ios) return `iOS ${ios[1]}`;
-  if (/Macintosh/i.test(ua) && maxTouchPoints > 1) return 'iPadOS';
-  const android = /Android (\d+)/i.exec(ua);
-  if (android) return `Android ${android[1]}`;
-  const mac = /Mac OS X (\d+)[._](\d+)/i.exec(ua);
-  if (mac) {
-    const major = Number(mac[1]);
-    return major >= 11 ? `macOS ${major}` : `macOS ${mac[1]}.${mac[2]}`;
-  }
-  const win = /Windows NT (\d+\.\d+)/i.exec(ua);
-  if (win) {
-    const ver = win[1];
-    if (ver === '10.0') return 'Windows 10';
-    if (ver === '6.3') return 'Windows 8.1';
-    if (ver === '6.2') return 'Windows 8';
-    if (ver === '6.1') return 'Windows 7';
-    return `Windows ${ver}`;
-  }
-  if (/CrOS/i.test(ua)) return 'ChromeOS';
-  if (/Linux/i.test(ua)) return 'Linux';
-  return undefined;
-}
-
-export function detectBrowser(ua: string): string | undefined {
-  if (!ua) return undefined;
-  const rules: readonly [RegExp, string][] = [
-    [/EdgA?\/(\d+)/, 'Edge'],
-    [/EdgiOS\/(\d+)/, 'Edge'],
-    [/OPR\/(\d+)/, 'Opera'],
-    [/FxiOS\/(\d+)/, 'Firefox'],
-    [/Firefox\/(\d+)/, 'Firefox'],
-    [/CriOS\/(\d+)/, 'Chrome'],
-    [/Chrome\/(\d+)/, 'Chrome'],
-    [/Version\/(\d+)(?:\.\d+)*\s+(?:Mobile\/\S+\s+)?Safari\//, 'Safari'],
-  ];
-  for (const [pattern, name] of rules) {
-    const match = pattern.exec(ua);
-    if (match) return `${name} ${match[1]}`;
-  }
-  return undefined;
-}
-
-export function readStaticBrowserContext(explicitPlatform?: string): Partial<CaptureContext> {
+export function readStaticBrowserContext(
+  explicitPlatform?: string,
+  coarse = false,
+): Partial<CaptureContext> {
   if (typeof navigator === 'undefined') return {};
-  const nav = navigator as NavigatorWithUAData;
-  const ua = typeof nav.userAgent === 'string' ? nav.userAgent : '';
-  const touchPoints = typeof nav.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0;
-  const deviceType = detectDeviceType(ua, nav.userAgentData?.mobile, touchPoints);
-  const os = detectOS(ua, touchPoints);
-  const browser = detectBrowser(ua);
+  const raw = read(navigator, 'userAgent');
+  const ua = typeof raw === 'string' ? raw.slice(0, 2048) : '';
+  const touch = read(navigator, 'maxTouchPoints');
+  const touchPoints = typeof touch === 'number' ? touch : 0;
+  const hints = read(navigator, 'userAgentData');
+  const brands = read(hints, 'brands');
+  const deviceType =
+    read(navigator, 'webdriver') === true ||
+    (Array.isArray(brands) &&
+      brands.some((item) => {
+        const brand = read(item, 'brand');
+        return typeof brand === 'string' && automatedAgentPattern.test(brand);
+      }))
+      ? 'bot'
+      : detectDeviceType(ua, read(hints, 'mobile') === true, touchPoints);
+  const versioned = detectOS(ua, touchPoints);
+  const os = coarse
+    ? /iPad/i.test(ua)
+      ? 'iPadOS'
+      : (versioned?.split(' ')[0] ?? 'Other')
+    : versioned;
+  const family = browserFamily(ua);
+  const browser = family?.browser ?? (deviceType === 'bot' ? 'Bot' : coarse ? 'Other' : undefined);
   const normalizedPlatform =
     explicitPlatform && platformPattern.test(explicitPlatform.toLowerCase())
       ? explicitPlatform.toLowerCase()
-      : deviceType === 'mobile' || deviceType === 'tablet'
-        ? 'mobile_web'
-        : 'web';
-  const rawLocale = typeof nav.language === 'string' ? nav.language.trim() : '';
+      : (family?.platform ??
+        (deviceType === 'mobile' || deviceType === 'tablet' ? 'mobile_web' : 'web'));
+  const language = !coarse && read(navigator, 'language');
+  const rawLocale = typeof language === 'string' ? language.trim() : '';
   const locale = rawLocale && localePattern.test(rawLocale) ? rawLocale : undefined;
   return {
     platform: normalizedPlatform,
@@ -266,69 +237,34 @@ export function currentBrowserRoute(): string | undefined {
   return path.split(/[?#]/, 1)[0];
 }
 
-export function extractUtmFromSearch(search: string | undefined): Partial<CaptureContext> {
-  if (!search || typeof search !== 'string') return {};
-  const result: Partial<CaptureContext> = {};
-  try {
-    const params = new URLSearchParams(search);
-    for (const [paramKey, ctxKey] of utmKeys) {
-      const raw = params.get(paramKey);
-      if (raw && !raw.includes('\0')) {
-        const trimmed = raw.trim().slice(0, 128);
-        if (trimmed) result[ctxKey] = trimmed;
-      }
-    }
-  } catch {}
-  return result;
+export function browserScope(config: Pick<Configuration, 'endpoints' | 'envelope'>) {
+  return JSON.stringify([
+    config.endpoints,
+    config.envelope.project_key,
+    config.envelope.environment,
+  ]);
+}
+function queueKey(config: Configuration) {
+  const { service, release, build_id } = config.envelope;
+  return (
+    queueStoragePrefix +
+    JSON.stringify([browserScope(config), service, release, build_id, config.mode])
+  );
 }
 
-export interface UtmTracker {
-  readCurrent(): Partial<CaptureContext>;
+export function clearLocalQueue(config: Configuration) {
+  removeStorage('local', queueKey(config));
 }
 
-export function createUtmTracker(persistence: BrowserPersistence, scope: string): UtmTracker {
-  const useStorage = persistence === 'localStorage';
-  const utmStorageKey = '__oa_telemetry_utm' + ':' + scope;
-  let lastTouch: Partial<CaptureContext> = {};
-
-  if (useStorage) {
-    const rawUtm = readStorage('local', utmStorageKey);
-    if (rawUtm) {
-      try {
-        const parsed = JSON.parse(rawUtm) as Record<string, unknown>;
-        for (const [, ctxKey] of utmKeys) {
-          const v = parsed[ctxKey];
-          if (typeof v === 'string' && v && !v.includes('\0')) lastTouch[ctxKey] = v.slice(0, 128);
-        }
-      } catch {}
-    }
-  }
-
-  function refresh(): Partial<CaptureContext> {
-    if (typeof window === 'undefined') return lastTouch;
-    const fromUrl = extractUtmFromSearch(window.location?.search);
-    if (Object.keys(fromUrl).length > 0) {
-      lastTouch = { ...fromUrl };
-      if (useStorage) writeStorage('local', utmStorageKey, JSON.stringify(lastTouch));
-    }
-    return lastTouch;
-  }
-
-  refresh();
-  return {
-    readCurrent: refresh,
-  };
-}
-
-export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapter {
-  const storageKey = `${queueStoragePrefix}${scopeKey}`;
-  const serialized = new WeakMap<TelemetryEvent, string>();
+export function createLocalQueueStorage(config: Configuration): QueuePersistenceAdapter {
+  const storageKey = queueKey(config);
+  const serialized = new WeakMap<StoredEvent, string>();
   let previous = new Set<string>();
   const displaced = new Set<string>();
   let lastRaw: string | null = null;
-  let saved: TelemetryEvent[] = [];
+  let saved: StoredEvent[] = [];
 
-  function snapshot(): TelemetryEvent[] {
+  function snapshot(): StoredEvent[] {
     const raw = readStorage('local', storageKey);
     if (raw === lastRaw) return saved;
     lastRaw = raw;
@@ -343,16 +279,31 @@ export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapt
     return saved;
   }
 
-  function save(pending: readonly TelemetryEvent[]): void {
+  function save(pending: readonly StoredEvent[]) {
     const local = new Map(pending.map((event) => [event.id, event]));
-    const merged = new Map<string, TelemetryEvent>();
+    const merged = new Map<string, StoredEvent>();
     for (const id of displaced) {
       const event = local.get(id);
       if (event) merged.set(id, event);
     }
     for (const event of snapshot()) {
       if (!previous.has(event.id)) merged.set(event.id, event);
-      else if (local.has(event.id)) merged.set(event.id, local.get(event.id)!);
+      else {
+        const next = local.get(event.id);
+        if (!next) continue;
+        const value = next.pendingDetails && !event.pendingDetails ? event : next;
+        const a = event.retry;
+        const b = next.retry;
+        const retry =
+          a && b
+            ? {
+                attempts: Math.max(a.attempts, b.attempts),
+                expiresAt: Math.min(a.expiresAt, b.expiresAt),
+                readyAt: Math.max(a.readyAt, b.readyAt),
+              }
+            : (a ?? b);
+        merged.set(event.id, retry ? { ...value, retry } : value);
+      }
     }
     for (const event of pending) {
       if (!previous.has(event.id)) merged.set(event.id, event);
@@ -363,7 +314,7 @@ export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapt
     const parts: string[] = [];
     let length = 2;
     for (const logs of [false, true]) {
-      const group: TelemetryEvent[] = [];
+      const group: StoredEvent[] = [];
       for (let i = events.length - 1; i >= 0; i--) {
         if (parts.length + group.length >= queueStorageLimit) break;
         const event = events[i]!;
@@ -383,25 +334,40 @@ export function createLocalQueueStorage(scopeKey: string): QueuePersistenceAdapt
     }
     displaced.clear();
     for (const id of merged.keys()) if (local.has(id)) displaced.add(id);
-    for (const event of saved) displaced.delete(event.id);
     lastRaw = parts.length ? `[${parts.join(',')}]` : null;
-    if (lastRaw) writeStorage('local', storageKey, lastRaw);
-    else removeStorage('local', storageKey);
+    if (!lastRaw) removeStorage('local', storageKey);
+    else if (!writeStorage('local', storageKey, lastRaw)) {
+      const pendingDetails = new Set<string>();
+      for (const event of snapshot()) {
+        displaced.delete(event.id);
+        if (event.pendingDetails) pendingDetails.add(event.id);
+      }
+      return pendingDetails;
+    }
+    for (const event of saved) displaced.delete(event.id);
   }
   return {
+    snapshot,
     load() {
       const events = snapshot();
       previous = new Set(events.map((event) => event.id));
       return events;
     },
+    get: (id) =>
+      snapshot().find((event) => event.id === id) ?? (displaced.has(id) ? undefined : 'removed'),
     save,
     clear: () => save([]),
   };
 }
 
+export function browserViewport() {
+  const width = Math.round(window.innerWidth);
+  const height = Math.round(window.innerHeight);
+  if (width >= 1 && width <= 99999 && height >= 1 && height <= 99999) return width + 'x' + height;
+}
+
 export function readDynamicBrowserContext(
   staticContext: Partial<CaptureContext>,
-  utmTracker?: UtmTracker,
 ): Partial<CaptureContext> {
   if (typeof window === 'undefined') return staticContext;
   const result: Partial<CaptureContext> = { ...staticContext };
@@ -423,21 +389,6 @@ export function readDynamicBrowserContext(
         result.referrerHost = parsed.hostname.toLowerCase();
       }
     } catch {}
-  }
-  const width = Math.round(window.innerWidth);
-  const height = Math.round(window.innerHeight);
-  if (
-    Number.isFinite(width) &&
-    Number.isFinite(height) &&
-    width >= 1 &&
-    width <= 99999 &&
-    height >= 1 &&
-    height <= 99999
-  ) {
-    result.viewport = `${width}x${height}`;
-  }
-  if (utmTracker) {
-    Object.assign(result, utmTracker.readCurrent());
   }
   return result;
 }

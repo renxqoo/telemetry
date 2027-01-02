@@ -1161,8 +1161,13 @@ BEGIN
   ON CONFLICT (project_id,environment,device_id)
   DO UPDATE SET user_id = EXCLUDED.user_id,
                 last_linked_at = GREATEST(telemetry.identity_links.last_linked_at, EXCLUDED.last_linked_at)
-  WHERE telemetry.identity_links.user_id IS DISTINCT FROM EXCLUDED.user_id
-     OR telemetry.identity_links.last_linked_at < EXCLUDED.last_linked_at - interval '5 minutes';
+  WHERE CASE WHEN p_meta->>'initial_binding' = 'true'
+   THEN telemetry.identity_links.identity_epoch = 0 AND telemetry.identity_links.user_id = EXCLUDED.user_id
+   ELSE telemetry.identity_links.user_id IS DISTINCT FROM EXCLUDED.user_id
+     OR telemetry.identity_links.last_linked_at < EXCLUDED.last_linked_at - interval '5 minutes' END;
+  IF NOT FOUND AND p_meta->>'initial_binding' = 'true' THEN
+   RAISE EXCEPTION 'device_binding_conflict';
+  END IF;
  END IF;
 
  INSERT INTO telemetry.profile_records

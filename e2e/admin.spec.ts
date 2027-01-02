@@ -305,7 +305,13 @@ test('operators can inspect populated dashboards, open project policy settings a
   await expect(page.locator('.pager')).toContainText('第 2 页');
   await nav('项目报表');
   await expect(page.getByText('当前项目和环境未配置报表')).toBeVisible();
+});
+
+test('移动端可逐页查看所有报表和监控页面，并退出到响应式登录页', async ({ adminPage: page }) => {
+  const nav = (text: string) => navigate(page, text);
+  const action = (name: string) => page.getByRole('button', { name, exact: true });
   await nav('监控总览');
+  await page.getByLabel('时间范围', { exact: true }).selectOption('近 1 小时');
   for (const [space, names] of Object.entries(destinations)) {
     await action(space).click();
     expect(await page.locator('nav button').allTextContents()).toEqual(names);
