@@ -1,9 +1,10 @@
+import { browserEventTime } from './event-clock.js';
 import { createPageLifecycle, type PageTransition } from './browser/page-lifecycle.js';
 import type { createPageDeliveries } from './browser/details.js';
 import { createPageSession } from './browser/visibility.js';
 import { controls } from './browser/controls.js';
 import { observeJourney, type JourneyOptions } from './browser/journey.js';
-import { publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
+import { viewEvent, leaveEvent, publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
 import { redactText, validPageField } from '../../protocol/src/index.js';
 import { currentBrowserRoute, watchBrowserNavigation } from './browser-env.js';
 import type {
@@ -62,8 +63,26 @@ export function trackPages(
   touch: () => void,
   optionsJourney?: JourneyOptions,
 ) {
+  const journey =
+    optionsJourney &&
+    typeof document !== 'undefined' &&
+    document.documentElement &&
+    typeof document.querySelectorAll === 'function'
+      ? observeJourney(client, optionsJourney, () => session.active)
+      : undefined;
+  const lifecycle = createPageLifecycle(journey?.nav);
   const session = createPageSession<Visit, Page>({
-    resume: touch,
+    handoff: lifecycle,
+    resume() {
+      touch();
+      updateTitle();
+    },
+    restart(visit) {
+      journey?.end();
+      touch();
+      enter(visit.page, 'resume');
+      updateTitle();
+    },
     minimumDuration: options.events?.page_leave?.duration_ms?.minimum,
     checkpoint(_visit, duration_ms) {
       if (options.checkpointOnHide && !emitting) emit('page_checkpoint', { duration_ms });
@@ -79,26 +98,16 @@ export function trackPages(
         emitting = false;
       }
       const rotating = reason === 'identity_change' || reason === 'session_rotate';
-      const withReason = declared('page_leave', 'leave_reason');
+      const withReason = declared(leaveEvent, 'leave_reason');
       if (duration_ms !== undefined && options.autoPageLeave && (!rotating || withReason))
-        emit('page_leave', {
+        emit(leaveEvent, {
           ...evidence,
           duration_ms,
           ...(withReason ? { leave_reason: reason } : {}),
-          ...(next && declared('page_leave', 'next_route') ? { next_route: next.route } : {}),
+          ...(next && declared(leaveEvent, 'next_route') ? { next_route: next.route } : {}),
         });
-      if (reason === 'pagehide') lifecycle.hide();
     },
   });
-  const journey =
-    optionsJourney &&
-    typeof document !== 'undefined' &&
-    document.documentElement &&
-    typeof document.querySelectorAll === 'function'
-      ? observeJourney(client, optionsJourney, () => session.active)
-      : undefined;
-  const lifecycle = createPageLifecycle(journey?.nav);
-  let suspended: Page | undefined;
   let stopNavigation: (() => void) | undefined;
   let staleTitle: string | undefined;
   let observer: MutationObserver | undefined;
@@ -130,10 +139,10 @@ export function trackPages(
   }
   function view(properties: TrackProperties, occurredAt: Date) {
     const details = !options.manualPages && deliveries.prepare(!session.active?.identity.userId);
-    if (!details) return emit('page_view', properties, { occurredAt });
+    if (!details) return emit(viewEvent, properties, { occurredAt });
     deliveries.submit(() => {
       if (stopped || !client.isEnabled()) return;
-      emit('page_view', properties, { ...details(), occurredAt });
+      emit(viewEvent, properties, { ...details(), occurredAt });
     });
     return null;
   }
@@ -146,7 +155,7 @@ export function trackPages(
       identity: client.getIdentity(),
       snapshot: snapshot(),
     };
-    const occurredAt = new Date();
+    const occurredAt = browserEventTime();
     session.begin(active);
     const begin = lifecycle.prepare(active, reason);
     const { first, arrival, segment } = begin(active.identity);
@@ -157,7 +166,7 @@ export function trackPages(
           : null
         : view(
             {
-              ...(from && declared('page_view', 'from_route') ? { from_route: from } : {}),
+              ...(from && declared(viewEvent, 'from_route') ? { from_route: from } : {}),
               ...arrival,
             },
             occurredAt,
@@ -199,7 +208,7 @@ export function trackPages(
                   ? '/[redacted]'
                   : path,
             };
-      const previous = session.active?.page ?? suspended;
+      const previous = session.active?.page;
       if (page?.pageUrl && previous) {
         if (
           page.pageTitle === staleTitle ||
@@ -215,13 +224,6 @@ export function trackPages(
     }
     return navigate(page);
   }
-  function restore(event: PageTransitionEvent) {
-    if (!event.persisted || session.active) return;
-    if (options.manualPages) {
-      if (suspended) enter(suspended);
-    } else automatic();
-    suspended = undefined;
-  }
   return {
     get viewContext() {
       return emitting ? session.active?.snapshot : undefined;
@@ -230,7 +232,6 @@ export function trackPages(
       return emitting;
     },
     start() {
-      window.addEventListener('pageshow', restore);
       if (!options.manualPages) {
         try {
           stopNavigation = watchBrowserNavigation(automatic);
@@ -257,17 +258,12 @@ export function trackPages(
       if (!options.manualPages) return null;
       return navigate(descriptor(page));
     },
-    hide() {
-      const { active } = session;
-      if (!active || emitting) return;
-      suspended = active.page;
-      session.end('pagehide');
+    hide(persisted: boolean) {
+      if (!emitting) session.exit(persisted);
     },
     request() {
-      const { active } = session;
-      if (!active?.page.pageUrl || !journey || stopped || emitting) return;
-      touch();
-      return { page: active.id, trigger: journey.trigger() };
+      if (!session.active?.page.pageUrl || !journey || stopped || emitting) return;
+      return { visit: () => session.active, trigger: journey.trigger() };
     },
     rotate(reason: 'identity_change' | 'session_rotate') {
       const { active } = session;
@@ -277,11 +273,12 @@ export function trackPages(
       enter(page, reason);
     },
     context(): Partial<CaptureContext> {
+      if (!session.active) return { route: undefined };
+      const { tab } = session.context();
       const { active } = session;
-      if (!active) return { route: undefined };
       return {
         ...active.page,
-        ...lifecycle.context(),
+        ...tab,
         pageViewId: active.id,
         ...(emitting ? { userId: undefined, deviceId: undefined, ...active.identity } : {}),
       };
@@ -290,10 +287,8 @@ export function trackPages(
       stopped = true;
       journey?.stop();
       session.stop();
-      suspended = undefined;
       observer?.disconnect();
       stopNavigation?.();
-      window.removeEventListener('pageshow', restore);
     },
   };
 }

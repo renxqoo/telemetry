@@ -36,7 +36,13 @@ afterAll(async () => {
   await Promise.all([reader.close(operation()), writer.close(operation())]);
 });
 
-async function insert(name: string, times: string[], userId = 'buyer', service = 'api') {
+async function insert(
+  name: string,
+  times: string[],
+  userId = 'buyer',
+  service = 'api',
+  properties: Record<string, string> = {},
+) {
   const result = await writer.writer.appendBatch(
     {
       scope: {
@@ -58,7 +64,7 @@ async function insert(name: string, times: string[], userId = 'buyer', service =
           kind: 'event',
           name,
           context: { user_id: userId },
-          properties: { amount: index + 1 },
+          properties: { amount: index + 1, ...properties },
         },
       })),
     },
@@ -401,4 +407,324 @@ it.each([
   { time_field: 'occurred_at', from: '2025-01-01T00:00:00.000Z', to: '2025-01-31T00:00:00.001Z' },
 ])('rejects invalid or unbounded time options %j', async (body) => {
   await query(body, 400);
+});
+
+it('property: early receipts count once in adjacent occurrence windows even across report slices', async () => {
+  const start = Date.now() + 52000;
+  const week = 7 * 86400000;
+  const iso = (ms: number) => new Date(start + ms).toISOString();
+  const times = [-1, 0, 1, 59999, 60000, 60001, week - 1, week, week + 1];
+  await insert('early', times.map(iso));
+  const cutoff = Date.now() - 2000;
+  const received = Date.parse(await insert('cutoff', [new Date(cutoff).toISOString()]));
+  const batch = Array.from({ length: 20 }, (_, i) => i + 1);
+  for (let i = 0; i < 25; i++) {
+    await insert('early', batch.map(iso));
+    times.push(...batch);
+  }
+  const app = createQueryApi({
+    config: createConfigManager(fixture.configuration),
+    store: reader,
+    now: () => start + week + 5000,
+    cursorKeys: [{ id: 'test', secret: fixture.cursorSecret }],
+    projectReports: [
+      {
+        project_id: fixture.projectId,
+        environment: 'test',
+        sources: [{ service: 'api', source: 'server' }],
+        generate: (rows, period) => {
+          const count = rows.filter((row) => {
+            const { name, occurred_at } = row as { name: string; occurred_at: string };
+            const at = Date.parse(occurred_at);
+            return (name === 'early' || name === 'cutoff') && at >= period.from && at < period.to;
+          }).length;
+          return {
+            title: 'Events',
+            summary: [['Early', count]],
+            notices: [],
+            sections: [{ title: 'Events', columns: ['Count'], rows: [[count]] }],
+          };
+        },
+      },
+    ],
+  });
+  try {
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    async function count(from: number, to: number, asOf = week + 1) {
+      const params = new URLSearchParams({
+        environment: 'test',
+        from: iso(from),
+        to: iso(to),
+        as_of: iso(asOf),
+      });
+      const response = await fetch(base + '/v1/analytics/project-report?' + params, {
+        headers: { authorization: 'Bearer ' + fixture.readToken },
+      });
+      const body = await response.json();
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      return body.report.summary[0][1] as number;
+    }
+    const whole = await count(0, week + 1);
+    expect(whole).toBe(507);
+    const from = cutoff - start;
+    expect(await count(from, from + 1, received - start)).toBe(0);
+    expect(await count(from, from + 1, received - start + 1)).toBe(1);
+    for (const split of [1, 60000, week]) {
+      const left = await count(0, split);
+      expect(left).toBe(times.filter((t) => t >= 0 && t < split).length);
+      expect(left + (await count(split, week + 1))).toBe(whole);
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+it('property: a narrower report retains earlier rejection evidence without counting out-of-window rows', async () => {
+  const from = Date.now() + 60000;
+  const iso = (offset: number) => new Date(from + offset).toISOString();
+  const config = structuredClone(fixture.configuration);
+  config.projects[0]!.traffic_exclusions = {
+    test: { test_device_ids: ['test-device'], user_ids: ['internal-account'] },
+  };
+  const app = createQueryApi({
+    config: createConfigManager(config),
+    store: reader,
+    now: () => from + 5000,
+    cursorKeys: [{ id: 'test', secret: fixture.cursorSecret }],
+    projectReports: [
+      {
+        project_id: fixture.projectId,
+        environment: 'test',
+        sources: [{ service: 'api', source: 'server' }],
+        trafficKey: (e) => (e as { properties: { key?: string } }).properties.key ?? null,
+        generate: (rows) => {
+          const subsequent = rows.filter(
+            (row) => (row as { name: string }).name === 'comparison_only',
+          ).length;
+          const wins = rows.filter((row) => (row as { name: string }).name === 'window_win').length;
+          return {
+            title: 'Wins',
+            summary: [
+              ['Count', wins],
+              ['Subsequent', subsequent],
+            ],
+            notices: [],
+            sections: [{ title: 'Rows', columns: ['Wins'], rows: [[wins]] }],
+          };
+        },
+      },
+    ],
+  });
+  try {
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    for (const traffic_type of ['test', 'automated', 'internal']) {
+      await insert('window_start', [iso(-1000)], 'scope', 'api', {
+        key: traffic_type,
+        traffic_type,
+      });
+      await insert('window_start', [iso(-1000)], 'scope', 'web', { key: 'control', traffic_type });
+      await insert('window_win', [iso(1)], 'scope', 'api', { key: traffic_type });
+    }
+    await insert('window_win', [iso(1)], 'scope', 'api', { key: 'control' });
+    await insert('window_start', [iso(-1000)], 'internal-account', 'api', { key: 'old-account' });
+    await insert('window_win', [iso(1)], 'scope', 'api', { key: 'old-account' });
+    await insert('comparison_only', [iso(2)]);
+    for (const offset of [-1000, -999, 0, 1]) {
+      const params = new URLSearchParams({
+        environment: 'test',
+        from: iso(offset),
+        to: iso(2),
+        as_of: iso(3),
+      });
+      const response = await fetch(base + '/v1/analytics/project-report?' + params, {
+        headers: { authorization: 'Bearer ' + fixture.readToken },
+      });
+      const result = await response.json();
+      expect(response.status, JSON.stringify(result)).toBe(200);
+      const removed = offset === -1000 ? 2 : 1;
+      expect(result).toMatchObject({
+        report: {
+          summary: [
+            ['Count', 1],
+            ['Subsequent', 1],
+          ],
+        },
+        excluded: { automated: removed, test: removed, internal: 2 * removed },
+      });
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+it('property: a prior marker in another authorized service follows the same business key as the window advances', async () => {
+  const from = Date.now() + 60000;
+  const iso = (offset: number) => new Date(from + offset).toISOString();
+  const config = structuredClone(fixture.configuration);
+  config.projects[0]!.service_accounts[1]!.services = ['api', 'web'];
+  const app = createQueryApi({
+    config: createConfigManager(config),
+    store: reader,
+    now: () => from + 5000,
+    cursorKeys: [{ id: 'test', secret: fixture.cursorSecret }],
+    projectReports: [
+      {
+        project_id: fixture.projectId,
+        environment: 'test',
+        sources: [
+          { service: 'api', source: 'server' },
+          { service: 'web', source: 'server' },
+        ],
+        trafficKey: (event) =>
+          (event as { properties: { order?: string } }).properties.order ?? null,
+        generate: (rows) => {
+          const paid = rows.filter((row) => (row as { name: string }).name === 'order_paid').length;
+          return {
+            title: 'Orders',
+            summary: [['Count', paid]],
+            notices: [],
+            sections: [{ title: 'Orders', columns: ['Count'], rows: [[paid]] }],
+          };
+        },
+      },
+    ],
+  });
+  try {
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    await insert('order_opened', [iso(-500)], 'buyer', 'web', {
+      order: 'probe',
+      traffic_type: 'test',
+    });
+    for (const order of ['probe', 'real'])
+      await insert('order_paid', [iso(1)], 'buyer', 'api', { order });
+    for (const start of [-500, -499, 0, 1]) {
+      const params = new URLSearchParams({
+        environment: 'test',
+        from: iso(start),
+        to: iso(2),
+        as_of: iso(3),
+      });
+      const response = await fetch(base + '/v1/analytics/project-report?' + params, {
+        headers: { authorization: 'Bearer ' + fixture.readToken },
+      });
+      expect(await response.json()).toMatchObject({ report: { summary: [['Count', 1]] } });
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+it('property: page and inventory facts exclude the exact receipt cutoff just like project reports', async () => {
+  const occurred = Date.now() - 3000;
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const receipt = Date.parse(await insert('at_cutoff', [iso(occurred)]));
+  const access = {
+    projectId: fixture.projectId,
+    environment: 'test',
+    allowedServices: ['api'],
+    allowedKinds: ['event'] as const,
+    actorKeyId: 'reader',
+    auditRetentionDays: 7,
+    queryDigest: 'a'.repeat(64),
+    requestId: randomUUID(),
+  };
+  for (const inventory of [false, true]) {
+    for (const delta of [-1, 0, 1]) {
+      const rows = await reader.analytics!.facts(
+        {
+          from: iso(occurred),
+          to: iso(occurred + 1),
+          time_field: 'occurred_at',
+          as_of: iso(receipt + delta),
+          inventory,
+          max_bytes: 1024 * 1024,
+        },
+        access,
+        operation(),
+      );
+      expect(rows.filter((row) => row.name === 'at_cutoff')).toHaveLength(delta > 0 ? 1 : 0);
+    }
+  }
+});
+
+it('property: retained same-key evidence follows the window and published roles without importing unrelated history', async () => {
+  const from = Date.now() + 45000;
+  const iso = (offset: number) => new Date(from + offset).toISOString();
+  const config = structuredClone(fixture.configuration);
+  const project = config.projects[0]!;
+  project.page_events = { view: ['draft_view'], leave: ['draft_leave'] };
+  const { definitionHistory } = await import('../../packages/application/src/definitions.js');
+  project.definitions = definitionHistory.parse([
+    {
+      environment: 'test',
+      version: 1,
+      author: 'owner',
+      created_at: iso(-1000),
+      published_at: iso(-900),
+      rules: { view: ['open'], leave: ['close'] },
+    },
+  ]);
+  await insert('begin', [iso(-100)], 'one', 'api', { reference: 'same' });
+  await insert('begin', [iso(-100)], 'one', 'api', { reference: 'other' });
+  await insert('end', [iso(0)], 'one', 'api', { reference: 'same' });
+  const app = createQueryApi({
+    config: createConfigManager(config),
+    store: reader,
+    now: () => from + 1000,
+    cursorKeys: [{ id: 'test', secret: fixture.cursorSecret }],
+    projectReports: [
+      {
+        project_id: fixture.projectId,
+        environment: 'test',
+        sources: [{ service: 'api', source: 'server' }],
+        evidence: [{ names: ['begin', 'end'], field: 'reference' }],
+        trafficKey: (raw) =>
+          (raw as { properties: { reference?: string } }).properties.reference ?? null,
+        generate: (events, period, rules) => {
+          const rows = events as { name: string; occurred_at: string; actor?: string }[];
+          return {
+            title: 'Report',
+            summary: [
+              ['Begin', rows.filter((row) => row.name === 'begin').length],
+              [
+                'Current',
+                rows.filter(
+                  (row) => row.name === 'end' && Date.parse(row.occurred_at) >= period.from,
+                ).length,
+              ],
+              ['Actor', rows.filter((row) => row.name === 'end' && row.actor === 'u:one').length],
+              ['Rule', rules?.view[0] ?? ''],
+            ],
+            notices: [],
+            sections: [{ title: 'Pages', columns: ['Event'], rows: [[rules?.leave[0] ?? '']] }],
+          };
+        },
+      },
+    ],
+  });
+  try {
+    const base = await app.listen({ host: '127.0.0.1', port: 0 });
+    for (const offset of [-99, -1, 0]) {
+      const params = new URLSearchParams({
+        environment: 'test',
+        from: iso(offset),
+        to: iso(1),
+        as_of: iso(2),
+      });
+      const response = await fetch(base + '/v1/analytics/project-report?' + params, {
+        headers: { authorization: 'Bearer ' + fixture.readToken },
+      });
+      const data = await response.json();
+      expect(response.status, JSON.stringify(data)).toBe(200);
+      expect(data.report.summary).toEqual([
+        ['Begin', 1],
+        ['Current', 1],
+        ['Actor', 1],
+        ['Rule', 'open'],
+      ]);
+      expect(data.report.sections[0].rows).toEqual([['close']]);
+    }
+  } finally {
+    await app.close();
+  }
 });

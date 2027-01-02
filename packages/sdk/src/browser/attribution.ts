@@ -10,7 +10,7 @@ const tags = [
 
 export const campaignParameters: readonly string[] = tags.map(([name]) => name);
 type Tags = Pick<CaptureContext, (typeof tags)[number][1]>;
-const channels = ['campaign', 'search', 'social', 'referral', 'direct', 'internal'] as const;
+export const channels = ['campaign', 'search', 'social', 'referral', 'direct', 'internal'] as const;
 interface Attribution {
   channel: (typeof channels)[number];
   tags: Tags;

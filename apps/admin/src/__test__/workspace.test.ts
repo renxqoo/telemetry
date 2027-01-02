@@ -218,14 +218,24 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('编辑排除名单').click();
   await field('内部账号 ID').fill('tester\ntester\noperator');
   await field('内部设备 ID').fill('automation');
+  await field('测试账号 ID').fill('qa\nqa');
+  await field('测试设备 ID').fill('mobile\nweb');
   await commit();
-  await expect.element(page.getByText(/内部账号 2 · 内部设备 1/)).toBeVisible();
+  await expect
+    .element(page.getByText(/内部账号 2 · 内部设备 1 · 测试账号 1 · 测试设备 2/))
+    .toBeVisible();
   await button('编辑排除名单').click();
   await expect.element(field('内部账号 ID')).toHaveValue('tester\noperator');
   await field('内部账号 ID').fill('');
   await field('内部设备 ID').fill('');
+  await expect.element(field('测试账号 ID')).toHaveValue('qa');
+  await expect.element(field('测试设备 ID')).toHaveValue('mobile\nweb');
+  await field('测试账号 ID').fill('');
+  await field('测试设备 ID').fill('');
   await commit();
-  await expect.element(page.getByText(/内部账号 0 · 内部设备 0/)).toBeVisible();
+  await expect
+    .element(page.getByText(/内部账号 0 · 内部设备 0 · 测试账号 0 · 测试设备 0/))
+    .toBeVisible();
   await button('新建事件').click();
   await field('事件标识').fill('smoke_event');
   await field('显示名称').fill('已存在');
@@ -264,7 +274,7 @@ it('moves from monitored signals to investigation and checks the authorized mana
   await button('事件映射与画像').click();
   await expect.element(button('配置页面事件'), { timeout: 1500 }).toBeVisible();
   await button('配置页面事件').click();
-  await expect.element(field('访问 1')).toHaveValue('page_view');
+  await expect.element(field('访问 1')).toHaveValue('page_viewed');
   await field('访问 1').fill('checkout_view');
   await dialog.getByRole('button', { name: '关闭侧窗' }).click();
   await button('继续编辑').click();

@@ -162,7 +162,7 @@ client.track('open_picker');
 
 开启 `autoPageLeave` 后使用前台可见时间累计 `duration_ms`。`checkpointOnHide` 在转入隐藏时上报 `page_checkpoint`。检查点是累计值，传输不保证成功。换号或会话轮换结算旧段，开启追踪时新段使用 `page_segment`。离页原因有 route_change、pagehide、identity_change、session_rotate。关闭采集时释放追踪状态。页面退出不等于账号登出。
 
-严格模式需在 SDK 和项目两端登记启用的事件与属性。`page_view` 的 from_route 为字符串，`page_leave` 的 duration_ms 为数字，leave_reason 和 next_route 为字符串。需要身份分段时登记 leave_reason 和 page_segment。启用检查点时登记 page_checkpoint 的数值属性 duration_ms。属性定义须匹配实际发出的公共属性。客户端初始化一次，销毁时调用 `client.close()`。
+严格模式需在 SDK 和项目两端登记启用的事件与属性。`page_viewed` 的 from_route 为字符串，`page_leave` 的 duration_ms 为数字，leave_reason 和 next_route 为字符串。需要身份分段时登记 leave_reason 和 page_segment。启用检查点时登记 page_checkpoint 的数值属性 duration_ms。属性定义须匹配实际发出的公共属性。客户端初始化一次，销毁时调用 `client.close()`。
 
 ## 自动用户旅程
 
@@ -213,13 +213,13 @@ SDK 自动注册页面、身份、交互和性能事件。应用用 `events` 声
 
 应用路由入口只在上下文写入 `page_view_id`。离页通过 `leave_reason` 区分 `route_change`、`identity_change`、`session_rotate`、`pagehide` 和 `unmount`。应用计划立即重载当前文档时可用 `reloading` 回调跳过目标页面采集，保留来源页结算和已确认的账号事件。无活动页面的登录或退出仍保留账号、设备、会话和基本浏览器环境，省略页面标识。认证后需要立即跨文档跳转时，在跳转前调用实例的 `loginOnRedirect(userId)`，由原文档按已确认的账号入队一次。落地页按会话恢复处理。回放授权持续有效时跨公开页面保持录制，离开允许区域立即停止，返回时重新核验。
 
-普通曝光描述返回 `{ name: 'element_expose' }`。SDK 复用控件描述，曝光和点击共用控件标识及业务维度。独立的业务区域事件可附加 `fields`。首屏性能在离页前结算并发送 `web_vital`。从 `@oneaster/telemetry/analytics` 导入 `pageMeasurements(rows)` 可在应用路由事件中按设备会话、标签页和浏览划定范围，计算曝光、未配对点击和各性能指标的样本量、连续 P75、较差样本数。维度与控件标识都相同的点击才与之前的曝光配对。同一次浏览的同一指标只取最后一个有效值。同毫秒信号按标签页序号判断先后，无法证明曝光在前时不计命中。最大序号和无序号的候选末值相互冲突时舍弃该样本。
+普通曝光描述返回 `{ name: 'element_expose' }`。SDK 复用控件描述，曝光和点击共用控件标识及业务维度。独立的业务区域事件可附加 `fields`。首屏性能在离页前结算并发送 `web_vital`。从 `@oneaster/telemetry/analytics` 导入 `pageMeasurements(rows, rules)` 可在应用路由事件中按设备会话、标签页和浏览划定范围，计算曝光、未配对点击和各性能指标的样本量、连续 P75、较差样本数。维度与控件标识都相同的点击才与之前的曝光配对。同一次浏览的同一指标只取最后一个有效值。同毫秒信号按标签页序号判断先后，无法证明曝光在前时不计命中。最大序号和无序号的候选末值相互冲突时舍弃该样本。
 
 两个入口共用页面分段、标签页序列、可见计时、点击解析和导航交接。从隐藏或冻结状态恢复时先核对会话再恢复计时。账号不变的设备或会话轮换记作 `session_rotate`。SDK 按会话保留首次可信推广来源。`journey.scope` 隔离应用的会话标记与导航记录。跨文档交接只接受身份和目标相符、15 秒内的记录，多个点击无法判别时不归因。
 
 `createBrowserErrorMonitor` 统一处理异常去重和限流。共享请求模块从 `@oneaster/telemetry/requests` 导入 `createRequestErrorObserver`，传入 `{ prefix: '/api/', codePrefix: 'api', routes: ['orders/[id]'] }`。用返回值的 `errorCodes` 注册错误，用 `subscribe` 接入监控的 `sources`。业务可直接使用返回的 `fetch`，已有请求层可使用 `begin`。仅处理同源请求，精确路由优先，未知路径统一归入 `[unknown]`，不发送具体参数和查询串。Next.js 可通过 `next.stackOrigin` 限制可保留的静态资源栈帧。
 
-`browserDetails: () => boolean` 由应用传入当前分析授权，省略时关闭。标准自动浏览的 `page_view` 和应用路由的 `page_viewed` 使用同一套采集和授权复查，授权变化不改变基础采集或登录关联。以下字段按浏览器可用性补充到浏览事件的 `context`。
+`browserDetails: () => boolean` 由应用传入当前分析授权，省略时关闭。标准自动浏览的 `page_viewed` 和应用路由的 `page_viewed` 使用同一套采集和授权复查，授权变化不改变基础采集或登录关联。以下字段按浏览器可用性补充到浏览事件的 `context`。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -235,9 +235,15 @@ SDK 自动注册页面、身份、交互和性能事件。应用用 `events` 声
 
 回放需要明确授权和允许回放的路由，调用 `replay(consent)` 返回停止函数。动态授权回调会在采集、切片发送和重试时复查，拒绝时清除待发片段。使用底层 `startSessionReplay` 时可传入与页面事件一致的 `deviceId`，SDK 在切片及计算大小前写入设备标识。
 
+### 项目报表
+
+`@oneaster/telemetry/server` 提供 `parseReportPeriod` 和 `readProjectReport`，供命令行解析区间和读取工作台的聚合结果。模块以 `createReportParser` 校验服务、来源、环境和时间，声明需要按毫秒比较的时间属性。用 `reportSnapshot(rows, period, evidence)` 限制快照，通过 `relatedReportEvents` 选择关联事实，再用 `uniqueReportEvents` 按事件标识与业务键去重。重试保留最早入库时间和任一副本的采样或截断证据。事实冲突会中止计算。
+
+`reportPageMeasurements(rows, rules, { snapshot, period })` 使用查询服务传入的生效页面规则、身份、设备代次及前后窗口。只计算期内的页面与交互，跨期记录用于判定冲突。返回渠道按服务、设备、会话隔离，存在退出、多账号或多代次证据时不归因。默认进入事件为 `page_viewed`，离开事件为 `page_leave`。项目自定义规则覆盖默认值。业务模块只需定义来源、业务键、指标与展示。详见[项目报表](../../docs/SDK-AND-API.md#项目报表)。
+
 ### Next.js 服务端接入
 
-`@oneaster/telemetry/next/server` 提供 `ensureDeviceCookies(request, response, cookies)`。应用选择启用的环境和页面，传入 `createDeviceCookies` 的结果。SDK 在非预取的 GET 请求收到 200 响应且没有有效设备时签发 Cookie，写入前将缓存策略设为 `private, no-store`。
+`@oneaster/telemetry/next/server` 提供 `ensureDeviceCookies(request, response, cookies)`。应用选择启用的环境和页面，传入 `createDeviceCookies` 的结果。SDK 在非预取的 GET 请求收到 200 响应且没有有效设备时签发 Cookie，写入前将缓存策略设为 `private, no-store`。已有有效设备时保留原缓存策略。只有明确要求重新验证或禁止存储的文档才会附带校时样本。
 
 单次服务端异常使用 `captureAfterResponse({ dsn, errorCodes }, { name, code, message, operation })`，应用只传入审核过的安全诊断。SDK 在 Next.js 的 `after` 回调中使用严格模式上报，不采集堆栈，关闭时最多等待 1 秒。业务分类和去重由调用方负责。
 

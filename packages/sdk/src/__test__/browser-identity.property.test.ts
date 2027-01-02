@@ -32,7 +32,7 @@ it('property: the first automatic page view respects the last identity decision 
       try {
         expect(initNextTelemetry({ dsn })).toBe(client);
         client.track('next');
-        expect(captured.map((e) => e.name)).toEqual(['page_view', 'next']);
+        expect(captured.map((e) => e.name)).toEqual(['page_viewed', 'next']);
         const id = last === 'identify' ? 'current' : undefined;
         expect(captured.map((e) => e.context?.user_id)).toEqual([id, id]);
       } finally {
@@ -47,7 +47,7 @@ it.each(['error', 'unhandledrejection', 'handled_result'] as const)(
   async (mechanism) => {
     const target = new EventTarget();
     vi.stubGlobal('window', target);
-    const now = vi.spyOn(Date, 'now');
+    const now = vi.spyOn(performance, 'now');
     await forAllAsync(
       arb.int(2, 60000),
       async (timeout) => {

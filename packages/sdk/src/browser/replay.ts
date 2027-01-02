@@ -1,3 +1,4 @@
+import { browserEventTime } from '../event-clock.js';
 import {
   replayEnvelopeSchema,
   replayLimits,
@@ -94,7 +95,7 @@ export function startSessionReplay(
       },
     };
   }
-  const startedAt = new Date().toISOString();
+  const startedAt = browserEventTime().toISOString();
   const started = performance.now();
   const now = () =>
     Math.min(replayLimits.durationMs, Math.max(0, Math.floor(performance.now() - started)));

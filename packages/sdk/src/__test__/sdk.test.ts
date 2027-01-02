@@ -669,11 +669,23 @@ describe('SDK bounded scheduling and delivery', () => {
     await settle(10);
     expect((await result).timedOut).toBe(true);
   });
-  it('retries the same immutable body on another endpoint after an unknown network outcome', async () => {
+  it('retries the same calibrated event on another endpoint after a clock jump and unknown network outcome', async () => {
+    const location = new URL('https://app.example/');
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { location }));
+    await settle(100);
+    vi.spyOn(performance, 'getEntriesByType').mockReturnValue([
+      Object.assign(new PerformanceMark(location.href), {
+        transferSize: 300,
+        requestStart: 30,
+        responseStart: 80,
+        serverTiming: [{ name: 'oneaster-clock', description: String(Date.now() - 50000) }],
+      }),
+    ]);
     let first = true;
     const transport = vi.fn<typeof fetch>(async (_url, init) => {
       if (first) {
         first = false;
+        vi.setSystemTime(Date.now() + 60000);
         throw new Error('offline');
       }
       return acknowledgement(payload(init));
@@ -683,6 +695,9 @@ describe('SDK bounded scheduling and delivery', () => {
     const result = client.flush();
     await settle(30);
     expect((await result).acknowledgedIds).toEqual([id]);
+    expect(payload(transport.mock.calls[0][1]).events[0]?.occurred_at).toBe(
+      '2026-11-01T01:59:10.120Z',
+    );
     expect(transport.mock.calls[0][1]?.body).toBe(transport.mock.calls[1][1]?.body);
     expect(transport.mock.calls.map((call) => call[0])).toEqual([
       'https://first.example/v1/ingest/browser',
@@ -1383,9 +1398,13 @@ describe('durable browser delivery', () => {
     },
   );
 
-  it.each([59999, 60000, 60001])(
-    'property: a restored attempt is eligible only inside its original retry window at %i ms',
-    async (elapsed) => {
+  it.each(
+    [59999, 60000, 60001].flatMap((elapsed) =>
+      [-3600000, 0, 3600000].map((jump) => ({ elapsed, jump })),
+    ),
+  )(
+    'property: a restored attempt observes its original retry window at $elapsed ms after clock adjustment of $jump ms',
+    async ({ elapsed, jump }) => {
       const { create, connection, transport } = network();
       connection.onLine = true;
       transport.mockImplementationOnce(() => new Promise(() => {}));
@@ -1394,6 +1413,7 @@ describe('durable browser delivery', () => {
       const close = first.close({ timeoutMs: 1 });
       await settle(elapsed);
       await close;
+      vi.setSystemTime(Date.now() + jump);
       const result = create().flush();
       await settle(5);
       expect((await result).acknowledgedIds).toEqual(elapsed < 60000 ? [id] : []);

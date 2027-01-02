@@ -5,6 +5,8 @@ import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 export async function buildAdmin(out: string, mode = 'production') {
+  const prefix = process.env.VITE_TELEMETRY_API_PREFIX;
+  if (prefix && !/^(\/[a-zA-Z0-9_-]+)+$/.test(prefix)) throw new Error('Invalid admin API prefix');
   const result = await build({
     configFile: false,
     root: 'apps/admin',

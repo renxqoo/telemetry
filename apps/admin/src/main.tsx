@@ -933,6 +933,21 @@ function Workspace({ session, accept }: { session: Session; accept: (s?: Session
                 />
               </Suspense>
             )}
+            {import.meta.env.VITE_TELEMETRY_DBIP === 'true' && (
+              <small>
+                <a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">
+                  IP Geolocation by DB-IP
+                </a>{' '}
+                ·{' '}
+                <a
+                  href="https://creativecommons.org/licenses/by/4.0/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  CC BY 4.0
+                </a>
+              </small>
+            )}
           </article>
         </main>
       </div>

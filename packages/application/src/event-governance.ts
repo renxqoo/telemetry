@@ -11,6 +11,7 @@ import type {
 } from '../../storage-contract/src/index.js';
 import { validateConfiguration, type Configuration, type ProjectConfiguration } from './config.js';
 import { eventCatalogFields, validVisualTransition } from './event-catalog.js';
+import { definitions } from './definitions.js';
 import { qualityReport } from './event-quality.js';
 import { calculate, matches } from './event-transform.js';
 import { HttpError } from './errors.js';
@@ -243,6 +244,7 @@ export async function governanceReport(
     rejections.items,
     compiledProjectPolicy(project).redactKeys,
     start,
+    input.candidate?.page_events ?? definitions(project, access.environment).rules,
   );
   const result = replay(
     project,

@@ -220,6 +220,69 @@ describe('versioned configuration', () => {
     value.projects[0]!.service_accounts[0]!.services = ['unregistered'];
     expect(() => createConfigManager(value, { now: () => now })).toThrow();
   });
+  it.each(['event', 'error'] as const)(
+    'property: %s marker declarations reject impossible rules before the collector drops every record',
+    async (kind) => {
+      const value = configuration();
+      const project = value.projects[0]!;
+      const rules =
+        kind === 'event' ? project.events.model_viewed! : project.error_policy.properties;
+      const active = {
+        type: 'string' as const,
+        required: true,
+        nullable: false,
+        values: ['internal', 'test'],
+      };
+      rules.traffic_type = active;
+      project.logs = { diagnostic: { traffic_type: { type: 'number', nullable: false } } };
+      for (const policy_mode of ['strict', 'standard'] as const) {
+        project.policy_mode = policy_mode;
+        const { app, config, store } = setup(false, value);
+        value.revision++;
+        for (const invalid of [
+          { type: 'number' as const, required: true, nullable: false },
+          { ...active, values: [] },
+          { ...active, values: ['staff'] },
+          { ...active, values: ['test', 'staff'] },
+          { ...active, nullable: true },
+        ]) {
+          rules.traffic_type = invalid;
+          expect(() => config.update(value)).toThrow();
+        }
+        rules.traffic_type = active;
+        project.redact_keys = ['TRAFFIC_TYPE'];
+        expect(() => config.update(value)).toThrow();
+        delete project.redact_keys;
+        const data = envelope();
+        const send = (traffic_type?: string) =>
+          inject(app, {
+            method: 'POST',
+            url: '/v1/ingest/server',
+            headers: writeHeaders,
+            payload: {
+              ...data,
+              events: [
+                {
+                  ...data.events[0],
+                  kind,
+                  ...(kind === 'error' && {
+                    name: 'runtime.error',
+                    error: { type: 'Error', mechanism: 'manual', handled: true, frames: [] },
+                  }),
+                  properties: { traffic_type },
+                },
+              ],
+            },
+          });
+        expect((await send()).statusCode).toBe(422);
+        expect((await send('automated')).statusCode).toBe(422);
+        expect((await send('test')).statusCode).toBe(200);
+        expect(
+          vi.mocked(store.writer.appendBatch).mock.calls[0]![0].events[0]!.payload.properties,
+        ).toEqual({ traffic_type: 'test' });
+      }
+    },
+  );
   it('fails closed at expiry while live remains available', async () => {
     let time = now;
     const { app } = setup(false, configuration(), () => time);
@@ -442,6 +505,151 @@ describe('collector authentication and ingestion', () => {
     expect(preflight.statusCode).toBe(204);
     expect(preflight.headers['access-control-allow-credentials']).toBeUndefined();
   });
+  it.each(['strict', 'standard'] as const)(
+    'property: %s ingestion preserves valid traffic markers on events, errors and visual signals',
+    async (policy_mode) => {
+      const value = configuration();
+      const project = value.projects[0]!;
+      project.policy_mode = policy_mode;
+      project.events.buy = {
+        rule_id: { type: 'string', nullable: false },
+        rule_version: { type: 'number', nullable: false },
+      };
+      project.visual_rules = {
+        active_version: 1,
+        versions: [
+          { version: 1, rules: [{ id: 'buy', kind: 'click', selector: '#buy', to: 'buy' }] },
+        ],
+      };
+      const { app, store } = setup(false, value);
+      const data = envelope(true);
+      const base = data.events[0]!;
+      const send = (traffic_type: unknown) =>
+        inject(app, {
+          method: 'POST',
+          url: '/v1/ingest/browser',
+          headers: { origin: 'https://example.com' },
+          payload: {
+            ...data,
+            events: [
+              { ...base, properties: { model_id: 'example', traffic_type } },
+              {
+                ...base,
+                id: crypto.randomUUID(),
+                kind: 'error',
+                name: 'runtime.error',
+                properties: { operation: 'generate', traffic_type },
+                error: { type: 'Error', mechanism: 'manual', handled: true, frames: [] },
+              },
+              {
+                ...base,
+                id: crypto.randomUUID(),
+                name: 'visual_signal',
+                properties: { rule_id: 'buy', rule_version: 1, traffic_type },
+              },
+              {
+                ...base,
+                id: crypto.randomUUID(),
+                name: 'visual_signal',
+                properties: {
+                  rule_id: 'buy',
+                  rule_version: 1,
+                  status: 'selector_missing',
+                  traffic_type,
+                },
+              },
+            ],
+          },
+        });
+      for (const marker of ['test', 'internal', 'automated']) {
+        expect((await send(marker)).statusCode).toBe(200);
+        const [batch] = vi.mocked(store.writer.appendBatch).mock.calls.at(-1)!;
+        expect(
+          batch.events.map(({ payload }) => [payload.name, payload.properties.traffic_type]),
+        ).toEqual([
+          ['model_viewed', marker],
+          ['runtime.error', marker],
+          ['buy', marker],
+          ['visual_signal', marker],
+        ]);
+      }
+      const invalid = await send('staff');
+      expect(invalid.statusCode).toBe(422);
+      expect(invalid.json().error.items.map((item: { index: number }) => item.index)).toEqual([
+        0, 1, 2, 3,
+      ]);
+    },
+  );
+  it.each(['strict', 'standard'] as const)(
+    'property: %s rejects invalid traffic defaults before they can break ordinary event ingestion',
+    async (policy_mode) => {
+      const value = configuration();
+      const project = value.projects[0]!;
+      project.policy_mode = policy_mode;
+      project.event_governance = { common_properties: { traffic_type: 'internal' } };
+      const { app, store, config } = setup(false, value);
+      value.revision++;
+      for (const traffic_type of [null, 'staff', '', false, 1]) {
+        project.event_governance.common_properties = { traffic_type };
+        expect(() => config.update(value)).toThrow();
+      }
+      project.event_governance.common_properties = { traffic_type: 'test' };
+      project.events.model_viewed!.traffic_type = {
+        type: 'string',
+        nullable: false,
+        values: ['internal', 'automated'],
+      };
+      expect(() => config.update(value)).toThrow();
+      const data = envelope();
+      const event = data.events[0]!;
+      const response = await inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/server',
+        headers: writeHeaders,
+        payload: {
+          ...data,
+          events: [
+            event,
+            { ...event, id: crypto.randomUUID(), properties: { traffic_type: 'automated' } },
+          ],
+        },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(
+        vi
+          .mocked(store.writer.appendBatch)
+          .mock.calls[0]![0].events.map(({ payload }) => payload.properties),
+      ).toEqual([{ model_id: 'example', traffic_type: 'internal' }, { traffic_type: 'automated' }]);
+    },
+  );
+  it.each(['enum', 'redacted'])(
+    'rejects a marker conflicting with a stricter project policy (%s)',
+    async (restriction) => {
+      const value = configuration();
+      if (restriction === 'redacted') {
+        value.projects[0]!.policy_mode = 'standard';
+        value.projects[0]!.redact_keys = ['TRAFFIC_TYPE'];
+      } else
+        value.projects[0]!.events.model_viewed!.traffic_type = {
+          type: 'string',
+          nullable: false,
+          values: ['test'],
+        };
+      const { app, store } = setup(false, value);
+      const data = envelope();
+      const response = await inject(app, {
+        method: 'POST',
+        url: '/v1/ingest/server',
+        headers: writeHeaders,
+        payload: {
+          ...data,
+          events: [{ ...data.events[0]!, properties: { traffic_type: 'internal' } }],
+        },
+      });
+      expect(response.statusCode).toBe(422);
+      expect(store.writer.appendBatch).not.toHaveBeenCalled();
+    },
+  );
   it('rejects unregistered event properties with input index only', async () => {
     const { app, store } = setup();
     const data = envelope();
@@ -920,6 +1128,7 @@ describe('scoped project reports', () => {
     service = 'web',
     clock = () => now,
     trafficKey?: (event: unknown) => string | null,
+    evidence?: { names: string[]; field: string }[],
   ) {
     const store = storeFixture();
     const generate = vi.fn((rows: unknown[], range: { asOf: number }) => ({
@@ -938,8 +1147,9 @@ describe('scoped project reports', () => {
         {
           project_id: configuration().projects[0]!.id,
           environment: 'production',
-          sources: [{ service, source: 'browser' }],
+          sources: [{ service, source: evidence ? 'server' : 'browser' }],
           trafficKey,
+          evidence,
           generate,
         },
       ],
@@ -947,24 +1157,94 @@ describe('scoped project reports', () => {
     apps.push(app);
     return { app, generate, store };
   }
+  it.each([4999, 5000])(
+    'property: report evidence for %i requests fits the input budget across pages',
+    async (count) => {
+      const { app, store } = reportApp('web', undefined, undefined, [
+        { names: ['start', 'end'], field: 'key' },
+      ]);
+      vi.mocked(store.reader.findEvents).mockImplementation(async (query) => {
+        const offset = Number(query.after?.id ?? 0);
+        const next = Math.min(offset + query.limit, 2 * count);
+        const rows = query.reportHistory
+          ? []
+          : Array.from({ length: next - offset }, (_, index) => {
+              const n = offset + index;
+              return {
+                service: 'web',
+                source: 'server',
+                kind: 'event',
+                id: String(n),
+                name: n % 2 ? 'start' : 'end',
+                properties: { key: String(Math.floor(n / 2)) },
+                received_at: query.from,
+                occurred_at: query.from,
+              };
+            });
+        return {
+          itemsJson: JSON.stringify(rows),
+          range: { from: query.from, to: query.to },
+          queryId: 'q',
+          consistency: 'primary_committed',
+          nextCursor:
+            !query.reportHistory && next < 2 * count
+              ? { received_at: query.from, service: 'web', source: 'server', id: String(next) }
+              : null,
+        };
+      });
+      expect((await inject(app, { url, headers })).json()).toMatchObject({
+        report: { summary: [['Count', 2 * count]] },
+      });
+    },
+  );
+  it.each([0, 1])(
+    'property: %i rows without business keys do not require historical traffic to be available',
+    async (n) => {
+      const { app, store } = reportApp('web', undefined, () => null);
+      vi.mocked(store.reader.findEvents).mockImplementation(async (query) => {
+        if (query.reportHistory) throw Error('History unavailable');
+        return {
+          itemsJson: JSON.stringify(
+            Array.from({ length: n }, () => ({
+              id: 'view',
+              source: 'browser',
+              kind: 'event',
+              occurred_at: query.from,
+              received_at: query.from,
+            })),
+          ),
+          queryId: 'q',
+          consistency: 'primary_committed',
+          range: { from: query.from, to: query.to },
+          nextCursor: null,
+        };
+      });
+      expect((await inject(app, { url, headers })).json()).toMatchObject({
+        report: { summary: [['Count', n]] },
+      });
+    },
+  );
   it.each(sampleCases(2817, 4, arb.int(1, 12), 1, 12))(
     'project reports count only included traffic across %i distinct marked events',
     async (n) => {
       const { app, store } = reportApp();
       vi.mocked(store.reader.findEvents).mockImplementation(async (query) => ({
-        itemsJson: JSON.stringify([
-          ...Array.from({ length: n }, (_, i) => ({
-            source: 'browser',
-            kind: 'event',
-            name: 'visit',
-            id: String(i),
-            context: { device_type: 'bot' },
-          })),
-          { source: 'browser', kind: 'event', properties: { traffic_type: 'test' } },
-          { source: 'browser', kind: 'event', properties: { traffic_type: 'internal' } },
-          { source: 'browser', kind: 'event', properties: { channel: 'internal' } },
-          { source: 'browser', kind: 'event', context: { device_type: 'unknown' } },
-        ]),
+        itemsJson: JSON.stringify(
+          [
+            ...Array.from({ length: n }, (_, i) => ({
+              source: 'browser',
+              kind: 'event',
+              name: 'visit',
+              id: String(i),
+              context: { device_type: 'bot' },
+              properties: i % 2 === 0 ? { traffic_type: 'test' } : {},
+            })),
+            { source: 'browser', kind: 'event', properties: { traffic_type: 'test' } },
+            { source: 'browser', kind: 'event', properties: { traffic_type: 'internal' } },
+            { source: 'browser', kind: 'event', properties: { channel: 'internal' } },
+            { source: 'browser', kind: 'event', context: { device_type: 'unknown' } },
+          ].map((row) => ({ ...row, occurred_at: query.from, received_at: query.from })),
+        ),
         queryId: 'q',
         consistency: 'primary_committed',
         range: { from: query.from, to: query.to },
@@ -985,23 +1265,26 @@ describe('scoped project reports', () => {
         vi.mocked(store.reader.findEvents).mockImplementation(async (query) => {
           const marked = !query.after === first;
           return {
-            itemsJson: JSON.stringify([
-              {
-                id: marked ? 'start' : 'end',
-                key: 'order',
-                source: 'browser',
-                kind: 'event',
-                properties: marker !== 'internal' && marked ? { traffic_type: marker } : {},
-              },
-              {
-                id: query.after ? 'a' : 'b',
-                key: query.after ? 'a' : 'b',
-                source: 'browser',
-                kind: 'event',
-              },
-              ...(marked ? [{ id: 'end', source: 'browser', kind: 'event', key: null }] : []),
-            ]),
-            internalIndexes: marker === 'internal' && marked ? [0] : [],
+            itemsJson: JSON.stringify(
+              [
+                {
+                  id: marked ? 'start' : 'end',
+                  key: 'order',
+                  source: 'browser',
+                  kind: 'event',
+                  properties: marker !== 'internal' && marked ? { traffic_type: marker } : {},
+                },
+                {
+                  id: query.after ? 'a' : 'b',
+                  key: query.after ? 'a' : 'b',
+                  source: 'browser',
+                  kind: 'event',
+                },
+                ...(marked ? [{ id: 'end', source: 'browser', kind: 'event', key: null }] : []),
+              ].map((row) => ({ ...row, occurred_at: query.from, received_at: query.from })),
+            ),
+            accountExclusions:
+              marker === 'internal' && marked ? [{ index: 0, reason: marker }] : [],
             queryId: 'q',
             consistency: 'primary_committed',
             range: { from: query.from, to: query.to },
@@ -1033,7 +1316,9 @@ describe('scoped project reports', () => {
       id,
     };
     read.mockImplementation(async (query) => ({
-      itemsJson: JSON.stringify([{ name: 'private' }]),
+      itemsJson: JSON.stringify([
+        { name: 'private', received_at: query.from, occurred_at: query.from },
+      ]),
       queryId: 'q',
       consistency: 'primary_committed',
       range: { from: query.from, to: query.to },
@@ -1057,7 +1342,10 @@ describe('scoped project reports', () => {
     async (failure) => {
       const { app, store, generate } = reportApp();
       vi.mocked(store.reader.findEvents).mockImplementation(async (query) => ({
-        itemsJson: failure === 'empty' ? '[]' : '[{"id":"saved"}]',
+        itemsJson:
+          failure === 'empty'
+            ? '[]'
+            : JSON.stringify([{ id: 'saved', received_at: query.from, occurred_at: query.from }]),
         nextCursor: {
           received_at: '2026-10-31T12:30:00.000Z',
           service: 'web',

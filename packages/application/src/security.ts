@@ -1,6 +1,7 @@
+import { isTrafficType, supportsTrafficType } from '../../protocol/src/traffic.js';
 import { visualSignal } from './visual-rules.js';
 import { matches, transform } from './event-transform.js';
-import type { Mapping } from './event-catalog.js';
+import { permitsProperty, type Mapping } from './event-catalog.js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   canonicalize,
@@ -133,28 +134,21 @@ export function authenticateAccount(
   return entry;
 }
 
-function permitted(value: unknown, rule: PropertyRule): boolean {
-  if (value === null) return rule.nullable;
-  if (typeof value !== rule.type) return false;
-  if (rule.values && !rule.values.includes(value as never)) return false;
-  return (
-    typeof value !== 'number' ||
-    ((rule.min === undefined || value >= rule.min) && (rule.max === undefined || value <= rule.max))
-  );
-}
-
 function propertyFailure(
   properties: Properties,
   rules: Record<string, PropertyRule> | undefined,
   standard: boolean,
+  kind: TelemetryEvent['kind'],
 ) {
   const invalid = 'unregistered_event_or_property';
+  const marked = supportsTrafficType(kind) && Object.hasOwn(properties, 'traffic_type');
+  if (marked && !isTrafficType(properties.traffic_type)) return invalid;
   if (!rules) return standard ? undefined : invalid;
   for (const key in properties) {
     if (!Object.hasOwn(properties, key)) continue;
     if (Object.hasOwn(rules, key)) {
-      if (!permitted(properties[key], rules[key]!)) return invalid;
-    } else if (!standard) return invalid;
+      if (!permitsProperty(properties[key], rules[key]!)) return invalid;
+    } else if (!standard && !(marked && key === 'traffic_type')) return invalid;
   }
   for (const key in rules) {
     if (Object.hasOwn(rules, key) && rules[key]!.required && !Object.hasOwn(properties, key))
@@ -216,7 +210,7 @@ export function catalogFailure(
   )
     return 'incompatible_event_version';
   const rules = Object.hasOwn(project.events, name) ? project.events[name] : undefined;
-  return propertyFailure(properties, rules, project.policy_mode === 'standard');
+  return propertyFailure(properties, rules, project.policy_mode === 'standard', 'event');
 }
 
 export function projectBusinessEvent(
@@ -296,6 +290,14 @@ export function projectEvents(
   const result: TelemetryEvent[] = [];
   for (let index = 0; index < rawEvents.length; index += 1) {
     const event = rawEvents[index]!;
+    if (
+      supportsTrafficType(event.kind) &&
+      policy.redactKeys.has('traffic_type') &&
+      Object.hasOwn(event.properties, 'traffic_type')
+    ) {
+      failures.push({ index, id: event.id, reason: 'unregistered_event_or_property' });
+      continue;
+    }
     if (event.kind === 'event') {
       const projected = projectBusinessEvent(event, project, source, policy);
       if (typeof projected === 'string') failures.push({ index, id: event.id, reason: projected });
@@ -308,7 +310,7 @@ export function projectEvents(
         : project.logs && Object.hasOwn(project.logs, event.name)
           ? project.logs[event.name]
           : undefined;
-    let failure = propertyFailure(event.properties, rules, standardMode);
+    let failure = propertyFailure(event.properties, rules, standardMode, event.kind);
     if (
       event.error?.code !== undefined &&
       !(standardMode

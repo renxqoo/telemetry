@@ -50,11 +50,20 @@ export function publicPageUrl(value: unknown): value is string {
     return false;
   }
 }
+export const viewEvent = 'page_viewed';
+export const leaveEvent = 'page_leave';
 export interface VisitRules {
   view: string[];
   leave: string[];
 }
 export function pageRules(rules?: VisitRules | null) {
-  return rules ?? { view: ['page_view'], leave: ['page_leave'] };
+  return rules ?? { view: [viewEvent], leave: [leaveEvent] };
 }
 export const navigationWindowMs = 15000;
+
+export function pageRole(name: string, rules: VisitRules) {
+  if (name === 'page_segment') return 'segment';
+  if (name === 'page_checkpoint') return 'checkpoint';
+  if (rules.view.includes(name)) return 'view';
+  if (rules.leave.includes(name)) return 'leave';
+}

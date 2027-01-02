@@ -11,8 +11,8 @@ import { createMetricsStore } from './metrics.js';
 import { createAccountStore } from './accounts.js';
 import { createConsoleStore } from './console.js';
 import { createProductStores, setScopeSql } from './product.js';
-import { identityJoinSql } from './product-analytics.js';
-import { internalAccountSql } from './traffic.js';
+import { actorExprSql, identityJoinSql, storedIdentityEpochSql } from './product-analytics.js';
+import { excludedAccounts, excludedAccountSql, excludedDevices } from './traffic.js';
 import type {
   CanonicalBatch,
   EventKey,
@@ -57,7 +57,7 @@ function hashAllowedServices(services: readonly string[]): string {
 const appendEventsSql =
   'SELECT fast,received_at,retain_until FROM telemetry.append_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)';
 const findEventsSql =
-  'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38)';
+  'SELECT items_json,row_count,has_more,last_received_at,last_service,last_source,last_id FROM telemetry.find_events_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42)';
 const getEventSql =
   'SELECT status,event_json FROM telemetry.get_event_tx($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)';
 
@@ -781,6 +781,16 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
     if (!errors && access.queryKind !== 'events' && access.queryKind !== 'logs')
       throw new StoreError('forbidden');
     if (
+      (query.reportHistory && !query.reportOccurrenceFrom) ||
+      (query.reportOccurrenceFrom !== undefined &&
+        (access.queryKind !== 'events' ||
+          access.allowedKinds.length !== 1 ||
+          access.allowedKinds[0] !== 'event' ||
+          !query.source ||
+          !query.service ||
+          !Number.isFinite(Date.parse(query.reportOccurrenceFrom)) ||
+          Date.parse(query.reportOccurrenceFrom) > Date.parse(query.from) ||
+          Date.parse(query.from) - Date.parse(query.reportOccurrenceFrom) > 86400000)) ||
       (access.queryKind === 'logs' &&
         (query.code !== undefined || query.fingerprint !== undefined)) ||
       (query.level !== undefined &&
@@ -841,38 +851,61 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
             query.region ?? null,
             query.city ?? null,
             query.level ?? null,
+            query.reportOccurrenceFrom ?? null,
+            query.reportHistory ? excludedAccounts(access) : null,
+            query.reportHistory ? excludedDevices(access) : null,
+            query.reportHistory ?? null,
           ],
           value,
           'telemetry_find_events_tx',
         );
         const row = res.rows[0]!;
-        let internalIndexes: number[] | undefined;
-        const ids = access.trafficExclusions?.user_ids;
-        if (ids?.length && access.queryKind === 'events' && Number(row.row_count) > 0) {
+        let identities: SerializedEventPage['identities'];
+        let accountExclusions: SerializedEventPage['accountExclusions'];
+        const { user_ids, test_user_ids } = access.trafficExclusions ?? {};
+        if (
+          (query.reportIdentity || user_ids?.length || test_user_ids?.length) &&
+          access.queryKind === 'events' &&
+          Number(row.row_count) > 0
+        ) {
           const scope = setScopeSql(access, ['event']);
           await connections.query(connection, scope.sql, scope.params, value);
           const matches = await connections.query(
             connection,
             `
-            SELECT (item.ordinality-1)::int AS position
-            FROM jsonb_array_elements($6::jsonb) WITH ORDINALITY item
+            SELECT (item.ordinality-1)::int AS position, ${actorExprSql} AS actor, ${storedIdentityEpochSql}::text AS epoch,
+              CASE WHEN ${excludedAccountSql('$5')} THEN 'test'
+                   WHEN ${excludedAccountSql('$6')} THEN 'internal' END AS reason
+            FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY item
             JOIN telemetry.telemetry_events e
               ON e.event_id=item.value->>'id' AND e.source=item.value->>'source' AND e.service=item.value->>'service'
+              AND e.received_at=(item.value->>'received_at')::timestamptz
             ${identityJoinSql}
-            WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[]) AND e.kind='event'
-              AND e.received_at>=$4 AND e.received_at<$5 AND ${internalAccountSql('$7')}`,
+            WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[]) AND e.kind='event'`,
             [
               access.projectId,
               access.environment,
               access.allowedServices,
-              query.from,
-              query.to,
               row.items_json,
-              ids,
+              test_user_ids ?? [],
+              user_ids ?? [],
             ],
             value,
           );
-          internalIndexes = matches.rows.map((m) => Number(m.position));
+          if (query.reportIdentity) {
+            if (matches.rows.length !== Number(row.row_count))
+              throw new StoreError('storage_integrity_error');
+            identities = matches.rows.map((m) => ({
+              index: Number(m.position),
+              actor: m.actor ?? undefined,
+              epoch: m.epoch ?? undefined,
+            }));
+          }
+          accountExclusions = matches.rows.flatMap((m) =>
+            m.reason === 'test' || m.reason === 'internal'
+              ? [{ index: Number(m.position), reason: m.reason }]
+              : [],
+          );
         }
         const nextCursor =
           row.has_more && row.last_received_at
@@ -887,7 +920,8 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
           verified: true,
           result: {
             itemsJson: String(row.items_json),
-            ...(internalIndexes?.length ? { internalIndexes } : {}),
+            ...(identities ? { identities } : {}),
+            ...(accountExclusions?.length ? { accountExclusions } : {}),
             nextCursor,
             queryId: randomUUID(),
             consistency: 'primary_committed',
@@ -1127,7 +1161,7 @@ export function createPostgresStore(options: PostgresStoreOptions): TelemetrySto
    AND has_column_privilege(current_user,'telemetry.telemetry_events','identity_epoch','SELECT')
    AND has_column_privilege(current_user,'telemetry.daily_active_users','kind','SELECT')
    AND has_column_privilege(current_user,'telemetry.hourly_active_users','kind','SELECT')
-   AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text)','EXECUTE')
+   AND has_function_privilege(current_user,'telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text,timestamptz,text[],text[],jsonb)','EXECUTE')
    AND has_function_privilege(current_user,'telemetry.get_event_tx(text,text,text[],text[],text,text,text,text,text,text,text,text,text,integer,boolean)','EXECUTE')
    AND pg_has_role(current_user,'telemetry_sql_reader','SET') END AS privileges_ready
  FROM telemetry.schema_version CROSS JOIN today WHERE version=2`,

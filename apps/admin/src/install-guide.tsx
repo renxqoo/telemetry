@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { CheckCircle2, RadioTower } from 'lucide-react';
-import { Button, Choice, CopyValue, Result, useApp, useData } from './common';
+import { apiPrefix, Button, Choice, CopyValue, Result, useApp, useData } from './common';
 import { display, type Row } from './model';
 import { activity, platforms, signalNames, type ConnectionKind } from './connection-data';
 
@@ -72,7 +72,7 @@ function example(
   if (kind === 'query')
     return (
       'const response = await fetch(' +
-      JSON.stringify(window.location.origin + '/v1/doctor') +
+      JSON.stringify(window.location.origin + apiPrefix + 'doctor') +
       ', {\n  headers: {Authorization: "Bearer " + process.env.TELEMETRY_QUERY_TOKEN}\n})\nif (!response.ok) throw new Error(String(response.status))\nconsole.log(await response.json())'
     );
   const event = kind === 'browser' || r.permissions.includes('write:server'),
@@ -138,11 +138,12 @@ tel.close()`;
       return (
         'OTLP/HTTP · Protobuf\nPOST ' +
         r.collector_origin +
-        '/v1/traces\nX-Oneaster-Environment: ' +
+        apiPrefix +
+        'traces\nX-Oneaster-Environment: ' +
         env +
         '\nAuthorization: Bearer <服务令牌>'
       );
-    return `const response = await fetch(${JSON.stringify(r.collector_origin + '/v1/ingest/server')}, {
+    return `const response = await fetch(${JSON.stringify(r.collector_origin + apiPrefix + 'ingest/server')}, {
   method: 'POST',
   headers: {
     'Content-Type': 'application/json',

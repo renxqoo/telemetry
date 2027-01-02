@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createBrowserClient } from '../browser.js';
+import { eventCatalog } from '../analytics.js';
+import { createBrowserClient, telemetry } from '../browser.js';
 import { createServerClient } from '../server.js';
-import type { BrowserOptions, CaptureEvent, TelemetryClient } from '../types.js';
+import type { BrowserOptions, CaptureEvent, PropertyRule, TelemetryClient } from '../types.js';
 import type { Envelope } from '../../../protocol/src/types.js';
 import { decodeWireBody } from '../../../../tests/support/wire.js';
 
@@ -57,6 +58,174 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+describe('traffic classification', () => {
+  it.each(['automated', 'test', 'internal'] as const)(
+    'property: %s survives capture, filtering and retry without leaking to other clients',
+    async (trafficType) => {
+      for (const mode of ['strict', 'standard'] as const) {
+        const send = accept();
+        const transport = vi.fn<typeof fetch>(async (url, init) => {
+          if (transport.mock.calls.length === 1) throw new Error('retry');
+          return send(url, init);
+        });
+        const marked = browser({
+          transport,
+          mode,
+          trafficType,
+          limits: { retryBaseMs: 10 },
+          eventFilter: (event) => event.properties.traffic_type === trafficType,
+        });
+        const action = marked.track('action', { status: 'ok', traffic_type: 'override' });
+        const error = marked.captureError(new Error('private'));
+        expect(action).not.toBeNull();
+        expect(error).not.toBeNull();
+        const result = marked.flush();
+        await vi.advanceTimersByTimeAsync(30);
+        const { acknowledgedIds } = await result;
+        expect(acknowledgedIds).toHaveLength(2);
+        expect(new Set(acknowledgedIds)).toEqual(new Set([error, action]));
+        const attempts = transport.mock.calls.flatMap(([, init]) => payload(init).events);
+        expect(attempts.length).toBeGreaterThan(2);
+        for (const event of attempts)
+          expect(event.properties).toEqual(
+            event.kind === 'error'
+              ? { traffic_type: trafficType }
+              : { status: 'ok', traffic_type: trafficType },
+          );
+        const ordinary = browser({ mode, transport: send });
+        const id = ordinary.track('action');
+        const flush = ordinary.flush();
+        await vi.advanceTimersByTimeAsync(1);
+        expect((await flush).acknowledgedIds).toEqual([id]);
+        expect(payload(send.mock.calls.at(-1)![1]).events[0]!.properties).toEqual({});
+      }
+    },
+  );
+
+  it.each(['strict', 'standard'] as const)(
+    'property: %s accepts each optional marker without registration and scopes it to one event',
+    async (mode) => {
+      const transport = accept();
+      const client = browser({ mode, transport, logs: { diagnostic: {} } });
+      const markers = ['internal', 'test', 'automated'];
+      for (const traffic_type of markers) {
+        expect(client.track('action', { traffic_type })).not.toBeNull();
+        if (mode === 'strict') {
+          expect(client.track('action', { traffic_type, unknown: 1 })).toBeNull();
+          expect(client.info('diagnostic', { traffic_type })).toBeNull();
+        }
+      }
+      const unmarked = client.track('action');
+      expect(unmarked).not.toBeNull();
+      const flush = client.flush();
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await flush).acknowledgedIds).toHaveLength(4);
+      expect(
+        transport.mock.calls.flatMap(([, init]) => payload(init).events.map((e) => e.properties)),
+      ).toEqual([...markers.map((traffic_type) => ({ traffic_type })), {}]);
+    },
+  );
+
+  it.each(['event', 'error', 'catalog'] as const)(
+    'property: %s marker declarations cannot admit invalid values or exclude every marker',
+    (scope) => {
+      const create = (traffic_type: PropertyRule) => {
+        const events = { action: { traffic_type } };
+        if (scope === 'catalog') return eventCatalog(events, { action: ['Action', 'Click'] });
+        if (scope === 'error') return browser({ errorProperties: { traffic_type } });
+        return browser({ events });
+      };
+      for (const rule of [
+        { type: 'number', required: true },
+        { type: 'string', enum: [] },
+        { type: 'string', enum: ['staff'] },
+        { type: 'string', enum: ['test', 'staff'] },
+        { type: 'string', enum: [null] },
+        { type: 'string', enum: null as never },
+        { type: 'string', nullable: true },
+        { type: 'string', minimum: 2 },
+        { type: 'string', maxBytes: 3 },
+      ] as const)
+        expect(() => create(rule)).toThrow();
+      const traffic_type = { type: 'string', enum: ['test'], required: true } as const;
+      expect(() => create(traffic_type)).not.toThrow();
+      if (scope !== 'catalog') {
+        const options =
+          scope === 'error'
+            ? { errorProperties: { traffic_type } }
+            : { events: { action: { traffic_type } } };
+        expect(() => browser({ ...options, redactKeys: ['TRAFFIC_TYPE'] })).toThrow();
+      }
+    },
+  );
+
+  it.each([4, 7, 8, 9])(
+    'property: a %i byte traffic limit permits the same markers in the client and its exported catalog',
+    (maxBytes) => {
+      const events = { action: { traffic_type: { type: 'string', maxBytes } } } as const;
+      const rule = eventCatalog(events, { action: ['Action', 'Click'] }).events.action.traffic_type;
+      const client = browser({
+        mode: 'strict',
+        events,
+        logs: { diagnostic: { traffic_type: { type: 'number' } } },
+      });
+      expect(client.info('diagnostic', { traffic_type: 1 })).not.toBeNull();
+      for (const traffic_type of ['automated', 'internal', 'test']) {
+        const accepted = traffic_type.length <= maxBytes;
+        expect(client.track('action', { traffic_type }) !== null).toBe(accepted);
+        expect(!rule.values || rule.values.includes(traffic_type)).toBe(accepted);
+      }
+    },
+  );
+
+  it('rejects invalid markers and honors explicit narrower project rules', () => {
+    expect(() => browser({ trafficType: 'staff' as never })).toThrow();
+    const events = {
+      action: { traffic_type: { type: 'string', enum: ['test'] } },
+      purchase: {},
+    } as const;
+    const catalog = eventCatalog(events, {
+      action: ['Action', 'Click'],
+      purchase: ['Purchase', 'Payment'],
+    });
+    expect(catalog.events.action.traffic_type.values).toEqual(['test']);
+    expect(catalog.events.purchase).not.toHaveProperty('traffic_type');
+    for (const mode of ['strict', 'standard'] as const) {
+      const client = browser({ mode, events, trafficType: 'internal' });
+      expect(client.track('action')).toBeNull();
+      expect(client.track('purchase')).not.toBeNull();
+      expect(browser({ mode }).track('action', { traffic_type: 'staff' })).toBeNull();
+    }
+  });
+
+  it.each(['strict', 'standard'] as const)(
+    'property: %s never sends traffic with a redacted or over-budget marker',
+    (mode) => {
+      expect(
+        browser({ mode, trafficType: 'test', redactKeys: ['TRAFFIC_TYPE'] }).track('action'),
+      ).toBeNull();
+      const fields = Array.from({ length: 32 }, (_, index) => 'f' + index);
+      const client = browser({
+        mode,
+        trafficType: 'internal',
+        events: { action: Object.fromEntries(fields.map((key) => [key, { type: 'number' }])) },
+      });
+      const properties = Object.fromEntries(fields.map((key) => [key, 0]));
+      expect(client.track('action', properties)).toBeNull();
+      delete properties.f0;
+      expect(client.track('action', properties)).not.toBeNull();
+    },
+  );
+
+  it('prevents singleton reinitialization from tagging unrelated events', () => {
+    const marked = telemetry.init(options({ trafficType: 'internal' }));
+    clients.push(marked);
+    expect(telemetry.init(options({ trafficType: 'internal' }))).toBe(marked);
+    expect(() => telemetry.init(options())).toThrow();
+    expect(() => telemetry.init(options({ trafficType: 'test' }))).toThrow();
+  });
 });
 
 describe('capture filtering', () => {
@@ -217,6 +386,7 @@ describe('capture filtering', () => {
     const client = createServerClient({
       ...common,
       writeToken: 'write-secret',
+      trafficType: 'test',
       transport,
       eventFilter,
     });
@@ -228,6 +398,9 @@ describe('capture filtering', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect((await result).acknowledgedIds).toEqual([id]);
     expect(eventFilter).toHaveBeenCalledTimes(1);
+    expect(payload(transport.mock.calls[0][1]).events[0]!.properties).toEqual({
+      traffic_type: 'test',
+    });
     expect(JSON.stringify(eventFilter.mock.calls)).not.toContain('write-secret');
   });
 

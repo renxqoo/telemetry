@@ -1,4 +1,5 @@
-import { storedIdentityEpochSql } from './product-analytics.js';
+import { businessTrafficSql } from './traffic.js';
+import { identityJoinSql, storedIdentityEpochSql } from './product-analytics.js';
 import { replaySchema, replayCleanupBatch } from './replay-schema.js';
 import { accountSchema, accountMaintenance, accountViews } from './accounts-schema.js';
 import { Client } from 'pg';
@@ -139,6 +140,8 @@ DO $$ DECLARE idx_name text; idx_def text; constraint_name text; BEGIN
   END IF;
  END LOOP;
 END $$;
+CREATE INDEX IF NOT EXISTS telemetry_early_occurrence_idx ON telemetry.telemetry_events
+ (project_id,environment,service,source,occurred_at) WHERE occurred_at>received_at;
 CREATE INDEX IF NOT EXISTS telemetry_name_idx ON telemetry.telemetry_events
  (project_id,environment,name,received_at DESC);
 CREATE INDEX IF NOT EXISTS telemetry_request_idx ON telemetry.telemetry_events
@@ -384,6 +387,8 @@ END $$;
 REVOKE ALL ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[],text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION telemetry.append_events_tx(text,text,text,text,text,text,text,integer,integer,uuid,uuid,text[],text[],text[],timestamptz[],text[],jsonb[],jsonb[],jsonb[],text[],boolean[],double precision[],boolean,text[],text) TO telemetry_collector;
 DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text);
+DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text);
+DROP FUNCTION IF EXISTS telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text,timestamptz,text[],text[]);
 CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
  p_project_id text,
  p_environment text,
@@ -422,7 +427,11 @@ CREATE OR REPLACE FUNCTION telemetry.find_events_tx(
  p_country text,
  p_region text,
  p_city text,
- p_level text
+ p_level text,
+ p_report_from timestamptz,
+ p_report_accounts text[],
+ p_report_devices text[],
+ p_report_evidence jsonb
 ) RETURNS TABLE(
  items_json text,
  row_count integer,
@@ -436,6 +445,7 @@ DECLARE
  v_as_of timestamptz;
  v_where text;
  v_sql text;
+ v_source text := 'telemetry.telemetry_events';
  v_items_json text;
  v_count integer := 0;
  v_has_more boolean := false;
@@ -457,7 +467,7 @@ BEGIN
          set_config('telemetry.services',p_allowed_services::text,true),
          set_config('telemetry.kinds',p_allowed_kinds::text,true);
  v_as_of := clock_timestamp();
- IF p_query_kind <> 'logs' AND p_service IS NULL AND p_source IS NULL AND p_name IS NULL AND p_release IS NULL
+ IF p_report_from IS NULL AND p_query_kind <> 'logs' AND p_service IS NULL AND p_source IS NULL AND p_name IS NULL AND p_release IS NULL
   AND p_request_id_filter IS NULL AND p_trace_id IS NULL AND p_span_id IS NULL
   AND p_user_id IS NULL AND p_code IS NULL AND p_fingerprint IS NULL
   AND p_device_id IS NULL AND p_platform IS NULL AND p_device_type IS NULL
@@ -591,7 +601,22 @@ BEGIN
    INTO v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid FROM numbered;
   END IF;
  ELSE
-  v_where := 'project_id=$1 AND environment=$2 AND service=ANY($3::text[]) AND kind=ANY($4::text[]) AND received_at>=$5::timestamptz AND received_at<$6::timestamptz AND retain_until>$7::timestamptz';
+  v_where := 'project_id=$1 AND environment=$2 AND service=ANY($3::text[]) AND kind=ANY($4::text[]) AND received_at<$6::timestamptz AND retain_until>$7::timestamptz';
+  IF p_report_from IS NULL THEN
+   v_where := v_where || ' AND received_at>=$5::timestamptz';
+  ELSIF p_report_accounts IS NULL THEN
+   v_where := v_where || ' AND (received_at>=$5::timestamptz OR occurred_at>=$34::timestamptz)';
+  ELSE
+   IF cardinality(p_report_accounts)>0 THEN
+    v_source := $src$(SELECT e.*, ${businessTrafficSql('$35', '$36')} AS included FROM telemetry.telemetry_events e ${identityJoinSql}) candidates$src$;
+   ELSE
+    v_source := $src$(SELECT e.*, ${businessTrafficSql(undefined, '$36')} AS included FROM telemetry.telemetry_events e) candidates$src$;
+   END IF;
+   v_where := v_where || ' AND received_at<$5::timestamptz AND occurred_at<$34::timestamptz AND (NOT included OR ($37 -> ''events'' -> service) ? event_id OR EXISTS (
+      SELECT 1 FROM jsonb_each($37 -> ''fields'' -> name) AS pair(field, wanted)
+      WHERE pair.wanted ? (CASE WHEN pair.field=''context.user_id'' THEN ctx_user_id ELSE properties->>pair.field END)
+    ))';
+  END IF;
   IF p_query_kind = 'errors' THEN v_where := v_where || ' AND kind=''error'''; END IF;
   IF p_query_kind = 'logs' THEN v_where := v_where || ' AND kind=''log'''; END IF;
   IF p_level IS NOT NULL THEN v_where := v_where || ' AND level=$33'; END IF;
@@ -619,7 +644,7 @@ BEGIN
   END IF;
   v_sql := 'WITH raw AS ('
    || ' SELECT project_id,environment,service,source,event_id,occurred_at,kind,name,properties,context,error,fingerprint,truncated,sample_rate,release,build_id,received_at,retain_until,policy_version,level'
-   || ' FROM telemetry.telemetry_events WHERE ' || v_where
+   || ' FROM ' || v_source || ' WHERE ' || v_where
    || ' ORDER BY received_at DESC,service DESC,source DESC,event_id DESC LIMIT $23'
    || '), numbered AS (SELECT *,row_number() OVER () AS rn FROM raw)'
    || ' SELECT ''['' || COALESCE(string_agg('
@@ -651,7 +676,7 @@ BEGIN
    USING p_project_id,p_environment,p_allowed_services,p_allowed_kinds,p_from,p_to,v_as_of,
          p_service,p_source,p_name,p_release,p_request_id_filter,p_trace_id,p_span_id,p_user_id,p_code,p_fingerprint,
          p_after_received_at,p_after_service,p_after_source,p_after_id,p_limit,p_limit + 1,
-         p_device_id,p_platform,p_device_type,p_os,p_browser,p_session_id,p_country,p_region,p_city,p_level;
+         p_device_id,p_platform,p_device_type,p_os,p_browser,p_session_id,p_country,p_region,p_city,p_level,p_report_from,p_report_accounts,p_report_devices,p_report_evidence;
  END IF;
  BEGIN
   v_now := clock_timestamp();
@@ -665,8 +690,8 @@ BEGIN
  PERFORM telemetry.assert_safe_session(p_require_ha);
  RETURN QUERY SELECT v_items_json,v_count,v_has_more,v_lr,v_ls,v_lsrc,v_lid;
 END $$;
-REVOKE ALL ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text) TO telemetry_query;
+REVOKE ALL ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text,timestamptz,text[],text[],jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION telemetry.find_events_tx(text,text,text[],text[],timestamptz,timestamptz,integer,text,text,text,text,text,text,text,text,text,text,timestamptz,text,text,text,text,text,text,text,text,integer,boolean,text,text,text,text,text,text,text,text,text,text,timestamptz,text[],text[],jsonb) TO telemetry_query;
 CREATE OR REPLACE FUNCTION telemetry.get_event_tx(
  p_project_id text,
  p_environment text,

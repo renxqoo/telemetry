@@ -579,3 +579,28 @@ it.each([100, 200])(
     }
   },
 );
+
+it('property: equal event IDs across browser services keep one LCP sample per visit', async () => {
+  await forAllAsync(
+    arb.int(1, 200),
+    async (offset, rng) => {
+      const rows = ['web', 'shop'].flatMap((service, i) => [
+        { ...fact('arrive', 100, 'u:buyer', 'browser'), id: 'common', service },
+        {
+          ...fact('web_vital', 120, 'u:buyer', 'browser'),
+          service,
+          properties: { metric: 'LCP', value: offset + i * 100 },
+        },
+      ]);
+      expect(
+        await report(rng.shuffle(rows), 'pages', {}, { services: ['web', 'shop'] }),
+      ).toMatchObject({
+        totals: {
+          values: { views: 2 },
+          vitals: [{ metric: 'LCP', samples: 2, p75: offset + 75 }],
+        },
+      });
+    },
+    { runs: 6 },
+  );
+});

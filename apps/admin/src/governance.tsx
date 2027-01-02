@@ -75,12 +75,14 @@ export function ProjectAdmin() {
     const fields = [
       ['user_ids', '内部账号 ID'],
       ['device_ids', '内部设备 ID'],
+      ['test_user_ids', '测试账号 ID'],
+      ['test_device_ids', '测试设备 ID'],
     ] as const;
     edit({
       ...config(base),
       method: 'PATCH',
       name: '流量排除名单',
-      note: '仅影响当前环境的业务统计。每行一个核实过的 ID，清空可恢复统计。共享设备上的其他账号也会被排除。',
+      note: '仅影响当前环境的业务统计。每行一个核实过的 ID，清空可恢复统计。排除设备会影响该设备上的所有账号。',
       before: current,
       value: Object.fromEntries(
         fields.map(([field]) => [field, (current[field] ?? []).join('\n')]),
@@ -173,7 +175,9 @@ export function ProjectAdmin() {
                     <span>
                       {environment} · 内部账号{' '}
                       {d.traffic_exclusions?.[environment]?.user_ids?.length ?? 0} · 内部设备{' '}
-                      {d.traffic_exclusions?.[environment]?.device_ids?.length ?? 0}
+                      {d.traffic_exclusions?.[environment]?.device_ids?.length ?? 0} · 测试账号{' '}
+                      {d.traffic_exclusions?.[environment]?.test_user_ids?.length ?? 0} · 测试设备{' '}
+                      {d.traffic_exclusions?.[environment]?.test_device_ids?.length ?? 0}
                     </span>
                     {writable && (
                       <Button variant="outline" onClick={() => editTraffic(d)}>

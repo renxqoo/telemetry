@@ -1,8 +1,5 @@
 import { z } from 'zod';
 
-export const reportLateWindowMs = 7 * 86400000;
-export const reportMaxPeriodMs = 31 * 86400000;
-
 const text = z.string().min(1).max(512);
 const cell = z.union([text, z.number(), z.null()]);
 export const projectReport = z.strictObject({

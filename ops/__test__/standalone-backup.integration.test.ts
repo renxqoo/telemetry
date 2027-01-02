@@ -12,7 +12,7 @@ import {
   cpSync,
   symlinkSync,
 } from 'node:fs';
-import { userInfo } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { startPostgres } from '../../tests/support/postgres.js';
@@ -46,7 +46,7 @@ function sql(statement: string, socket = host.socket, database = pg.name, admin 
 let projectId: string;
 beforeAll(async () => {
   cluster = await startPostgres();
-  host.home = mkdtempSync('/tmp/telemetry-archive-');
+  host.home = mkdtempSync(join(tmpdir(), 'telemetry-archive-'));
   host.socket = cluster.directory;
   pg.bin = cluster.bin;
   const endpoint = new URL(cluster.url);

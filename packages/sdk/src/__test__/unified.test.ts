@@ -279,7 +279,7 @@ describe('unified ergonomic SDKs', () => {
 
     await telemetry.flush({ timeoutMs: 2000 });
     const sent = firstAck.requests.flatMap((r) => r.body.events as Record<string, any>[]);
-    const pageViews = sent.filter((e) => e.name === 'page_view');
+    const pageViews = sent.filter((e) => e.name === 'page_viewed');
     expect(pageViews.map((e) => e.context.route)).toEqual(['/pricing', '/checkout']);
     expect(pageViews[1]?.properties).toEqual({ from_route: '/pricing' });
 
@@ -756,19 +756,23 @@ describe('structured logs across adapters', () => {
       transport,
     };
     expect(telemetry.info('before.init')).toBeNull();
-    const first = initNextTelemetry(options);
+    const first = initNextTelemetry({ ...options, trafficType: 'internal' });
     const clients = [first];
     try {
       telemetry.identify('u-1');
       const log = telemetry.warn('upstream.retry', { attempt: 2 });
       const event = telemetry.track('submitted');
       first.reset();
-      const restored = createBrowserTelemetry(options);
+      const restored = createBrowserTelemetry({ ...options, trafficType: 'test' });
       clients.push(restored);
+      const current = restored.track('submitted');
       const result = await restored.flush();
-      expect(new Set(result.acknowledgedIds)).toEqual(new Set([log, event]));
+      expect(new Set(result.acknowledgedIds)).toEqual(new Set([log, event, current]));
       expect(requests).toHaveLength(2);
       const sent = requests.flatMap((r) => r.body.events);
+      expect(sent.find((e) => e.id === event)?.properties).toEqual({ traffic_type: 'internal' });
+      expect(sent.find((e) => e.id === current)?.properties).toEqual({ traffic_type: 'test' });
+      expect(sent.find((e) => e.id === log)?.properties).toEqual({ attempt: 2 });
       expect(sent.find((e) => e.id === log)).toMatchObject({
         kind: 'log',
         level: 'WARN',

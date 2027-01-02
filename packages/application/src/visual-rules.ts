@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { isTrafficType } from '../../protocol/src/traffic.js';
 import type { TelemetryEvent } from '../../protocol/src/types.js';
 import type { VisualChannel } from './event-catalog.js';
 
@@ -45,7 +46,9 @@ export function visualSignal(projectId: string, channel: VisualChannel, event: T
     .find((item) => item.version === rule_version)
     ?.rules.find((entry) => entry.id === rule_id);
   if (!rule) return undefined;
-  const size = Object.keys(event.properties).length;
+  const { traffic_type, ...fields } = event.properties;
+  if (traffic_type !== undefined && !isTrafficType(traffic_type)) return undefined;
+  const size = Object.keys(fields).length;
   if (size === 3 && status === 'selector_missing') return event;
   let valid = false;
   switch (rule.kind) {

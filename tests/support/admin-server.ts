@@ -24,7 +24,7 @@ try {
       `INSERT INTO telemetry.telemetry_events(project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,policy_version,retain_until)
  SELECT $1,'test','web','browser',now(),gen_random_uuid()::text,'event',now()-n*interval '1 second','1','web',name,props::jsonb,
  jsonb_build_object('user_id','reader','session_id','s1','page_key','model','content_id','a','tab_id','a0000000-0000-4000-8000-000000000000','page_view_id','b0000000-0000-4000-8000-000000000000'),'v1',now()+interval '1 day'
- FROM (VALUES(120,'page_view','{}'),(115,'submitted','{}'),(90,'page_leave','{"duration_ms":20000,"leave_reason":"pagehide"}')) v(n,name,props)`,
+ FROM (VALUES(120,'page_viewed','{}'),(115,'submitted','{}'),(90,'page_leave','{"duration_ms":20000,"leave_reason":"pagehide"}')) v(n,name,props)`,
       [projectId],
     );
   }

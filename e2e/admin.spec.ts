@@ -1027,7 +1027,7 @@ test.describe('页面运营', () => {
       page
         .getByRole('row')
         .filter({ has: page.getByRole('cell', { name: '浏览次数', exact: true }) }),
-    ).toContainText('page_view');
+    ).toContainText('page_viewed');
     await page.getByRole('button', { name: '差异清单', exact: true }).click();
     await expect(
       page.getByRole('row').filter({ hasText: 'submitted' }).filter({ hasText: '实收未登记' }),

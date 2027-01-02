@@ -1,4 +1,4 @@
-import { businessTraffic } from './traffic.js';
+import { businessTraffic, excludedAccounts } from './traffic.js';
 import { analysisPredicate } from './analysis-scope.js';
 import type {
   AnalyticsRetentionQuery,
@@ -68,7 +68,7 @@ function rollupSamples(
       ? ''
       : `UNION
  SELECT DISTINCT date_trunc('hour',e.received_at,'UTC')
- FROM telemetry.telemetry_events e ${access.trafficExclusions?.user_ids?.length ? identityJoinSql : ''}
+ FROM telemetry.telemetry_events e ${excludedAccounts(access).length ? identityJoinSql : ''}
  WHERE ${where} AND e.received_at >= ${instant(first)} AND e.received_at < ${instant(end)}
  AND NOT (${businessTraffic(access, params)})`;
     prefix = `WITH recheck AS MATERIALIZED (
@@ -105,7 +105,7 @@ function rollupSamples(
  WHERE ${bounded} AND ${actorExprSql} IS NOT NULL`;
   } else {
     raw = `SELECT ${bucket}, e.name, e.service, e.kind, count(*) AS event_count
- FROM telemetry.telemetry_events e ${selection?.audience || access.trafficExclusions?.user_ids?.length ? identityJoinSql : ''} WHERE ${bounded} GROUP BY 1,2,3,4`;
+ FROM telemetry.telemetry_events e ${selection?.audience || excludedAccounts(access).length ? identityJoinSql : ''} WHERE ${bounded} GROUP BY 1,2,3,4`;
   }
   parts.push(
     `SELECT rows.* FROM (${ranges.join(' UNION ALL ')}) bounds CROSS JOIN LATERAL (${raw}) rows`,

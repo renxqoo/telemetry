@@ -1,15 +1,13 @@
 import {
-  comparePageStarts,
+  assignPageVisits,
   matchesPage,
-  pageIdentity,
-  pageTimeline,
-  precedes,
+  pageSession,
 } from '../../protocol/src/page-measurements.js';
 import { sha256Hex } from './security.js';
 import type { OperationalFact as Fact } from '../../storage-contract/src/index.js';
 import { pageUrl, type Definitions } from './definitions.js';
 
-import type { VisitRules } from '../../protocol/src/page.js';
+import { pageRole, type VisitRules } from '../../protocol/src/page.js';
 export function subject(f: Fact) {
   return f.actor ?? null;
 }
@@ -18,11 +16,6 @@ export function session(f: Fact) {
   return ctx?.session_id
     ? JSON.stringify([subject(f), f.service, ctx.session_id, ctx.device_id, f.epoch ?? '0'])
     : null;
-}
-function key(f: Fact) {
-  const c = f.context;
-  const scope = c?.session_id ? JSON.stringify([f.service, c.device_id, c.session_id]) : undefined;
-  return pageIdentity(scope, c?.tab_id, c?.page_view_id);
 }
 export function leaveReason(end: Fact) {
   const reason = end.properties.leave_reason;
@@ -38,7 +31,7 @@ export function duration(f: Fact) {
 export function pageDirectory(defs: Definitions) {
   const byName = new Map(defs.pages.map((p) => [p.key, p]));
   const routes = new Map(defs.pages.map((p) => [p.route, p]));
-  return (event: Fact) => {
+  return (event: Pick<Fact, 'context' | 'properties'>) => {
     const ctx = event.context;
     const route =
       ctx?.route ?? (defs.route_property ? event.properties[defs.route_property] : null);
@@ -141,41 +134,14 @@ export function moment(f: Fact) {
 }
 type PageEvent = Pick<Fact, 'kind' | 'source' | 'name'>;
 export function isVisitStart(f: PageEvent, rules: VisitRules) {
-  return (
-    f.kind === 'event' &&
-    f.source === 'browser' &&
-    (rules.view.includes(f.name) || f.name === 'page_segment')
-  );
+  if (f.kind !== 'event' || f.source !== 'browser') return false;
+  const role = pageRole(f.name, rules);
+  return role === 'view' || role === 'segment';
 }
 export function durationEvidence(f: PageEvent, rules: VisitRules) {
   if (f.kind !== 'event' || f.source !== 'browser') return;
-  if (f.name === 'page_checkpoint') return 'checkpoint';
-  if (rules.leave.includes(f.name)) return 'leave';
-}
-function reconcile(v: Visit, rules: VisitRules) {
-  v.related.sort(compareTab);
-  const timeline = pageTimeline(moment(v.start), v.related, (f) => {
-    const evidence = durationEvidence(f, rules);
-    if (!evidence) return;
-    return { ...moment(f), leave: evidence === 'leave', duration: f.properties.duration_ms };
-  });
-  if (!timeline || v.status === 'conflict') {
-    v.status = 'conflict';
-    return;
-  }
-  const { floor, terminal } = timeline;
-  if (terminal) v.terminal = terminal;
-  if (v.terminal) {
-    const reason = leaveReason(v.terminal);
-    v.status =
-      v.continuation || reason === 'identity_change' || reason === 'session_rotate'
-        ? 'interrupted'
-        : 'complete';
-    v.duration_ms = duration(v.terminal);
-  } else if (floor !== null) {
-    v.status = 'lower_bound';
-    v.duration_ms = floor;
-  }
+  const role = pageRole(f.name, rules);
+  if (role === 'leave' || role === 'checkpoint') return role;
 }
 export function group<T>(items: T[], index: (item: T) => string | null) {
   const groups = new Map<string, T[]>();
@@ -197,41 +163,64 @@ export function reconstruct(
   asOf: number,
 ) {
   const identify = pageDirectory(defs);
-  const visits: Visit[] = [];
-  const index = new Map<string, Visit>();
-  const starts = new Set<Fact>();
   const inWindow = (f: Fact) => Date.parse(f.occurred_at) >= from && Date.parse(f.occurred_at) < to;
-  for (const f of facts) {
-    if (!isVisitStart(f, rules)) continue;
-    starts.add(f);
-    const id = key(f);
-    const previous = id && index.get(id);
-    const continuation = f.name === 'page_segment';
-    if (previous) {
-      previous.status = 'conflict';
-      const order = comparePageStarts(
-        { ...moment(previous.start), name: previous.start.name, id: previous.start.id },
-        { ...moment(f), name: f.name, id: f.id },
-      );
-      if (order <= 0) continue;
+  const orphan: { key: string | null; start: Fact; page: Visit['page']; duration: number }[] = [];
+  const unassigned: Fact[] = [];
+  const browser = facts
+    .filter((f) => f.source === 'browser')
+    .map((f) => ({
+      fact: f,
+      id: f.id,
+      name: f.name,
+      kind: f.kind,
+      context: f.context,
+      user: subject(f) ?? undefined,
+      epoch: f.epoch ?? undefined,
+      session: pageSession(f.service, f.context),
+      view: f.context?.page_view_id,
+      tab: f.context?.tab_id,
+      ...moment(f),
+      properties: f.properties,
+    }));
+  const assigned = assignPageVisits(browser, rules, ({ fact }, orphanKey) => {
+    if (!inWindow(fact)) return;
+    if (orphanKey === undefined) unassigned.push(fact);
+    else {
+      const n = duration(fact);
+      if (n !== null)
+        orphan.push({ key: orphanKey, start: fact, page: identify(fact), duration: n });
     }
+  });
+  const visits: Visit[] = assigned.map(({ start, conflict, related, terminal, floor }) => {
+    const f = start.fact;
     const page = identify(f);
-    const v: Visit = {
+    const continuation = f.name === 'page_segment';
+    const invalid = conflict || page.mapping === 'conflict';
+    const end = invalid ? undefined : terminal?.fact;
+    const reason = end && leaveReason(end);
+    const interrupted = continuation || reason === 'identity_change' || reason === 'session_rotate';
+    return {
       start: f,
       page,
       continuation,
       subject: subject(f),
       session: session(f),
-      related: [],
-      duration_ms: null,
-      status: previous || page.mapping === 'conflict' ? 'conflict' : 'unknown',
+      related: related.map((r) => r.fact),
+      terminal: end,
+      duration_ms: invalid ? null : end ? duration(end) : floor,
+      status: invalid
+        ? 'conflict'
+        : end
+          ? interrupted
+            ? 'interrupted'
+            : 'complete'
+          : floor === null
+            ? 'unknown'
+            : 'lower_bound',
       entry: false,
       last: false,
     };
-    if (id) index.set(id, v);
-    else visits.push(v);
-  }
-  for (const visit of index.values()) visits.push(visit);
+  });
   const byView = group(visits, (v) => v.start.context?.page_view_id ?? null);
   visits.sort(
     (a, b) =>
@@ -239,55 +228,29 @@ export function reconstruct(
       (a.start.context?.tab_id ?? '').localeCompare(b.start.context?.tab_id ?? '') ||
       compareTab(a.start, b.start),
   );
-  const orphan: { key: string | null; start: Fact; page: Visit['page']; duration: number }[] = [];
-  const unassigned: Fact[] = [];
   for (const f of facts) {
-    if (starts.has(f)) continue;
-    const id = key(f);
+    if (f.source !== 'server') continue;
     const candidates =
-      f.source === 'server' && f.context?.page_view_id && f.actor?.startsWith('u:')
+      f.context?.page_view_id && f.actor?.startsWith('u:')
         ? byView.get(f.context.page_view_id)
         : undefined;
-    const serverView = candidates?.length === 1 ? candidates[0] : undefined;
-    const v = f.source === 'server' ? serverView : id ? index.get(id) : undefined;
-    const evidence = durationEvidence(f, rules);
+    const v = candidates?.length === 1 ? candidates[0] : undefined;
     if (
       !v ||
+      v.status === 'conflict' ||
       v.subject !== subject(f) ||
-      (!serverView && v.session !== session(f)) ||
-      (serverView &&
-        (v.status === 'conflict' ||
-          (f.context?.session_id && f.context.session_id !== v.start.context?.session_id) ||
-          Date.parse(f.occurred_at) - Date.parse(v.start.occurred_at) >
-            defs.timeout_seconds * 1000))
+      (f.context?.session_id && f.context.session_id !== v.start.context?.session_id) ||
+      Date.parse(f.occurred_at) - Date.parse(v.start.occurred_at) > defs.timeout_seconds * 1000 ||
+      !matchesPage(v.start.context, f.context, true) ||
+      f.occurred_at < v.start.occurred_at
     ) {
-      if (inWindow(f)) {
-        if (evidence === 'leave') {
-          const n = duration(f);
-          if (n !== null) orphan.push({ key: id, start: f, page: identify(f), duration: n });
-        } else if (!evidence) unassigned.push(f);
-      }
-      continue;
-    }
-    if (
-      !matchesPage(v.start.context, f.context, !!serverView) ||
-      (serverView ? f.occurred_at < v.start.occurred_at : !precedes(moment(v.start), moment(f)))
-    ) {
-      if (evidence) v.status = 'conflict';
       if (inWindow(f)) unassigned.push(f);
       continue;
     }
     v.related.push(f);
   }
   for (const v of visits) {
-    reconcile(v, rules);
-    const end = v.terminal;
-    if (end)
-      v.related = v.related.filter((f) => {
-        if (f.source !== 'browser' || f === end || precedes(moment(f), moment(end))) return true;
-        if (inWindow(f)) unassigned.push(f);
-        return false;
-      });
+    v.related.sort(compareTab);
     const latest = v.related.findLast(
       (f) =>
         f.source === 'browser' && f.context?.page_url === v.page.page_url && f.context?.page_title,

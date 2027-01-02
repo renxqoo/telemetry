@@ -1,9 +1,19 @@
 import { collectionIntegrity } from './collection-integrity.js';
-import { pageRules } from '../../protocol/src/page.js';
+import { pageRules, type VisitRules } from '../../protocol/src/page.js';
 import { isSensitiveKey, redactText } from '../../protocol/src/index.js';
 import type { StoredEvent, IngestRejection, Properties } from '../../protocol/src/types.js';
 import { HttpError } from './errors.js';
-import type { ProjectConfiguration } from './config.js';
+import type { ProjectConfiguration, PropertyRule } from './config.js';
+import { permitsProperty } from './event-catalog.js';
+import { isTrafficType } from '../../protocol/src/traffic.js';
+
+function propertyRule(
+  schema: Record<string, PropertyRule> | undefined,
+  key: string,
+): PropertyRule | undefined {
+  if (schema && Object.hasOwn(schema, key)) return schema[key];
+  if (key === 'traffic_type') return { type: 'string', nullable: false };
+}
 
 type Metrics = keyof NonNullable<NonNullable<ProjectConfiguration['event_governance']>['quality']>;
 type Counter = { present: number; type_errors: number; types: Map<string, number> };
@@ -60,8 +70,12 @@ function observed(project: ProjectConfiguration, rows: StoredEvent[], redacted: 
       const field = entry.fields.get(key) ?? counter();
       field.present++;
       field.types.set(type, (field.types.get(type) ?? 0) + 1);
-      const rule = schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
+      const rule = propertyRule(schema, key);
       if (rule?.required) missing--;
+      if (key === 'traffic_type') {
+        const marker = row.properties[key];
+        if (!isTrafficType(marker) || (rule && !permitsProperty(marker, rule))) valid = false;
+      }
       if (!rule && !Object.hasOwn(project.event_governance?.common_properties ?? {}, key))
         valid = false;
       if (rule && type !== rule.type && !(type === 'null' && rule.nullable)) {
@@ -107,8 +121,12 @@ function visualHealth(project: ProjectConfiguration, rows: StoredEvent[]) {
   }));
 }
 
-function collection(rows: StoredEvent[], project: ProjectConfiguration, from: number) {
-  const rules = pageRules(project.page_events);
+function collection(
+  rows: StoredEvent[],
+  project: ProjectConfiguration,
+  from: number,
+  rules: VisitRules,
+) {
   const views = new Set(rules.view);
   const pages = {
     views: 0,
@@ -177,6 +195,7 @@ export function qualityReport(
   rejections: IngestRejection[],
   redacted: Set<string>,
   from: number,
+  pageRoles: VisitRules = pageRules(project.page_events),
 ) {
   const thresholds = project.event_governance?.quality;
   const alerts: {
@@ -223,10 +242,13 @@ export function qualityReport(
     for (const key of fieldNames) {
       const field = now.fields.get(key) ?? counter();
       const old = before.fields.get(key) ?? counter();
+      const rule = propertyRule(schema, key);
       const registered =
-        !!(schema && Object.hasOwn(schema, key)) ||
-        Object.hasOwn(project.event_governance?.common_properties ?? {}, key);
-      const missing_rate = now.count ? (now.count - field.present) / now.count : null;
+        !!rule || Object.hasOwn(project.event_governance?.common_properties ?? {}, key);
+      const missing_rate =
+        now.count && (key !== 'traffic_type' || rule?.required)
+          ? (now.count - field.present) / now.count
+          : null;
       if (!registered) metrics.unknown_properties += field.present;
       metrics.type_errors += field.type_errors;
       if (missing_rate !== null && registered) check('missing_rate', missing_rate, name, key);
@@ -274,9 +296,13 @@ export function qualityReport(
     const schema = Object.hasOwn(project.events, name) ? project.events[name] : undefined;
     const types = sample.property_types as Record<string, string> | undefined;
     const keys = Object.keys(types ?? {}).filter(visible);
-    const unknown = keys.filter((key) => !schema || !Object.hasOwn(schema, key));
+    const unknown = keys.filter(
+      (key) =>
+        !propertyRule(schema, key) &&
+        !Object.hasOwn(project.event_governance?.common_properties ?? {}, key),
+    );
     const invalid = keys.filter((key) => {
-      const rule = schema && Object.hasOwn(schema, key) ? schema[key] : undefined;
+      const rule = propertyRule(schema, key);
       return rule && types?.[key] !== rule.type && !(types?.[key] === 'null' && rule.nullable);
     });
     const missing = Object.entries(schema ?? {})
@@ -294,7 +320,7 @@ export function qualityReport(
   for (const [name, value] of Object.entries(metrics)) check(name as Metrics, value);
   const inspected = details.reduce((n, row) => n + row.count, 0);
   const conforming = details.reduce((n, row) => n + row.conforming, 0);
-  const { pages, geography, collection: integrity } = collection(rows, project, from);
+  const { pages, geography, collection: integrity } = collection(rows, project, from, pageRoles);
   if (geography.browser_events)
     check(
       'country_missing_rate',

@@ -53,6 +53,7 @@ const errors: Record<string, string> = {
   overloaded: '请求繁忙，请稍后重试',
   storage_unavailable: '存储暂不可用，请核实操作结果',
 };
+export const apiPrefix = (import.meta.env.VITE_TELEMETRY_API_PREFIX ?? '') + '/v1/';
 export function requester(session?: Session, project?: string, expired?: () => void): Requester {
   return async (path, query, method = 'GET', body, revision, signal) => {
     const headers: Record<string, string> = {};
@@ -60,7 +61,7 @@ export function requester(session?: Session, project?: string, expired?: () => v
     if (session) headers['x-csrf-token'] = session.csrf;
     if (project) headers['x-project-id'] = project;
     if (revision !== undefined) headers['if-match'] = '"' + revision + '"';
-    const res = await fetch('/v1/' + path + params(query), {
+    const res = await fetch(apiPrefix + path + params(query), {
       method,
       headers,
       ...(body !== undefined && { body: JSON.stringify(body) }),

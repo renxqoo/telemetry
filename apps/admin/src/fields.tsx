@@ -1,3 +1,4 @@
+import { pageRules } from '../../../packages/protocol/src/page.js';
 import { useState, useId } from 'react';
 import { ChevronUp, Plus, X } from 'lucide-react';
 import { Input, Button } from './common';
@@ -568,11 +569,7 @@ export function Fields({
             />
           </div>
         ) : key === 'page_events' && v === null ? (
-          <Button
-            variant="outline"
-            type="button"
-            onClick={() => change({ view: ['page_view'], leave: ['page_leave'] })}
-          >
+          <Button variant="outline" type="button" onClick={() => change(pageRules())}>
             配置页面事件
           </Button>
         ) : (

@@ -2,8 +2,9 @@ import type { Instrumentation } from 'next';
 import { after, type NextRequest, type NextResponse } from 'next/server.js';
 import type { createDeviceCookies } from '../identity/server.js';
 import { createServerClient } from '../server-client.js';
+import { navigationClockMetric } from '../event-clock.js';
 import { captureAdapted, type AdaptableTelemetryClient } from '../adapters.js';
-import type { CaptureContext, FlushOptions } from '../types.js';
+import type { CaptureContext, FlushOptions, ServerOptions } from '../types.js';
 
 export { createServerClient };
 export type {
@@ -59,27 +60,33 @@ export function ensureDeviceCookies(
   cookies: ReturnType<typeof createDeviceCookies>,
 ) {
   try {
-    if (
-      request.method !== 'GET' ||
-      response.status !== 200 ||
-      isPrefetch(request.headers) ||
-      cookies.read(request.cookies)
-    )
+    if (request.method !== 'GET' || response.status !== 200 || isPrefetch(request.headers)) return;
+    if (!cookies.read(request.cookies)) {
+      const issued = cookies.issue();
+      response.headers.set('Cache-Control', 'private, no-store');
+      for (const { name, value, options } of issued) response.cookies.set(name, value, options);
+    }
+    if (request.headers.get('sec-fetch-dest') !== 'document' || request.headers.get('rsc') === '1')
       return;
-    const issued = cookies.issue();
-    response.headers.set('Cache-Control', 'private, no-store');
-    for (const { name, value, options } of issued) response.cookies.set(name, value, options);
+    if (
+      /(?:^|,)\s*no-(?:cache|store)\s*(?:,|$)/i.test(response.headers.get('cache-control') ?? '')
+    ) {
+      response.headers.append('Server-Timing', `${navigationClockMetric};desc="${Date.now()}"`);
+    }
   } catch {
     console.warn('[telemetry] Device initialization unavailable');
   }
 }
 
 export function captureAfterResponse(
-  options: { dsn?: string; errorCodes: readonly string[]; allowed?: Promise<boolean> },
+  options: Pick<ServerOptions, 'dsn' | 'trafficType'> & {
+    errorCodes: readonly string[];
+    allowed?: Promise<boolean>;
+  },
   diagnostic: { name: string; message: string; code: string; operation: string },
 ) {
   try {
-    const { dsn, errorCodes } = options;
+    const { dsn, errorCodes, trafficType } = options;
     if (!dsn) return;
     const { name, message, code, operation } = diagnostic;
     after(async () => {
@@ -87,6 +94,7 @@ export function captureAfterResponse(
         if (options.allowed && !(await options.allowed)) return;
         const client = createServerClient({
           dsn,
+          trafficType,
           mode: 'strict',
           captureSafeMessage: true,
           captureStackFrames: false,

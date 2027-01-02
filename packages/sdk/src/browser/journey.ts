@@ -119,7 +119,6 @@ export function observeJourney(
       typeof properties.element_id === 'string' && validPageTitle(properties.element_id)
         ? properties.element_id
         : details.element_id;
-    const at = Date.now();
     const payload: Record<string, unknown> = {
       ...details,
       ...properties,
@@ -138,7 +137,7 @@ export function observeJourney(
       prior = { event: new WeakRef(event), id, control, at: time };
     const live = current();
     if (id && live?.page.pageUrl && name === 'element_click' && (!anchor || target))
-      nav.click(event, live, { nav: fields.navigation_id, id, at, target, control }, newTab);
+      nav.click(event, live, { nav: fields.navigation_id, id, target, control }, newTab);
   }
   let scrollDepth: () => number;
   try {

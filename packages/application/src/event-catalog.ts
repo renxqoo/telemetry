@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { isTrafficType } from '../../protocol/src/traffic.js';
+import type { PropertyRule } from './config.js';
 import { canonicalize, isSensitiveKey, redactText, utf8Bytes } from '../../protocol/src/index.js';
 
 const id = z
@@ -198,10 +200,20 @@ export type Calculations = z.infer<typeof compute>;
 export type VisualChannel = z.infer<typeof visual>;
 const catalog = z.object(eventCatalogFields);
 type Catalog = z.infer<typeof catalog> & {
-  events: Record<string, unknown>;
+  events: Record<string, Record<string, PropertyRule>>;
   redact_keys?: string[];
   policy_mode?: string;
 };
+
+export function permitsProperty(value: unknown, rule: PropertyRule): boolean {
+  if (value === null) return rule.nullable;
+  if (typeof value !== rule.type) return false;
+  if (rule.values && !rule.values.includes(value as never)) return false;
+  return (
+    typeof value !== 'number' ||
+    ((rule.min === undefined || value >= rule.min) && (rule.max === undefined || value <= rule.max))
+  );
+}
 
 export function validCatalog(project: Catalog) {
   const registered = (name: string) => Object.hasOwn(project.events, name);
@@ -241,7 +253,14 @@ export function validCatalog(project: Catalog) {
     return false;
   if (Object.keys(project.event_metadata ?? {}).some((name) => !registered(name))) return false;
   if (settings) {
-    if (!Object.keys(settings.common_properties ?? {}).every(safe)) return false;
+    const defaults = settings.common_properties;
+    if (!Object.keys(defaults ?? {}).every(safe)) return false;
+    if (defaults && Object.hasOwn(defaults, 'traffic_type')) {
+      const marker = defaults.traffic_type;
+      if (!isTrafficType(marker)) return false;
+      for (const { traffic_type } of Object.values(project.events))
+        if (traffic_type && !permitsProperty(marker, traffic_type)) return false;
+    }
     if (
       settings.virtual_events &&
       (virtual.size !== settings.virtual_events.length ||
@@ -287,7 +306,14 @@ export function validCatalog(project: Catalog) {
       (project.policy_mode !== 'standard' && !registered(item.from)) ||
       !Object.keys(item.match ?? {}).every(safe) ||
       !safeCompute(item.compute) ||
-      item.transforms?.some((step) => !safe(step.from) || !safe(step.to))
+      item.compute?.some((step) => step.to === 'traffic_type') ||
+      item.transforms?.some(
+        (step) =>
+          step.from === 'traffic_type' ||
+          step.to === 'traffic_type' ||
+          !safe(step.from) ||
+          !safe(step.to),
+      )
     )
       return false;
   }

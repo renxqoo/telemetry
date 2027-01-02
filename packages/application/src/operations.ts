@@ -16,7 +16,7 @@ import { publicPageUrl } from '../../protocol/src/page.js';
 import { redactText } from '../../protocol/src/index.js';
 import type { ProjectConfiguration } from './config.js';
 import { HttpError } from './errors.js';
-import { definitions } from './definitions.js';
+import { definitions, pageHorizon } from './definitions.js';
 import { boundedWindow, byteLimit, operationWindow } from './inventory.js';
 import {
   group,
@@ -104,7 +104,7 @@ function stats(
   const measures = createPageMeasurements();
   for (const v of visits) {
     if (v.status === 'conflict' || !v.start.context?.page_view_id) continue;
-    const add = measures.visit(v.start.id, v.continuation);
+    const add = measures.visit(JSON.stringify([v.start.service, v.start.id]), v.continuation);
     for (const f of v.related) {
       if (f.kind === 'event' && f.source === 'browser' && model.inWindow(f))
         add(f.name, f.properties, moment(f));
@@ -233,7 +233,7 @@ export async function operations(
   if (input.goal && !goals.length) throw new HttpError('invalid_request');
   const from = Date.parse(input.from),
     to = Date.parse(input.to);
-  const horizon = Math.max(d.timeout_seconds, ...goals.map((g) => g.window_seconds));
+  const horizon = pageHorizon(d, goals);
   const populationScope =
     report === 'indicators' &&
     input.page_key === undefined &&

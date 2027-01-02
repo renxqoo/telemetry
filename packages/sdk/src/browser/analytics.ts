@@ -1,3 +1,5 @@
+import { viewEvent, leaveEvent } from '../../../protocol/src/page.js';
+import { browserEventTime } from '../event-clock.js';
 import { pageEvents, type EventOptions } from '../analytics.js';
 import type * as Browser from '../types.js';
 import type { BrowserDiagnostic as Diagnostic } from './errors.js';
@@ -24,6 +26,7 @@ type PageFields = { page_type: string; page_path: string; locale: string } & Rec
 type Monitor = { start: () => void; suspend: () => void; clear: () => void };
 interface AnalyticsOptions<T extends Monitor> extends EventOptions {
   dsn: string | null;
+  trafficType?: Browser.BrowserOptions['trafficType'];
   allowed: () => boolean;
   browserDetails?: () => boolean;
   reloading?: () => boolean;
@@ -107,6 +110,7 @@ function browserClient(options: Options, dsn: string, allowed: () => boolean) {
   return createBrowserClient({
     dsn,
     mode: 'strict',
+    trafficType: options.trafficType,
     events: options.events,
     buildId,
     release,
@@ -132,12 +136,12 @@ function eventFields(
   properties: Record<string, string | number>,
   context: { page: Page; channel: string; reset: boolean; detached: boolean },
 ) {
-  if (name === 'page_viewed' || name === 'page_leave') {
+  if (name === viewEvent || name === leaveEvent) {
     const omitArrival =
       context.reset || (context.detached && properties.navigation_type === 'new_tab');
     const fields: Record<string, string | number> = {
       ...context.page,
-      ...(name === 'page_leave' || !omitArrival ? properties : {}),
+      ...(name === leaveEvent || !omitArrival ? properties : {}),
     };
     delete fields.page_view_id;
     return { ...fields, channel: context.channel };
@@ -149,7 +153,12 @@ function eventFields(
   return properties;
 }
 
-function createSender(options: Options, allowed: () => boolean, nav: Navigation) {
+function createSender(
+  options: Options,
+  allowed: () => boolean,
+  nav: Navigation,
+  nextContext: ReturnType<typeof createPageSession<Visit>>['context'],
+) {
   const { dsn } = options;
   const state: SenderClient = {};
   const deliveries = createPageDeliveries(() => parseDsn(dsn!), options.browserDetails);
@@ -164,10 +173,10 @@ function createSender(options: Options, allowed: () => boolean, nav: Navigation)
   ) {
     if (!dsn || !allowed()) return;
     const current = generation;
-    const occurredAt = new Date();
+    const occurredAt = browserEventTime();
     try {
       const source = meta.begin && captureSource();
-      const details = name === 'page_viewed' ? deliveries.prepare(!visit.userId) : undefined;
+      const details = name === viewEvent ? deliveries.prepare(!visit.userId) : undefined;
       if (!state.client && !meta.redirect) await Promise.resolve();
       if (current !== generation || !allowed()) return;
       const client = (state.client ??= browserClient(options, dsn, allowed));
@@ -184,7 +193,6 @@ function createSender(options: Options, allowed: () => boolean, nav: Navigation)
               });
             return;
           }
-          const { page } = visit;
           let reset = false;
           let detached = false;
           if (meta.begin && source) {
@@ -195,18 +203,21 @@ function createSender(options: Options, allowed: () => boolean, nav: Navigation)
             reset = resolved.reset;
             detached = resolved.detached;
             const { arrival, segment } = meta.begin(identity);
-            name = segment ? 'page_segment' : 'page_viewed';
+            name = segment ? 'page_segment' : viewEvent;
             properties = segment ?? { ...arrival };
           }
           if (!visit.snapshot) return;
+          const { tab, resumed } = nextContext();
+          const { page, snapshot } = resumed ?? visit;
+          if (!snapshot) return;
           const {
             identity,
             source: { channel, tags },
-          } = visit.snapshot;
+          } = snapshot;
           const context = {
-            ...pageContext(page, occurredAt, options),
+            ...pageContext(page, resumed ? browserEventTime() : occurredAt, options),
             ...identity,
-            ...nav.context(),
+            ...tab,
             eventId: meta.eventId,
           };
           if (typeof name !== 'string') return deliverError(client, name, context);
@@ -241,6 +252,7 @@ function createSender(options: Options, allowed: () => boolean, nav: Navigation)
     attribution = createAttribution(options.journey.scope + '_source');
     identify = createBrowserIdentity(options.journey.scope);
     if (!allowed() && dsn) {
+      nav.clear();
       state.client?.setEnabled(false);
       const { release, buildId } = options;
       runSafely(() =>
@@ -259,7 +271,7 @@ function createSender(options: Options, allowed: () => boolean, nav: Navigation)
   }
   function enter(visit: Visit, reason: PageTransition) {
     const begin = nav.arrive(visit, reason);
-    void send(reason === 'navigation' ? 'page_viewed' : 'page_segment', {}, visit, { begin });
+    void send(reason === 'navigation' ? viewEvent : 'page_segment', {}, visit, { begin });
   }
   return { send, enter, expired, stop, replay: recording.start, cancelRecording: recording.cancel };
 }
@@ -279,7 +291,9 @@ function trackRoutes<T extends Monitor>(
   let lastPage: string | null = null;
   const monitor = options.monitor((error) => record(error, {}));
   const session = createPageSession<Visit>({
+    handoff: nav,
     resume: refresh,
+    restart: (visit) => restart(visit, 'resume'),
     heartbeatMs: 15000,
     observeExit: true,
     minimumDuration: minimum,
@@ -292,17 +306,19 @@ function trackRoutes<T extends Monitor>(
       stopVitals = undefined;
       controls?.checkpoint();
       if (duration_ms !== undefined)
-        void sender.send('page_leave', { duration_ms, leave_reason }, visit);
+        void sender.send(leaveEvent, { duration_ms, leave_reason }, visit);
     },
   });
 
   function refresh() {
     const { active } = session;
     if (!active || !sender.expired(active)) return;
-    const { page, userId, deviceId } = active;
     session.end('session_rotate');
+    restart(active, 'session_rotate');
+  }
+  function restart({ page, userId, deviceId }: Visit, reason: 'resume' | 'session_rotate') {
     const next = { page: { ...page, page_view_id: crypto.randomUUID() }, userId, deviceId };
-    sender.enter(next, 'session_rotate');
+    sender.enter(next, reason);
     session.begin(next);
     controls?.restartVisibility();
   }
@@ -338,7 +354,7 @@ function trackRoutes<T extends Monitor>(
                 value: props.value,
                 rating: props.rating,
               },
-              visit,
+              session.active ?? visit,
             );
           return null;
         },
@@ -346,14 +362,14 @@ function trackRoutes<T extends Monitor>(
   }
 
   function pause(reason: 'route_change' | 'identity_change' | 'unmount' | 'restoring') {
-    controls?.stop();
-    controls = undefined;
     if (reason === 'unmount') {
       watching = false;
       monitor.clear();
     } else monitor.suspend();
     if (reason === 'restoring') session.pause();
     else session.end(reason);
+    controls?.stop();
+    controls = undefined;
   }
   function start(visit: Visit) {
     session.begin(visit);
@@ -368,7 +384,7 @@ function trackRoutes<T extends Monitor>(
     const active = session.current;
     if (!changed && active && active.userId === userId && active.deviceId === deviceId) {
       if (!session.active) start(active);
-      refresh();
+      else refresh();
       return false;
     }
     pause(changed ? 'route_change' : 'identity_change');
@@ -393,6 +409,7 @@ function trackRoutes<T extends Monitor>(
   }
   return {
     observe,
+    context: session.context,
     record,
     active: () => session.active,
     current: () => session.current,
@@ -407,7 +424,7 @@ export function createPageAnalytics<T extends Monitor>(options: AnalyticsOptions
   const allowed = () => !!options.dsn && safeValue(options.allowed, false);
   const nav = createJourneyNavigation(options.journey);
   const events = pageEvents(options);
-  const sender = createSender({ ...options, events }, allowed, nav);
+  const sender = createSender({ ...options, events }, allowed, nav, () => pages.context());
   const pages = trackRoutes(sender, nav, options, events.page_leave.duration_ms.minimum);
 
   function loginOnRedirect(userId: string) {

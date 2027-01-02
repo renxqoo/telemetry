@@ -157,12 +157,21 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       const settings = makeConfig();
       settings.projects[0]!.id = randomUUID();
       const blocked = randomUUID(),
-        staffDevice = randomUUID();
+        staffDevice = randomUUID(),
+        testDevice = randomUUID(),
+        qaDevice = randomUUID();
       const config = createConfigManager({
         ...settings,
         projects: settings.projects.map((project) => ({
           ...project,
-          traffic_exclusions: { production: { user_ids: ['operator'], device_ids: [blocked] } },
+          traffic_exclusions: {
+            production: {
+              user_ids: ['operator'],
+              device_ids: [blocked],
+              test_user_ids: ['qa'],
+              test_device_ids: [testDevice],
+            },
+          },
         })),
       });
       const collector = createCollector({ store: makeStore('collector'), config });
@@ -212,6 +221,9 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       await send('browser', [
         { context: { device_id: blocked } },
         { context: { device_id: staffDevice } },
+        { context: { device_id: qaDevice } },
+        { context: { device_id: testDevice } },
+        { context: { user_id: 'qa' } },
         { context: { user_id: 'operator' } },
         ...browser.map((context, i) => ({
           context: {
@@ -243,6 +255,7 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
       await send('server', [
         {},
         { context: { user_id: 'operator', device_id: staffDevice } },
+        { context: { user_id: 'qa', device_id: qaDevice } },
         { name: 'deploy.probe' },
         { properties: { traffic_type: 'internal' }, context: { user_id: 'staff' } },
       ]);
@@ -322,9 +335,9 @@ describe('Product HTTP APIs, standard redaction, sourcemaps, control plane, and 
         .toContainEqual(expect.objectContaining({ page_title: 'Product' }));
       expect.soft(total.event_count).toBe(n + 3);
       expect.soft((await inspect('governance')).collection).toMatchObject({
-        events: n + 11 + historical.length,
+        events: n + 15 + historical.length,
         internal: 5,
-        test: 2,
+        test: 6,
         automated: 1 + historical.length,
         included: n + 3,
       });

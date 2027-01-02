@@ -1,3 +1,4 @@
+import { browserNow } from '../event-clock.js';
 import { publicPageUrl, validPageTitle, navigationWindowMs } from '../../../protocol/src/page.js';
 import type { BrowserIdentity } from '../types.js';
 
@@ -23,11 +24,14 @@ type Policy = {
 };
 const maxHandoffs = 16;
 function fresh(at: number) {
-  const ms = Date.now() - at;
+  const ms = browserNow() - at;
   return Number.isSafeInteger(at) && ms >= 0 && ms <= navigationWindowMs;
 }
 function uuid(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
+}
+function validSequence(value: number) {
+  return Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER - 1;
 }
 function link(intent: Intent, view: string, type: string) {
   return {
@@ -36,14 +40,16 @@ function link(intent: Intent, view: string, type: string) {
     source_page_view_id: view,
     trigger_event_id: intent.id,
     trigger_element_id: intent.control,
-    navigation_duration_ms: Date.now() - intent.at,
+    navigation_duration_ms: browserNow() - intent.at,
   };
 }
 export function navigation(scope?: string, policy?: Policy) {
   const key = '__oa_navigation:' + scope;
   const tabsKey = key + ':tabs';
+  const sequencesKey = key + ':sequences';
   const markers = new Set<() => void>();
   let pending: { intent: Intent; source: string; event: WeakRef<MouseEvent> } | undefined;
+  let hiddenView: string | undefined;
   let shared: string | undefined;
   let navigating: string | undefined;
   let pendingDevice = false;
@@ -91,6 +97,26 @@ export function navigation(scope?: string, policy?: Policy) {
     markers.add(restore);
     return true;
   }
+  function exchangeSequence(tab: string, next?: number) {
+    const storage = window.sessionStorage;
+    const data = JSON.parse(storage.getItem(sequencesKey) ?? '[]');
+    const saved = new Map<string, number>();
+    if (Array.isArray(data))
+      for (const pair of data.slice(-maxHandoffs))
+        if (Array.isArray(pair) && uuid(pair[0]) && validSequence(pair[1]))
+          saved.set(pair[0], pair[1]);
+    const previous = saved.get(tab);
+    saved.delete(tab);
+    if (next !== undefined) saved.set(tab, next);
+    if (saved.size) storage.setItem(sequencesKey, JSON.stringify([...saved].slice(-maxHandoffs)));
+    else storage.removeItem(sequencesKey);
+    return previous;
+  }
+  function saveHandoff(entry: Handoff) {
+    window.sessionStorage.setItem(key, JSON.stringify(entry));
+    hiddenView = entry.view;
+    exchangeSequence(entry.tab, entry.sequence);
+  }
   function save(
     source: Source,
     tab: string,
@@ -106,17 +132,14 @@ export function navigation(scope?: string, policy?: Policy) {
       device: source.identity.deviceId,
       user: source.identity.userId,
       url: source.page.pageUrl,
-      at: Date.now(),
+      at: browserNow(),
       intent,
       tab,
       sequence,
     };
     try {
       if (anchor && mark(anchor, entry)) return;
-      if (!newTab) {
-        window.sessionStorage.setItem(key, JSON.stringify(entry));
-        return;
-      }
+      if (!newTab) return saveHandoff(entry);
       if (!entry.device) pendingDevice = true;
       const entries = tabs(key);
       const others = entries.filter(
@@ -163,9 +186,7 @@ export function navigation(scope?: string, policy?: Policy) {
         !fresh(entry.at) ||
         !uuid(entry.view) ||
         !uuid(entry.tab) ||
-        !Number.isSafeInteger(entry.sequence) ||
-        entry.sequence < 0 ||
-        entry.sequence >= Number.MAX_SAFE_INTEGER - 1 ||
+        !validSequence(entry.sequence) ||
         (!policy && (!publicPageUrl(entry.url) || !pageUrl || !identity.deviceId)) ||
         identity.userId !== entry.user ||
         identity.deviceId !== entry.device ||
@@ -219,11 +240,30 @@ export function navigation(scope?: string, policy?: Policy) {
       if (!newTab && !policy) return { entry, properties };
     } catch {}
   }
+  function syncSequence(tab: string, current: number, reason: 'event' | 'resume') {
+    const step = reason === 'event' ? 1 : 0;
+    const view = hiddenView;
+    if (!view) return current + step;
+    hiddenView = undefined;
+    try {
+      const entry = read(false);
+      const saved = exchangeSequence(tab);
+      const matching = entry?.tab === tab && uuid(entry.view) && validSequence(entry.sequence);
+      if (!matching && saved === undefined) return;
+      current = Math.max(current, saved ?? 0, matching ? entry.sequence : 0);
+      if (reason === 'event' && matching && entry.view === view)
+        saveHandoff({ ...entry, sequence: current + step });
+      return current + step;
+    } catch {
+      return;
+    }
+  }
   function cancel() {
     pending = undefined;
     navigating = undefined;
   }
   function release() {
+    hiddenView = undefined;
     cancel();
     for (const restore of markers) restore();
   }
@@ -248,15 +288,22 @@ export function navigation(scope?: string, policy?: Policy) {
         const nonce = window.location.hash.slice('#oa-open='.length);
         if (uuid(nonce)) return restore(identity, url, true, nonce);
       }
-      return restore(identity, url, false) ?? restore(identity, url, true);
+      const arrival = restore(identity, url, false) ?? restore(identity, url, true);
+      if (arrival?.entry) {
+        try {
+          exchangeSequence(arrival.entry.tab);
+        } catch {}
+      }
+      return arrival;
     },
     click(
       event: MouseEvent,
       source: Source,
-      intent: Intent,
+      link: Omit<Intent, 'at'>,
       newTab: boolean,
       anchor?: HTMLAnchorElement,
     ) {
+      const intent = { ...link, at: browserNow() };
       cancel();
       if (newTab) {
         if (intent.target) save(source, (shared ??= crypto.randomUUID()), 0, true, intent, anchor);
@@ -270,6 +317,7 @@ export function navigation(scope?: string, policy?: Policy) {
       if (p.intent.target ? p.intent.target !== url : !sync) return {};
       return link(p.intent, p.source, sync ? 'click' : 'link');
     },
+    syncSequence,
     hide(source: Source, tab: string, sequence: number) {
       save(
         source,
@@ -300,12 +348,17 @@ export function navigation(scope?: string, policy?: Policy) {
       if (!scope) return;
       try {
         window.sessionStorage.removeItem(key);
-        if (shared)
-          storeTabs(
-            key,
-            tabs(key).filter((item) => item.tab !== shared),
-          );
+        window.sessionStorage.removeItem(sequencesKey);
       } catch {}
+      if (!shared) return;
+      for (const storageKey of [key, tabsKey]) {
+        try {
+          storeTabs(
+            storageKey,
+            tabs(storageKey).filter((item) => item.tab !== shared),
+          );
+        } catch {}
+      }
       shared = undefined;
     },
   };

@@ -76,7 +76,12 @@ export function createServerClient(options: ServerOptions): ServerClient {
 
   function profileProperties(userId: string, properties: TrackProperties, once: boolean) {
     return mutateProfile(userId, () => {
-      const sanitized = safeProperties(properties, {}, 'standard', config.redactKeys);
+      const sanitized = safeProperties(
+        properties,
+        {},
+        { mode: 'standard', redactKeys: config.redactKeys },
+        'profile',
+      );
       if (!sanitized || !Object.keys(sanitized.properties).length) return null;
       return once ? { set_once: sanitized.properties } : { set: sanitized.properties };
     });

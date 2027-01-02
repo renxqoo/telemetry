@@ -35,6 +35,20 @@ import type {
 import type { PropertyValue } from '../../protocol/src/types.js';
 
 export { createServerClient };
+export {
+  parseReportPeriod,
+  createReportParser,
+  reportTimestamp,
+  reportAccount,
+  relatedReportEvents,
+  type ReportLink,
+  reportSnapshot,
+  uniqueReportEvents,
+  reportPageMeasurements,
+  type ReportPeriod,
+  type ReportEvent,
+  type VisitRules,
+} from './report-events.js';
 export { readProjectReport } from './project-report.js';
 
 export function readJourneyContext(headers: Pick<Headers, 'get'>): CaptureContext {

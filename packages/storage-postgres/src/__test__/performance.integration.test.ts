@@ -749,7 +749,7 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
               id: randomUUID(),
               occurred_at: new Date(t0).toISOString(),
               kind: 'event',
-              name: 'page_view',
+              name: 'page_viewed',
               properties: { order_id: 'o1' },
               context: {
                 user_id: 'u1',
@@ -828,7 +828,7 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
                   payload: {
                     id: randomUUID(),
                     kind: 'event',
-                    name: 'page_view',
+                    name: 'page_viewed',
                     properties: {},
                     occurred_at: new Date(occurredAt).toISOString(),
                     context: { session_id: sessionId, country },
@@ -875,7 +875,7 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
         window_seconds: 60,
         join_property: 'order_id',
         group_by: 'ctx.country',
-        steps: [{ name: 'page_view' }, { name: 'order_paid' }],
+        steps: [{ name: 'page_viewed' }, { name: 'order_paid' }],
       },
       access,
       operation(),
@@ -887,7 +887,7 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
       {
         from,
         to,
-        start_event: 'page_view',
+        start_event: 'page_viewed',
         end_event: 'order_paid',
         join_property: 'order_id',
         window_seconds: 60,
@@ -904,7 +904,7 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
         to,
         direction: 'forward',
         mode: 'event',
-        anchor_event: 'page_view',
+        anchor_event: 'page_viewed',
         max_steps: 4,
         session_gap_seconds: 1800,
         limit: 10,
@@ -913,7 +913,7 @@ it('regression: hot write tables avoid redundant FK and duplicate receipt unique
       operation(),
     );
     expect(path.total_actors).toBe(1);
-    expect(path.top_paths[0]?.path).toEqual(['page_view', 'order_paid']);
+    expect(path.top_paths[0]?.path).toEqual(['page_viewed', 'order_paid']);
 
     const dist = await reader.analytics!.distribution(
       {
@@ -1027,7 +1027,7 @@ it('property: every path depth preserves the ordered edges without JIT timeouts 
               id: randomUUID(),
               occurred_at: new Date(nowMs - 12000).toISOString(),
               kind: 'event',
-              name: 'page_view',
+              name: 'page_viewed',
               properties: {},
               context: { user_id: 'u1', session_id: 's1', route: '/home', platform: 'web' },
             },
@@ -1072,9 +1072,9 @@ it('property: every path depth preserves the ordered edges without JIT timeouts 
     };
     for (const mode of ['event', 'route'] as const) {
       const labels =
-        mode === 'event' ? ['page_view', 'view_cart', 'order_paid'] : ['/home', '/cart', '/paid'];
+        mode === 'event' ? ['page_viewed', 'view_cart', 'order_paid'] : ['/home', '/cart', '/paid'];
       for (const direction of ['forward', 'backward'] as const) {
-        const anchor_event = direction === 'forward' ? 'page_view' : 'order_paid';
+        const anchor_event = direction === 'forward' ? 'page_viewed' : 'order_paid';
         for (let max_steps = 2; max_steps <= 8; max_steps++) {
           const input = {
             from,

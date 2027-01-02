@@ -811,3 +811,40 @@ it.each([true, false])(
     }
   },
 );
+
+it.each([-52000, 52000])(
+  'property: a %i ms clock skew cannot put errors outside their replay',
+  async (skew) => {
+    const server = Date.now();
+    let now = 150;
+    vi.stubGlobal('performance', {
+      now: () => now,
+      timeOrigin: server + skew - 100,
+      getEntriesByType: () => [
+        {
+          name: 'https://app.example.org/',
+          transferSize: 300,
+          requestStart: 80,
+          responseStart: 100,
+          serverTiming: [{ name: 'oneaster-clock', description: String(server) }],
+        },
+      ],
+    });
+    const errors: number[] = [];
+    const { client, requests } = setup(undefined, {
+      eventFilter(event) {
+        if (event.kind === 'error') errors.push(Date.parse(event.occurred_at));
+        return false;
+      },
+    });
+    const recording = startSessionReplay(client, { consent: true });
+    now += 1000;
+    client.captureError(new Error('probe'));
+    now += 1000;
+    await recording.stop();
+    const first = requests[0]!.payload.chunk;
+    expect(Date.parse(first.started_at!)).toBe(server + 50);
+    expect(errors).toEqual([server + 1050]);
+    expect(first.frames.at(-1)).toMatchObject({ type: 'end', t: 2000 });
+  },
+);

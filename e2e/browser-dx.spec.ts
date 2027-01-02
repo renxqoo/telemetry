@@ -1,5 +1,6 @@
 import { gunzipSync } from 'node:zlib';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test } from '@playwright/test';
+import { setConnection } from '../tests/support/browser-connectivity.js';
 import { build } from 'esbuild';
 import type { Envelope } from '../packages/protocol/src/types.js';
 
@@ -12,13 +13,6 @@ function decodePostJson<T>(request: {
   const decoded =
     request.headers()['content-encoding']?.toLowerCase() === 'gzip' ? gunzipSync(raw) : raw;
   return JSON.parse(decoded.toString('utf8')) as T;
-}
-
-async function setConnection(page: Page, online: boolean) {
-  await page.evaluate((value) => {
-    Object.defineProperty(navigator, 'onLine', { configurable: true, value });
-    window.dispatchEvent(new Event(value ? 'online' : 'offline'));
-  }, online);
 }
 
 let bundleSource: string;
@@ -44,7 +38,7 @@ test.beforeAll(async () => {
   pluginsBundleSource = pluginsBundle.outputFiles[0]!.text;
 });
 
-test('browser telemetry persists device_id and session_id across reload, captures structured context, identify/reset, and SPA page_view', async ({
+test('browser telemetry persists device_id and session_id across reload, captures structured context, identify/reset, and SPA page_viewed', async ({
   page,
 }) => {
   const origin = 'https://dx-app.example:8443';
@@ -149,7 +143,7 @@ test('browser telemetry persists device_id and session_id across reload, capture
   expect(secondRun.afterReset.sessionId).not.toBe(firstRun.sessionId);
   expect(secondRun.afterReset.userId).toBeUndefined();
 
-  const pageViews = received.filter((e) => e.name === 'page_view');
+  const pageViews = received.filter((e) => e.name === 'page_viewed');
   expect(pageViews.map((e) => e.context?.route)).toEqual(['/landing', '/checkout']);
   expect(pageViews[1]?.properties).toEqual({ from_route: '/landing', tenant: 'acme' });
 
@@ -373,7 +367,7 @@ test('standard capture follows a control into the next view without exposing pri
   expect(events.find((e) => e.name === 'element_expose')?.properties.element_id).toBe(
     first.properties.element_id,
   );
-  expect(events.filter((e) => e.name === 'page_view')[1]?.properties).toMatchObject({
+  expect(events.filter((e) => e.name === 'page_viewed')[1]?.properties).toMatchObject({
     navigation_id: first.properties.navigation_id,
     trigger_event_id: first.id,
     source_page_view_id: first.context?.page_view_id,

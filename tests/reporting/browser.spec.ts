@@ -2,6 +2,7 @@ import { expect } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { test, serverSdk } from './runtime.js';
 import { range, reconcile } from './reconcile.js';
+import { setConnection } from '../support/browser-connectivity.js';
 import type {
   AnalyticsFunnelResponse,
   IngestResponse,
@@ -102,26 +103,59 @@ test('Chromium anonymous visit, login, profile link and server checkout keep the
     active: true,
   });
   expect(linked.linked_device_ids).toEqual([deviceId]);
-  const funnel = await api<AnalyticsFunnelResponse>('/v1/analytics/funnel', {
-    body: {
+  const funnel = async () =>
+    (
+      await api<AnalyticsFunnelResponse>('/v1/analytics/funnel', {
+        body: {
+          environment: 'test',
+          ...range(),
+          window_seconds: 300,
+          steps: [
+            { name: 'smoke_event', service: 'web' },
+            { name: 'order_paid', service: 'api' },
+          ],
+        },
+      })
+    ).steps.map((step) => step.users);
+  const automated = linked.events.filter((row) => row.source === 'browser');
+  expect(automated).toHaveLength(2);
+  expect(automated.every((row) => row.context?.device_type === 'bot')).toBe(true);
+  expect(await funnel()).toEqual([0, 0]);
+  const control = randomUUID();
+  const response = await fetch(collector + '/v1/ingest/browser', {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      schema_version: '1',
       environment: 'test',
-      ...range(),
-      window_seconds: 300,
-      steps: [
-        { name: 'smoke_event', service: 'web' },
-        { name: 'order_paid', service: 'api' },
+      service: 'web',
+      project_key: 'pub_smoke',
+      release: 'shop-1',
+      build_id: 'web-1',
+      events: [
+        {
+          id: control,
+          kind: 'event',
+          name: 'smoke_event',
+          occurred_at: automated.find((row) => row.id === visit.view)!.occurred_at,
+          context: { device_id: deviceId, session_id: sessionId },
+          properties: { action: 'control' },
+        },
       ],
-    },
+    }),
   });
-  expect(funnel.steps.map((step) => step.users)).toEqual([1, 1]);
+  expect(await response.json()).toMatchObject({
+    acknowledged: [{ id: control, status: 'stored' }],
+  });
+  expect(await funnel()).toEqual([1, 1]);
   await link('second');
-  expect(ids((await timeline()).events)).toEqual([visit.view!, visit.cart!, order].sort());
+  expect(ids((await timeline()).events)).toEqual([visit.view!, visit.cart!, order, control].sort());
   const second = await api<UserTimelineResponse>(
     '/v1/users/second/timeline?environment=test&' + new URLSearchParams(range()),
   );
   expect(second.linked_device_ids).toEqual([deviceId]);
   expect(ids(second.events)).toEqual([]);
-  const events = await reconcile(stack, 3);
+  const events = await reconcile(stack, 4);
   expect(events.get(visit.view!)).toMatchObject({
     source: 'browser',
     service: 'web',
@@ -185,6 +219,7 @@ test('Chromium survives offline tab loss and a lost committed response without a
   await context.setOffline(false);
   const next = await context.newPage();
   await next.goto(stack.origin);
+  await setConnection(next, true);
   let lost: IngestResponse | undefined;
   await next.route(
     target,

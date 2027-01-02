@@ -1,7 +1,16 @@
+export { pageRules } from '../../protocol/src/page.js';
+import { viewEvent, leaveEvent, pageRules } from '../../protocol/src/page.js';
 import { utf8Bytes } from '../../protocol/src/bytes.js';
+import type { PropertyValue } from '../../protocol/src/types.js';
 import type * as Browser from './types.js';
+import { propertyValues } from './property-values.js';
 import { webVitalEvent } from '../../protocol/src/web-vitals.js';
-export { partitionTraffic } from '../../protocol/src/traffic.js';
+export {
+  reportEvidence,
+  partitionTraffic,
+  trafficMarkers,
+  type TrafficType,
+} from '../../protocol/src/traffic.js';
 export { pageMeasurements } from '../../protocol/src/page-measurements.js';
 export { campaignParameters } from './browser/attribution.js';
 
@@ -65,8 +74,8 @@ export function pageEvents<const E extends Events>(options: EventOptions<E>) {
     ...journeyEvents,
     element_click: { ...options.controlDimensions, ...journeyEvents.element_click },
     element_expose: { ...options.controlDimensions, ...journeyEvents.element_expose },
-    page_viewed: { ...fields, ...arrivalFields },
-    page_leave: { ...fields, ...leaveFields },
+    [viewEvent]: { ...fields, ...arrivalFields },
+    [leaveEvent]: { ...fields, ...leaveFields },
     account_login: {},
     account_logout: {},
   };
@@ -75,14 +84,15 @@ export function pageEvents<const E extends Events>(options: EventOptions<E>) {
 function attributes(rules: Browser.PropertyDefinitions) {
   return Object.fromEntries(
     Object.entries(rules).map(([field, rule]) => {
-      if (rule.enum?.includes(null)) throw new Error('Use nullable for null values');
+      const values: readonly PropertyValue[] | undefined = propertyValues(field, rule, 'event');
+      if (values?.includes(null)) throw new Error('Use nullable for null values');
       return [
         field,
         {
           type: rule.type,
           required: rule.required ?? false,
           nullable: rule.nullable ?? false,
-          ...(rule.enum && { values: rule.enum }),
+          ...(values && { values }),
           ...(rule.minimum !== undefined && { min: rule.minimum }),
           ...(rule.maximum !== undefined && { max: rule.maximum }),
         },
@@ -97,6 +107,7 @@ export function eventCatalog(
 ) {
   const entries = Object.entries(events);
   return {
+    ...(events[viewEvent] && events[leaveEvent] ? { page_events: pageRules() } : {}),
     events: Object.fromEntries(entries.map(([name, rules]) => [name, attributes(rules)])),
     event_metadata: Object.fromEntries(
       entries.map(([name]) => {

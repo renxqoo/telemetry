@@ -716,7 +716,7 @@ it('shared browser fingerprints count once in the estimate, never bind accounts,
   ].map((context, i) => ({
     id: randomUUID(),
     kind: 'event',
-    name: 'page_view',
+    name: 'page_viewed',
     occurred_at: new Date().toISOString(),
     properties: i < 5 ? {} : { traffic_type: ['internal', 'test', 'automated'][i - 5] },
     context: {
@@ -758,7 +758,7 @@ it('shared browser fingerprints count once in the estimate, never bind accounts,
   expect(
     (
       await analysis('query', {
-        event_name: 'page_view',
+        event_name: 'page_viewed',
         group_by: grouping,
         metric: 'unique_users',
       })

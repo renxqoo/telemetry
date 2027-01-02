@@ -73,15 +73,20 @@ it('property: each deferred diagnostic sends its own snapshot without unrelated 
   const request = vi.fn<typeof fetch>(async () => new Response(null, { status: 400 }));
   vi.stubGlobal('fetch', request);
   await forAllAsync(
-    arb.int(1, 50000),
-    async (id) => {
+    arb.record({
+      id: arb.int(1, 50000),
+      trafficType: arb.constantFrom('automated' as const, 'test' as const, 'internal' as const),
+    }),
+    async ({ id, trafficType }) => {
       const issue = {
         ...diagnostic,
         operation: 'content.read.' + id,
         stack: 'Error\n    at private (https://private.test/file.js:1:2)',
         secret: 'private',
       };
-      captureAfterResponse(options, issue);
+      const source = { ...options, trafficType };
+      captureAfterResponse(source, issue);
+      source.trafficType = trafficType === 'test' ? 'internal' : 'test';
       issue.operation = 'content.private';
       issue.message = 'private';
       expect(request).not.toHaveBeenCalled();
@@ -92,7 +97,7 @@ it('property: each deferred diagnostic sends its own snapshot without unrelated 
       expect(body).not.toMatch(/private|test_write_token/);
       expect(JSON.parse(body).events).toMatchObject([
         {
-          properties: { operation: 'content.read.' + id },
+          properties: { operation: 'content.read.' + id, traffic_type: trafficType },
           error: {
             type: 'ReadError',
             code: 'unavailable',
@@ -136,3 +141,47 @@ it('scheduling failures are isolated and a blocked transport is cancelled before
   expect(aborted).toBe(true);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+it('property: document timing is fresh for both new and returning devices, without replacing existing metrics', () => {
+  vi.useFakeTimers();
+  const request = new NextRequest(page, { headers: { 'sec-fetch-dest': 'document' } });
+  forAll(arb.int(1, 86400000), (elapsed) => {
+    vi.setSystemTime(Date.UTC(2026, 11, 31) + elapsed);
+    const response = NextResponse.next({
+      headers: { 'server-timing': 'db;dur=5', 'cache-control': 'private, no-cache' },
+    });
+    const returning = devices.read(request.cookies);
+    ensureDeviceCookies(request, response, devices);
+    expect(response.headers.get('server-timing')).toBe(
+      `db;dur=5, oneaster-clock;desc="${Date.now()}"`,
+    );
+    expect(response.cookies.getAll()).toHaveLength(returning ? 0 : 2);
+    for (const cookie of response.cookies.getAll()) request.cookies.set(cookie.name, cookie.value);
+  });
+  const other: HeadersInit[] = [
+    { 'sec-fetch-dest': 'document', rsc: '1' },
+    { 'sec-fetch-dest': 'document', purpose: 'prefetch' },
+    { 'sec-fetch-dest': 'image' },
+  ];
+  for (const headers of other) {
+    const response = NextResponse.next({ headers: { 'cache-control': 'private, no-cache' } });
+    ensureDeviceCookies(new NextRequest(page, { headers }), response, devices);
+    expect(response.headers.has('server-timing')).toBe(false);
+  }
+});
+
+it.each([undefined, 'private', 'public, max-age=600', 'private, no-cache', 'no-store'])(
+  'property: returning devices preserve cache policy %s and only fresh documents get timing',
+  (cache) => {
+    const request = new NextRequest(page, { headers: { 'sec-fetch-dest': 'document' } });
+    for (const cookie of devices.issue()) request.cookies.set(cookie.name, cookie.value);
+    const response = NextResponse.next();
+    if (cache) response.headers.set('cache-control', cache);
+    ensureDeviceCookies(request, response, devices);
+    expect(response.headers.has('set-cookie')).toBe(false);
+    expect(response.headers.get('cache-control')).toBe(cache ?? null);
+    expect(response.headers.has('server-timing')).toBe(
+      cache === 'private, no-cache' || cache === 'no-store',
+    );
+  },
+);

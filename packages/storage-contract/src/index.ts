@@ -110,6 +110,9 @@ export interface PageKey {
   id: string;
 }
 export interface EventQuery {
+  reportOccurrenceFrom?: string;
+  reportHistory?: import('../../protocol/src/report-period.js').ReportEvidence;
+  reportIdentity?: boolean;
   level?: LogLevel;
   from: string;
   to: string;
@@ -142,7 +145,8 @@ export interface EventKey {
   id: string;
 }
 export interface SerializedEventPage {
-  internalIndexes?: number[];
+  identities?: { index: number; actor?: string; epoch?: string }[];
+  accountExclusions?: import('../../protocol/src/traffic.js').AccountExclusion[];
   itemsJson: string;
   nextCursor: PageKey | null;
   queryId: string;

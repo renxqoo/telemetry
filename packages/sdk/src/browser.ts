@@ -56,7 +56,7 @@ export type {
 } from './types.js';
 
 interface Subscription {
-  visibility: (pageHide: boolean) => void;
+  visibility: (event?: PageTransitionEvent) => void;
 }
 interface ListenerRegistry {
   groups: Map<string, Subscription[]>;
@@ -69,19 +69,19 @@ function listen(
   internal: InternalClient,
   key: string,
   captureGlobalErrors: boolean,
-  flushPageLeave: () => void,
+  flushPageLeave: (persisted: boolean) => void,
 ): () => void {
   if (typeof window === 'undefined') return () => undefined;
   const target = globalThis as typeof globalThis & { [registryKey]?: ListenerRegistry };
   let registry = target[registryKey];
   if (!registry) {
     const groups = new Map<string, Subscription[]>();
-    const onPageHide = () => {
-      for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility(true);
+    const onPageHide = (event: PageTransitionEvent) => {
+      for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility(event);
     };
     const onVisibility = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden')
-        for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility(false);
+        for (const subscriptions of groups.values()) subscriptions.at(-1)?.visibility();
     };
     window.addEventListener('pagehide', onPageHide);
     if (typeof document !== 'undefined')
@@ -105,8 +105,8 @@ function listen(
       })
     : undefined;
   const subscription: Subscription = {
-    visibility: (pageHide) => {
-      if (pageHide) flushPageLeave();
+    visibility: (event) => {
+      if (event) flushPageLeave(event.persisted);
       internal.supplementWithKeepalive();
     },
   };
@@ -275,10 +275,11 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
           { trigger_event_id: current.trigger },
           { requestId: id },
         );
-        if (sent && config.debug !== 'dry_run') {
+        const visit = current.visit();
+        if (sent && visit && config.debug !== 'dry_run') {
           headers.set('x-telemetry-request', id);
-          headers.set('x-telemetry-session', identityManager.getSessionId());
-          headers.set('x-telemetry-page', current.page);
+          headers.set('x-telemetry-session', visit.identity.sessionId);
+          headers.set('x-telemetry-page', visit.id);
         }
       }
       return window.fetch(url, { ...init, headers, redirect: 'error', mode: 'same-origin' });
@@ -355,7 +356,7 @@ function startBrowserClient(options: BrowserOptions, asDefault: boolean): Browse
       internal,
       JSON.stringify([scope, config.envelope.service]),
       options.captureGlobalErrors !== false,
-      () => pages?.hide(),
+      (persisted) => pages?.hide(persisted),
     ),
   );
   if (asDefault) setDefaultBrowserClient(client);
@@ -406,6 +407,7 @@ export const telemetry: DefaultTelemetry = {
       if (
         !original ||
         browserScope(original) !== browserScope(next) ||
+        original.trafficType !== next.trafficType ||
         original.envelope.service !== next.envelope.service
       )
         throw new Error(

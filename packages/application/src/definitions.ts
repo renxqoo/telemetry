@@ -159,6 +159,9 @@ export type Definitions = z.infer<typeof definition> & {
   rules: VisitRules;
   names?: Record<string, string>;
 };
+export function pageHorizon(d: Definitions, goals = d.goals) {
+  return Math.max(d.timeout_seconds, ...goals.map((g) => g.window_seconds));
+}
 type Page = Definitions['pages'][number];
 export function pageUrl(page: Page, id: string | null) {
   if (!page.url_template) return null;

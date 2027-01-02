@@ -1,10 +1,6 @@
 import { z } from 'zod';
-import {
-  projectReport,
-  reportLateWindowMs,
-  reportMaxPeriodMs,
-} from '../../protocol/src/project-report.js';
-
+import { projectReport } from '../../protocol/src/project-report.js';
+import { validReportPeriod, type ReportPeriod } from '../../protocol/src/report-period.js';
 const count = z.int().nonnegative();
 const instant = z.iso.datetime({ precision: 3 });
 const snapshot = z.strictObject({
@@ -16,23 +12,16 @@ const snapshot = z.strictObject({
   excluded: z.strictObject({ automated: count, internal: count, test: count }),
 });
 
-export async function readProjectReport(input: {
-  endpoint: string;
-  token: string;
-  environment: string;
-  from: number;
-  to: number;
-  asOf?: number;
-}) {
+export async function readProjectReport(
+  input: ReportPeriod & {
+    endpoint: string;
+    token: string;
+    environment: string;
+  },
+) {
   const url = new URL('/v1/analytics/project-report', input.endpoint);
   const { token, environment, from, to, asOf } = input;
-  if (
-    !token ||
-    !environment ||
-    !(from < to) ||
-    to - from > reportMaxPeriodMs ||
-    (asOf !== undefined && (asOf < to || asOf - to > reportLateWindowMs))
-  )
+  if (!token || !environment || !validReportPeriod(input))
     throw Error('Invalid project report request');
   url.search = new URLSearchParams({
     environment,
@@ -56,8 +45,7 @@ export async function readProjectReport(input: {
   const cutoff = Date.parse(data.as_of);
   if (
     Date.parse(data.from) !== from ||
-    end <= from ||
-    cutoff - end > reportLateWindowMs ||
+    !validReportPeriod({ from, to: end, asOf: cutoff }) ||
     end !== Math.min(to, cutoff) ||
     (asOf !== undefined && cutoff !== asOf)
   )

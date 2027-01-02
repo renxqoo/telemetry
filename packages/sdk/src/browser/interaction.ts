@@ -100,7 +100,7 @@ export function createJourneyNavigation(options: JourneyOptions) {
       nav.click(
         event,
         source(active),
-        { target: location.origin + path, id, nav: navigationId, control, at: Date.now() },
+        { target: location.origin + path, id, nav: navigationId, control },
         newTab,
         anchor,
       );
@@ -109,6 +109,7 @@ export function createJourneyNavigation(options: JourneyOptions) {
     navigating: nav.navigating,
     failure: nav.failure,
     hide: lifecycle.hide,
+    resume: lifecycle.resume,
     clear() {
       active = undefined;
       Object.assign(history, createExposureHistory());
@@ -233,7 +234,6 @@ export function observeJourneyControls(
       },
       failure: (item) => write('navigation_failed', item),
     });
-    listen(window, 'pagehide', nav.hide);
     listen(document, 'submit', (event) => {
       const form = event.target;
       if (form instanceof HTMLFormElement && !form.closest(inactive))

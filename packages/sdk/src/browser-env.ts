@@ -1,3 +1,4 @@
+import { browserNow } from './event-clock.js';
 import type { Configuration } from './config.js';
 import { read } from './adapters.js';
 import { automatedAgentPattern } from '../../protocol/src/browser-info.js';
@@ -81,7 +82,6 @@ export function createBrowserIdentityManager(options: {
   persistence: BrowserPersistence;
   enableDeviceId: boolean;
   sessionTimeoutMs?: number;
-  now?: () => number;
 }): BrowserIdentityManager {
   const deviceStorageKey = '__oa_telemetry_device_id' + ':' + options.scope;
   const sessionStorageKey = '__oa_telemetry_session' + ':' + options.scope;
@@ -91,7 +91,6 @@ export function createBrowserIdentityManager(options: {
     options.sessionTimeoutMs > 0
       ? options.sessionTimeoutMs
       : defaultSessionTimeoutMs;
-  const now = options.now ?? Date.now;
   const useStorage = options.persistence === 'localStorage';
 
   let deviceId: string | undefined;
@@ -105,24 +104,33 @@ export function createBrowserIdentityManager(options: {
     }
   }
 
-  let session: StoredSession = { id: crypto.randomUUID(), at: now() };
-  if (useStorage) {
-    const raw = readStorage('session', sessionStorageKey);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw) as Partial<StoredSession>;
-        if (
-          validId(parsed.id) &&
-          typeof parsed.at === 'number' &&
-          Number.isFinite(parsed.at) &&
-          now() - parsed.at <= timeoutMs
-        ) {
-          session = { id: parsed.id, at: now() };
-        }
-      } catch {}
-    }
-    writeStorage('session', sessionStorageKey, JSON.stringify(session));
+  function storedSession() {
+    const raw = useStorage && readStorage('session', sessionStorageKey);
+    if (!raw) return;
+    try {
+      const saved = JSON.parse(raw) as StoredSession;
+      if (validId(saved.id) && Number.isFinite(saved.at)) return saved;
+    } catch {}
   }
+  let restoring: 'cached' | 'restored' | undefined;
+  function save(at: number, id: string = crypto.randomUUID()) {
+    const current = { id, at };
+    if (useStorage) writeStorage('session', sessionStorageKey, JSON.stringify(current));
+    return current;
+  }
+  function touch(previous?: StoredSession): StoredSession {
+    const at = browserNow();
+    function recent(entry?: StoredSession) {
+      if (entry && entry.at <= at && at - entry.at <= timeoutMs) return entry.id;
+    }
+    const current = recent(previous);
+    if (current && !restoring) return save(at, current);
+    if (restoring === 'restored') restoring = undefined;
+    const saved = storedSession();
+    if (previous && saved && previous.id !== saved.id) return save(at);
+    return save(at, current ?? recent(saved));
+  }
+  let session = touch();
 
   return {
     getDeviceId() {
@@ -132,18 +140,11 @@ export function createBrowserIdentityManager(options: {
       return session.id;
     },
     touchSession() {
-      const current = now();
-      if (current - session.at > timeoutMs) {
-        session = { id: crypto.randomUUID(), at: current };
-      } else {
-        session.at = current;
-      }
-      if (useStorage) writeStorage('session', sessionStorageKey, JSON.stringify(session));
+      session = touch(session);
       return session.id;
     },
     rotateSession() {
-      session = { id: crypto.randomUUID(), at: now() };
-      if (useStorage) writeStorage('session', sessionStorageKey, JSON.stringify(session));
+      session = save(browserNow());
       return session.id;
     },
     observeDevice(change) {
@@ -158,11 +159,19 @@ export function createBrowserIdentityManager(options: {
       function storage(event: StorageEvent) {
         if (event.key === deviceStorageKey) sync();
       }
+      function navigation(event: PageTransitionEvent) {
+        if (event.type === 'pageshow') {
+          if (event.persisted) restoring = 'restored';
+          sync();
+        } else if (event.persisted) restoring = 'cached';
+      }
+      window.addEventListener('pagehide', navigation);
       window.addEventListener('storage', storage);
-      window.addEventListener('pageshow', sync);
+      window.addEventListener('pageshow', navigation);
       return () => {
+        window.removeEventListener('pagehide', navigation);
         window.removeEventListener('storage', storage);
-        window.removeEventListener('pageshow', sync);
+        window.removeEventListener('pageshow', navigation);
       };
     },
     rotateDevice() {

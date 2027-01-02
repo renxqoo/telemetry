@@ -58,7 +58,7 @@ try {
  FROM generate_series(1,8640) n)
  INSERT INTO telemetry.telemetry_events(project_id,environment,service,source,received_at,event_id,kind,occurred_at,release,build_id,name,properties,context,policy_version,retain_until)
  SELECT $1,'test','web','browser',now(),gen_random_uuid()::text,'event',entered+elapsed,'local','web',name,props::jsonb,context,'1',now()+interval '1 day'
- FROM views CROSS JOIN (VALUES ('page_view',interval '0 seconds','{}'),('page_leave',interval '20 seconds','{"duration_ms":20000}')) AS samples(name,elapsed,props)`,
+ FROM views CROSS JOIN (VALUES ('page_viewed',interval '0 seconds','{}'),('page_leave',interval '20 seconds','{"duration_ms":20000}')) AS samples(name,elapsed,props)`,
       [project.id, new Date(end).toISOString()],
     );
     async function post(path: string, body: object) {
@@ -138,7 +138,7 @@ try {
       environment: 'test',
       service: 'web',
       kind: 'event',
-      event_name: 'page_view',
+      event_name: 'page_viewed',
       metric: 'count',
       time_field: 'occurred_at',
       from: day(1),

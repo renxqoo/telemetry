@@ -1,3 +1,5 @@
+import { isTrafficType } from '../../protocol/src/traffic.js';
+import { propertyValues } from './property-values.js';
 import {
   canonicalize,
   parseDsn,
@@ -10,6 +12,7 @@ import {
 import {
   logLevels,
   type Envelope,
+  type EventKind,
   type LogLevel,
   type PolicyMode,
   type Source,
@@ -61,6 +64,7 @@ export interface Configuration {
   errorCodes: readonly string[];
   safeMessages: Readonly<Record<string, string>>;
   sampleRate: { event: number; error: number; log: number };
+  trafficType?: CommonOptions['trafficType'];
   eventFilter?: CommonOptions['eventFilter'];
   browserDetails?: BrowserOptions['browserDetails'];
   compression: Compression;
@@ -68,47 +72,25 @@ export interface Configuration {
   transport: typeof fetch;
 }
 
-function definitions(input: PropertyDefinitions): void {
+function definitions(
+  input: PropertyDefinitions,
+  kind: EventKind,
+  redactKeys: ReadonlySet<string>,
+): void {
   if (Object.keys(input).length > 32) throw new Error('Invalid property definitions');
-  for (const [key, rule] of Object.entries(input)) {
-    if (
-      !key ||
-      key === '__proto__' ||
-      key.includes('\0') ||
-      utf8Bytes(key) > 128 ||
-      !['string', 'number', 'boolean'].includes(rule.type)
-    )
-      throw new Error('Invalid property definition');
-    if (
-      rule.maxBytes !== undefined &&
-      (!Number.isSafeInteger(rule.maxBytes) || rule.maxBytes < 1 || rule.maxBytes > 256)
-    )
-      throw new Error('Invalid property byte limit');
-    if (rule.minimum !== undefined && !Number.isFinite(rule.minimum))
-      throw new Error('Invalid property minimum');
-    if (
-      rule.maximum !== undefined &&
-      (!Number.isFinite(rule.maximum) ||
-        (rule.minimum !== undefined && rule.maximum < rule.minimum))
-    )
-      throw new Error('Invalid property maximum');
-    for (const value of rule.enum ?? []) {
-      if (value !== null && typeof value !== rule.type) throw new Error('Invalid property enum');
-      if (
-        typeof value === 'string' &&
-        (value.includes('\0') || utf8Bytes(value) > (rule.maxBytes ?? 256))
-      )
-        throw new Error('Invalid property enum');
-    }
-  }
+  for (const [key, rule] of Object.entries(input)) propertyValues(key, rule, kind, redactKeys);
 }
 
-function parseDefinitions(input: CommonOptions['events']) {
+function parseDefinitions(
+  input: CommonOptions['events'],
+  kind: 'event' | 'log',
+  redactKeys: ReadonlySet<string>,
+) {
   const result = JSON.parse(canonicalize(input ?? {})) as Record<string, PropertyDefinitions>;
   for (const [name, schema] of Object.entries(result)) {
     if (!/^[a-z][a-z0-9_.-]*$/.test(name) || utf8Bytes(name) > 64)
       throw new Error('Invalid registered event name');
-    definitions(schema);
+    definitions(schema, kind, redactKeys);
   }
   return result;
 }
@@ -208,14 +190,14 @@ export function configuration(
     limits.retryMaxMs > 16000
   )
     throw new Error('Telemetry limit exceeds protocol bounds');
-  const events = parseDefinitions(options.events);
-  const logs = parseDefinitions(options.logs);
+  const events = parseDefinitions(options.events, 'event', redactKeys);
+  const logs = parseDefinitions(options.logs, 'log', redactKeys);
   const logLevel = options.logLevel ?? 'INFO';
   if (!logLevels.includes(logLevel)) throw new Error('Invalid log level');
   const errorProperties = JSON.parse(
     canonicalize(options.errorProperties ?? {}),
   ) as PropertyDefinitions;
-  definitions(errorProperties);
+  definitions(errorProperties, 'error', redactKeys);
   const errorCodes = JSON.parse(canonicalize(options.errorCodes ?? [])) as string[];
   if (
     errorCodes.length > 256 ||
@@ -240,6 +222,9 @@ export function configuration(
   };
   if (Object.values(sampleRate).some((rate) => !Number.isFinite(rate) || rate < 0 || rate > 1))
     throw new Error('Invalid sample rate');
+  const { trafficType } = options;
+  if (trafficType !== undefined && !isTrafficType(trafficType))
+    throw new Error('Invalid traffic type');
   if (options.eventFilter !== undefined && typeof options.eventFilter !== 'function')
     throw new Error('Invalid event filter');
   const compression: Compression = options.compression ?? 'gzip';
@@ -266,6 +251,7 @@ export function configuration(
     errorCodes,
     safeMessages,
     sampleRate,
+    trafficType,
     eventFilter: options.eventFilter,
     browserDetails: source === 'browser' ? options.browserDetails : undefined,
     compression,

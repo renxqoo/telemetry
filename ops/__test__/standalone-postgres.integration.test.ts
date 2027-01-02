@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { userInfo } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { Client } from 'pg';
 import { test, expect, vi } from 'vitest';
 import { freePort, postgresBinaries } from '../../tests/support/postgres.js';
@@ -20,7 +20,7 @@ import {
 
 async function sandbox() {
   const pg = { bin: await postgresBinaries(), port: await freePort(), name: 'standalone' };
-  const socket = mkdtempSync(join(realpathSync('/tmp'), 'pg-standalone-'));
+  const socket = mkdtempSync(join(realpathSync(tmpdir()), 'pg-standalone-'));
   const directory = join(socket, 'cluster');
   const unit = join(socket, 'test.service');
   let started = false;

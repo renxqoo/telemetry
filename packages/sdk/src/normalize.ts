@@ -1,3 +1,4 @@
+import { isTrafficType, supportsTrafficType } from '../../protocol/src/traffic.js';
 import { setBrowserField } from '../../protocol/src/browser-info.js';
 import { publicPageUrl, validPageTitle } from '../../protocol/src/page.js';
 import {
@@ -23,7 +24,9 @@ import type {
   PolicyMode,
   Properties,
   PropertyValue,
+  TelemetryEvent,
 } from '../../protocol/src/types.js';
+import type { Configuration } from './config.js';
 import { read } from './adapters.js';
 import type { CaptureContext, PropertyDefinitions } from './types.js';
 
@@ -32,22 +35,30 @@ export { read };
 export function safeProperties(
   input: unknown,
   definitions: PropertyDefinitions,
-  mode: PolicyMode = 'strict',
-  extraRedactKeys?: ReadonlySet<string>,
+  { mode, redactKeys, trafficType }: Pick<Configuration, 'mode' | 'redactKeys' | 'trafficType'>,
+  kind: TelemetryEvent['kind'] | 'profile',
 ): { properties: Properties; truncated: boolean } | null {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return null;
   try {
     const keys = Object.keys(input);
+    const classify = supportsTrafficType(kind);
+    if (classify && trafficType !== undefined && !keys.includes('traffic_type'))
+      keys.push('traffic_type');
     if (keys.length > 32) return null;
     const result: Properties = {};
     for (const key of keys) {
       if (key === '__proto__' || key.includes('\0') || utf8Bytes(key) > 128) return null;
       const hasRule = Object.hasOwn(definitions, key);
-      if (!hasRule && mode === 'strict') return null;
-      const descriptor = Object.getOwnPropertyDescriptor(input, key);
+      const marker = classify && key === 'traffic_type';
+      if (!hasRule && mode === 'strict' && !marker) return null;
+      const descriptor =
+        marker && trafficType !== undefined
+          ? { value: trafficType }
+          : Object.getOwnPropertyDescriptor(input, key);
       if (!descriptor || !('value' in descriptor)) return null;
       const value: unknown = descriptor.value;
       if (value === undefined && mode === 'standard') continue;
+      if (marker && (redactKeys.has(key) || !isTrafficType(value))) return null;
       if (hasRule) {
         const rule = definitions[key]!;
         if (value === null) {
@@ -95,7 +106,7 @@ export function safeProperties(
     let finalProps = result;
     let truncated = false;
     if (mode === 'standard') {
-      const cleaned = redactProperties(result, extraRedactKeys);
+      const cleaned = redactProperties(result, redactKeys);
       finalProps = cleaned.properties;
       truncated = cleaned.truncated;
     }

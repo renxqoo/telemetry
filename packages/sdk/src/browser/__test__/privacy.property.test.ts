@@ -72,7 +72,12 @@ it.each([
     const client = create(choice, true);
     for (const name of ['page_view', 'page_viewed', 'checkout']) client.track(name, {}, details);
     await client.flush();
-    expect(sent.map((e) => e.name)).toEqual(['page_view', 'page_view', 'page_viewed', 'checkout']);
+    expect(sent.map((e) => e.name)).toEqual([
+      'page_viewed',
+      'page_view',
+      'page_viewed',
+      'checkout',
+    ]);
     for (const item of sent) {
       expect(item.context).toMatchObject({ device_id: client.getIdentity().deviceId });
       for (const key of ['viewport', ...Object.keys(details.browserInfo)])
@@ -88,11 +93,7 @@ it.each(['flush', 'pagehide', 'restored'])(
     let permitted = true;
     const client = create(() => permitted);
     const ids = samples(5192, 5, arb.int(1, 900)).map((i) =>
-      client.track(
-        i % 2 ? 'page_view' : 'page_viewed',
-        { i },
-        { ...details, deviceType: 'desktop' },
-      ),
+      client.track('page_viewed', { i }, { ...details, deviceType: 'desktop' }),
     );
     expect(snapshot()).toContain('Browser/13.1');
     permitted = false;
@@ -117,7 +118,7 @@ it.each(['owner', 'restored', 'peer'])(
     const { create, sent, win } = browser();
     let allowed = true;
     const client = create(() => allowed);
-    const id = client.track('page_view', {}, details);
+    const id = client.track('page_viewed', {}, details);
     const sender = mode === 'peer' ? create(() => allowed) : client;
     win.dispatchEvent(new Event('pagehide'));
     expect(sent).toHaveLength(1);
@@ -156,7 +157,7 @@ it.each([false, true])(
         });
       },
     );
-    const id = client.track('page_view', { title: 'x'.repeat(230) }, details);
+    const id = client.track('page_viewed', { title: 'x'.repeat(230) }, details);
     await client.flush();
     expect(sent.length).toBeGreaterThan(0);
     for (const item of sent) {
@@ -174,7 +175,7 @@ it.each([false, true])(
     const { create, sent, win, snapshot } = browser();
     let permitted = true;
     const original = create(() => permitted);
-    const id = original.track('page_view', {}, details);
+    const id = original.track('page_viewed', {}, details);
     if (attempted) win.dispatchEvent(new Event('pagehide'));
     permitted = false;
     const restored = create(() => permitted);
@@ -194,7 +195,7 @@ it('a permission callback disabling capture on pagehide suppresses the entire ba
     if (disable) client.setEnabled(false);
     return true;
   });
-  client.track('page_view', {}, details);
+  client.track('page_viewed', {}, details);
   client.track('checkout');
   disable = true;
   win.dispatchEvent(new Event('pagehide'));
@@ -213,7 +214,7 @@ it.each([true, false])(
         throw Error('read-only');
       });
     const early = !persisted && block();
-    const id = client.track('page_view', {}, details);
+    const id = client.track('page_viewed', {}, details);
     const denied = early || block();
     const click = client.track('checkout');
     win.dispatchEvent(new Event('pagehide'));
@@ -233,7 +234,7 @@ it.each([true, false])(
 it('a transient failure to seal a private view defers only that view until the queue can persist it', async () => {
   const { create, sent, win } = browser();
   const client = create(() => true);
-  const view = client.track('page_view', {}, details);
+  const view = client.track('page_viewed', {}, details);
   const checkout = client.track('checkout');
   vi.spyOn(win.localStorage, 'setItem').mockImplementationOnce(() => {
     throw Error('temporarily read-only');
@@ -251,7 +252,7 @@ it.each([false, true])(
     const { create, win, snapshot } = browser();
     let allowed = true;
     const client = create(() => allowed);
-    const id = client.track('page_view', {}, details);
+    const id = client.track('page_viewed', {}, details);
     expect(snapshot()).toContain('Browser/13.1');
     if (sent) win.dispatchEvent(new Event('pagehide'));
     vi.stubGlobal('navigator', { onLine: false });
@@ -262,3 +263,16 @@ it.each([false, true])(
     else expect(snapshot()).toContain(id!);
   },
 );
+
+it('property: automatic navigation uses one view name and only that event accepts browser details', async () => {
+  const { create, sent } = browser();
+  const client = create(() => true, true);
+  for (const name of ['page_view', 'page_viewed', 'purchase']) client.track(name, {}, details);
+  await client.flush();
+  expect(sent.map((e) => e.name)).toEqual(['page_viewed', 'page_view', 'page_viewed', 'purchase']);
+  expect(sent.slice(1).map((e) => e.context?.user_agent)).toEqual([
+    undefined,
+    'Browser/13.1',
+    undefined,
+  ]);
+});

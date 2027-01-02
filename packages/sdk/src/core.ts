@@ -14,8 +14,10 @@ import type {
   PropertyValue,
   TelemetryEvent,
 } from '../../protocol/src/types.js';
+import { viewEvent } from '../../protocol/src/page.js';
 import { browserDetailFields } from '../../protocol/src/browser-info.js';
 import { permitted } from './adapters.js';
+import { browserEventTime, browserTimeOrigin } from './event-clock.js';
 import { maximumTimerDelayMs, type Configuration } from './config.js';
 import { normalizeContext, normalizeError, read, safeProperties } from './normalize.js';
 import { sendKeepalive, sendAttempt, type AttemptResult } from './transport.js';
@@ -67,7 +69,7 @@ const isoDateTimePattern =
 
 function resolveEventMeta(
   context: CaptureContext | undefined,
-): { id: string; occurredAt: string } | null {
+): { id: string; occurredAt?: string } | null {
   const rawId = read(context, 'eventId');
   let id: string;
   if (rawId === undefined) {
@@ -79,10 +81,9 @@ function resolveEventMeta(
   }
 
   const rawOccurredAt = read(context, 'occurredAt');
+  if (rawOccurredAt === undefined) return { id };
   let occurredAt: string;
-  if (rawOccurredAt === undefined) {
-    occurredAt = new Date().toISOString();
-  } else if (rawOccurredAt instanceof Date) {
+  if (rawOccurredAt instanceof Date) {
     const ms = rawOccurredAt.getTime();
     if (!Number.isFinite(ms)) return null;
     occurredAt = rawOccurredAt.toISOString();
@@ -119,7 +120,7 @@ export function createClient(
   queuePersistence?: QueuePersistenceAdapter,
 ): InternalClient {
   const queue: Entry[] = [];
-  const epoch = queuePersistence ? Date.now() - performance.now() : 0;
+  const epoch = queuePersistence ? browserTimeOrigin() : 0;
   const dropped: Record<string, number> = {};
   const observers = new Set<Observer>();
   const cleanups = new Set<() => void>();
@@ -150,6 +151,10 @@ export function createClient(
   let deduplicatedCount = 0;
   let filtering = false;
   const envelopeOverhead = utf8Bytes(canonicalize({ ...config.envelope, events: [] }));
+
+  function eventTime(instant?: string) {
+    return instant ?? (config.source === 'browser' ? browserEventTime() : new Date()).toISOString();
+  }
 
   function closed(): boolean {
     return state === 'closed';
@@ -869,8 +874,8 @@ export function createClient(
       const propertiesResult = safeProperties(
         operation === undefined ? {} : { operation },
         config.errorProperties,
-        config.mode,
-        config.redactKeys,
+        config,
+        'error',
       );
       if (!propertiesResult) {
         count('invalid_properties');
@@ -885,7 +890,7 @@ export function createClient(
         normalizedContext.truncated || normalized.truncated || propertiesResult.truncated;
       const event: TelemetryEvent = {
         id: eventMeta.id,
-        occurred_at: eventMeta.occurredAt,
+        occurred_at: eventTime(eventMeta.occurredAt),
         kind: 'error',
         name: 'runtime.error',
         properties: propertiesResult.properties,
@@ -981,8 +986,8 @@ export function createClient(
       const sanitized = safeProperties(
         effectiveProperties,
         Object.hasOwn(registry, name) ? registry[name]! : {},
-        config.mode,
-        config.redactKeys,
+        config,
+        level ? 'log' : 'event',
       );
       if (!sanitized) {
         count('invalid_properties');
@@ -997,16 +1002,14 @@ export function createClient(
         context,
         contextProvider?.(interaction),
         config.source === 'browser'
-          ? !level &&
-              (name === 'page_view' || name === 'page_viewed') &&
-              permitted(config.browserDetails)
+          ? !level && name === viewEvent && permitted(config.browserDetails)
           : undefined,
       );
       const wasTruncated = normalized.truncated || sanitized.truncated;
       return enqueue(
         {
           id: eventMeta.id,
-          occurred_at: eventMeta.occurredAt,
+          occurred_at: eventTime(eventMeta.occurredAt),
           kind: level ? 'log' : 'event',
           ...(level ? { level } : {}),
           name,

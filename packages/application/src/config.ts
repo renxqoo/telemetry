@@ -1,4 +1,5 @@
 import { definitionHistory, pageNames } from './definitions.js';
+import { validTrafficRule } from '../../protocol/src/traffic.js';
 import { replayLimits } from '../../protocol/src/replay.js';
 import {
   technicalPageEvents,
@@ -182,6 +183,8 @@ export const trafficExclusions = z
     z.strictObject({
       user_ids: excludedIds,
       device_ids: excludedIds,
+      test_user_ids: excludedIds,
+      test_device_ids: excludedIds,
     }),
   )
   .optional();
@@ -382,6 +385,11 @@ const schema = z
         )
       )
         issue();
+      const redactedMarker =
+        item.redact_keys?.some((key) => key.toLowerCase() === 'traffic_type') ?? false;
+      for (const { traffic_type } of [...Object.values(item.events), item.error_policy.properties])
+        if (traffic_type && !validTrafficRule(traffic_type, traffic_type.values, redactedMarker))
+          issue();
       if (!validCatalog(item)) issue();
       if (item.page_names?.some((n) => !item.environments.includes(n.environment))) issue();
       for (const entry of item.definitions ?? []) {

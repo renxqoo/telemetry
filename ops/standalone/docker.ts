@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { archiveImageId } from './image.js';
 import { releaseIdentity } from './bundle.js';
 import type { Deployment } from './release.js';
 
@@ -36,8 +38,18 @@ function verifyImage(app: Deployment) {
     ['image', 'inspect', '--format', '{{.Id}} {{.Os}}/{{.Architecture}}', app.release.image],
     { encoding: 'utf8' },
   ).trim();
-  if (id !== app.release.id + ' linux/amd64')
-    throw new Error('Image identity or architecture mismatch');
+  if (id === app.release.id + ' linux/amd64') return;
+  if (!/^sha256:[a-f0-9]{64} linux\/amd64$/.test(id))
+    throw new Error('Invalid image identity or architecture');
+  const dir = mkdtempSync(join(tmpdir(), 'telemetry-image-'));
+  try {
+    const archive = join(dir, 'image.tar');
+    execFileSync('docker', ['save', '-o', archive, app.release.image], { timeout: 120000 });
+    if (archiveImageId(archive, app.release.image) !== app.release.id)
+      throw new Error('Image identity mismatch');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 export const docker = {

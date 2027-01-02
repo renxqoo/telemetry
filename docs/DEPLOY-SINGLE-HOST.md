@@ -62,6 +62,17 @@ bun run build:standalone artifacts/standalone-release
 
 将整个目录交付给目标机，保留可执行权限，放到仅管理员可写的独立发布目录。在该目录执行 `sha256sum -c SHA256SUMS`。此包另含应用镜像、Compose 配置和镜像清单。
 
+### 带项目报表和管理端前缀的 Docker 包
+
+在干净的 Git 检出目录构建。设置 `TELEMETRY_PROJECT_REPORTS` 时沿用查询服务的 JSON 数组格式。每条绑定包括 `project_id`、`environment` 和构建机上受信任的独立 ES 模块绝对路径 `module`。构建时会执行模块以检查导出，只接受已审核产物。模块按内容摘要写入只读镜像，Compose 将镜像内路径绑定到查询服务。上线前核对镜像提交标签、模块 SHA-256、目标项目和环境。升级时再次传入完整绑定，省略即生成不含报表的包。
+
+当代理对外使用 `/api/v1/` 时，构建前设置 `VITE_TELEMETRY_API_PREFIX=/api`。直接使用 `/v1/` 时省略。使用 DB-IP 数据时设置 `VITE_TELEMETRY_DBIP=true` 显示署名。两项均在构建时确定。下方命令从受保护的绑定文件构建发布目录。
+
+```sh
+export TELEMETRY_PROJECT_REPORTS="$(cat "$REPORT_BINDINGS")"
+bun run build:standalone "$RELEASE_DIR"
+```
+
 ## 首次安装
 
 两种包都需要 Linux amd64、systemd、原生 PostgreSQL 服务端和客户端工具、util-linux 的 `flock` 与 `runuser`、`useradd`、`getent` 和 `sha256sum`。服务器无需全局安装 Bun、仓库依赖或前端。原生包使用 glibc 版 Bun，需要 `systemd-run`、`journalctl` 和支持 `DynamicUser` 的 systemd。Docker 包还需要已启用开机启动的 Docker Engine 和支持 `up --wait` 的 Docker Compose。
@@ -133,6 +144,30 @@ sudo ./telemetry doctor
 命令中断时先查 `status` 和 `logs`。有未完成标记时用原包和原配置重试，避免编辑内部标记。已经开始迁移后，只有迁移程序摘要一致的版本才允许自动回退。失败时应核对恢复结果，原升级命令依然返回失败。若无法证明兼容，应用暂停，先核查数据库和备份。
 
 需要手动回退时执行 `sudo ./telemetry rollback`，仅允许回到迁移程序摘要相同的上一个受管发布。回退应用与运行快照，保留数据库，不执行逆向迁移。用户配置文件保留原内容，`doctor` 会提示未应用的修改。来源隔离等业务约束仍需在发布前验证。升级和回退均不更改已有站点、域名或代理路由。
+
+### 项目查询函数迁移与逆向演练
+
+从 38 个参数切换到 42 个参数时，保留已验证的上个完整包、报表模块、目录和配置。先运行 `telemetry backup` 和 `telemetry restore` 验证隔离副本。在原实例用数据库管理员通过本机连接运行以下命令。`PSQL` 指向本机版本对应的 psql，`DATABASE` 选择已核对的数据库，`BACKUP` 是仅管理员可访问的独立目录。先在隔离库用同样步骤生成该副本专用的回退脚本，实测升级、重跑、回退、再升级。
+
+```sh
+set -eu
+umask 077
+"$PSQL" -XqAt -v ON_ERROR_STOP=1 -d "$DATABASE" -f ops/production/prepare-query-rollback.sql > "$BACKUP/query.sql.tmp"
+test -s "$BACKUP/query.sql.tmp"
+mv "$BACKUP/query.sql.tmp" "$BACKUP/query.sql"
+(cd "$BACKUP" && sha256sum query.sql > query.sha256)
+```
+
+[生成脚本](../ops/production/prepare-query-rollback.sql) 只读取目录。签名、所有者、执行授权或索引状态不符合预期时停止。核对升级前后的结构差异仅涉及查询函数与提前入库索引，再允许执行专用逆向步骤。成功切换后检查函数签名唯一、三个服务就绪、写入回查、已发布报表与固定窗口统计。
+
+如需回退已完成的升级，先暂停依赖新版的业务发布，用当前 `telemetry stop` 停应用及定时器，核实没有未完成的部署。执行以下命令，随后从保留的上个完整包执行 `telemetry upgrade` 和 `telemetry doctor`，复核报表和接收回查。
+
+```sh
+(cd "$BACKUP" && sha256sum -c query.sha256)
+"$PSQL" -X -v ON_ERROR_STOP=1 -d "$DATABASE" -f "$BACKUP/query.sql"
+```
+
+逆向脚本按集群、数据库、参数与授权核验当前状态，在同一事务恢复原函数、授权并移除新增索引。脚本执行失败时保留停止状态，核对差异。存在未完成标记时按上文用原包重试。保留故障期间新增的原始记录，禁止用升级前的整库快照覆盖在线库。
 
 ## 备份和恢复
 

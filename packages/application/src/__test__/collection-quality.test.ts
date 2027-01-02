@@ -1,3 +1,4 @@
+import { validCatalog } from '../event-catalog.js';
 import { expect, it } from 'vitest';
 import { createTestConfiguration } from '../../../../tests/support/config.js';
 import { arb, forAll } from '../../../../tests/support/property.js';
@@ -361,3 +362,80 @@ it('property: historical browser automation is excluded without removing visits 
     { seed: 9225, runs: 6 },
   );
 });
+
+it.each(['automated', 'internal', 'test'])(
+  'property: %s is a registered optional classification, including in rejection samples',
+  (traffic_type) => {
+    const project = createTestConfiguration().configuration.projects[0]!;
+    project.event_governance = { quality: { missing_rate: 0.5 } };
+    const row = visit({});
+    const rejected = {
+      ...row,
+      code: 'invalid_event',
+      reason: 'invalid_event',
+      event_name: row.name,
+      sample: { kind: 'event', property_types: { traffic_type: 'string', unexpected: 'boolean' } },
+    };
+    for (const declared of [false, true]) {
+      project.events.arrived = declared
+        ? { traffic_type: { type: 'string', nullable: false } }
+        : {};
+      const report = qualityReport(
+        project,
+        [row, { ...row, properties: { traffic_type } }],
+        [],
+        [rejected],
+        new Set(),
+        0,
+      );
+      expect(report.compliance).toEqual({ inspected: 2, conforming: 2, score: 100 });
+      expect(report.rejection_samples).toMatchObject([{ unknown: ['unexpected'], invalid: [] }]);
+      expect(report.metrics.unknown_properties).toBe(1);
+      expect(report.quality[0]!.fields).toMatchObject([
+        { key: 'traffic_type', registered: true, missing_rate: null },
+      ]);
+      expect(report.alerts.filter((a) => a.metric === 'missing_rate')).toEqual([]);
+    }
+    project.events.arrived = { traffic_type: { type: 'string', nullable: false, required: true } };
+    expect(qualityReport(project, [row], [], [], new Set(), 0).alerts).toContainEqual(
+      expect.objectContaining({ metric: 'missing_rate', property: 'traffic_type', value: 1 }),
+    );
+  },
+);
+
+it.each(['automated', 'internal', 'test'])(
+  'property: a project restricted to %s cannot count historical markers outside that enum as conforming',
+  (allowed) => {
+    const project = createTestConfiguration().configuration.projects[0]!;
+    project.events.arrived = {
+      traffic_type: { type: 'string', nullable: false, values: [allowed] },
+    };
+    const rows = ['automated', 'internal', 'test'].map((traffic_type) => ({
+      ...visit({}),
+      properties: { traffic_type },
+    }));
+    const report = qualityReport(project, rows, [], [], new Set(), 0);
+    expect(report.compliance).toMatchObject({ inspected: 3, conforming: 1 });
+    expect(report.metrics.type_errors).toBe(0);
+  },
+);
+
+it.each(['standard', 'strict'] as const)(
+  'property: %s mappings cannot strip or manufacture traffic markers',
+  (policy_mode) => {
+    const project = createTestConfiguration().configuration.projects[0]!;
+    project.policy_mode = policy_mode;
+    project.events.arrived = {};
+    project.events.converted = { tag: { type: 'string', nullable: false } };
+    for (const [from, to] of [
+      ['traffic_type', 'tag'],
+      ['tag', 'traffic_type'],
+      ['tag', 'label'],
+    ] as const) {
+      project.event_mappings = [
+        { source: 'browser', from: 'arrived', to: 'converted', transforms: [{ from, to }] },
+      ];
+      expect(validCatalog(project)).toBe(to === 'label');
+    }
+  },
+);

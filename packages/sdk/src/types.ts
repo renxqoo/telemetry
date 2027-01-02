@@ -10,6 +10,7 @@ import type {
   PropertyValue,
   TelemetryEvent,
 } from '../../protocol/src/types.js';
+import type { TrafficType } from '../../protocol/src/traffic.js';
 
 export type { LogLevel };
 export type TrackProperties = Readonly<Record<string, PropertyValue | undefined>>;
@@ -102,6 +103,7 @@ export interface Limits {
   maxDeduplicatedErrors: number;
 }
 export interface CommonOptions {
+  trafficType?: TrafficType;
   dsn?: string;
   endpoint?: string;
   endpoints?: readonly string[];
@@ -247,7 +249,7 @@ export interface InternalClient extends TelemetryClient {
   browserSession?: {
     config: Pick<
       import('./config.js').Configuration,
-      'limits' | 'debug' | 'endpoints' | 'transport' | 'envelope'
+      'limits' | 'debug' | 'endpoints' | 'transport' | 'envelope' | 'trafficType'
     >;
     notify?: (reason?: 'closed' | 'disabled') => void;
     controls?: import('./browser/controls.js').Controls;

@@ -4,7 +4,7 @@
 
 ## 事件与查询
 
-普通事件 properties 保存控件和导航字段。element_click 的事件 ID 与 navigation_id、来源 page_view_id 一起校验 page_view 的 trigger_event_id、source_page_view_id 和 trigger_element_id。由导航类型区分同步路由、异步链接、整页及新标签页。按服务、设备、主体、访问实例、顺序、时限和目标地址校验，一次点击最多归属一次到达。跨文档线索单独标示，无法验证时保留未知。没有到达证据与明确失败分开统计。
+普通事件 properties 保存控件和导航字段。element_click 的事件 ID 与 navigation_id、来源 page_view_id 一起校验 page_viewed 的 trigger_event_id、source_page_view_id 和 trigger_element_id。由导航类型区分同步路由、异步链接、整页及新标签页。按服务、设备、主体、访问实例、顺序、时限和目标地址校验，一次点击最多归属一次到达。跨文档线索单独标示，无法验证时保留未知。没有到达证据与明确失败分开统计。
 
 页面分析与用户旅程使用同一批 PostgreSQL 事件、授权范围及报告快照。入口和出口按控件、位置及所在页面统计。成交依赖已配置的服务端目标、同一主体和业务键。旅程按发生时间展示动作、异常、性能和业务结果。漏斗名单可打开旅程与获授权的回放。[回放](REPLAY.md)默认记录布局轮廓与操作。开启脱敏界面后可看到标为公开的内容和按钮状态。切换身份会终止当前录制，旅程按时间关联各段录制。
 

@@ -160,9 +160,9 @@ it('standard initialization discovers distinct public content and leaves without
     now.mockReturnValue(32000);
     win.dispatchEvent(new Event('pagehide'));
     expect(events.map((e) => e.name)).toEqual([
-      'page_view',
+      'page_viewed',
       'page_leave',
-      'page_view',
+      'page_viewed',
       'enroll',
       'page_leave',
     ]);
@@ -247,7 +247,7 @@ it('Next explicit descriptors must not lose automatic leave durations', async ()
     now.mockReturnValue(2560);
     win.dispatchEvent(new Event('pagehide'));
     expect(events).toMatchObject([
-      { name: 'page_view' },
+      { name: 'page_viewed' },
       { name: 'page_leave', properties: { duration_ms: 2560 } },
     ]);
   } finally {
@@ -289,7 +289,12 @@ it('repeated renders and hidden time cannot inflate a single page view or leak t
     now.mockReturnValue(50000);
     contentId = 'b';
     win.history.pushState();
-    expect(events.map((e) => e.name)).toEqual(['page_view', 'clicked', 'page_leave', 'page_view']);
+    expect(events.map((e) => e.name)).toEqual([
+      'page_viewed',
+      'clicked',
+      'page_leave',
+      'page_viewed',
+    ]);
     expect(events[2]?.properties.duration_ms).toBe(20000);
     expect(events[2]?.context).toMatchObject({ page_key: 'model', content_id: 'a', tab_seq: 3 });
     expect(new Set(events.slice(0, 3).map((e) => e.context?.page_view_id)).size).toBe(1);
@@ -299,7 +304,7 @@ it('repeated renders and hidden time cannot inflate a single page view or leak t
     await client.close();
   }
 });
-it('manual views preserve the outgoing identity, restart on BFCache, and stop with consent', async () => {
+it('manual views preserve the outgoing identity, resume on BFCache, and stop with consent', async () => {
   const { win, doc, events, now, options } = browser();
   const client = createBrowserTelemetry({ ...options, manualPages: true, checkpointOnHide: true });
   const p = { pageKey: 'model', contentId: 'a', route: '/models/[id]' };
@@ -308,7 +313,7 @@ it('manual views preserve the outgoing identity, restart on BFCache, and stop wi
     client.viewPage(p);
     now.mockReturnValue(3000);
     client.identify('next-user');
-    expect(events.map((e) => e.name)).toEqual(['page_view', 'page_leave', 'page_segment']);
+    expect(events.map((e) => e.name)).toEqual(['page_viewed', 'page_leave', 'page_segment']);
     expect(events[1]?.context?.user_id).toBeUndefined();
     expect(events[1]?.properties.duration_ms).toBe(3000);
     expect(events[2]?.context?.user_id).toBe('next-user');
@@ -316,12 +321,25 @@ it('manual views preserve the outgoing identity, restart on BFCache, and stop wi
     now.mockReturnValue(5000);
     doc.visibilityState = 'hidden';
     doc.dispatchEvent(new Event('visibilitychange'));
-    win.dispatchEvent(new Event('pagehide'));
-    expect(events.slice(3).map((e) => e.properties.duration_ms)).toEqual([2000, 2000]);
+    win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
+    expect(events.slice(3)).toMatchObject([
+      { name: 'page_checkpoint', properties: { duration_ms: 2000 } },
+    ]);
+    now.mockReturnValue(15000);
     doc.visibilityState = 'visible';
     win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
-    expect(events[5]?.name).toBe('page_view');
-    expect(events[5]?.context?.page_view_id).not.toBe(events[2]?.context?.page_view_id);
+    client.track('checkout');
+    now.mockReturnValue(15200);
+    win.dispatchEvent(new Event('pagehide'));
+    expect(events.slice(4)).toMatchObject([
+      { name: 'checkout' },
+      { name: 'page_leave', properties: { duration_ms: 2200 } },
+    ]);
+    for (const event of events.slice(3))
+      expect(event.context).toMatchObject({
+        page_view_id: events[2]?.context?.page_view_id,
+        user_id: 'next-user',
+      });
     client.setEnabled(false);
     client.viewPage(p);
     win.dispatchEvent(new Event('pagehide'));
@@ -336,12 +354,12 @@ it('strict page_leave keeps recorded samples when the schema omits optional meta
     ...options,
     mode: 'strict',
     autoPageView: true,
-    events: { page_view: {}, page_leave: { duration_ms: { type: 'number' } } },
+    events: { page_viewed: {}, page_leave: { duration_ms: { type: 'number' } } },
   });
   try {
     now.mockReturnValue(5000);
     win.dispatchEvent(new Event('pagehide'));
-    expect(events.map((e) => e.name)).toEqual(['page_view', 'page_leave']);
+    expect(events.map((e) => e.name)).toEqual(['page_viewed', 'page_leave']);
     expect(events[1]?.properties).toEqual({ duration_ms: 5000 });
   } finally {
     await client.close();
@@ -414,7 +432,7 @@ it.each(
     try {
       client.track('custom');
       win.dispatchEvent(new Event('pagehide'));
-      expect(events.map((e) => e.name)).toEqual(['page_view', 'custom', 'page_leave']);
+      expect(events.map((e) => e.name)).toEqual(['page_viewed', 'custom', 'page_leave']);
     } finally {
       await client.close();
     }
@@ -453,7 +471,7 @@ it('a stale private title cannot return after restoring a public page from BFCac
         if (replace) win.history.replaceState();
         else win.history.pushState();
         for (let n = 0; n < restores; n++) {
-          win.dispatchEvent(new Event('pagehide'));
+          win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
           win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
           client.track('business');
         }
@@ -462,7 +480,7 @@ it('a stale private title cannot return after restoring a public page from BFCac
         );
         expect(JSON.stringify(events)).not.toContain(privateTitle);
         Object.assign(doc, { title: 'Public home' });
-        win.dispatchEvent(new Event('pagehide'));
+        win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
         win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
         expect(events.at(-1)?.context?.page_title).toBe('Public home');
       } finally {
@@ -495,7 +513,7 @@ it.each(['pushState', 'replaceState'] as const)(
               win.location.pathname = '/' + path + i;
               win.history[locked]();
             }
-            expect(events.filter((e) => e.name === 'page_view')).toHaveLength(paths.length + 1);
+            expect(events.filter((e) => e.name === 'page_viewed')).toHaveLength(paths.length + 1);
           } finally {
             await fresh.close();
           }
@@ -524,7 +542,7 @@ it.each(['first', undefined])(
       location.href = 'https://shop.example/products?utm_source=second';
       win.dispatchEvent(new Event('popstate'));
       await client.flush();
-      const views = events.filter((e) => e.name === 'page_view');
+      const views = events.filter((e) => e.name === 'page_viewed');
       expect(views.map((e) => e.context?.utm_source)).toEqual([source, source]);
       client.reset();
       client.track('action');
@@ -551,13 +569,13 @@ it.each([
     const { events, options } = browser();
     const client = createBrowserTelemetry({ ...options, browserDetails, autoPageView: false });
     try {
-      for (const name of ['page_view', 'page_viewed'])
+      for (const name of ['checkout', 'page_viewed'])
         client.track(
           name,
           {},
           { browserInfo: { user_agent: 'Agent/1.2', browser_fingerprint: 'a'.repeat(64) } },
         );
-      expect(events.map((e) => e.name)).toEqual(['page_view', 'page_viewed']);
+      expect(events.map((e) => e.name)).toEqual(['checkout', 'page_viewed']);
       for (const event of events) {
         expect(event.context).not.toHaveProperty('user_agent');
         expect(event.context).not.toHaveProperty('browser_fingerprint');
@@ -594,9 +612,8 @@ it('property: private campaign tags are excluded even after a valid first touch 
 it.each(['reset', 'timeout', 'switch'])(
   'property: %s cannot replace the departing visit’s first campaign with the new session’s source',
   async (reason) => {
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(100);
     for (const first of ['first', undefined]) {
-      const { win, events, options } = browser();
+      const { win, events, now, options } = browser();
       const location = new URL('https://shop.example/home');
       if (first) location.search = '?utm_source=' + first;
       Object.assign(win, { location });
@@ -608,12 +625,12 @@ it.each(['reset', 'timeout', 'switch'])(
       try {
         location.search = '?utm_source=second&utm_term=brand';
         client.track('before');
-        if (reason === 'timeout') clock.mockReturnValue(Date.now() + 1001);
+        if (reason === 'timeout') now.mockReturnValue(1001);
         else if (reason === 'switch') client.identify('next');
         else client.reset();
         client.track('after');
         expect(events.map((e) => e.name)).toEqual([
-          'page_view',
+          'page_viewed',
           'before',
           'page_leave',
           'page_segment',
@@ -655,7 +672,7 @@ it.each([true, false])(
       vi.setSystemTime(origin + 50);
       now.mockReturnValue(50);
       win.dispatchEvent(new Event('pagehide'));
-      expect(events[0]?.name).toBe('page_view');
+      expect(events[0]?.name).toBe('page_viewed');
       const leave = events.find((e) => e.name === 'page_leave')!;
       expect(leave.properties.duration_ms).toBe(50);
       expect(
@@ -670,7 +687,6 @@ it.each([true, false])(
 it.each([999, 1000, 1001, 3200])(
   'property: after %i ms idle, resumed reading belongs to the active session even before the first action',
   async (idle) => {
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
     const { win, doc, events, now, options } = browser();
     const client = createBrowserTelemetry({
       ...options,
@@ -680,9 +696,9 @@ it.each([999, 1000, 1001, 3200])(
     try {
       client.viewPage({ pageKey: 'shop', route: '/shop' });
       now.mockReturnValue(75);
+      client.track('reading');
       doc.visibilityState = 'hidden';
       doc.dispatchEvent(new Event('visibilitychange'));
-      clock.mockReturnValue(Date.now() + idle);
       now.mockReturnValue(75 + idle);
       doc.visibilityState = 'visible';
       doc.dispatchEvent(new Event('visibilitychange'));
@@ -694,6 +710,133 @@ it.each([999, 1000, 1001, 3200])(
       expect(new Set(events.map((e) => e.context?.session_id)).size).toBe(idle > 1000 ? 2 : 1);
     } finally {
       await client.close();
+    }
+  },
+);
+
+it.each(['intact', 'cleared', 'memory', 'early-action'])(
+  'property: automatic pages resume from BFCache without adding PV for %s storage',
+  async (mode) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { win, doc, events, now, options } = browser();
+    const keys = new Map<string, string>();
+    const sessionStorage = {
+      getItem: (key: string) => {
+        vi.setSystemTime(Date.now() + 5);
+        return keys.get(key) ?? null;
+      },
+      setItem: (key: string, value: string) => keys.set(key, value),
+      removeItem: (key: string) => keys.delete(key),
+    };
+    Object.assign(win, { location: new URL('https://app.example/home'), sessionStorage });
+    Object.assign(doc, { documentElement: {}, querySelectorAll: () => [] });
+    const client = createBrowserTelemetry({
+      ...options,
+      checkpointOnHide: true,
+      persistence: mode === 'memory' ? 'memory' : 'localStorage',
+    });
+    try {
+      let elapsed = 0,
+        duration = 0;
+      for (const ms of samples(401, 4, arb.int(5, 500))) {
+        now.mockReturnValue((elapsed += ms));
+        duration += ms;
+        win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
+        expect(events.at(-1)).toMatchObject({
+          name: 'page_checkpoint',
+          properties: { duration_ms: duration },
+        });
+        const early = mode === 'early-action';
+        const lost = mode === 'cleared' || early;
+        if (lost) {
+          keys.clear();
+          duration = 0;
+        }
+        if (early) client.track('before_resume');
+        now.mockReturnValue((elapsed += 1000));
+        win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+        client.track('checkout');
+        const anchor = lost ? events.at(early ? -3 : -2) : events[0];
+        expect(anchor?.name).toBe(lost ? 'page_segment' : 'page_viewed');
+        if (lost) {
+          const previous = events.at(early ? -4 : -3);
+          expect(anchor?.properties).toEqual({ segment_reason: 'resume' });
+          expect(anchor?.context?.tab_id).not.toBe(previous?.context?.tab_id);
+          expect(anchor?.context?.page_view_id).not.toBe(previous?.context?.page_view_id);
+          if (early) {
+            const pending = events.at(-2);
+            expect(pending).toMatchObject({
+              name: 'before_resume',
+              context: {
+                page_view_id: anchor?.context?.page_view_id,
+                tab_id: anchor?.context?.tab_id,
+                tab_seq: 2,
+              },
+            });
+            expect(Date.parse(pending!.occurred_at)).toBeGreaterThanOrEqual(
+              Date.parse(anchor!.occurred_at),
+            );
+          }
+        }
+        expect(events.at(-1)?.context).toMatchObject({
+          tab_id: anchor?.context?.tab_id,
+          page_view_id: anchor?.context?.page_view_id,
+          tab_seq: early ? 3 : lost ? 2 : events.length,
+        });
+      }
+      now.mockReturnValue(elapsed + 50);
+      win.dispatchEvent(new Event('pagehide'));
+      expect(events.at(-1)).toMatchObject({
+        name: 'page_leave',
+        properties: { duration_ms: duration + 50 },
+      });
+      expect(events.filter((e) => e.name === 'page_viewed')).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+  },
+);
+
+it.each([false, true])(
+  'property: the first journeyFetch before pageshow carries the request event view after losing the handoff=%s',
+  async (lost) => {
+    const { win, doc, events, options } = browser();
+    const entries = new Map<string, string>();
+    let seen: Headers | undefined;
+    Object.assign(win, {
+      location: new URL('https://app.example/home'),
+      sessionStorage: {
+        getItem: (key: string) => entries.get(key) ?? null,
+        setItem: (key: string, value: string) => entries.set(key, value),
+        removeItem: (key: string) => entries.delete(key),
+      },
+      fetch: async (_url: URL, { headers }: RequestInit) => {
+        seen = new Headers(headers);
+        return new Response(null, { status: 204 });
+      },
+    });
+    Object.assign(doc, { documentElement: {}, querySelectorAll: () => [] });
+    const client = createBrowserTelemetry({
+      ...options,
+      persistence: 'localStorage',
+      transport: async () => new Response(null, { status: 400 }),
+      eventFilter(event) {
+        events.push(event);
+        return event.name === 'request_started';
+      },
+    });
+    try {
+      win.dispatchEvent(Object.assign(new Event('pagehide'), { persisted: true }));
+      if (lost) entries.clear();
+      await client.journeyFetch('/catalog');
+      const request = events.find((event) => event.name === 'request_started');
+      expect(request?.context?.page_view_id).toBeTruthy();
+      expect(seen?.get('x-telemetry-page')).toBe(request?.context?.page_view_id);
+      expect(seen?.get('x-telemetry-session')).toBe(request?.context?.session_id);
+      expect(seen?.get('x-telemetry-request')).toBe(request?.context?.request_id);
+      expect(request?.context?.page_view_id === events[0]?.context?.page_view_id).toBe(!lost);
+    } finally {
+      await client.close({ timeoutMs: 0 });
     }
   },
 );

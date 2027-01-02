@@ -3,7 +3,7 @@ import { Client } from 'pg';
 import { startPostgres } from '../support/postgres.js';
 import { runAnalysisJob } from '../../packages/application/src/analytics-jobs.js';
 import { randomUUID } from 'node:crypto';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import type {
   EventContext,
   Properties,
@@ -43,6 +43,7 @@ let reader: ReturnType<typeof createPostgresStore>,
   db: Awaited<ReturnType<typeof startPostgres>>;
 const op = () => ({ deadlineAtMs: Date.now() + 5000, signal: new AbortController().signal });
 let endpoint: string;
+let afterReceipts = 0;
 beforeAll(async () => {
   db = await startPostgres();
   const connectionString = db.url;
@@ -51,6 +52,7 @@ beforeAll(async () => {
   reader = createPostgresStore({ ...database, role: 'query', instanceId: 'journeys-reader' });
   writer = createPostgresStore({ ...database, role: 'collector', instanceId: 'journeys-writer' });
   api = createQueryApi({
+    now: () => Math.max(Date.now(), afterReceipts),
     config,
     store: reader,
     allowPrivateWebhooks: true,
@@ -82,7 +84,7 @@ async function send(
   environment = 'test',
   source: 'browser' | 'server' = service === 'web' ? 'browser' : 'server',
 ) {
-  await writer.writer.appendBatch(
+  const { acknowledged } = await writer.writer.appendBatch(
     {
       scope: {
         projectId,
@@ -103,6 +105,9 @@ async function send(
     },
     op(),
   );
+  for (const receipt of acknowledged)
+    afterReceipts = Math.max(afterReceipts, Date.parse(receipt.received_at) + 1);
+  await vi.waitFor(() => expect(Date.now()).toBeGreaterThanOrEqual(afterReceipts), { interval: 1 });
 }
 async function request(path: string, body: object, status = 200, token = fixture.readToken) {
   const res = await fetch(endpoint + '/v1/' + path, {
@@ -135,18 +140,18 @@ async function cli(name: string, spec: object) {
 it('inventory with log access avoids audit rejection and lists unregistered and dormant events without private values', async () => {
   await send([
     event(
-      'page_viewed',
+      'unregistered_view',
       0,
       { user_id: 'private-user' },
       { page_path: '/models/[modelId]', amount: 10 },
     ),
-    event('page_viewed', 2, {}, { page_path: '/studio' }),
+    event('unregistered_view', 2, {}, { page_path: '/studio' }),
   ]);
   const input = { ...range, time_field: 'occurred_at' };
   const data = await request('analytics/inventory', input);
   expect(data.rows).toContainEqual(
     expect.objectContaining({
-      name: 'page_viewed',
+      name: 'unregistered_view',
       count: 2,
       registered: false,
       with_account: 1,
@@ -166,7 +171,7 @@ it('inventory with log access avoids audit rejection and lists unregistered and 
   expect((await cli('inventory', input)).rows).toEqual(data.rows);
   const issues = await request('analytics/inventory', { ...input, sheet: 'differences' });
   expect(issues.rows).toContainEqual(
-    expect.objectContaining({ name: 'page_viewed', issue: '实收未登记', affected: 2 }),
+    expect.objectContaining({ name: 'unregistered_view', issue: '实收未登记', affected: 2 }),
   );
   expect(issues.rows).toContainEqual(
     expect.objectContaining({ name: 'smoke_event', issue: '范围内未收到', affected: 1 }),
@@ -365,11 +370,11 @@ it.each([
 ] as const)(
   'URL grouping, filtering and visit evidence disagree for %s input',
   async (_key, props, extra, url, seconds) => {
-    await send([event('page_view', seconds, { route: '/models/[modelId]', ...extra }, props)]);
+    await send([event('page_viewed', seconds, { route: '/models/[modelId]', ...extra }, props)]);
     const scope = { ...range, from: at(seconds), to: at(seconds + 1) };
     const query = {
       ...scope,
-      event_name: 'page_view',
+      event_name: 'page_viewed',
       metric: 'count',
       time_field: 'occurred_at',
       group_by: ['page_url'],
@@ -407,9 +412,9 @@ it('same-millisecond actions before a selected page cannot convert it in any del
     const home = page({ user_id }, 'home');
     const model = page(home);
     const events = [
-      event('page_view', start, { ...home, tab_seq: seq }),
+      event('page_viewed', start, { ...home, tab_seq: seq }),
       event('submit', start, { ...home, tab_seq: seq + 1 }, { order_id: user_id }),
-      event('page_view', start, { ...model, tab_seq: seq + 2 }),
+      event('page_viewed', start, { ...model, tab_seq: seq + 2 }),
     ];
     await send(order.map((i) => events[i]!));
     await send(
@@ -432,8 +437,8 @@ it.each(sampleCases(520, 10, arb.int(1, 115), 5, 10, 11, 115))(
     const home = page({ user_id }, 'home');
     const model = page(home);
     await send([
-      event('page_view', start, home),
-      event('page_view', start + delay, model),
+      event('page_viewed', start, home),
+      event('page_viewed', start + delay, model),
       event('submit', start + 116, model, { order_id: user_id }),
     ]);
     await send(
@@ -458,8 +463,8 @@ it.each(sampleCases(540, 8, arb.int(2, 24), 0, 1, 3))(
     const home = page({ user_id }, 'home');
     const model = page({ ...home, tab_id: randomUUID() });
     const attempts = [
-      event('page_view', start, home),
-      event('page_view', start + 1, model),
+      event('page_viewed', start, home),
+      event('page_viewed', start + 1, model),
       event('submit', start + 2, model, { order_id: user_id }),
       ...Array.from({ length: retries }, (_, i) =>
         event('submit', start + 4 + i, home, { order_id: user_id }),
@@ -492,7 +497,7 @@ it('a tab sequence at or before the claimed page cannot convert even when the wa
     const v = page(actor);
     await send([
       event('submit', start + delay / 1000, { ...v, tab_seq: seq }, { order_id: actor.user_id }),
-      event('page_view', start, { ...v, tab_seq: first }),
+      event('page_viewed', start, { ...v, tab_seq: first }),
     ]);
     await send(
       [event('paid', start + 1, actor, { order_id: actor.user_id, minor: 100, currency: 'USD' })],
@@ -533,7 +538,7 @@ it('an action sequenced at or after its leave cannot convert even when its times
         const view = page({ user_id });
         await send(
           rng.shuffle([
-            event('page_view', t, { ...view, tab_seq: 1 }),
+            event('page_viewed', t, { ...view, tab_seq: 1 }),
             event('submit', t + 1, { ...view, tab_seq: seq }, { order_id: user_id }),
             event('page_leave', t + 2, { ...view, tab_seq: end }, { duration_ms: 1000 }),
           ]),
@@ -577,10 +582,10 @@ it('duration evidence partitions real views and exact URL drilldowns preserve th
       };
       const other = { ...ctx, page_view_id: randomUUID() };
       const evidence = [
-        event('page_view', start, { ...ctx, tab_seq: 1 }),
+        event('page_viewed', start, { ...ctx, tab_seq: 1 }),
         event('page_checkpoint', start + 10, { ...ctx, tab_seq: 2 }, { duration_ms: visible }),
         event('page_leave', start + delay, { ...ctx, tab_seq: 3 }, { duration_ms: visible }),
-        event('page_view', start + 30, { ...other, tab_seq: 4 }),
+        event('page_viewed', start + 30, { ...other, tab_seq: 4 }),
         event('page_checkpoint', start + 40, { ...other, tab_seq: 5 }, { duration_ms: 9000 }),
         event('page_leave', start + 50, { ...other, tab_seq: 6 }, { duration_ms: 1 }),
         event('page_leave', start + 1, page({}, 'studio'), { duration_ms: 8000 }),
@@ -682,12 +687,12 @@ it('unconfigured URLs do not collapse across content, titles, domains or drilldo
     red = viewed('red'),
     other = viewed('blue', 'edu.example');
   await send([
-    event('page_view', 4600, { ...blue, page_title: undefined }),
+    event('page_viewed', 4600, { ...blue, page_title: undefined }),
     event('page_checkpoint', 4601, blue, { duration_ms: 1000 }),
     event('page_leave', 4612, blue, { duration_ms: 12000 }),
-    event('page_view', 4620, red),
+    event('page_viewed', 4620, red),
     event('page_leave', 4640, red, { duration_ms: 20000 }),
-    event('page_view', 4650, other),
+    event('page_viewed', 4650, other),
   ]);
   const q = { ...range, from: at(4599), to: at(4690), definition_version: 0 };
   const data = await request('analytics/pages', { ...q, group_by: 'content' });
@@ -714,7 +719,7 @@ it('unconfigured URLs do not collapse across content, titles, domains or drilldo
     ...range,
     from: q.from,
     to: q.to,
-    event_name: 'page_view',
+    event_name: 'page_viewed',
     time_field: 'occurred_at',
     metric: 'count',
     group_by: ['page_url'],
@@ -735,15 +740,15 @@ it('A: late leave replaces the cumulative lower bound, missing duration is not z
     d = page({ user_id: 'private-two' });
   const leave = event('page_leave', 150, a, { duration_ms: 20000 });
   await send([
-    event('page_view', 100, a),
+    event('page_viewed', 100, a),
     leave,
     event('page_leave', 240, b, { duration_ms: 40000 }),
-    event('page_view', 300, c),
+    event('page_viewed', 300, c),
     event('page_checkpoint', 305, c, { duration_ms: 5000 }),
     event('page_checkpoint', 315, c, { duration_ms: 15000 }),
-    event('page_view', 400, d),
+    event('page_viewed', 400, d),
   ]);
-  await send([leave, event('page_view', 200, b)]);
+  await send([leave, event('page_viewed', 200, b)]);
   const input = { ...range, from: at(90), to: at(500), group_by: 'content' };
   const report = await request('analytics/pages', input);
   expect(report.alerts).toEqual([{ metric: 'coverage', value: 0.5, threshold: 0.7 }]);
@@ -799,18 +804,18 @@ it('B: same-tab successors, unique conversions, affected sessions and matching s
     c = page({ user_id: 'c' }),
     last = page(c, 'studio');
   await send([
-    event('page_view', 5100, home),
-    event('page_view', 5110, model),
+    event('page_viewed', 5100, home),
+    event('page_viewed', 5110, model),
     event('web_vital', 5111, model, { metric: 'LCP', value: 300 }),
     event('web_vital', 5112, model, { metric: 'LCP', value: 400 }),
-    event('page_view', 5120, studio),
+    event('page_viewed', 5120, studio),
     event('submit', 5121, studio, { order_id: 'x' }),
     event('submit', 5122, studio, { order_id: 'x' }),
-    event('page_view', 5150, b),
+    event('page_viewed', 5150, b),
     event('exposure', 5151, b),
     event('web_vital', 5152, b, { metric: 'LCP', value: 1200 }),
-    event('page_view', 5160, c),
-    event('page_view', 5170, last),
+    event('page_viewed', 5160, c),
+    event('page_viewed', 5170, last),
     event('submit', 5171, last, { order_id: 'y' }),
   ]);
   await send(
@@ -909,7 +914,7 @@ it('rotation must not count a partial visit as complete or an operational bounce
   const old = page({ user_id: 'before' }),
     after = { ...page(old), user_id: 'after' };
   await send([
-    event('page_view', 8100, old),
+    event('page_viewed', 8100, old),
     event('page_leave', 8108, old, { duration_ms: 8000, leave_reason: 'identity_change' }),
     event('page_segment', 8108, after),
     event('page_leave', 8119, after, { duration_ms: 9000 }),
@@ -929,10 +934,10 @@ it('a repeated page ends one session, prior conversions do not belong to that pa
     m = page(h),
     again = page(m);
   await send([
-    event('page_view', 9000, h),
+    event('page_viewed', 9000, h),
     event('submit', 9004, h, { order_id: 'early' }),
-    event('page_view', 9010, m),
-    event('page_view', 9020, again),
+    event('page_viewed', 9010, m),
+    event('page_viewed', 9020, again),
   ]);
   await send(
     [event('paid', 9006, { user_id: 'early' }, { order_id: 'early', currency: 'CNY', minor: 100 })],
@@ -951,7 +956,7 @@ it('pending windows cannot appear as zero conversion; insufficient permissions n
   const view = page({ user_id: 'pending' });
   const now = Math.floor((Date.now() - Date.parse(at(0))) / 1000);
   await send([
-    event('page_view', now - 5, view),
+    event('page_viewed', now - 5, view),
     event('submit', now - 2, view, { order_id: 'pending' }),
   ]);
   const query = { ...range, from: at(now - 10), to: at(now + 1) };
@@ -969,10 +974,10 @@ it('underreported final values conflict and parallel tabs do not create a transi
   const left = page({ user_id: 'tabs' }),
     right = { ...page(left, 'home'), tab_id: randomUUID() };
   await send([
-    event('page_view', 10000, left),
+    event('page_viewed', 10000, left),
     event('page_checkpoint', 10015, left, { duration_ms: 15000 }),
     event('page_leave', 10025, left, { duration_ms: 10000 }),
-    event('page_view', 10001, right),
+    event('page_viewed', 10001, right),
     event('page_leave', 10002, right, { duration_ms: 0 }),
   ]);
   const result = await request('analytics/pages', { ...range, from: at(10000), to: at(10030) });
@@ -986,8 +991,8 @@ it('same-millisecond ordering follows tab sequence, stale clicks cannot precede 
   const prev = page({ user_id: 'carry' }),
     v = page(prev);
   await send([
-    event('page_view', 12000, prev),
-    event('page_view', 12010, { ...v, tab_seq: 1 }),
+    event('page_viewed', 12000, prev),
+    event('page_viewed', 12010, { ...v, tab_seq: 1 }),
     event('page_leave', 12015, { ...v, tab_seq: 3 }, { duration_ms: 5000 }),
   ]);
   await send([
@@ -1042,7 +1047,7 @@ it('C: separates activation from a failed request and keeps currencies and refun
   });
   const p = page(a);
   await send([
-    event('page_view', 20000, p),
+    event('page_viewed', 20000, p),
     event('submit', 20001, p, { order_id: 'domestic' }),
     event('submit', 20002, p, { order_id: 'foreign' }),
   ]);
@@ -1082,9 +1087,9 @@ it('three server errors for one verified view affect one session; wrong account 
     other = page({ user_id: 'other' }),
     third = page({ user_id: 'third' });
   await send([
-    event('page_view', 26000, view),
-    event('page_view', 26001, other),
-    event('page_view', 26002, third),
+    event('page_viewed', 26000, view),
+    event('page_viewed', 26001, other),
+    event('page_viewed', 26002, third),
     event('open_picker', 26003, view),
   ]);
   const errors: TelemetryEvent[] = [view, view, view, third].map((v, i) => ({
@@ -1108,11 +1113,11 @@ it('three server errors for one verified view affect one session; wrong account 
 it('missing content, unlisted content, unknown routes and conflicts retain distinct drill-downs', async () => {
   const a = page({ user_id: 'mapped' });
   await send([
-    event('page_view', 30000, { ...a, content_id: undefined }),
-    event('page_view', 30001, page({ user_id: 'unlisted' }, 'model', 'unlisted-value')),
-    event('page_view', 30002, page({ user_id: 'mapped' })),
-    event('page_view', 30003, page({ user_id: 'unknown' }, 'unmapped')),
-    event('page_view', 30004, page({ user_id: 'conflict', route: '/studio' })),
+    event('page_viewed', 30000, { ...a, content_id: undefined }),
+    event('page_viewed', 30001, page({ user_id: 'unlisted' }, 'model', 'unlisted-value')),
+    event('page_viewed', 30002, page({ user_id: 'mapped' })),
+    event('page_viewed', 30003, page({ user_id: 'unknown' }, 'unmapped')),
+    event('page_viewed', 30004, page({ user_id: 'conflict', route: '/studio' })),
   ]);
   const window = { ...range, from: at(30000), to: at(30100) };
   const templates = await request('analytics/pages', window);
@@ -1178,8 +1183,9 @@ it('calendar activity resets on Monday, counts a repeat once and leaves incomple
   });
 });
 
-it('coverage alert recovers once on a measured return above the threshold', async () => {
-  await request(
+let coverageAlerts: Promise<unknown> | undefined;
+function enableCoverageAlerts() {
+  return (coverageAlerts ??= request(
     'alerts/rules',
     {
       environment: 'test',
@@ -1189,9 +1195,12 @@ it('coverage alert recovers once on a measured return above the threshold', asyn
       channels: [{ type: 'webhook', url: 'http://127.0.0.1:8765/notify' }],
     },
     201,
-  );
+  ));
+}
+it('coverage alert recovers once on a measured return above the threshold', async () => {
+  await enableCoverageAlerts();
   const v = page({ user_id: 'threshold' });
-  await send([event('page_view', 36000, v)]);
+  await send([event('page_viewed', 36000, v)]);
   const job = await request(
     'analytics/pages?async=true',
     { ...range, from: at(36000), to: at(36100) },
@@ -1225,7 +1234,7 @@ it('conflicting refunds must not silently count the first amount and duplicate d
   const actor = { user_id: 'r-conflict' };
   const view = page(actor);
   await send([
-    event('page_view', 40000, view),
+    event('page_viewed', 40000, view),
     event('submit', 40001, view, { order_id: 'ambiguous' }),
   ]);
   await send(
@@ -1352,7 +1361,7 @@ it('owned historical reports migrate atomically, preserve frozen counts, reject 
   const window = { environment: 'test', from: at(seconds), to: at(seconds + 120) };
   const a = page({ user_id: 'report-owner' });
   await send([
-    event('page_view', seconds + 1, a),
+    event('page_viewed', seconds + 1, a),
     event('page_leave', seconds + 31, a, { duration_ms: 27000 }),
   ]);
   const original = await request(
@@ -1360,7 +1369,7 @@ it('owned historical reports migrate atomically, preserve frozen counts, reject 
     {
       ...window,
       kind: 'event',
-      event_name: 'page_view',
+      event_name: 'page_viewed',
       metric: 'count',
       time_field: 'occurred_at',
     },
@@ -1440,7 +1449,7 @@ it('owned historical reports migrate atomically, preserve frozen counts, reject 
     {
       ...window,
       kind: 'event',
-      event_names: ['page_view', 'other_view'],
+      event_names: ['page_viewed', 'other_view'],
       time_field: 'occurred_at',
       metric: 'count',
     },
@@ -1463,9 +1472,9 @@ it('owned historical reports migrate atomically, preserve frozen counts, reject 
 it('page selection must not include orphan leaves from other templates or reverse navigation on equal timestamps', async () => {
   const v = page({ user_id: 'same-time', tab_seq: 1 });
   const next = page({ ...v, tab_seq: 3 }, 'studio');
-  await send([event('page_view', 41500, next)]);
+  await send([event('page_viewed', 41500, next)]);
   await send([
-    event('page_view', 41500, v),
+    event('page_viewed', 41500, v),
     event('page_leave', 41504, page({}, 'studio'), { duration_ms: 3000 }),
     event('page_leave', 41506, page({}), { duration_ms: 11000 }),
   ]);
@@ -1520,6 +1529,7 @@ it('an unmatched refund actor cannot silently inflate cohort value and period re
   ]);
 });
 it('definition migration reconciles amounts on server-only reports and blocks lost goals even with identical views', async () => {
+  await enableCoverageAlerts();
   const a = page({ user_id: 'migration' }),
     start = 3600000;
   await send(
@@ -1530,7 +1540,7 @@ it('definition migration reconciles amounts on server-only reports and blocks lo
     ],
     'api',
   );
-  await send([event('page_view', start - 1, a)]);
+  await send([event('page_viewed', start - 1, a)]);
   const save = async (from: number) => {
     const j = await request(
       'analytics/indicators?async=true',
@@ -1544,7 +1554,7 @@ it('definition migration reconciles amounts on server-only reports and blocks lo
     all = await save(start - 1);
   const nowSeconds = Math.floor((Date.now() - Date.UTC(2026, 1, 1)) / 1000) - 30;
   const incident = page({ user_id: 'reader' }, 'home');
-  await send([event('page_view', nowSeconds, incident)]);
+  await send([event('page_viewed', nowSeconds, incident)]);
   const recurring = await request(
     'analytics/pages?async=true&interval_seconds=86400',
     { ...range, page_key: 'home', from: at(nowSeconds - 300), to: at(nowSeconds + 30) },
@@ -1589,7 +1599,7 @@ it('definition migration reconciles amounts on server-only reports and blocks lo
   const published = await request(catalog + '/2/publish', { expected_revision: d2.revision });
   const path = 'analytics/migration';
   const check = await request(path, { ...subscription, action: 'preview' });
-  expect(check.ready).toBe(true);
+  expect(check.ready, JSON.stringify(check)).toBe(true);
   await request(path, { ...subscription, action: 'apply', digest: check.digest });
   expect(await readJob(recurring.id)).toMatchObject({
     version: 2,
@@ -1667,9 +1677,9 @@ it('distinct addresses with the same decoded slug cannot merge durations or dril
   const a = { ...base, page_view_id: randomUUID(), page_url: 'https://shop.example/items/blue' };
   const b = { ...base, page_view_id: randomUUID(), page_url: 'https://shop.example/items/%62lue' };
   await send([
-    event('page_view', 49010, a),
+    event('page_viewed', 49010, a),
     event('page_leave', 49020, a, { duration_ms: 10000 }),
-    event('page_view', 49025, b),
+    event('page_viewed', 49025, b),
     event('page_leave', 49040, b, { duration_ms: 15000 }),
   ]);
   const q = { environment: 'test', from: at(49000), to: at(49100) };
@@ -1702,7 +1712,7 @@ it('editing a discovered address cannot rename another project or environment or
     };
     await send(
       [
-        event('page_view', 8020, ctx),
+        event('page_viewed', 8020, ctx),
         event('page_leave', 8020 + seconds, ctx, { duration_ms: seconds * 1000 }),
       ],
       'web',
@@ -1752,7 +1762,7 @@ it('editing a discovered address cannot rename another project or environment or
   const result = await request('analytics/query', {
     ...range,
     time_field: 'occurred_at',
-    event_name: 'page_view',
+    event_name: 'page_viewed',
     metric: 'count',
     group_by: ['page_url'],
   });
@@ -1829,7 +1839,7 @@ it('server events named like checkpoints or leaves cannot corrupt a browser dura
       const user_id = 'mixed-' + start;
       const v = page({ user_id }, 'home');
       await send([
-        event('page_view', start, v),
+        event('page_viewed', start, v),
         event('page_leave', start + 2, v, { duration_ms: visible }),
       ]);
       const ctx = { user_id, page_view_id: v.page_view_id };
@@ -1887,10 +1897,10 @@ it('follows the exact control to a verified purchase and keeps a failed or missi
     navigation_id: randomUUID(),
   });
   await send([
-    event('page_view', 80200, h),
+    event('page_viewed', 80200, h),
     event('element_expose', 80201, h, props),
     click,
-    event('page_view', 80203, m, {
+    event('page_viewed', 80203, m, {
       source_page_view_id: h.page_view_id,
       navigation_id: click.properties.navigation_id,
       trigger_event_id: click.id,
@@ -1959,11 +1969,11 @@ it('keeps signed-in clicks and does not lose later conversions after identity ro
     navigation_id: randomUUID(),
   });
   await send([
-    event('page_view', 80300, old),
+    event('page_viewed', 80300, old),
     event('page_leave', 80302, old, { duration_ms: 2000, leave_reason: 'identity_change' }),
     event('page_segment', 80302, signed),
     click,
-    event('page_view', 80304, target, {
+    event('page_viewed', 80304, target, {
       navigation_type: 'click',
       source_page_view_id: signed.page_view_id,
       trigger_element_id: 'go',
@@ -1972,7 +1982,7 @@ it('keeps signed-in clicks and does not lose later conversions after identity ro
     }),
     event('submit', 80305, target, { order_id: 'signed-declined' }),
     event('submit', 80307, target, { order_id: 'signed-confirmed' }),
-    event('page_view', 80310, page(target, 'studio')),
+    event('page_viewed', 80310, page(target, 'studio')),
   ]);
   const actor = { user_id: 'incoming' };
   await send(
@@ -2019,13 +2029,13 @@ it('only the first real entry after identity rotation anchors conversions, regar
       const target = page({ ...old, user_id });
       const order = { order_id: user_id };
       const events = [
-        event('page_view', start - 10, old),
+        event('page_viewed', start - 10, old),
         ...Array.from({ length: prefix }, (_, i) =>
           event('page_segment', start - prefix + i, page(target)),
         ),
-        event('page_view', start, target),
+        event('page_viewed', start, target),
         event('submit', start + delay, target, order),
-        event('page_view', start + delay + 2, page(target, 'studio')),
+        event('page_viewed', start + delay + 2, page(target, 'studio')),
       ];
       await send(rng.shuffle(events));
       await send(
@@ -2072,9 +2082,9 @@ it('a button without href cannot claim a cross-origin arrival or its verified co
       navigation_id: randomUUID(),
     });
     await send([
-      event('page_view', t, h),
+      event('page_viewed', t, h),
       click,
-      event('page_view', t + 2, m, {
+      event('page_viewed', t + 2, m, {
         source_page_view_id: h.page_view_id,
         trigger_element_id: 'go',
         navigation_id: click.properties.navigation_id,
@@ -2135,11 +2145,11 @@ it.each(['subject', 'destination', 'age', 'duplicate', 'tab', 'service'])(
       trigger_event_id: click.id,
       navigation_type: 'click',
     };
-    await send([event('page_view', t, h), click]);
+    await send([event('page_viewed', t, h), click]);
     await send(
       [
-        event('page_view', t + (problem === 'age' ? 20 : 2), m, props),
-        ...(problem === 'duplicate' ? [event('page_view', t + 3, page(m), props)] : []),
+        event('page_viewed', t + (problem === 'age' ? 20 : 2), m, props),
+        ...(problem === 'duplicate' ? [event('page_viewed', t + 3, page(m), props)] : []),
       ],
       problem === 'service' ? 'api' : 'web',
       fixture.projectId,
@@ -2165,8 +2175,8 @@ it.each(sampleCases(820, 4, arb.int(1, 50), 0))(
       element_id: 'card',
       navigation_id: randomUUID(),
     });
-    const home = event('page_view', t, h);
-    const target = event('page_view', t + 2, m, {
+    const home = event('page_viewed', t, h);
+    const target = event('page_viewed', t + 2, m, {
       source_page_view_id: h.page_view_id,
       navigation_id: click.properties.navigation_id,
       trigger_event_id: click.id,
@@ -2205,7 +2215,7 @@ it('keeps direct and later confirmed conversions distinct when the user submits 
     });
     return [
       click,
-      event('page_view', t + 1, next, {
+      event('page_viewed', t + 1, next, {
         source_page_view_id: view.page_view_id!,
         trigger_event_id: click.id,
         navigation_type: 'click',
@@ -2215,7 +2225,7 @@ it('keeps direct and later confirmed conversions distinct when the user submits 
     ];
   };
   await send([
-    event('page_view', 83000, home),
+    event('page_viewed', 83000, home),
     ...step(home, detail, 'recommend', 83001),
     ...step(detail, studio, 'create', 83003),
     event('submit', 83005, studio, { order_id: 'chain' }),
@@ -2252,9 +2262,9 @@ it('keeps the anonymous detail click credited when login splits the same page be
   });
   const buy = event('element_click', 80334, signed, { element_id: 'buy' });
   await send([
-    event('page_view', 80330, h),
+    event('page_viewed', 80330, h),
     click,
-    event('page_view', 80332, m, {
+    event('page_viewed', 80332, m, {
       source_page_view_id: h.page_view_id,
       trigger_event_id: click.id,
       trigger_element_id: 'offer',
@@ -2316,7 +2326,7 @@ it('keeps the anonymous detail click credited when login splits the same page be
   expect(j.rows[2].actions[1].request_ref).toBe(j.rows[2].actions[3].request_ref);
   expect(j.overview).toMatchObject({ successes: 1, linked_views: 2 });
   const later = { ...q, from: at(80400), to: at(80500) };
-  await send([event('page_view', 80401, page({ user_id: 'linked-buyer' }))]);
+  await send([event('page_viewed', 80401, page({ user_id: 'linked-buyer' }))]);
   const visitors = await request('analytics/visitors', later);
   const previous = await request('analytics/journey', {
     ...later,
@@ -2340,8 +2350,8 @@ it('does not lose control exposure or errors on the login portion of a page or c
   const signed = page({ ...m, user_id: 'segment-errors' });
   await send([
     event('page_segment', 80600, base, { segment_reason: 'logout' }),
-    event('page_view', 80601, h),
-    event('page_view', 80602, m),
+    event('page_viewed', 80601, h),
+    event('page_viewed', 80602, m),
     event('page_leave', 80603, m, { duration_ms: 1000, leave_reason: 'identity_change' }),
   ]);
   await send(

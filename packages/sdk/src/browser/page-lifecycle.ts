@@ -1,7 +1,7 @@
 import type { BrowserIdentity } from '../types.js';
 import type { navigation, Source } from './navigation.js';
 
-export type PageTransition = 'navigation' | 'identity_change' | 'session_rotate';
+export type PageTransition = 'navigation' | 'identity_change' | 'session_rotate' | 'resume';
 
 function segment(
   previous: Source,
@@ -28,12 +28,24 @@ export function createPageLifecycle(nav?: ReturnType<typeof navigation>) {
   let tabId: string | undefined;
   let sequence = 0;
   let active: Source | undefined;
-  function prepare(current: Source, reason: PageTransition) {
+  function syncSequence(reason: 'event' | 'resume') {
+    const step = reason === 'event' ? 1 : 0;
+    const next = nav && tabId ? nav.syncSequence(tabId, sequence, reason) : sequence + step;
+    if (next === undefined) tabId = crypto.randomUUID();
+    sequence = next ?? 0;
+    return next === undefined;
+  }
+  function replace(current?: Source) {
     const previous = active;
+    if (previous) syncSequence('resume');
     active = current;
+    return previous;
+  }
+  function prepare(current: Source, reason: PageTransition) {
+    const previous = replace(current);
     const arrival =
       previous && reason === 'navigation' ? nav?.arrive(previous, current.page.pageUrl) : undefined;
-    if (previous && reason !== 'navigation') nav?.clear();
+    if (previous && reason !== 'navigation' && reason !== 'resume') nav?.clear();
     return (identity: BrowserIdentity) => {
       current.identity = identity;
       nav?.resolveDevice(current.id, identity);
@@ -59,12 +71,23 @@ export function createPageLifecycle(nav?: ReturnType<typeof navigation>) {
   }
   return {
     prepare,
-    context: () => ({ tabId, tabSeq: ++sequence }),
+    context(this: void, restart?: () => void) {
+      const previous = tabId;
+      if (syncSequence('event')) {
+        if (!restart) return { tabId: previous };
+        restart();
+        sequence++;
+      }
+      return { tabId, tabSeq: sequence };
+    },
+    resume(this: void) {
+      return syncSequence('resume');
+    },
     hide(this: void) {
       if (active?.identity.sessionId && tabId) nav?.hide(active, tabId, sequence);
     },
     clear() {
-      active = undefined;
+      replace();
       nav?.clear();
     },
     stop() {

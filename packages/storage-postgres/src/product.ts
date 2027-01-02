@@ -1421,7 +1421,7 @@ RETURNING o.*`,
           FROM telemetry.telemetry_events e ${identityJoinSql}
           WHERE e.project_id=$1 AND e.environment=$2 AND e.service=ANY($3::text[])
             AND ($4::text IS NULL OR e.service=$4) AND e.kind=ANY($5::text[])
-            AND e.${clock}>=$6 AND e.${clock}<$7 AND e.received_at<=$8
+            AND e.${clock}>=$6 AND e.${clock}<$7 AND e.received_at<$8
             AND e.retain_until>transaction_timestamp() AND ${input.inventory ? 'TRUE' : businessTraffic(access, params)}
           LIMIT $9
         ), budget AS (
